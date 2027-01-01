@@ -11,41 +11,58 @@
  *   return typed `ViewSpec` objects rendered natively by the Rust GPUI host.
  */
 
-export interface ListViewItem {
-  title: string;
-  subtitle?: string;
-  copy_text?: string;
-}
+export type ViewState =
+  | { state: "loading"; message?: string }
+  | { state: "ready" }
+  | { state: "empty"; title: string; subtitle?: string }
+  | { state: "error"; code: string; message: string };
 
-export interface ListViewSpec {
-  view: "list";
-  title?: string;
-  items: ListViewItem[];
+export interface SecondaryAction {
+  id: string;
+  label: string;
+  shortcut_hint?: string;
+  action: Record<string, unknown>;
 }
 
 export interface DetailViewSpec {
   view: "detail";
   title: string;
   body: string;
-  copy_text?: string;
+  metadata?: [string, string][];
+  actions?: SecondaryAction[];
 }
 
-export interface FormFieldSpec {
-  name: string;
+export interface FormField {
+  key: string;
   label: string;
+  field_type: string;
+  value: string;
   placeholder?: string;
-  default_value?: string;
   required?: boolean;
+  options?: string[];
+}
+
+export interface FormValidationError {
+  field_key: string;
+  message: string;
 }
 
 export interface FormViewSpec {
   view: "form";
   title: string;
-  submit_label?: string;
-  fields: FormFieldSpec[];
+  submit_label: string;
+  fields: FormField[];
+  errors?: FormValidationError[];
 }
 
-export type ViewSpec = ListViewSpec | DetailViewSpec | FormViewSpec;
+export interface ListViewSpec {
+  view: "list";
+  title?: string;
+  state: ViewState;
+  items: Record<string, unknown>[];
+}
+
+export type ViewSpec = DetailViewSpec | FormViewSpec | ListViewSpec;
 
 /**
  * Synchronous entrypoint invoked by `dotools-plugin-worker`.

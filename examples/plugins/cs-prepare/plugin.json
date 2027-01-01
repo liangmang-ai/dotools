@@ -15,7 +15,10 @@
   "permissions": [
     {
       "kind": "launch_app",
-      "apps": ["steam", "wanmei"]
+      "allowed_apps": ["steam", "wanmei"]
+    },
+    {
+      "kind": "window_inspect"
     },
     {
       "kind": "notify"
