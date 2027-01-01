@@ -10,11 +10,12 @@ dotools-storage = { workspace = true }
 dotools-platform = { workspace = true }
 dotools-search = { workspace = true }
 dotools-plugin = { workspace = true }
-async-trait = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
-notify = { workspace = true }
-tracing = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+async-trait = { workspace = true }
