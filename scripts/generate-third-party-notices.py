@@ -2,58 +2,68 @@
 """Generate THIRD_PARTY_NOTICES.txt from locked Cargo metadata and unpacked crate license files.
 
 Zero external Python dependencies; runs identically on macOS and Windows after `cargo build --locked`.
+Walks top-level and nested vendored subdirectories (e.g. `rquickjs-sys/quickjs/LICENSE`) so
+required copyright and permission notices for both Rust crates and bundled C libraries are preserved.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 
-LICENSE_CANDIDATES = (
-    "LICENSE",
-    "LICENSE.txt",
-    "LICENSE.md",
-    "LICENSE-MIT",
-    "LICENSE-MIT.txt",
-    "LICENSE-MIT.md",
-    "LICENSE-APACHE",
-    "LICENSE-APACHE.txt",
-    "LICENSE-APACHE.md",
-    "LICENSE-BSD",
-    "LICENSE-ISC",
-    "LICENSE-MPL",
-    "LICENSE-ZLIB",
-    "COPYING",
-    "COPYING.txt",
-    "NOTICE",
-    "NOTICE.txt",
-)
+SKIP_DIRS = {"target", ".git", "tests", "test", "benches", "examples", "fixtures", "testdata"}
+MAX_DEPTH = 3
 
 
-def find_notice_files(crate_dir: Path, declared_license_file: str | None) -> list[Path]:
-    found: list[Path] = []
+def is_notice_filename(name: str) -> bool:
+    upper = name.upper()
+    if upper.endswith((".RS", ".C", ".H", ".CPP", ".CC", ".JS", ".TS", ".PY", ".SH", ".TOML", ".JSON", ".YML", ".YAML")):
+        return False
+    return (
+        upper.startswith(("LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE"))
+        or upper in ("COPYRIGHT", "COPYRIGHT.TXT", "COPYRIGHT.MD", "AUTHORS", "AUTHORS.TXT")
+    )
+
+
+def find_notice_files(crate_dir: Path, declared_license_file: str | None) -> list[tuple[str, Path]]:
+    found: list[tuple[str, Path]] = []
     seen: set[Path] = set()
+    root_resolved = crate_dir.resolve()
+
     if declared_license_file:
         p = (crate_dir / declared_license_file).resolve()
         if p.is_file():
-            found.append(p)
+            try:
+                rel = p.relative_to(root_resolved).as_posix()
+            except ValueError:
+                rel = p.name
+            found.append((rel, p))
             seen.add(p)
-    if crate_dir.is_dir():
-        for entry in sorted(crate_dir.iterdir(), key=lambda x: x.name.upper()):
-            if not entry.is_file():
+
+    if not crate_dir.is_dir():
+        return found
+
+    for dirpath, dirnames, filenames in os.walk(crate_dir):
+        current = Path(dirpath)
+        rel_dir = current.relative_to(crate_dir)
+        depth = 0 if rel_dir == Path(".") else len(rel_dir.parts)
+        if depth >= MAX_DEPTH:
+            dirnames[:] = []
+        else:
+            dirnames[:] = sorted(d for d in dirnames if d.lower() not in SKIP_DIRS)
+        for fname in sorted(filenames, key=str.upper):
+            if not is_notice_filename(fname):
                 continue
-            upper = entry.name.upper()
-            if (
-                entry.name in LICENSE_CANDIDATES
-                or upper.startswith(("LICENSE", "COPYING", "NOTICE"))
-            ):
-                resolved = entry.resolve()
-                if resolved not in seen:
-                    found.append(resolved)
-                    seen.add(resolved)
+            full = (current / fname).resolve()
+            if not full.is_file() or full in seen:
+                continue
+            rel = (rel_dir / fname).as_posix() if rel_dir != Path(".") else fname
+            found.append((rel, full))
+            seen.add(full)
     return found
 
 
@@ -77,7 +87,7 @@ def main() -> int:
             args.manifest_path,
         ],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         check=True,
     )
     metadata = json.loads(proc.stdout)
@@ -87,27 +97,26 @@ def main() -> int:
     ]
     external.sort(key=lambda p: (p["name"].lower(), p["version"]))
 
-    # Deduplicate verbatim license bodies while preserving every crate's exact attribution header.
     text_pool: dict[str, tuple[str, str]] = {}  # sha256 -> (ref_id, text)
     lines: list[str] = [
         "DoTools — Third-Party Software Notices and Licenses",
         "===================================================",
         "",
         "This distribution of DoTools (licensed under Apache-2.0) bundles or links",
-        f"the following {len(external)} third-party Rust crates from Cargo.lock.",
-        "Each crate's copyright/license notice text is preserved below.",
+        f"the following {len(external)} third-party Rust crates (and nested C/vendored libraries)",
+        "resolved from Cargo.lock. Copyright and permission notices are preserved below.",
         "",
         "1. Package Index",
         "----------------",
     ]
 
-    crate_refs: list[tuple[dict, list[tuple[str, str]]]] = []
+    metadata_only_count = 0
     for pkg in external:
         manifest_path = Path(pkg["manifest_path"])
         crate_dir = manifest_path.parent
         notice_files = find_notice_files(crate_dir, pkg.get("license_file"))
         refs: list[tuple[str, str]] = []
-        for nf in notice_files:
+        for rel_name, nf in notice_files:
             try:
                 content = nf.read_text(encoding="utf-8", errors="replace").strip()
             except OSError:
@@ -120,11 +129,17 @@ def main() -> int:
                 text_pool[digest] = (ref_id, content)
             else:
                 ref_id = text_pool[digest][0]
-            refs.append((nf.name, ref_id))
-        crate_refs.append((pkg, refs))
+            refs.append((rel_name, ref_id))
+
         lic = pkg.get("license") or pkg.get("license_file") or "UNKNOWN"
         repo = pkg.get("repository") or pkg.get("homepage") or ""
-        ref_summary = ", ".join(f"{name}=[{rid}]" for name, rid in refs) if refs else "metadata-only"
+        authors = ", ".join(pkg.get("authors") or [])
+        if refs:
+            ref_summary = ", ".join(f"{name}=[{rid}]" for name, rid in refs)
+        else:
+            metadata_only_count += 1
+            ref_summary = f"spdx-only ({authors})" if authors else "spdx-only"
+
         entry = f"- {pkg['name']} {pkg['version']} | {lic}"
         if repo:
             entry += f" | {repo}"
@@ -149,7 +164,7 @@ def main() -> int:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(lines), encoding="utf-8")
     print(
-        f"Generated {out_path} ({len(external)} crates, {len(text_pool)} unique license/notice texts)"
+        f"Generated {out_path} ({len(external)} crates, {len(text_pool)} unique texts, {metadata_only_count} spdx-only)"
     )
     return 0
 

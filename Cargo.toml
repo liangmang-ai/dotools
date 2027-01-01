@@ -20,15 +20,15 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 # Internal crates
-dotools-protocol = { path = "crates/dotools-protocol" }
-dotools-storage = { path = "crates/dotools-storage" }
-dotools-platform = { path = "crates/dotools-platform" }
-dotools-search = { path = "crates/dotools-search" }
-dotools-plugin = { path = "crates/dotools-plugin" }
-dotools-core = { path = "crates/dotools-core" }
-dotools-mcp = { path = "crates/dotools-mcp" }
-dotools-ui = { path = "crates/dotools-ui" }
-dotools-cli = { path = "crates/dotools-cli" }
+dotools-protocol = { version = "0.1.0", path = "crates/dotools-protocol" }
+dotools-storage = { version = "0.1.0", path = "crates/dotools-storage" }
+dotools-platform = { version = "0.1.0", path = "crates/dotools-platform" }
+dotools-search = { version = "0.1.0", path = "crates/dotools-search" }
+dotools-plugin = { version = "0.1.0", path = "crates/dotools-plugin" }
+dotools-core = { version = "0.1.0", path = "crates/dotools-core" }
+dotools-mcp = { version = "0.1.0", path = "crates/dotools-mcp" }
+dotools-ui = { version = "0.1.0", path = "crates/dotools-ui" }
+dotools-cli = { version = "0.1.0", path = "crates/dotools-cli" }
 
 # Core serialization / schema / errors / time
 serde = { version = "1", features = ["derive"] }
