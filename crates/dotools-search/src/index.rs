@@ -197,6 +197,21 @@ impl SearchIndex {
         }
     }
 
+    /// Removes all registered plugin/shortcut/workflow entries before a clean re-index (P1-07).
+    pub fn clear_plugins(&mut self) {
+        for entry in self.catalog.values_mut() {
+            if matches!(
+                entry.item.kind,
+                ItemKind::Plugin | ItemKind::Shortcut | ItemKind::Workflow
+            ) {
+                entry.registered = false;
+                entry.aliases.clear();
+                entry.prefixes.clear();
+            }
+        }
+        self.prune();
+    }
+
     /// Mark missing history or pinned targets after a host-side availability
     /// check. No filesystem or platform calls run on the query path.
     pub fn mark_stale(&mut self, id: &ItemId, stale: bool) {

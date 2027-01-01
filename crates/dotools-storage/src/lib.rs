@@ -130,6 +130,70 @@ impl Storage {
         reminders::insert_reminder_with_occurrence(&mut conn, def, occ)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_reminder_idempotent(
+        &self,
+        client_id: &str,
+        idempotency_key: Option<&str>,
+        request_hash: Option<&str>,
+        def: &ReminderDefinition,
+        occ: Option<&ReminderOccurrence>,
+        response_json: Option<&str>,
+    ) -> DomainResult<Option<String>> {
+        let mut conn = self.lock_conn()?;
+        reminders::insert_reminder_idempotent(
+            &mut conn,
+            client_id,
+            idempotency_key,
+            request_hash,
+            def,
+            occ,
+            response_json,
+        )
+    }
+
+    pub fn claim_due_occurrences(
+        &self,
+        now: DateTime<Utc>,
+    ) -> DomainResult<Vec<(ReminderDefinition, ReminderOccurrence)>> {
+        let mut conn = self.lock_conn()?;
+        reminders::claim_due_occurrences(&mut conn, now)
+    }
+
+    pub fn complete_reminder_if_revision(
+        &self,
+        reminder_id: &str,
+        expected_revision: u64,
+    ) -> DomainResult<()> {
+        let mut conn = self.lock_conn()?;
+        reminders::complete_reminder_if_revision(&mut conn, reminder_id, expected_revision)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_reminder_cas_with_occurrence(
+        &self,
+        reminder_id: &str,
+        expected_revision: u64,
+        title: Option<String>,
+        body: Option<String>,
+        schedule: Option<ScheduleSpec>,
+        new_occurrence_builder: impl FnOnce(
+            &ReminderDefinition,
+            Option<DateTime<Utc>>,
+        ) -> DomainResult<Option<ReminderOccurrence>>,
+    ) -> DomainResult<(ReminderDefinition, Option<ReminderOccurrence>)> {
+        let mut conn = self.lock_conn()?;
+        reminders::update_reminder_cas_with_occurrence(
+            &mut conn,
+            reminder_id,
+            expected_revision,
+            title,
+            body,
+            schedule,
+            new_occurrence_builder,
+        )
+    }
+
     pub fn upsert_occurrence(&self, occ: &ReminderOccurrence) -> DomainResult<()> {
         let conn = self.lock_conn()?;
         reminders::upsert_occurrence_in_conn(&conn, occ)
@@ -315,6 +379,20 @@ impl Storage {
     ) -> DomainResult<()> {
         let conn = self.lock_conn()?;
         operations::append_audit_log(&conn, actor_client_id, action, target_id, detail)
+    }
+
+    pub fn cancel_operation_and_approval(
+        &self,
+        operation_id: &str,
+        actor_client_id: &str,
+    ) -> DomainResult<OperationRecord> {
+        let mut conn = self.lock_conn()?;
+        operations::cancel_operation_and_approval(&mut conn, operation_id, actor_client_id)
+    }
+
+    pub fn recover_interrupted_operations(&self) -> DomainResult<usize> {
+        let mut conn = self.lock_conn()?;
+        operations::recover_interrupted_operations(&mut conn)
     }
 }
 

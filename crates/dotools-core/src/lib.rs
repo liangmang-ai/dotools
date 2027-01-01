@@ -303,9 +303,230 @@ mod tests {
     #[test]
     fn instant_calculator_and_timestamp_builtins_work() {
         assert_eq!(eval_arithmetic("1 + 2 * (3 + 4)"), Some(15.0));
+        // P1-11: Deep recursion must fail cleanly without stack overflow
+        let deep = format!("{}1{}", "(".repeat(80), ")".repeat(80));
+        assert_eq!(eval_arithmetic(&deep), None);
         let hits = evaluate_instant_builtins("= 100 / 4 + 5");
         assert_eq!(hits[0].title, "30");
         let uuid_hits = evaluate_instant_builtins("uuid");
         assert_eq!(uuid_hits[0].title.len(), 36);
+    }
+
+    #[tokio::test]
+    async fn regressions_codex_p0_and_p1_fixes() {
+        use chrono::TimeZone;
+        use dotools_protocol::{ReminderDefinitionStatus, ScheduleSpec};
+
+        let dir = std::env::temp_dir().join(format!("dotools-codex-reg-{}", Uuid::new_v4()));
+        let actions = Arc::new(TestActions::default());
+        let notifier = Arc::new(TestNotifier::default());
+        let svc = AppService::with_backends(
+            Storage::open(&dir).unwrap(),
+            false,
+            actions,
+            Arc::new(NoopPlatformSearch),
+            notifier.clone(),
+            Arc::new(TestClipboard::default()),
+        )
+        .unwrap();
+
+        // P1-04: Daily schedule respects arbitrary `now` in 2099 and explicit timezone
+        let future_now = chrono::Utc.with_ymd_and_hms(2099, 6, 15, 1, 0, 0).unwrap();
+        let next = crate::reminders::compute_next_fire_time(
+            &ScheduleSpec::Daily {
+                hour: 10,
+                minute: 30,
+                timezone: "Asia/Shanghai".into(),
+                follow_current_timezone: false,
+            },
+            future_now,
+        )
+        .unwrap();
+        assert_eq!(
+            next,
+            chrono::Utc.with_ymd_and_hms(2099, 6, 15, 2, 30, 0).unwrap()
+        );
+
+        // P0-03 & P1-02 & P1-05: Ownership check + concurrent reconcile delivers only once + completes one-shot
+        let mut grants_a = svc.storage.get_or_create_client_grants("client-a").unwrap();
+        grants_a.allow_reminders_write = true;
+        grants_a.allow_reminders_summary_read = true;
+        svc.storage.save_client_grants(&grants_a).unwrap();
+
+        let mut grants_b = svc.storage.get_or_create_client_grants("client-b").unwrap();
+        grants_b.allow_reminders_write = true;
+        svc.storage.save_client_grants(&grants_b).unwrap();
+
+        let created = svc
+            .dispatch_ipc_command(
+                "client-a",
+                &RequestMeta {
+                    request_id: "r1".into(),
+                    idempotency_key: Some("k-once".into()),
+                    timeout_ms: None,
+                },
+                IpcCommand::CreateReminder {
+                    title: "吃药".into(),
+                    body: Some("绝密正文".into()),
+                    schedule: ScheduleSpec::RelativeSeconds { delay_seconds: 1 },
+                    on_click_url: None,
+                },
+            )
+            .await
+            .unwrap();
+        let rid = match created {
+            IpcPayload::ReminderMutated { reminder, .. } => {
+                assert!(
+                    reminder.body.is_none(),
+                    "body must be stripped without read grant"
+                );
+                reminder.id
+            }
+            _ => panic!("expected ReminderMutated"),
+        };
+
+        // Client B cannot modify Client A's reminder
+        let err = svc
+            .dispatch_ipc_command(
+                "client-b",
+                &RequestMeta {
+                    request_id: "r2".into(),
+                    idempotency_key: None,
+                    timeout_ms: None,
+                },
+                IpcCommand::UpdateReminder {
+                    reminder_id: rid.clone(),
+                    expected_revision: 1,
+                    title: Some("劫持".into()),
+                    body: None,
+                    schedule: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+
+        // Concurrent reconcilers must deliver only once
+        let fire_now = chrono::Utc::now() + chrono::Duration::seconds(5);
+        let (c1, c2) = tokio::join!(
+            svc.reminders.reconcile_due(fire_now),
+            svc.reminders.reconcile_due(fire_now)
+        );
+        assert_eq!(c1.unwrap() + c2.unwrap(), 1);
+        assert_eq!(notifier.sent.lock().unwrap().len(), 1);
+        let def = svc.storage.get_reminder(&rid).unwrap().unwrap();
+        assert_eq!(def.status, ReminderDefinitionStatus::Completed);
+
+        // P1-07: Deleting a plugin clears its search index entries completely
+        let manifest = r#"{
+            "schema_version": 1,
+            "api_version": 1,
+            "id": "temp-game",
+            "name": "临时小游戏",
+            "version": "1.0.0",
+            "kind": "shortcut",
+            "runtime": "declarative",
+            "triggers": [{"type": "keyword", "keywords": ["lsyx"]}],
+            "permissions": [{"kind": "open_url", "schemes": ["https"]}],
+            "action": {"type": "open_url", "url": "https://example.com"}
+        }"#;
+        svc.dispatch_ipc_command(
+            "client-a",
+            &RequestMeta {
+                request_id: "p1".into(),
+                idempotency_key: None,
+                timeout_ms: None,
+            },
+            IpcCommand::CreatePlugin {
+                manifest_json: manifest.into(),
+                as_draft: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            svc.search_local("lsyx", 5)
+                .unwrap()
+                .iter()
+                .any(|i| i.title == "临时小游戏")
+        );
+
+        // P0-02: Cancelling a pending delete approval prevents subsequent UI approval from activating it
+        let del_pending_1 = svc
+            .dispatch_ipc_command(
+                "client-a",
+                &RequestMeta {
+                    request_id: "p2-cancel".into(),
+                    idempotency_key: None,
+                    timeout_ms: None,
+                },
+                IpcCommand::DeletePlugin {
+                    plugin_id: "temp-game".into(),
+                    expected_revision: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let cancel_op_id = match del_pending_1 {
+            IpcPayload::ApprovalPending { approval, .. } => approval.operation_id,
+            _ => panic!("expected ApprovalPending for DeletePlugin"),
+        };
+        svc.dispatch_ipc_command(
+            "client-a",
+            &RequestMeta {
+                request_id: "p2-do-cancel".into(),
+                idempotency_key: None,
+                timeout_ms: None,
+            },
+            IpcCommand::CancelOperation {
+                operation_id: cancel_op_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            svc.decide_approval_ui(&cancel_op_id, true).is_err(),
+            "cancelled approval must never be activatable"
+        );
+
+        // Now submit delete again and approve via host UI, then verify search index is cleanly cleared
+        let del_pending_2 = svc
+            .dispatch_ipc_command(
+                "client-a",
+                &RequestMeta {
+                    request_id: "p2".into(),
+                    idempotency_key: None,
+                    timeout_ms: None,
+                },
+                IpcCommand::DeletePlugin {
+                    plugin_id: "temp-game".into(),
+                    expected_revision: 1,
+                },
+            )
+            .await
+            .unwrap();
+        if let IpcPayload::ApprovalPending { approval, .. } = del_pending_2 {
+            svc.decide_approval_ui(&approval.operation_id, true)
+                .unwrap();
+        }
+        assert!(
+            svc.search_local("lsyx", 5)
+                .unwrap()
+                .iter()
+                .all(|i| i.title != "临时小游戏"),
+            "deleted plugin must not remain in search index"
+        );
+
+        // P0-01: Relocating data_root must NOT delete referenced snapshots on reopen
+        let moved_dir =
+            std::env::temp_dir().join(format!("dotools-codex-moved-{}", Uuid::new_v4()));
+        std::fs::remove_dir_all(&moved_dir).ok();
+        std::fs::rename(&dir, &moved_dir).unwrap();
+        let reopened = Storage::open(&moved_dir).unwrap();
+        assert!(
+            reopened.paths().revision_file("temp-game", 1).is_file(),
+            "referenced snapshot must survive data_root relocation"
+        );
+        let _ = std::fs::remove_dir_all(&moved_dir);
     }
 }

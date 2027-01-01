@@ -1,11 +1,12 @@
 use crate::plugins::{decode_sql_err, parse_ts_strict, ser_err, storage_err};
 use chrono::Utc;
 use dotools_protocol::{
-    ClientPrivacyGrants, DomainError, DomainResult, ErrorCode, OperationRecord, OperationStatus,
+    ApprovalStatus, ClientPrivacyGrants, DomainError, DomainResult, ErrorCode, OperationRecord,
+    OperationStatus,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-/// Upserts an operation record while preventing accidental overwrite of terminal states (ST-05).
+/// Upserts an operation record while preventing accidental overwrite of terminal states (ST-05, P1-06).
 pub fn upsert_operation(conn: &Connection, op: &OperationRecord) -> DomainResult<()> {
     let existing: Option<String> = conn
         .query_row(
@@ -24,6 +25,7 @@ pub fn upsert_operation(conn: &Connection, op: &OperationRecord) -> DomainResult
                 | OperationStatus::Rejected
                 | OperationStatus::Cancelled
                 | OperationStatus::Expired
+                | OperationStatus::OutcomeUnknown
         );
         if is_terminal && prev != op.status {
             return Err(DomainError::new(
@@ -65,6 +67,87 @@ pub fn upsert_operation(conn: &Connection, op: &OperationRecord) -> DomainResult
     )
     .map_err(storage_err)?;
     Ok(())
+}
+
+/// Atomically cancels an operation AND any matching Pending approval in one IMMEDIATE transaction (P0-02).
+pub fn cancel_operation_and_approval(
+    conn: &mut Connection,
+    operation_id: &str,
+    actor_client_id: &str,
+) -> DomainResult<OperationRecord> {
+    let now = Utc::now();
+    let now_s = now.to_rfc3339();
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage_err)?;
+
+    let op = get_operation(&tx, operation_id)?.ok_or_else(|| {
+        DomainError::new(
+            ErrorCode::NotFound,
+            format!("operation `{operation_id}` not found"),
+        )
+    })?;
+    if op.client_id != actor_client_id && actor_client_id != "host_ui" {
+        return Err(DomainError::new(
+            ErrorCode::PermissionDenied,
+            "cannot cancel another client's operation",
+        ));
+    }
+    let is_terminal = matches!(
+        op.status,
+        OperationStatus::Succeeded
+            | OperationStatus::Failed
+            | OperationStatus::Rejected
+            | OperationStatus::Cancelled
+            | OperationStatus::Expired
+            | OperationStatus::OutcomeUnknown
+    );
+    if is_terminal && op.status != OperationStatus::Cancelled {
+        return Err(DomainError::new(
+            ErrorCode::RevisionConflict,
+            format!(
+                "operation `{operation_id}` is already in terminal state `{:?}`",
+                op.status
+            ),
+        ));
+    }
+
+    let cancelled_op_s = serde_json::to_string(&OperationStatus::Cancelled).map_err(ser_err)?;
+    let pending_app_s = serde_json::to_string(&ApprovalStatus::Pending).map_err(ser_err)?;
+    let cancelled_app_s = serde_json::to_string(&ApprovalStatus::Cancelled).map_err(ser_err)?;
+
+    tx.execute(
+        "UPDATE approvals SET status = ?1, decided_at = ?2
+         WHERE operation_id = ?3 AND status = ?4",
+        params![cancelled_app_s, now_s, operation_id, pending_app_s],
+    )
+    .map_err(storage_err)?;
+
+    tx.execute(
+        "UPDATE operations SET status = ?1, updated_at = ?2 WHERE operation_id = ?3",
+        params![cancelled_op_s, now_s, operation_id],
+    )
+    .map_err(storage_err)?;
+
+    let updated = get_operation(&tx, operation_id)?
+        .ok_or_else(|| DomainError::new(ErrorCode::StorageError, "cancelled operation missing"))?;
+    tx.commit().map_err(storage_err)?;
+    Ok(updated)
+}
+
+/// Transitions any leftover `Running` operations from a previous crash into `OutcomeUnknown` (P1-06, PRD §10).
+pub fn recover_interrupted_operations(conn: &mut Connection) -> DomainResult<usize> {
+    let running_s = serde_json::to_string(&OperationStatus::Running).map_err(ser_err)?;
+    let unknown_s = serde_json::to_string(&OperationStatus::OutcomeUnknown).map_err(ser_err)?;
+    let now_s = Utc::now().to_rfc3339();
+    let changed = conn
+        .execute(
+            "UPDATE operations SET status = ?1, summary = summary || ' (host restarted before completion)', updated_at = ?2
+             WHERE status = ?3",
+            params![unknown_s, now_s, running_s],
+        )
+        .map_err(storage_err)?;
+    Ok(changed)
 }
 
 pub fn get_operation(

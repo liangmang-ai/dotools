@@ -131,11 +131,17 @@ fn format_number(v: f64) -> String {
     }
 }
 
-/// Safe recursive-descent arithmetic evaluator (+, -, *, /, parentheses, unary minus).
+const MAX_EXPR_DEPTH: usize = 64;
+
+/// Safe recursive-descent arithmetic evaluator (+, -, *, /, parentheses, unary minus)
+/// with explicit recursion depth budget (P1-11).
 pub fn eval_arithmetic(input: &str) -> Option<f64> {
+    if input.len() > 256 {
+        return None;
+    }
     let bytes = input.as_bytes();
     let mut pos = 0usize;
-    let val = parse_expr(bytes, &mut pos)?;
+    let val = parse_expr(bytes, &mut pos, 0)?;
     skip_ws(bytes, &mut pos);
     if pos == bytes.len() && val.is_finite() {
         Some(val)
@@ -150,8 +156,11 @@ fn skip_ws(b: &[u8], pos: &mut usize) {
     }
 }
 
-fn parse_expr(b: &[u8], pos: &mut usize) -> Option<f64> {
-    let mut acc = parse_term(b, pos)?;
+fn parse_expr(b: &[u8], pos: &mut usize, depth: usize) -> Option<f64> {
+    if depth >= MAX_EXPR_DEPTH {
+        return None;
+    }
+    let mut acc = parse_term(b, pos, depth + 1)?;
     loop {
         skip_ws(b, pos);
         if *pos >= b.len() {
@@ -160,11 +169,11 @@ fn parse_expr(b: &[u8], pos: &mut usize) -> Option<f64> {
         match b[*pos] {
             b'+' => {
                 *pos += 1;
-                acc += parse_term(b, pos)?;
+                acc += parse_term(b, pos, depth + 1)?;
             }
             b'-' => {
                 *pos += 1;
-                acc -= parse_term(b, pos)?;
+                acc -= parse_term(b, pos, depth + 1)?;
             }
             _ => break,
         }
@@ -172,8 +181,11 @@ fn parse_expr(b: &[u8], pos: &mut usize) -> Option<f64> {
     Some(acc)
 }
 
-fn parse_term(b: &[u8], pos: &mut usize) -> Option<f64> {
-    let mut acc = parse_factor(b, pos)?;
+fn parse_term(b: &[u8], pos: &mut usize, depth: usize) -> Option<f64> {
+    if depth >= MAX_EXPR_DEPTH {
+        return None;
+    }
+    let mut acc = parse_factor(b, pos, depth + 1)?;
     loop {
         skip_ws(b, pos);
         if *pos >= b.len() {
@@ -182,11 +194,11 @@ fn parse_term(b: &[u8], pos: &mut usize) -> Option<f64> {
         match b[*pos] {
             b'*' => {
                 *pos += 1;
-                acc *= parse_factor(b, pos)?;
+                acc *= parse_factor(b, pos, depth + 1)?;
             }
             b'/' => {
                 *pos += 1;
-                let rhs = parse_factor(b, pos)?;
+                let rhs = parse_factor(b, pos, depth + 1)?;
                 if rhs == 0.0 {
                     return None;
                 }
@@ -198,18 +210,21 @@ fn parse_term(b: &[u8], pos: &mut usize) -> Option<f64> {
     Some(acc)
 }
 
-fn parse_factor(b: &[u8], pos: &mut usize) -> Option<f64> {
+fn parse_factor(b: &[u8], pos: &mut usize, depth: usize) -> Option<f64> {
+    if depth >= MAX_EXPR_DEPTH {
+        return None;
+    }
     skip_ws(b, pos);
     if *pos >= b.len() {
         return None;
     }
     if b[*pos] == b'-' {
         *pos += 1;
-        return Some(-parse_factor(b, pos)?);
+        return Some(-parse_factor(b, pos, depth + 1)?);
     }
     if b[*pos] == b'(' {
         *pos += 1;
-        let v = parse_expr(b, pos)?;
+        let v = parse_expr(b, pos, depth + 1)?;
         skip_ws(b, pos);
         if *pos < b.len() && b[*pos] == b')' {
             *pos += 1;

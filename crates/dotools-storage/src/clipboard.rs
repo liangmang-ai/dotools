@@ -12,40 +12,21 @@ use uuid::Uuid;
 
 const MAX_RETENTION_DAYS: u32 = 3650;
 
-/// Checks available disk space on the filesystem hosting `path` (fixes ST-13).
+/// Checks available disk space on the filesystem hosting `path` using `libc::statvfs` (fixes ST-13, P0-08).
 #[cfg(unix)]
 fn available_disk_bytes(path: &Path) -> Option<u64> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut stat: StatVfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { statvfs(c_path.as_ptr(), &mut stat) };
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
     if rc == 0 {
-        Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+        let bavail = u64::from(stat.f_bavail);
+        let frsize = stat.f_frsize as u64;
+        Some(bavail.saturating_mul(frsize))
     } else {
         None
     }
-}
-
-#[cfg(unix)]
-#[repr(C)]
-struct StatVfs {
-    f_bsize: std::ffi::c_ulong,
-    f_frsize: std::ffi::c_ulong,
-    f_blocks: u32,
-    f_bfree: u32,
-    f_bavail: u32,
-    f_files: u32,
-    f_ffree: u32,
-    f_favail: u32,
-    f_fsid: std::ffi::c_ulong,
-    f_flag: std::ffi::c_ulong,
-    f_namemax: std::ffi::c_ulong,
-}
-
-#[cfg(unix)]
-unsafe extern "C" {
-    fn statvfs(path: *const std::ffi::c_char, buf: *mut StatVfs) -> std::ffi::c_int;
 }
 
 #[cfg(not(unix))]
@@ -121,7 +102,7 @@ pub fn record_text_clipboard(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage_err)?;
 
-    let mut images_to_delete = evict_expired_tx(&tx, policy)?;
+    let (_, mut images_to_delete) = evict_expired_tx(&tx, policy)?;
 
     let existing: Option<String> = tx
         .query_row(
@@ -182,16 +163,18 @@ pub fn prune_expired_clipboard(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage_err)?;
-    let imgs = evict_expired_tx(&tx, policy)?;
-    let removed = tx.changes() as usize;
+    let (removed, imgs) = evict_expired_tx(&tx, policy)?;
     tx.commit().map_err(storage_err)?;
     delete_pending_images(paths, imgs);
     Ok(removed)
 }
 
-fn evict_expired_tx(conn: &Connection, policy: &ClipboardPolicy) -> DomainResult<Vec<String>> {
+fn evict_expired_tx(
+    conn: &Connection,
+    policy: &ClipboardPolicy,
+) -> DomainResult<(usize, Vec<String>)> {
     let Some(days) = policy.retention_days else {
-        return Ok(Vec::new());
+        return Ok((0, Vec::new()));
     };
     let clamped_days = days.min(MAX_RETENTION_DAYS) as i64;
     let cutoff = (Utc::now() - Duration::days(clamped_days)).to_rfc3339();
@@ -206,14 +189,16 @@ fn evict_expired_tx(conn: &Connection, policy: &ClipboardPolicy) -> DomainResult
         .collect::<Result<Vec<_>, _>>()
         .map_err(storage_err)?;
     let mut imgs = Vec::new();
+    let mut removed = 0usize;
     for (id, img) in expired {
-        conn.execute("DELETE FROM clipboard_items WHERE id = ?1", params![id])
+        removed += conn
+            .execute("DELETE FROM clipboard_items WHERE id = ?1", params![id])
             .map_err(storage_err)?;
         if let Some(rel) = img {
             imgs.push(rel);
         }
     }
-    Ok(imgs)
+    Ok((removed, imgs))
 }
 
 fn enforce_size_quota_tx(
@@ -284,6 +269,10 @@ pub fn list_clipboard(
     query: Option<&str>,
     limit: usize,
 ) -> DomainResult<Vec<ClipboardEntry>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let clamped_limit = limit.min(i64::MAX as usize);
     let q_trimmed = query.map(str::trim).filter(|q| !q.is_empty());
     if let Some(q) = q_trimmed {
         let q_lower = q.to_ascii_lowercase();
@@ -306,7 +295,7 @@ pub fn list_clipboard(
                 .is_some_and(|t| t.to_ascii_lowercase().contains(&q_lower));
             if matched {
                 out.push(entry);
-                if out.len() >= limit {
+                if out.len() >= clamped_limit {
                     break;
                 }
             }
@@ -321,7 +310,7 @@ pub fn list_clipboard(
             )
             .map_err(storage_err)?;
         let rows = stmt
-            .query_map(params![limit as i64], row_to_clipboard)
+            .query_map(params![clamped_limit as i64], row_to_clipboard)
             .map_err(storage_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)
     }

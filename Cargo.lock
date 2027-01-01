@@ -1471,6 +1471,7 @@ dependencies = [
  "chrono",
  "dotools-protocol",
  "hex",
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",

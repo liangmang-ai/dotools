@@ -37,17 +37,34 @@ impl ClipboardBackend for OsClipboardBackend {
         if self.has_sensitive_exclusion_marker() {
             return Ok(None);
         }
+        #[cfg(target_os = "macos")]
+        let before_count = macos_pasteboard_change_count();
         let mut cb = arboard::Clipboard::new().map_err(|e| {
             DomainError::new(ErrorCode::Internal, format!("clipboard open failed: {e}"))
         })?;
-        match cb.get_text() {
-            Ok(text) => Ok(Some(text)),
-            Err(arboard::Error::ContentNotAvailable) => Ok(None),
-            Err(e) => Err(DomainError::new(
-                ErrorCode::Internal,
-                format!("clipboard read failed: {e}"),
-            )),
+        let text = match cb.get_text() {
+            Ok(text) => text,
+            Err(arboard::Error::ContentNotAvailable) => return Ok(None),
+            Err(e) => {
+                return Err(DomainError::new(
+                    ErrorCode::Internal,
+                    format!("clipboard read failed: {e}"),
+                ));
+            }
+        };
+        // Re-check pasteboard version and markers after read so a concurrent sensitive write
+        // between marker check and text read is never captured (P0-07).
+        #[cfg(target_os = "macos")]
+        {
+            let after_count = macos_pasteboard_change_count();
+            if before_count.is_none()
+                || before_count != after_count
+                || self.has_sensitive_exclusion_marker()
+            {
+                return Ok(None);
+            }
         }
+        Ok(Some(text))
     }
 
     fn write_text(&self, text: &str) -> DomainResult<()> {
@@ -114,10 +131,26 @@ fn macos_pasteboard_has_concealed_marker() -> bool {
              types.some(t => blocked.includes(t)) ? '1' : '0';",
         )
         .output();
+    // P0-07: Fail CLOSED when marker inspection fails so sensitive secrets are never captured blindly.
     match output {
-        Ok(out) => String::from_utf8_lossy(&out.stdout).trim() == "1",
-        Err(_) => false,
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim() != "0",
+        _ => true,
     }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_pasteboard_change_count() -> Option<i64> {
+    let output = std::process::Command::new("osascript")
+        .arg("-l")
+        .arg("JavaScript")
+        .arg("-e")
+        .arg("ObjC.import('AppKit'); String($.NSPasteboard.generalPasteboard.changeCount);")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
 }
 
 #[cfg(target_os = "macos")]

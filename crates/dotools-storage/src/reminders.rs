@@ -1,4 +1,6 @@
-use crate::plugins::{decode_sql_err, parse_ts_strict, ser_err, storage_err};
+use crate::plugins::{
+    IdempotencyLookup, check_idempotency_tx, decode_sql_err, parse_ts_strict, ser_err, storage_err,
+};
 use chrono::{DateTime, Utc};
 use dotools_protocol::{
     DomainError, DomainResult, ErrorCode, OccurrenceStatus, ReminderDefinition,
@@ -6,11 +8,17 @@ use dotools_protocol::{
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-pub fn insert_reminder_with_occurrence(
+/// Atomically checks idempotency, inserts reminder + initial occurrence, and records the idempotency cache (P1-01).
+#[allow(clippy::too_many_arguments)]
+pub fn insert_reminder_idempotent(
     conn: &mut Connection,
+    client_id: &str,
+    idempotency_key: Option<&str>,
+    request_hash: Option<&str>,
     def: &ReminderDefinition,
     occ: Option<&ReminderOccurrence>,
-) -> DomainResult<()> {
+    response_json: Option<&str>,
+) -> DomainResult<Option<String>> {
     if let Some(o) = occ
         && (o.reminder_id != def.id || o.definition_revision != def.revision)
     {
@@ -23,6 +31,35 @@ pub fn insert_reminder_with_occurrence(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage_err)?;
+
+    if let (Some(key), Some(req_hash)) = (idempotency_key, request_hash)
+        && let IdempotencyLookup::Matched(cached) =
+            check_idempotency_tx(&tx, client_id, key, req_hash)?
+    {
+        return Ok(Some(cached));
+    }
+
+    insert_reminder_in_tx(&tx, def, occ)?;
+
+    if let (Some(key), Some(req_hash), Some(resp)) = (idempotency_key, request_hash, response_json)
+    {
+        tx.execute(
+            "INSERT INTO idempotency_records (client_id, idempotency_key, request_hash, response_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![client_id, key, req_hash, resp, Utc::now().to_rfc3339()],
+        )
+        .map_err(storage_err)?;
+    }
+
+    tx.commit().map_err(storage_err)?;
+    Ok(None)
+}
+
+fn insert_reminder_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    def: &ReminderDefinition,
+    occ: Option<&ReminderOccurrence>,
+) -> DomainResult<()> {
     let sched_s = serde_json::to_string(&def.schedule).map_err(ser_err)?;
     let status_s = serde_json::to_string(&def.status).map_err(ser_err)?;
     let missed_s = serde_json::to_string(&def.missed_policy).map_err(ser_err)?;
@@ -54,9 +91,29 @@ pub fn insert_reminder_with_occurrence(
     .map_err(storage_err)?;
 
     if let Some(o) = occ {
-        upsert_occurrence_in_conn(&tx, o)?;
+        upsert_occurrence_in_conn(tx, o)?;
+    }
+    Ok(())
+}
+
+pub fn insert_reminder_with_occurrence(
+    conn: &mut Connection,
+    def: &ReminderDefinition,
+    occ: Option<&ReminderOccurrence>,
+) -> DomainResult<()> {
+    if let Some(o) = occ
+        && (o.reminder_id != def.id || o.definition_revision != def.revision)
+    {
+        return Err(DomainError::new(
+            ErrorCode::ValidationFailed,
+            "initial occurrence must match reminder definition id and revision",
+        ));
     }
 
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage_err)?;
+    insert_reminder_in_tx(&tx, def, occ)?;
     tx.commit().map_err(storage_err)?;
     Ok(())
 }
@@ -193,15 +250,21 @@ pub fn list_occurrences(
     Ok(out)
 }
 
-/// Updates a reminder with CAS and invalidates stale pending occurrences from prior revisions (ST-08).
-pub fn update_reminder_cas(
+/// Updates a reminder with CAS, validates non-empty title and active status (P1-03),
+/// and optionally replaces its occurrence atomically inside the SAME transaction.
+#[allow(clippy::too_many_arguments)]
+pub fn update_reminder_cas_with_occurrence(
     conn: &mut Connection,
     reminder_id: &str,
     expected_revision: u64,
     title: Option<String>,
     body: Option<String>,
     schedule: Option<ScheduleSpec>,
-) -> DomainResult<ReminderDefinition> {
+    new_occurrence_builder: impl FnOnce(
+        &ReminderDefinition,
+        Option<DateTime<Utc>>,
+    ) -> DomainResult<Option<ReminderOccurrence>>,
+) -> DomainResult<(ReminderDefinition, Option<ReminderOccurrence>)> {
     let now = Utc::now();
     let now_str = now.to_rfc3339();
     let tx = conn
@@ -213,6 +276,17 @@ pub fn update_reminder_cas(
             format!("reminder `{reminder_id}` not found"),
         )
     })?;
+    if current.status == ReminderDefinitionStatus::Cancelled
+        || current.status == ReminderDefinitionStatus::Completed
+    {
+        return Err(DomainError::new(
+            ErrorCode::RevisionConflict,
+            format!(
+                "reminder `{reminder_id}` is `{:?}` and cannot be updated",
+                current.status
+            ),
+        ));
+    }
     if current.revision != expected_revision {
         return Err(DomainError::revision_conflict(
             expected_revision,
@@ -220,17 +294,44 @@ pub fn update_reminder_cas(
         ));
     }
     if let Some(t) = title {
+        if t.trim().is_empty() {
+            return Err(DomainError::new(
+                ErrorCode::ValidationFailed,
+                "reminder title cannot be empty",
+            ));
+        }
         current.title = t;
     }
     if let Some(b) = body {
         current.body = Some(b);
     }
+    let schedule_changed = schedule.is_some();
     if let Some(s) = schedule {
         s.validate(now)?;
         current.schedule = s;
     }
+
+    let scheduled_s = serde_json::to_string(&OccurrenceStatus::Scheduled).map_err(ser_err)?;
+    let pending_s = serde_json::to_string(&OccurrenceStatus::PendingSchedule).map_err(ser_err)?;
+    let preserved_fire_at: Option<DateTime<Utc>> = if !schedule_changed {
+        tx.query_row(
+            "SELECT scheduled_for FROM reminder_occurrences
+             WHERE reminder_id = ?1 AND definition_revision = ?2 AND status IN (?3, ?4)
+             ORDER BY scheduled_for ASC LIMIT 1",
+            params![reminder_id, current.revision as i64, scheduled_s, pending_s],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(storage_err)?
+        .and_then(|s| parse_ts_strict(&s).ok())
+    } else {
+        None
+    };
+
     current.revision += 1;
     current.updated_at = now;
+
+    let new_occ = new_occurrence_builder(&current, preserved_fire_at)?;
 
     let sched_s = serde_json::to_string(&current.schedule).map_err(ser_err)?;
     tx.execute(
@@ -246,9 +347,6 @@ pub fn update_reminder_cas(
     )
     .map_err(storage_err)?;
 
-    // Invalidate pending/scheduled occurrences tied to older revisions (ST-08)
-    let scheduled_s = serde_json::to_string(&OccurrenceStatus::Scheduled).map_err(ser_err)?;
-    let pending_s = serde_json::to_string(&OccurrenceStatus::PendingSchedule).map_err(ser_err)?;
     let missed_s = serde_json::to_string(&OccurrenceStatus::Missed).map_err(ser_err)?;
     tx.execute(
         "UPDATE reminder_occurrences
@@ -265,8 +363,57 @@ pub fn update_reminder_cas(
     )
     .map_err(storage_err)?;
 
+    if let Some(ref occ) = new_occ {
+        upsert_occurrence_in_conn(&tx, occ)?;
+    }
+
     tx.commit().map_err(storage_err)?;
-    Ok(current)
+    Ok((current, new_occ))
+}
+
+/// Updates a reminder with CAS and invalidates stale pending occurrences from prior revisions (ST-08).
+pub fn update_reminder_cas(
+    conn: &mut Connection,
+    reminder_id: &str,
+    expected_revision: u64,
+    title: Option<String>,
+    body: Option<String>,
+    schedule: Option<ScheduleSpec>,
+) -> DomainResult<ReminderDefinition> {
+    let (def, _) = update_reminder_cas_with_occurrence(
+        conn,
+        reminder_id,
+        expected_revision,
+        title,
+        body,
+        schedule,
+        |_, _| Ok(None),
+    )?;
+    Ok(def)
+}
+
+/// Marks a one-shot reminder definition as Completed after its occurrence finishes (P1-05).
+pub fn complete_reminder_if_revision(
+    conn: &mut Connection,
+    reminder_id: &str,
+    expected_revision: u64,
+) -> DomainResult<()> {
+    let completed_s =
+        serde_json::to_string(&ReminderDefinitionStatus::Completed).map_err(ser_err)?;
+    let enabled_s = serde_json::to_string(&ReminderDefinitionStatus::Enabled).map_err(ser_err)?;
+    conn.execute(
+        "UPDATE reminders SET status = ?1, updated_at = ?2
+         WHERE id = ?3 AND revision = ?4 AND status = ?5",
+        params![
+            completed_s,
+            Utc::now().to_rfc3339(),
+            reminder_id,
+            expected_revision as i64,
+            enabled_s,
+        ],
+    )
+    .map_err(storage_err)?;
+    Ok(())
 }
 
 /// Cancels a reminder with CAS and invalidates all pending/scheduled occurrences (fixes ST-08).
@@ -312,6 +459,46 @@ pub fn cancel_reminder_cas(
 
     tx.commit().map_err(storage_err)?;
     Ok(())
+}
+
+/// Atomically claims due occurrences by transitioning them to `OutcomeUnknown` inside an
+/// IMMEDIATE transaction so concurrent reconcilers can never deliver twice and crashes during
+/// OS delivery leave an honest `OutcomeUnknown` state (P1-02).
+pub fn claim_due_occurrences(
+    conn: &mut Connection,
+    now: DateTime<Utc>,
+) -> DomainResult<Vec<(ReminderDefinition, ReminderOccurrence)>> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage_err)?;
+    let due = list_due_occurrences(&tx, now)?;
+    let unknown_s = serde_json::to_string(&OccurrenceStatus::OutcomeUnknown).map_err(ser_err)?;
+    let scheduled_s = serde_json::to_string(&OccurrenceStatus::Scheduled).map_err(ser_err)?;
+    let pending_s = serde_json::to_string(&OccurrenceStatus::PendingSchedule).map_err(ser_err)?;
+    let now_s = now.to_rfc3339();
+
+    let mut claimed = Vec::with_capacity(due.len());
+    for mut occ in due {
+        let affected = tx
+            .execute(
+                "UPDATE reminder_occurrences
+                 SET status = ?1, error_message = 'claimed for delivery', updated_at = ?2
+                 WHERE occurrence_id = ?3 AND status IN (?4, ?5)",
+                params![unknown_s, now_s, occ.occurrence_id, scheduled_s, pending_s],
+            )
+            .map_err(storage_err)?;
+        if affected == 1
+            && let Some(def) = get_reminder(&tx, &occ.reminder_id)?
+            && def.status == ReminderDefinitionStatus::Enabled
+            && def.revision == occ.definition_revision
+        {
+            occ.status = OccurrenceStatus::OutcomeUnknown;
+            occ.updated_at = now;
+            claimed.push((def, occ));
+        }
+    }
+    tx.commit().map_err(storage_err)?;
+    Ok(claimed)
 }
 
 /// Queries due occurrences by JOINing `reminders` and enforcing `Enabled` + matching `revision` (fixes ST-08).

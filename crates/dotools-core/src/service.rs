@@ -18,7 +18,7 @@ use dotools_protocol::{
     PluginStatus, RequestMeta, SearchItem, sha256_hex,
 };
 use dotools_search::{IndexConfig, SearchIndex, SearchSession};
-use dotools_storage::{IdempotencyLookup, PluginStore, Storage};
+use dotools_storage::{PluginStore, Storage};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
@@ -77,6 +77,7 @@ impl AppService {
 
         let plugins = PluginManager::new(store_arc).with_bindings(reserved);
         let _ = plugins.reconcile_approvals_internal();
+        let _ = storage.recover_interrupted_operations();
 
         let sink = Arc::new(PlatformActionSink::new(
             platform_actions.clone(),
@@ -113,13 +114,24 @@ impl AppService {
 
     /// Rebuilds in-memory Tier-1 index from history, pins, and active plugins (skipped in safe mode).
     pub fn refresh_index_from_storage(&self) -> DomainResult<()> {
-        let history = self.storage.list_recent_history(200)?;
-        let pins = self.storage.list_pinned_items()?;
+        let mut history = self.storage.list_recent_history(200)?;
+        let mut pins = self.storage.list_pinned_items()?;
+        if self.safe_mode {
+            let is_plugin_item = |k: ItemKind| {
+                matches!(
+                    k,
+                    ItemKind::Plugin | ItemKind::Shortcut | ItemKind::Workflow
+                )
+            };
+            history.retain(|h| !is_plugin_item(h.kind));
+            pins.retain(|p| !is_plugin_item(p.kind));
+        }
 
         let mut idx = self
             .search_index
             .write()
             .map_err(|_| DomainError::new(ErrorCode::Internal, "search index lock poisoned"))?;
+        idx.clear_plugins();
         idx.set_recent(&history, &pins);
 
         if !self.safe_mode {
@@ -181,13 +193,19 @@ impl AppService {
 
     /// Synchronous Tier-1 search combining built-in instant calculators/DevTools with indexed results.
     pub fn search_local(&self, query: &str, limit: usize) -> DomainResult<Vec<SearchItem>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let mut results = evaluate_instant_builtins(query);
+        results.truncate(limit);
         let idx = self
             .search_index
             .read()
             .map_err(|_| DomainError::new(ErrorCode::Internal, "search index lock poisoned"))?;
         let remaining = limit.saturating_sub(results.len());
-        results.extend(idx.search(query, remaining));
+        if remaining > 0 {
+            results.extend(idx.search(query, remaining));
+        }
         Ok(results)
     }
 
@@ -663,29 +681,15 @@ impl AppService {
                 Ok(IpcPayload::Operations { operations })
             }
             IpcCommand::CancelOperation { operation_id } => {
-                let op = self.storage.get_operation(&operation_id)?.ok_or_else(|| {
-                    DomainError::new(
-                        ErrorCode::NotFound,
-                        format!("operation `{operation_id}` not found"),
-                    )
-                })?;
-                if op.client_id != authenticated_client_id {
-                    return Err(DomainError::new(
-                        ErrorCode::PermissionDenied,
-                        "cannot cancel another client's operation",
-                    ));
-                }
+                // P0-02: Atomically cancel operation AND any pending approval in one IMMEDIATE transaction.
+                let updated = self
+                    .storage
+                    .cancel_operation_and_approval(&operation_id, authenticated_client_id)?;
                 if let Ok(mut map) = self.active_cancellations.lock()
                     && let Some(tx) = map.remove(&operation_id)
                 {
                     let _ = tx.send(true);
                 }
-                let updated = OperationRecord {
-                    status: OperationStatus::Cancelled,
-                    updated_at: Utc::now(),
-                    ..op
-                };
-                self.storage.upsert_operation(&updated)?;
                 Ok(IpcPayload::Operation { operation: updated })
             }
             IpcCommand::ListReminders { include_inactive } => {
@@ -731,45 +735,27 @@ impl AppService {
                     .to_string()
                     .as_bytes(),
                 );
-                if let Some(idem_key) = &meta.idempotency_key
-                    && let IdempotencyLookup::Matched(cached) = self.storage.check_idempotency(
-                        authenticated_client_id,
-                        idem_key,
-                        &req_hash,
-                    )?
-                {
-                    let payload: IpcPayload = serde_json::from_str(&cached).map_err(|e| {
-                        DomainError::new(ErrorCode::StorageError, format!("bad cache: {e}"))
-                    })?;
-                    return Ok(payload);
-                }
-
-                let (reminder, occ, permission_status) = self
+                // P1-01: Atomic single-transaction idempotent create
+                let (mut reminder, occurrence, permission_status) = self
                     .reminders
-                    .create_reminder(
+                    .create_reminder_idempotent(
                         Some(authenticated_client_id.to_string()),
+                        meta.idempotency_key.as_deref(),
+                        Some(&req_hash),
                         title,
                         body,
                         schedule,
                         on_click_url,
                     )
                     .await?;
-                let payload = IpcPayload::ReminderMutated {
-                    reminder,
-                    occurrence: Some(occ),
-                    permission_status,
-                };
-                if let Some(idem_key) = &meta.idempotency_key
-                    && let Ok(serialized) = serde_json::to_string(&payload)
-                {
-                    let _ = self.storage.save_idempotency(
-                        authenticated_client_id,
-                        idem_key,
-                        &req_hash,
-                        &serialized,
-                    );
+                if !grants.allow_reminders_body_read {
+                    reminder.body = None;
                 }
-                Ok(payload)
+                Ok(IpcPayload::ReminderMutated {
+                    reminder,
+                    occurrence,
+                    permission_status,
+                })
             }
             IpcCommand::UpdateReminder {
                 reminder_id,
@@ -784,10 +770,26 @@ impl AppService {
                         "client is not authorized to update reminders",
                     ));
                 }
-                let (reminder, occurrence, permission_status) = self
+                // P0-03: Enforce ownership before mutating another client's or user's reminder
+                let existing = self.storage.get_reminder(&reminder_id)?.ok_or_else(|| {
+                    DomainError::new(
+                        ErrorCode::NotFound,
+                        format!("reminder `{reminder_id}` not found"),
+                    )
+                })?;
+                if existing.created_by_client.as_deref() != Some(authenticated_client_id) {
+                    return Err(DomainError::new(
+                        ErrorCode::PermissionDenied,
+                        "cannot modify a reminder created by another client or user without approval",
+                    ));
+                }
+                let (mut reminder, occurrence, permission_status) = self
                     .reminders
                     .update_reminder(&reminder_id, expected_revision, title, body, schedule)
                     .await?;
+                if !grants.allow_reminders_body_read {
+                    reminder.body = None;
+                }
                 Ok(IpcPayload::ReminderMutated {
                     reminder,
                     occurrence,
@@ -804,6 +806,18 @@ impl AppService {
                         "client is not authorized to delete reminders",
                     ));
                 }
+                let existing = self.storage.get_reminder(&reminder_id)?.ok_or_else(|| {
+                    DomainError::new(
+                        ErrorCode::NotFound,
+                        format!("reminder `{reminder_id}` not found"),
+                    )
+                })?;
+                if existing.created_by_client.as_deref() != Some(authenticated_client_id) {
+                    return Err(DomainError::new(
+                        ErrorCode::PermissionDenied,
+                        "cannot delete a reminder created by another client or user without approval",
+                    ));
+                }
                 self.reminders
                     .delete_reminder(&reminder_id, expected_revision)?;
                 Ok(IpcPayload::ReminderDeleted { reminder_id })
@@ -813,6 +827,29 @@ impl AppService {
                 body,
                 on_click_url,
             } => {
+                if !grants.allow_reminders_write {
+                    return Err(DomainError::new(
+                        ErrorCode::PermissionDenied,
+                        "client is not authorized to send system notifications",
+                    ));
+                }
+                if title.trim().is_empty() {
+                    return Err(DomainError::new(
+                        ErrorCode::ValidationFailed,
+                        "notification title cannot be empty",
+                    ));
+                }
+                if let Some(ref u) = on_click_url {
+                    let parsed = url::Url::parse(u).map_err(|e| {
+                        DomainError::new(ErrorCode::ValidationFailed, format!("invalid URL: {e}"))
+                    })?;
+                    if parsed.scheme() != "https" {
+                        return Err(DomainError::new(
+                            ErrorCode::PermissionDenied,
+                            "notification on_click_url only allows https:// URLs",
+                        ));
+                    }
+                }
                 let receipt = self
                     .notifier
                     .send_now(&title, &body, on_click_url.as_deref())
@@ -830,7 +867,9 @@ impl AppService {
                         "empty search returns recent history which requires `allow_history_read` grant",
                     ));
                 }
-                let raw = self.search_local(&query, limit.unwrap_or(20))?;
+                let req_limit = limit.unwrap_or(20);
+                // P1-07: Over-fetch before privacy filtering so unauthorized items never hide authorized ones
+                let raw = self.search_local(&query, req_limit.saturating_mul(4).max(100))?;
                 let filtered = raw
                     .into_iter()
                     .filter(|item| match item.kind {
@@ -840,6 +879,7 @@ impl AppService {
                         ItemKind::Reminder => grants.allow_reminders_summary_read,
                         _ => true,
                     })
+                    .take(req_limit)
                     .collect();
                 Ok(IpcPayload::SearchResults { items: filtered })
             }

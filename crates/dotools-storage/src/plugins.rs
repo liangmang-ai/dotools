@@ -149,6 +149,9 @@ pub fn write_immutable_snapshot(
                 ),
             )
         })?;
+    // P1-09: Arm rollback guard immediately after creating the file so partial write/sync errors
+    // never leave a half-written file blocking retry.
+    let mut guard = SnapshotRollbackGuard::new(target.clone());
     file.write_all(canonical_json.as_bytes()).map_err(|e| {
         DomainError::new(
             ErrorCode::StorageError,
@@ -161,6 +164,7 @@ pub fn write_immutable_snapshot(
             format!("failed fsyncing immutable snapshot: {e}"),
         )
     })?;
+    guard.disarm();
     Ok(target)
 }
 
@@ -357,25 +361,85 @@ pub fn activate_plugin(
         .ok_or_else(|| DomainError::new(ErrorCode::StorageError, "activated plugin missing"))?;
     let record_json = serde_json::to_string(&record).map_err(ser_err)?;
 
-    // ST-05: Update operation & transition matching Pending approval atomically
+    // ST-05 / P0-02: Update operation & transition matching Pending approval atomically,
+    // refusing activation if the approval or operation is already cancelled/rejected/expired.
     if let Some(op_id) = &plan.operation_id {
-        let ok_status = serde_json::to_string(&OperationStatus::Succeeded).map_err(ser_err)?;
-        let pending_app_s = serde_json::to_string(&ApprovalStatus::Pending).map_err(ser_err)?;
-        let approved_app_s = serde_json::to_string(&ApprovalStatus::Approved).map_err(ser_err)?;
-        tx.execute(
-            "UPDATE approvals SET status = ?1, decided_at = ?2
-             WHERE operation_id = ?3 AND status = ?4 AND plugin_id = ?5 AND content_hash = ?6",
-            params![
-                approved_app_s,
-                now_str,
-                op_id,
-                pending_app_s,
-                plan.manifest.id,
-                content_hash,
-            ],
-        )
-        .map_err(storage_err)?;
+        let existing_approval: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT status, plugin_id, content_hash FROM approvals WHERE operation_id = ?1",
+                params![op_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(storage_err)?;
+        if let Some((app_st_s, app_pid, app_hash)) = existing_approval {
+            let app_st: ApprovalStatus = serde_json::from_str(&app_st_s).map_err(ser_err)?;
+            if app_st != ApprovalStatus::Pending
+                || app_pid != plan.manifest.id
+                || app_hash != content_hash
+            {
+                return Err(DomainError::new(
+                    ErrorCode::RevisionConflict,
+                    format!(
+                        "approval `{op_id}` cannot be activated (status={app_st:?}, plugin/hash mismatch or already cancelled)"
+                    ),
+                ));
+            }
+            let pending_app_s = serde_json::to_string(&ApprovalStatus::Pending).map_err(ser_err)?;
+            let approved_app_s =
+                serde_json::to_string(&ApprovalStatus::Approved).map_err(ser_err)?;
+            let updated_approvals = tx
+                .execute(
+                    "UPDATE approvals SET status = ?1, decided_at = ?2
+                     WHERE operation_id = ?3 AND status = ?4 AND plugin_id = ?5 AND content_hash = ?6",
+                    params![
+                        approved_app_s,
+                        now_str,
+                        op_id,
+                        pending_app_s,
+                        plan.manifest.id,
+                        content_hash,
+                    ],
+                )
+                .map_err(storage_err)?;
+            if updated_approvals != 1 {
+                return Err(DomainError::new(
+                    ErrorCode::RevisionConflict,
+                    format!("approval `{op_id}` was modified concurrently"),
+                ));
+            }
+        }
 
+        let existing_op: Option<String> = tx
+            .query_row(
+                "SELECT status FROM operations WHERE operation_id = ?1",
+                params![op_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(storage_err)?;
+        if let Some(op_st_s) = existing_op {
+            let prev_op: OperationStatus = serde_json::from_str(&op_st_s).map_err(ser_err)?;
+            let is_terminal = matches!(
+                prev_op,
+                OperationStatus::Succeeded
+                    | OperationStatus::Failed
+                    | OperationStatus::Rejected
+                    | OperationStatus::Cancelled
+                    | OperationStatus::Expired
+                    | OperationStatus::OutcomeUnknown
+            );
+            if is_terminal {
+                return Err(DomainError::new(
+                    ErrorCode::RevisionConflict,
+                    format!(
+                        "operation `{op_id}` is already in terminal state `{prev_op:?}` and cannot be activated"
+                    ),
+                ));
+            }
+        }
+
+        let ok_status = serde_json::to_string(&OperationStatus::Succeeded).map_err(ser_err)?;
         tx.execute(
             "INSERT INTO operations (operation_id, client_id, kind, status, summary, result_json, error_json, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?7)
@@ -875,18 +939,22 @@ pub fn list_pending_approvals(conn: &Connection) -> DomainResult<Vec<ApprovalRec
     rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)
 }
 
-/// Safely cleans up orphan `rev_<n>` snapshot directories on startup (fixes ST-07).
-/// Refuses symlinks and only touches valid plugin dirs containing `rev_<digits>` directories.
+/// Safely cleans up orphan `rev_<n>` snapshot directories on startup (fixes ST-07, P0-01).
+/// Uses `(plugin_id, revision)` from SQLite rather than stored absolute paths so relocating
+/// `data_root` never deletes referenced snapshots.
 pub fn cleanup_orphan_snapshots(conn: &Connection, paths: &DataPaths) -> DomainResult<usize> {
-    let mut referenced = HashSet::new();
+    let mut referenced: HashSet<(String, u64)> = HashSet::new();
     let mut stmt = conn
-        .prepare("SELECT snapshot_path FROM plugin_revisions")
+        .prepare("SELECT plugin_id, revision FROM plugin_revisions")
         .map_err(storage_err)?;
-    for p in stmt
-        .query_map([], |r| r.get::<_, String>(0))
+    for row in stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
         .map_err(storage_err)?
     {
-        referenced.insert(p.map_err(storage_err)?);
+        let (pid, rev) = row.map_err(storage_err)?;
+        if rev >= 0 {
+            referenced.insert((pid, rev as u64));
+        }
     }
 
     let mut removed = 0usize;
@@ -921,15 +989,14 @@ pub fn cleanup_orphan_snapshots(conn: &Connection, paths: &DataPaths) -> DomainR
             let Some(rev_name) = r_path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            let is_valid_rev = rev_name.strip_prefix("rev_").is_some_and(|digits| {
-                !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
-            });
-            if !is_valid_rev {
+            let Some(rev_num) = rev_name
+                .strip_prefix("rev_")
+                .filter(|digits| !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()))
+                .and_then(|digits| digits.parse::<u64>().ok())
+            else {
                 continue;
-            }
-            let file_path = r_path.join("plugin.json");
-            let key = file_path.to_string_lossy().to_string();
-            if !referenced.contains(&key) {
+            };
+            if !referenced.contains(&(plugin_dir_name.to_string(), rev_num)) {
                 fs::remove_dir_all(&r_path).map_err(|e| {
                     DomainError::new(
                         ErrorCode::StorageError,
