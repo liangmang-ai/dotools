@@ -1,5 +1,5 @@
 use crate::clipboard::{ClipboardEntry, ClipboardStats};
-use crate::error::{DomainError, ValidationIssue};
+use crate::error::{DomainError, DomainResult, ErrorCode, ValidationIssue};
 use crate::history::{HistoryEntry, PinnedItem};
 use crate::plugin::{
     ApprovalRecord, DraftRecord, Permission, PluginManifest, PluginRecord, PluginRuntime,
@@ -129,6 +129,124 @@ impl JsonRpcResponse {
             },
         }
     }
+}
+
+/// Strict parser for incoming JSON-RPC 2.0 request frames.
+/// Validates frame size, `jsonrpc == "2.0"`, `method` matching `params`, and `id == meta.request_id`.
+pub fn parse_jsonrpc_request(bytes: &[u8]) -> DomainResult<JsonRpcRequest> {
+    if bytes.len() > MAX_IPC_FRAME_BYTES {
+        return Err(DomainError::new(
+            ErrorCode::PayloadTooLarge,
+            format!(
+                "IPC request frame size {} exceeds limit {}",
+                bytes.len(),
+                MAX_IPC_FRAME_BYTES
+            ),
+        ));
+    }
+    let val: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| {
+        DomainError::new(
+            ErrorCode::ValidationFailed,
+            format!("invalid JSON-RPC request JSON: {e}"),
+        )
+    })?;
+    let obj = val.as_object().ok_or_else(|| {
+        DomainError::new(
+            ErrorCode::ValidationFailed,
+            "JSON-RPC request must be a JSON object",
+        )
+    })?;
+    if obj.get("jsonrpc").and_then(|v| v.as_str()) != Some(JSONRPC_VERSION) {
+        return Err(DomainError::new(
+            ErrorCode::ProtocolMismatch,
+            "JSON-RPC request must set `jsonrpc` to \"2.0\"",
+        ));
+    }
+    let req: JsonRpcRequest = serde_json::from_value(val).map_err(|e| {
+        DomainError::new(
+            ErrorCode::ValidationFailed,
+            format!("invalid JSON-RPC request structure: {e}"),
+        )
+    })?;
+    match &req.params {
+        IpcParams::Hello(_) => {
+            if req.method != "hello" {
+                return Err(DomainError::new(
+                    ErrorCode::ValidationFailed,
+                    format!("hello params require method `hello`, got `{}`", req.method),
+                ));
+            }
+        }
+        IpcParams::Command { meta, command } => {
+            if req.id != meta.request_id {
+                return Err(DomainError::new(
+                    ErrorCode::ValidationFailed,
+                    format!(
+                        "JSON-RPC id `{}` does not match meta.request_id `{}`",
+                        req.id, meta.request_id
+                    ),
+                ));
+            }
+            if req.method != command.method_name() {
+                return Err(DomainError::new(
+                    ErrorCode::ValidationFailed,
+                    format!(
+                        "JSON-RPC method `{}` does not match command op `{}`",
+                        req.method,
+                        command.method_name()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(req)
+}
+
+/// Strict parser for JSON-RPC 2.0 response frames.
+/// Enforces frame size, `jsonrpc == "2.0"`, and strict mutual exclusion between `result` and `error`.
+pub fn parse_jsonrpc_response(bytes: &[u8]) -> DomainResult<JsonRpcResponse> {
+    if bytes.len() > MAX_IPC_FRAME_BYTES {
+        return Err(DomainError::new(
+            ErrorCode::PayloadTooLarge,
+            format!(
+                "IPC response frame size {} exceeds limit {}",
+                bytes.len(),
+                MAX_IPC_FRAME_BYTES
+            ),
+        ));
+    }
+    let val: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| {
+        DomainError::new(
+            ErrorCode::ValidationFailed,
+            format!("invalid JSON-RPC response JSON: {e}"),
+        )
+    })?;
+    let obj = val.as_object().ok_or_else(|| {
+        DomainError::new(
+            ErrorCode::ValidationFailed,
+            "JSON-RPC response must be a JSON object",
+        )
+    })?;
+    if obj.get("jsonrpc").and_then(|v| v.as_str()) != Some(JSONRPC_VERSION) {
+        return Err(DomainError::new(
+            ErrorCode::ProtocolMismatch,
+            "JSON-RPC response must set `jsonrpc` to \"2.0\"",
+        ));
+    }
+    let has_result = obj.contains_key("result");
+    let has_error = obj.contains_key("error");
+    if has_result == has_error {
+        return Err(DomainError::new(
+            ErrorCode::ValidationFailed,
+            "JSON-RPC 2.0 response must contain exactly one of `result` or `error`",
+        ));
+    }
+    serde_json::from_value(val).map_err(|e| {
+        DomainError::new(
+            ErrorCode::ValidationFailed,
+            format!("invalid JSON-RPC response structure: {e}"),
+        )
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

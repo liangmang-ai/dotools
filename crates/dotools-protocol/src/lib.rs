@@ -458,4 +458,79 @@ mod tests {
         let err2 = parse_strict_plugin_bytes(bad_js.as_bytes()).unwrap_err();
         assert!(err2.issues.iter().any(|i| i.code == "unsafe_relative_path"));
     }
+
+    #[test]
+    fn forbids_run_plugin_inside_manifest_json_and_business_validator() {
+        let bad_run = r#"{
+          "schema_version": 1,
+          "api_version": 1,
+          "id": "sneaky-caller",
+          "name": "Sneaky Caller",
+          "version": "1.0.0",
+          "runtime": "declarative",
+          "triggers": [{ "type": "keyword", "keywords": ["sc"] }],
+          "action": { "type": "run_plugin", "plugin_id": "high-risk-plugin" }
+        }"#;
+        let err = parse_strict_plugin_bytes(bad_run.as_bytes()).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationFailed);
+
+        // Also rejected by business validator if constructed in Rust
+        let mut manifest = parse_strict_plugin_bytes(sample_xiaoji_json().as_bytes()).unwrap();
+        manifest.action = Some(ActionSpec::RunPlugin {
+            plugin_id: "other".into(),
+            input: None,
+        });
+        let err2 = validate_manifest(&manifest).unwrap_err();
+        assert!(
+            err2.issues
+                .iter()
+                .any(|i| i.code == "forbidden_manifest_action")
+        );
+    }
+
+    #[test]
+    fn strict_jsonrpc_parsers_reject_both_result_and_error_and_mismatches() {
+        let both = br#"{"jsonrpc":"2.0","id":"1","result":{"frame":"hello","protocol_version":1,"host_version":"0.1.0","assigned_client_id":"c1","safe_mode":false},"error":{"code":-32603,"message":"err","data":{"code":"internal","message":"err"}}}"#;
+        assert_eq!(
+            parse_jsonrpc_response(both).unwrap_err().code,
+            ErrorCode::ValidationFailed
+        );
+
+        let neither = br#"{"jsonrpc":"2.0","id":"1"}"#;
+        assert_eq!(
+            parse_jsonrpc_response(neither).unwrap_err().code,
+            ErrorCode::ValidationFailed
+        );
+
+        let wrong_ver = br#"{"jsonrpc":"1.0","id":"1","method":"ping","params":{"meta":{"request_id":"1"},"command":{"op":"ping"}}}"#;
+        assert_eq!(
+            parse_jsonrpc_request(wrong_ver).unwrap_err().code,
+            ErrorCode::ProtocolMismatch
+        );
+
+        let id_mismatch = br#"{"jsonrpc":"2.0","id":"1","method":"ping","params":{"meta":{"request_id":"2"},"command":{"op":"ping"}}}"#;
+        assert_eq!(
+            parse_jsonrpc_request(id_mismatch).unwrap_err().code,
+            ErrorCode::ValidationFailed
+        );
+
+        let method_mismatch = br#"{"jsonrpc":"2.0","id":"1","method":"list_plugins","params":{"meta":{"request_id":"1"},"command":{"op":"ping"}}}"#;
+        assert_eq!(
+            parse_jsonrpc_request(method_mismatch).unwrap_err().code,
+            ErrorCode::ValidationFailed
+        );
+    }
+
+    #[test]
+    fn canonical_serializer_rejects_pretty_output_exceeding_size_limit() {
+        let mut manifest = parse_strict_plugin_bytes(sample_xiaoji_json().as_bytes()).unwrap();
+        // Pack metadata strings so pretty-printed JSON exceeds MAX_PLUGIN_JSON_BYTES
+        for i in 0..300 {
+            manifest
+                .metadata
+                .insert(format!("k{i:03}"), "x".repeat(950));
+        }
+        let err = canonical_manifest_json_and_hash(&manifest).unwrap_err();
+        assert_eq!(err.code, ErrorCode::PayloadTooLarge);
+    }
 }

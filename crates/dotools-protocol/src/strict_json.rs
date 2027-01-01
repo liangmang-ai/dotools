@@ -302,16 +302,6 @@ pub const PLUGIN_JSON_SCHEMA_2020_12: &str = r##"{
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["type", "plugin_id"],
-          "properties": {
-            "type": { "const": "run_plugin" },
-            "plugin_id": { "type": "string", "minLength": 1 },
-            "input": { "type": "string" }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
           "required": ["type", "target_id", "action"],
           "properties": {
             "type": { "const": "invoke_target" },
@@ -1199,9 +1189,15 @@ fn validate_action(
                 ));
             }
         }
-        ActionSpec::ClipboardSet { .. }
-        | ActionSpec::PromptHandover { .. }
-        | ActionSpec::RunPlugin { .. } => {}
+        ActionSpec::ClipboardSet { .. } | ActionSpec::PromptHandover { .. } => {}
+        ActionSpec::RunPlugin { .. } => {
+            issues.push(ValidationIssue::new(
+                base,
+                "forbidden_manifest_action",
+                "`run_plugin` is reserved for host UI actions and forbidden inside plugin manifests to prevent recursive or privilege-escalating calls",
+                Some("Inline allowed declarative steps directly instead of invoking another plugin.".into()),
+            ));
+        }
         ActionSpec::InvokeTarget { target_id, action } => {
             if !declared_targets.contains(target_id.as_str()) {
                 issues.push(ValidationIssue::new(
@@ -1280,6 +1276,7 @@ fn validate_url_syntax_and_scheme(path: &str, raw: &str, issues: &mut Vec<Valida
 }
 
 /// Computes deterministic SHA-256 hex digest over canonical pretty-printed manifest JSON.
+/// Enforces `MAX_PLUGIN_JSON_BYTES` on the serialized output so persisted snapshots are always reloadable.
 pub fn canonical_manifest_json_and_hash(
     manifest: &PluginManifest,
 ) -> DomainResult<(String, String)> {
@@ -1289,6 +1286,16 @@ pub fn canonical_manifest_json_and_hash(
             format!("failed to serialize canonical manifest: {e}"),
         )
     })?;
+    if canonical.len() > MAX_PLUGIN_JSON_BYTES {
+        return Err(DomainError::new(
+            ErrorCode::PayloadTooLarge,
+            format!(
+                "canonicalized plugin.json size {} bytes exceeds maximum {} bytes",
+                canonical.len(),
+                MAX_PLUGIN_JSON_BYTES
+            ),
+        ));
+    }
     let hash = sha256_hex(canonical.as_bytes());
     Ok((canonical, hash))
 }
