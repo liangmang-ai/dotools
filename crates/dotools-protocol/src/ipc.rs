@@ -1,5 +1,5 @@
 use crate::clipboard::{ClipboardEntry, ClipboardStats};
-use crate::error::DomainError;
+use crate::error::{DomainError, ValidationIssue};
 use crate::history::{HistoryEntry, PinnedItem};
 use crate::plugin::{
     ApprovalRecord, DraftRecord, Permission, PluginManifest, PluginRecord, PluginRuntime,
@@ -12,6 +12,7 @@ use crate::ui::{ExecutionOutcome, SearchItem, ViewSpec};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+pub const JSONRPC_VERSION: &str = "2.0";
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
 pub const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_IPC_TIMEOUT_MS: u64 = 15_000;
@@ -38,16 +39,103 @@ pub struct HelloReply {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestMeta {
     pub request_id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
 }
 
+/// Standard JSON-RPC 2.0 request frame over newline-delimited local IPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IpcEnvelope {
-    pub meta: RequestMeta,
-    pub command: IpcCommand,
+pub struct JsonRpcRequest {
+    pub jsonrpc: String,
+    pub id: String,
+    pub method: String,
+    pub params: IpcParams,
+}
+
+impl JsonRpcRequest {
+    pub fn hello(id: impl Into<String>, req: HelloRequest) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION.to_string(),
+            id: id.into(),
+            method: "hello".to_string(),
+            params: IpcParams::Hello(req),
+        }
+    }
+
+    pub fn command(meta: RequestMeta, command: IpcCommand) -> Self {
+        let id = meta.request_id.clone();
+        Self {
+            jsonrpc: JSONRPC_VERSION.to_string(),
+            id,
+            method: command.method_name().to_string(),
+            params: IpcParams::Command { meta, command },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum IpcParams {
+    Hello(HelloRequest),
+    Command {
+        meta: RequestMeta,
+        command: IpcCommand,
+    },
+}
+
+/// Standard JSON-RPC 2.0 error object carrying structured `DomainError` in `data`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JsonRpcErrorObject {
+    pub code: i32,
+    pub message: String,
+    pub data: DomainError,
+}
+
+/// Standard JSON-RPC 2.0 response frame guaranteeing mutually exclusive `result` vs `error`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum JsonRpcResponse {
+    Ok {
+        jsonrpc: String,
+        id: String,
+        result: Box<IpcResult>,
+    },
+    Err {
+        jsonrpc: String,
+        id: String,
+        error: JsonRpcErrorObject,
+    },
+}
+
+impl JsonRpcResponse {
+    pub fn ok(id: impl Into<String>, result: IpcResult) -> Self {
+        Self::Ok {
+            jsonrpc: JSONRPC_VERSION.to_string(),
+            id: id.into(),
+            result: Box::new(result),
+        }
+    }
+
+    pub fn err(id: impl Into<String>, error: DomainError) -> Self {
+        Self::Err {
+            jsonrpc: JSONRPC_VERSION.to_string(),
+            id: id.into(),
+            error: JsonRpcErrorObject {
+                code: error.code.to_jsonrpc_code(),
+                message: error.message.clone(),
+                data: error,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "frame", rename_all = "snake_case")]
+pub enum IpcResult {
+    Hello(HelloReply),
+    Payload(Box<IpcPayload>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -69,17 +157,18 @@ pub struct OperationRecord {
     pub client_id: String,
     pub kind: String,
     pub status: OperationStatus,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_json: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<DomainError>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
 /// Per-client privacy grants enforced globally across tools, resources, logs, and errors.
+/// Conservative defaults deny sensitive data (history, clipboard, reminder bodies, plugin source).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientPrivacyGrants {
     pub client_id: String,
@@ -88,7 +177,8 @@ pub struct ClientPrivacyGrants {
     pub allow_history_read: bool,
     pub allow_clipboard_read: bool,
     pub allow_clipboard_write: bool,
-    pub allow_reminders_read: bool,
+    pub allow_reminders_summary_read: bool,
+    pub allow_reminders_body_read: bool,
     pub allow_reminders_write: bool,
     pub allow_plugin_source_read: bool,
 }
@@ -102,9 +192,10 @@ impl ClientPrivacyGrants {
             allow_history_read: false,
             allow_clipboard_read: false,
             allow_clipboard_write: false,
-            allow_reminders_read: true,
+            allow_reminders_summary_read: true,
+            allow_reminders_body_read: false,
             allow_reminders_write: true,
-            allow_plugin_source_read: true,
+            allow_plugin_source_read: false,
         }
     }
 }
@@ -124,6 +215,7 @@ pub struct MockStepTrace {
     pub action_type: String,
     pub simulated_effect: String,
     pub required_permissions: Vec<Permission>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
 
@@ -131,13 +223,17 @@ pub struct MockStepTrace {
 pub struct TestPluginResult {
     pub valid: bool,
     pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<ValidationIssue>,
     pub detected_permissions: Vec<Permission>,
     pub requires_approval: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keyword_conflicts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub step_traces: Vec<MockStepTrace>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_view: Option<ViewSpec>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
 
@@ -159,21 +255,23 @@ pub struct DiagnosticReport {
     pub connected_mcp_clients: Vec<String>,
 }
 
-/// All commands handled exclusively by the single authoritative DoTools host (`core::ipc`).
-/// NOTE: Manifest payloads are transmitted as raw JSON strings to preserve duplicate-key detection.
+/// Public IPC commands exposed to MCP proxies and CLI.
+/// NOTE: Approval decisions (`decide_approval`) are strictly host-internal UI actions
+/// and intentionally excluded from public IPC to prevent self-approval.
+/// Manifest payloads travel as raw UTF-8 JSON strings to preserve duplicate-key detection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "method", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case")]
 pub enum IpcCommand {
     Ping,
     GetPluginSchema,
 
     // Plugin & Draft CRUD + Dry-Run Test + Execution
     ListPlugins {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         runtime: Option<PluginRuntime>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         status: Option<PluginStatus>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         keyword: Option<String>,
     },
     GetPlugin {
@@ -189,7 +287,7 @@ pub enum IpcCommand {
         plugin_id: String,
         manifest_json: String,
         expected_revision: u64,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         draft_id: Option<String>,
     },
     CommitDraft {
@@ -207,35 +305,33 @@ pub enum IpcCommand {
     },
     RestorePlugin {
         plugin_id: String,
+        expected_revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         target_revision: Option<u64>,
     },
     TestPlugin {
         target: TestPluginTarget,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         mock_input: Option<String>,
     },
     RunPlugin {
         plugin_id: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         input: Option<String>,
     },
     GetPluginLogs {
         plugin_id: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<usize>,
     },
 
-    // Operations & Approvals
+    // Operations (read & cancel only; approvals are decided only in host UI)
     GetOperation {
         operation_id: String,
     },
     ListPendingOperations,
     CancelOperation {
         operation_id: String,
-    },
-    DecideApproval {
-        operation_id: String,
-        approve: bool,
     },
 
     // Reminders & System Notifications
@@ -245,20 +341,20 @@ pub enum IpcCommand {
     },
     CreateReminder {
         title: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<String>,
         schedule: ScheduleSpec,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         on_click_url: Option<String>,
     },
     UpdateReminder {
         reminder_id: String,
         expected_revision: u64,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         schedule: Option<ScheduleSpec>,
     },
     DeleteReminder {
@@ -268,23 +364,23 @@ pub enum IpcCommand {
     SendNotification {
         title: String,
         body: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         on_click_url: Option<String>,
     },
 
     // Search, History & Clipboard (privacy-gated)
     SearchItems {
         query: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<usize>,
     },
     ListRecentHistory {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<usize>,
     },
     ListPinnedItems,
     ClipboardRead {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<usize>,
     },
     ClipboardWrite {
@@ -295,36 +391,88 @@ pub enum IpcCommand {
     GetDiagnostics,
 }
 
+impl IpcCommand {
+    pub fn method_name(&self) -> &'static str {
+        match self {
+            Self::Ping => "ping",
+            Self::GetPluginSchema => "get_plugin_schema",
+            Self::ListPlugins { .. } => "list_plugins",
+            Self::GetPlugin { .. } => "get_plugin",
+            Self::CreatePlugin { .. } => "create_plugin",
+            Self::UpdatePlugin { .. } => "update_plugin",
+            Self::CommitDraft { .. } => "commit_draft",
+            Self::TogglePlugin { .. } => "toggle_plugin",
+            Self::DeletePlugin { .. } => "delete_plugin",
+            Self::RestorePlugin { .. } => "restore_plugin",
+            Self::TestPlugin { .. } => "test_plugin",
+            Self::RunPlugin { .. } => "run_plugin",
+            Self::GetPluginLogs { .. } => "get_plugin_logs",
+            Self::GetOperation { .. } => "get_operation",
+            Self::ListPendingOperations => "list_pending_operations",
+            Self::CancelOperation { .. } => "cancel_operation",
+            Self::ListReminders { .. } => "list_reminders",
+            Self::CreateReminder { .. } => "create_reminder",
+            Self::UpdateReminder { .. } => "update_reminder",
+            Self::DeleteReminder { .. } => "delete_reminder",
+            Self::SendNotification { .. } => "send_notification",
+            Self::SearchItems { .. } => "search_items",
+            Self::ListRecentHistory { .. } => "list_recent_history",
+            Self::ListPinnedItems => "list_pinned_items",
+            Self::ClipboardRead { .. } => "clipboard_read",
+            Self::ClipboardWrite { .. } => "clipboard_write",
+            Self::GetDiagnostics => "get_diagnostics",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum IpcPayload {
-    Pong { host_version: String },
-    Schema { json_schema: String },
-    Plugins { plugins: Vec<PluginRecord> },
+    Pong {
+        host_version: String,
+    },
+    Schema {
+        json_schema: String,
+    },
+    Plugins {
+        plugins: Vec<PluginRecord>,
+    },
     PluginDetail {
         record: PluginRecord,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         manifest: Option<PluginManifest>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         raw_manifest_json: Option<String>,
     },
-    DraftCreated { draft: DraftRecord },
+    DraftCreated {
+        draft: DraftRecord,
+    },
     PluginMutated {
         record: PluginRecord,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         operation_id: Option<String>,
     },
     ApprovalPending {
         operation: OperationRecord,
         approval: ApprovalRecord,
     },
-    TestResult { result: TestPluginResult },
+    TestResult {
+        result: TestPluginResult,
+    },
     RunResult {
         operation_id: String,
         outcome: ExecutionOutcome,
         message: String,
     },
-    Logs { lines: Vec<String> },
-    Operation { operation: OperationRecord },
-    Operations { operations: Vec<OperationRecord> },
+    Logs {
+        lines: Vec<String>,
+    },
+    Operation {
+        operation: OperationRecord,
+    },
+    Operations {
+        operations: Vec<OperationRecord>,
+    },
     Reminders {
         reminders: Vec<ReminderDefinition>,
         occurrences: Vec<ReminderOccurrence>,
@@ -332,48 +480,31 @@ pub enum IpcPayload {
     },
     ReminderMutated {
         reminder: ReminderDefinition,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         occurrence: Option<ReminderOccurrence>,
         permission_status: NotificationPermissionStatus,
     },
-    ReminderDeleted { reminder_id: String },
+    ReminderDeleted {
+        reminder_id: String,
+    },
     NotificationSent {
         status: crate::reminder::OccurrenceStatus,
         permission_status: NotificationPermissionStatus,
     },
-    SearchResults { items: Vec<SearchItem> },
-    History { entries: Vec<HistoryEntry> },
-    Pinned { items: Vec<PinnedItem> },
-    ClipboardEntries { entries: Vec<ClipboardEntry> },
+    SearchResults {
+        items: Vec<SearchItem>,
+    },
+    History {
+        entries: Vec<HistoryEntry>,
+    },
+    Pinned {
+        items: Vec<PinnedItem>,
+    },
+    ClipboardEntries {
+        entries: Vec<ClipboardEntry>,
+    },
     ClipboardWritten,
-    Diagnostics { report: DiagnosticReport },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IpcReply {
-    pub request_id: String,
-    pub ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub payload: Option<IpcPayload>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<DomainError>,
-}
-
-impl IpcReply {
-    pub fn ok(request_id: impl Into<String>, payload: IpcPayload) -> Self {
-        Self {
-            request_id: request_id.into(),
-            ok: true,
-            payload: Some(payload),
-            error: None,
-        }
-    }
-
-    pub fn err(request_id: impl Into<String>, error: DomainError) -> Self {
-        Self {
-            request_id: request_id.into(),
-            ok: false,
-            payload: None,
-            error: Some(error),
-        }
-    }
+    Diagnostics {
+        report: DiagnosticReport,
+    },
 }

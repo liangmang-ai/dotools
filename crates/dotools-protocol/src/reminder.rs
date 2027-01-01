@@ -1,6 +1,9 @@
+use crate::error::{DomainError, DomainResult, ValidationIssue};
 use crate::plugin::ActionSpec;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+
+pub const MAX_RELATIVE_REMINDER_SECONDS: u64 = 365 * 24 * 3600;
 
 /// Dimension 1: Reminder definition lifecycle status (PRD §8.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -51,9 +54,7 @@ pub enum MissedPolicy {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ScheduleSpec {
     /// Relative duration from creation/activation time (e.g. "in 20 minutes").
-    RelativeSeconds {
-        delay_seconds: u64,
-    },
+    RelativeSeconds { delay_seconds: u64 },
     /// Absolute wall-clock timestamp with explicit IANA timezone name (e.g. "Asia/Shanghai").
     Absolute {
         fire_at: DateTime<Utc>,
@@ -73,21 +74,104 @@ fn default_true() -> bool {
     true
 }
 
+impl ScheduleSpec {
+    pub fn validate(&self, now: DateTime<Utc>) -> DomainResult<()> {
+        let mut issues = Vec::new();
+        match self {
+            Self::RelativeSeconds { delay_seconds } => {
+                if *delay_seconds == 0 || *delay_seconds > MAX_RELATIVE_REMINDER_SECONDS {
+                    issues.push(ValidationIssue::new(
+                        "/schedule/delay_seconds",
+                        "invalid_delay_seconds",
+                        format!(
+                            "delay_seconds must be between 1 and {MAX_RELATIVE_REMINDER_SECONDS}"
+                        ),
+                        Some("Provide a positive duration up to 1 year.".into()),
+                    ));
+                }
+            }
+            Self::Absolute { fire_at, timezone } => {
+                if *fire_at <= now {
+                    issues.push(ValidationIssue::new(
+                        "/schedule/fire_at",
+                        "fire_at_in_past",
+                        "absolute reminder `fire_at` must be in the future",
+                        Some("Provide a future UTC timestamp.".into()),
+                    ));
+                }
+                validate_timezone("/schedule/timezone", timezone, &mut issues);
+            }
+            Self::Daily {
+                hour,
+                minute,
+                timezone,
+                ..
+            } => {
+                if *hour > 23 {
+                    issues.push(ValidationIssue::new(
+                        "/schedule/hour",
+                        "invalid_hour",
+                        format!("hour {hour} must be 0..=23"),
+                        Some("Provide a valid 24-hour value between 0 and 23.".into()),
+                    ));
+                }
+                if *minute > 59 {
+                    issues.push(ValidationIssue::new(
+                        "/schedule/minute",
+                        "invalid_minute",
+                        format!("minute {minute} must be 0..=59"),
+                        Some("Provide a valid minute between 0 and 59.".into()),
+                    ));
+                }
+                validate_timezone("/schedule/timezone", timezone, &mut issues);
+            }
+        }
+        if !issues.is_empty() {
+            return Err(DomainError::validation("invalid reminder schedule", issues));
+        }
+        Ok(())
+    }
+}
+
+fn validate_timezone(path: &str, tz: &str, issues: &mut Vec<ValidationIssue>) {
+    let trimmed = tz.trim();
+    let valid = !trimmed.is_empty()
+        && trimmed.len() <= 64
+        && (trimmed == "UTC"
+            || trimmed == "Local"
+            || (trimmed.contains('/')
+                && trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+'))));
+    if !valid {
+        issues.push(ValidationIssue::new(
+            path,
+            "invalid_timezone",
+            format!("invalid timezone identifier `{tz}`"),
+            Some(
+                "Use an IANA timezone such as `Asia/Shanghai`, `America/Los_Angeles`, or `UTC`."
+                    .into(),
+            ),
+        ));
+    }
+}
+
 /// Persisted reminder definition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReminderDefinition {
     pub id: String,
     pub title: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
     pub schedule: ScheduleSpec,
     pub status: ReminderDefinitionStatus,
     #[serde(default)]
     pub missed_policy: MissedPolicy,
     /// Optional authorized action executed when the user clicks the notification.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_click_action: Option<ActionSpec>,
     pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by_client: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -98,12 +182,14 @@ pub struct ReminderDefinition {
 pub struct ReminderOccurrence {
     pub occurrence_id: String,
     pub reminder_id: String,
+    /// Revision of `ReminderDefinition` when this occurrence was scheduled (detects stale schedules).
+    pub definition_revision: u64,
     pub scheduled_for: DateTime<Utc>,
     pub status: OccurrenceStatus,
     pub permission_status: NotificationPermissionStatus,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os_notification_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
     pub updated_at: DateTime<Utc>,
 }

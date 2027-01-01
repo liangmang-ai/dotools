@@ -1,4 +1,4 @@
-use crate::ui::{ItemId, ItemKind};
+use crate::ui::{ItemId, ItemKind, ItemTarget};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -8,9 +8,9 @@ pub struct HistoryEntry {
     pub item_id: ItemId,
     pub kind: ItemKind,
     pub title: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<String>,
-    pub target: String,
+    pub target: ItemTarget,
     pub use_count: u64,
     pub last_used_at: DateTime<Utc>,
     pub stale: bool,
@@ -22,9 +22,9 @@ pub struct PinnedItem {
     pub item_id: ItemId,
     pub kind: ItemKind,
     pub title: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<String>,
-    pub target: String,
+    pub target: ItemTarget,
     pub sort_order: i64,
     pub pinned_at: DateTime<Utc>,
 }

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 pub const CURRENT_API_VERSION: u32 = 1;
+pub const MAX_RETRY_ATTEMPTS: u8 = 3;
 
 /// Supported operating system platforms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -60,7 +61,7 @@ pub enum TriggerSpec {
     },
     Prefix {
         keywords: Vec<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         placeholder: Option<String>,
     },
     Regex {
@@ -79,15 +80,14 @@ pub enum TriggerSpec {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Permission {
     OpenUrl {
-        #[serde(default)]
         schemes: Vec<String>,
     },
     OpenPath {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         allowed_roots: Vec<String>,
     },
     LaunchApp {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         allowed_apps: Vec<String>,
     },
     Notify,
@@ -111,25 +111,24 @@ pub enum Permission {
 }
 
 impl Permission {
-    /// Returns true if this permission requires explicit user approval before activation.
+    /// Strict PRD §12 risk classification.
+    /// Only explicit HTTPS `open_url` and `notify` are low-risk auto-approvable.
+    /// Empty schemes, plaintext `http`, clipboard access, window inspection,
+    /// app launches, filesystem access, and automation all require explicit approval.
     pub fn is_high_risk(&self) -> bool {
         match self {
             Self::OpenUrl { schemes } => {
-                if schemes.is_empty() {
-                    false
-                } else {
-                    schemes
-                        .iter()
-                        .any(|s| !matches!(s.to_ascii_lowercase().as_str(), "https" | "http"))
-                }
+                schemes.is_empty() || schemes.iter().any(|s| !s.eq_ignore_ascii_case("https"))
             }
-            Self::Notify | Self::ClipboardWrite | Self::WindowInspect => false,
+            Self::Notify => false,
             Self::OpenPath { .. }
             | Self::LaunchApp { .. }
             | Self::ClipboardRead
+            | Self::ClipboardWrite
             | Self::Http { .. }
             | Self::FsRead { .. }
             | Self::FsWrite { .. }
+            | Self::WindowInspect
             | Self::GuiAutomation { .. }
             | Self::ShellExec
             | Self::LocalProgram => true,
@@ -149,14 +148,14 @@ pub enum ActionSpec {
     },
     LaunchApp {
         app_id: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         args: Vec<String>,
         #[serde(default)]
         if_running: IfRunningPolicy,
     },
     SearchTemplate {
         url_template: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         encode_query: Option<bool>,
     },
     Delay {
@@ -176,11 +175,25 @@ pub enum ActionSpec {
     PromptHandover {
         message: String,
     },
+    /// Invoke another registered plugin/workflow by ID (used by launcher items & secondary actions).
+    RunPlugin {
+        plugin_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input: Option<String>,
+    },
     /// Reserved for M2/M3 bound target interactions (cannot carry raw coordinates).
     InvokeTarget {
         target_id: String,
         action: String,
     },
+}
+
+impl ActionSpec {
+    /// Host-enforced idempotency classification.
+    /// Plugins cannot bypass this by omitting `irreversible: true`.
+    pub fn is_idempotent_for_retry(&self) -> bool {
+        matches!(self, Self::Delay { .. } | Self::WaitWindow { .. })
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,27 +211,45 @@ pub enum StepErrorPolicy {
     #[default]
     Stop,
     Skip,
-    Retry { max_attempts: u8 },
+    Retry {
+        max_attempts: u8,
+    },
     Handover,
+}
+
+/// Finite declarative step conditions for B-tier workflows (no arbitrary scripting).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StepCondition {
+    Platform { platform: PlatformTarget },
+    StepSucceeded { step_id: String },
+    StepFailed { step_id: String },
+    StepSkipped { step_id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowStep {
     pub id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub action: ActionSpec,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
     #[serde(default)]
     pub on_error: StepErrorPolicy,
-    /// Irreversible actions must never be blindly retried.
+    /// Optional author hint; host also enforces inherent non-idempotency via `ActionSpec`.
     #[serde(default)]
     pub irreversible: bool,
-    /// Optional condition evaluating a simple named variable equality check.
-    #[serde(default)]
-    pub when_platform: Option<PlatformTarget>,
+    /// Optional finite condition controlling whether this step runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<StepCondition>,
+}
+
+impl WorkflowStep {
+    pub fn is_effective_irreversible(&self) -> bool {
+        self.irreversible || !self.action.is_idempotent_for_retry()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,7 +263,7 @@ pub enum ConcurrencyPolicy {
 #[serde(deny_unknown_fields)]
 pub struct WorkflowSpec {
     pub steps: Vec<WorkflowStep>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_duration_ms: Option<u64>,
     #[serde(default = "default_concurrency")]
     pub concurrency: ConcurrencyPolicy,
@@ -252,11 +283,11 @@ pub struct PreferenceSpec {
     pub field_type: PreferenceType,
     #[serde(default)]
     pub required: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 }
 
@@ -296,7 +327,7 @@ pub enum TargetKind {
 
 /// Canonical `plugin.json` manifest (JSON Schema Draft 2020-12).
 /// Strictly separates `schema_version`, `api_version`, and author `version`.
-/// Host-managed `revision`, `origin`, `locked`, and approved permissions NEVER live here.
+/// All `Option` fields skip `None` during serialization so canonical snapshots always re-validate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PluginManifest {
@@ -305,32 +336,39 @@ pub struct PluginManifest {
     pub id: String,
     pub name: String,
     pub version: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     #[serde(default = "default_kind")]
     pub kind: PluginKind,
     pub runtime: PluginRuntime,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<String>,
     #[serde(default = "default_platforms")]
     pub platforms: Vec<PlatformTarget>,
     pub triggers: Vec<TriggerSpec>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permissions: Vec<Permission>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub preferences: Vec<PreferenceSpec>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<TargetSpec>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<ActionSpec>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow: Option<WorkflowSpec>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
+}
+
+impl PluginManifest {
+    pub fn has_high_risk_permissions(&self) -> bool {
+        self.permissions.iter().any(Permission::is_high_risk)
+            || self.runtime != PluginRuntime::Declarative
+    }
 }
 
 fn default_kind() -> PluginKind {
@@ -374,6 +412,7 @@ pub struct PluginRecord {
     pub active_revision: u64,
     pub content_hash: String,
     pub approved_permissions: Vec<Permission>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by_client: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -390,11 +429,24 @@ pub struct PluginRevisionRecord {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftStatus {
+    Draft,
+    Committed,
+    Revoked,
+    Expired,
+}
+
 /// Host-managed draft state for stateless MCP iterative refinement (PRD §11.4 D1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraftRecord {
     pub draft_id: String,
     pub plugin_id: String,
+    pub status: DraftStatus,
+    pub origin: PluginOrigin,
+    pub locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_revision: Option<u64>,
     pub draft_revision: u64,
     pub client_id: String,
@@ -402,16 +454,29 @@ pub struct DraftRecord {
     pub manifest_json: String,
     pub user_taken_over: bool,
     pub expires_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
 impl DraftRecord {
-    pub fn is_editable_by(&self, client_id: &str, now: DateTime<Utc>) -> bool {
-        self.client_id == client_id
-            && self.revoked_at.is_none()
+    /// Checks all 7 PRD §11.4 D1 conditions for approval-free draft iteration.
+    pub fn can_auto_edit(
+        &self,
+        caller_client_id: &str,
+        expected_draft_revision: u64,
+        candidate_is_low_risk: bool,
+        now: DateTime<Utc>,
+    ) -> bool {
+        self.status == DraftStatus::Draft
+            && self.origin == PluginOrigin::AiCreated
+            && !self.locked
             && !self.user_taken_over
+            && self.revoked_at.is_none()
+            && self.client_id == caller_client_id
+            && self.draft_revision == expected_draft_revision
+            && candidate_is_low_risk
             && now < self.expires_at
     }
 }
@@ -426,19 +491,38 @@ pub enum ApprovalStatus {
     Cancelled,
 }
 
-/// Asynchronous approval record bound to exact client, revision, content hash, and permissions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalAction {
+    CreatePlugin,
+    UpdatePlugin,
+    CommitDraft,
+    TogglePlugin,
+    DeletePlugin,
+    RestorePlugin,
+    ExecuteHighRiskWorkflow,
+}
+
+/// Asynchronous approval record bound to exact client, base/target revision,
+/// candidate snapshot, content hash, and requested permissions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalRecord {
     pub operation_id: String,
     pub plugin_id: String,
     pub client_id: String,
+    pub action: ApprovalAction,
     pub action_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_revision: Option<u64>,
     pub target_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_snapshot_path: Option<String>,
     pub content_hash: String,
     pub requested_permissions: Vec<Permission>,
     pub diff_summary: String,
     pub status: ApprovalStatus,
     pub expires_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided_at: Option<DateTime<Utc>>,
 }

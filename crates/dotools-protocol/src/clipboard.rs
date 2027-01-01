@@ -14,13 +14,13 @@ pub struct ClipboardEntry {
     pub kind: ClipboardKind,
     pub content_hash: String,
     /// Full text for Text entries; optional caption/dimensions for Image entries.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_content: Option<String>,
     /// Relative path under protected clipboard data dir for Image entries.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_rel_path: Option<String>,
     pub size_bytes: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_app: Option<String>,
     pub pinned: bool,
     pub created_at: DateTime<Utc>,
@@ -28,11 +28,13 @@ pub struct ClipboardEntry {
 }
 
 /// Configurable retention & quota policy (no membership item-count paywall).
+/// Disabled by default until explicitly enabled by the user (PRD §7.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipboardPolicy {
     pub enabled: bool,
     pub paused: bool,
     /// Default 30 days; `None` disables age-based eviction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention_days: Option<u32>,
     /// Default 1 GiB; pinned items count toward quota and are never auto-deleted.
     pub max_storage_bytes: u64,
@@ -47,7 +49,7 @@ pub struct ClipboardPolicy {
 impl Default for ClipboardPolicy {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             paused: false,
             retention_days: Some(30),
             max_storage_bytes: 1024 * 1024 * 1024,

@@ -1,7 +1,7 @@
 use crate::error::{DomainError, DomainResult, ErrorCode, ValidationIssue};
 use crate::plugin::{
-    ActionSpec, CURRENT_API_VERSION, CURRENT_SCHEMA_VERSION, Permission, PluginManifest,
-    PluginRuntime, StepErrorPolicy, TriggerSpec,
+    ActionSpec, CURRENT_API_VERSION, CURRENT_SCHEMA_VERSION, MAX_RETRY_ATTEMPTS, Permission,
+    PluginManifest, PluginRuntime, StepCondition, StepErrorPolicy, TriggerSpec,
 };
 use regex::Regex;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
@@ -20,7 +20,8 @@ pub const MAX_WORKFLOW_DURATION_MS: u64 = 300_000;
 pub const MAX_STRING_LEN: usize = 16 * 1024;
 
 /// Authoritative JSON Schema Draft 2020-12 for `plugin.json` (served via `dotools://schema/plugin`).
-pub const PLUGIN_JSON_SCHEMA_2020_12: &str = r#"{
+/// Fully specifies nested `$defs`, `oneOf` variants, required fields, and `additionalProperties: false`.
+pub const PLUGIN_JSON_SCHEMA_2020_12: &str = r##"{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "dotools://schema/plugin/v1",
   "title": "DoTools Plugin Manifest v1",
@@ -43,37 +44,359 @@ pub const PLUGIN_JSON_SCHEMA_2020_12: &str = r#"{
       "type": "array",
       "minItems": 1,
       "uniqueItems": true,
-      "items": { "type": "string", "enum": ["macos", "windows"] }
+      "items": { "$ref": "#/$defs/platform" }
     },
     "triggers": {
       "type": "array",
       "minItems": 1,
       "maxItems": 32,
-      "items": { "type": "object" }
+      "items": { "$ref": "#/$defs/trigger" }
     },
     "permissions": {
       "type": "array",
       "maxItems": 64,
-      "items": { "type": "object" }
+      "items": { "$ref": "#/$defs/permission" }
     },
     "preferences": {
       "type": "array",
       "maxItems": 32,
-      "items": { "type": "object" }
+      "items": { "$ref": "#/$defs/preference" }
     },
     "targets": {
       "type": "array",
       "maxItems": 32,
-      "items": { "type": "object" }
+      "items": { "$ref": "#/$defs/target" }
     },
-    "action": { "type": "object" },
-    "workflow": { "type": "object" },
+    "action": { "$ref": "#/$defs/action" },
+    "workflow": { "$ref": "#/$defs/workflow" },
     "metadata": {
       "type": "object",
       "additionalProperties": { "type": "string", "maxLength": 1024 }
     }
+  },
+  "$defs": {
+    "platform": { "type": "string", "enum": ["macos", "windows"] },
+    "trigger": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "keywords"],
+          "properties": {
+            "type": { "const": "keyword" },
+            "keywords": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "keywords"],
+          "properties": {
+            "type": { "const": "prefix" },
+            "keywords": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } },
+            "placeholder": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "pattern"],
+          "properties": {
+            "type": { "const": "regex" },
+            "pattern": { "type": "string", "minLength": 1, "maxLength": 256 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "content_types"],
+          "properties": {
+            "type": { "const": "clipboard" },
+            "content_types": { "type": "array", "minItems": 1, "items": { "type": "string", "enum": ["text", "image", "files"] } }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "accelerator"],
+          "properties": {
+            "type": { "const": "hotkey" },
+            "accelerator": { "type": "string", "minLength": 1 }
+          }
+        }
+      ]
+    },
+    "permission": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "schemes"],
+          "properties": {
+            "kind": { "const": "open_url" },
+            "schemes": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": {
+            "kind": { "const": "open_path" },
+            "allowed_roots": { "type": "array", "items": { "type": "string", "minLength": 1 } }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": {
+            "kind": { "const": "launch_app" },
+            "allowed_apps": { "type": "array", "items": { "type": "string", "minLength": 1 } }
+          }
+        },
+        { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "notify" } } },
+        { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "clipboard_read" } } },
+        { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "clipboard_write" } } },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "allowed_domains"],
+          "properties": {
+            "kind": { "const": "http" },
+            "allowed_domains": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "allowed_roots"],
+          "properties": {
+            "kind": { "const": "fs_read" },
+            "allowed_roots": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "allowed_roots"],
+          "properties": {
+            "kind": { "const": "fs_write" },
+            "allowed_roots": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }
+          }
+        },
+        { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "window_inspect" } } },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "target_ids"],
+          "properties": {
+            "kind": { "const": "gui_automation" },
+            "target_ids": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }
+          }
+        },
+        { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "shell_exec" } } },
+        { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "local_program" } } }
+      ]
+    },
+    "preference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "label", "type"],
+      "properties": {
+        "key": { "type": "string", "minLength": 1 },
+        "label": { "type": "string", "minLength": 1 },
+        "type": { "type": "string", "enum": ["text", "secret", "select", "boolean", "path"] },
+        "required": { "type": "boolean" },
+        "options": { "type": "array", "items": { "type": "string" } },
+        "default": { "type": "string" },
+        "description": { "type": "string" }
+      }
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "description", "platforms", "expected_kind", "allowed_actions"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "description": { "type": "string", "minLength": 1 },
+        "platforms": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/platform" } },
+        "expected_kind": { "type": "string", "enum": ["semantic_control", "visual_region"] },
+        "allowed_actions": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } },
+        "requires_binding": { "type": "boolean" }
+      }
+    },
+    "action": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "url"],
+          "properties": { "type": { "const": "open_url" }, "url": { "type": "string", "minLength": 1 } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "path"],
+          "properties": { "type": { "const": "open_path" }, "path": { "type": "string", "minLength": 1 } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "app_id"],
+          "properties": {
+            "type": { "const": "launch_app" },
+            "app_id": { "type": "string", "minLength": 1 },
+            "args": { "type": "array", "items": { "type": "string" } },
+            "if_running": { "type": "string", "enum": ["focus", "skip", "launch_new"] }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "url_template"],
+          "properties": {
+            "type": { "const": "search_template" },
+            "url_template": { "type": "string", "minLength": 1 },
+            "encode_query": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "duration_ms"],
+          "properties": { "type": { "const": "delay" }, "duration_ms": { "type": "integer", "minimum": 1 } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "app_or_title", "timeout_ms"],
+          "properties": {
+            "type": { "const": "wait_window" },
+            "app_or_title": { "type": "string", "minLength": 1 },
+            "timeout_ms": { "type": "integer", "minimum": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "title", "body"],
+          "properties": {
+            "type": { "const": "notify" },
+            "title": { "type": "string", "minLength": 1 },
+            "body": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "text"],
+          "properties": { "type": { "const": "clipboard_set" }, "text": { "type": "string" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "message"],
+          "properties": { "type": { "const": "prompt_handover" }, "message": { "type": "string", "minLength": 1 } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "plugin_id"],
+          "properties": {
+            "type": { "const": "run_plugin" },
+            "plugin_id": { "type": "string", "minLength": 1 },
+            "input": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "target_id", "action"],
+          "properties": {
+            "type": { "const": "invoke_target" },
+            "target_id": { "type": "string", "minLength": 1 },
+            "action": { "type": "string", "minLength": 1 }
+          }
+        }
+      ]
+    },
+    "step_condition": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "platform"],
+          "properties": { "kind": { "const": "platform" }, "platform": { "$ref": "#/$defs/platform" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "step_id"],
+          "properties": { "kind": { "const": "step_succeeded" }, "step_id": { "type": "string", "minLength": 1 } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "step_id"],
+          "properties": { "kind": { "const": "step_failed" }, "step_id": { "type": "string", "minLength": 1 } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "step_id"],
+          "properties": { "kind": { "const": "step_skipped" }, "step_id": { "type": "string", "minLength": 1 } }
+        }
+      ]
+    },
+    "step_error_policy": {
+      "oneOf": [
+        { "type": "string", "enum": ["stop", "skip", "handover"] },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["retry"],
+          "properties": {
+            "retry": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["max_attempts"],
+              "properties": { "max_attempts": { "type": "integer", "minimum": 1, "maximum": 3 } }
+            }
+          }
+        }
+      ]
+    },
+    "workflow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["steps"],
+      "properties": {
+        "max_duration_ms": { "type": "integer", "minimum": 1 },
+        "concurrency": { "type": "string", "enum": ["reject", "queue"] },
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "action"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "name": { "type": "string" },
+              "action": { "$ref": "#/$defs/action" },
+              "timeout_ms": { "type": "integer", "minimum": 1 },
+              "on_error": { "$ref": "#/$defs/step_error_policy" },
+              "irreversible": { "type": "boolean" },
+              "when": { "$ref": "#/$defs/step_condition" }
+            }
+          }
+        }
+      }
+    }
   }
-}"#;
+}"##;
 
 static COMPILED_SCHEMA: OnceLock<jsonschema::Validator> = OnceLock::new();
 
@@ -211,7 +534,7 @@ impl<'de> Visitor<'de> for StrictJsonVisitor {
 
 /// Strictly parses raw UTF-8 JSON bytes into a validated `PluginManifest`.
 /// Enforces byte limit, UTF-8, max depth, duplicate-key rejection, JSON Schema 2020-12,
-/// and independent business-layer validation.
+/// and independent business-layer & permission validation.
 pub fn parse_strict_plugin_bytes(raw: &[u8]) -> DomainResult<PluginManifest> {
     if raw.len() > MAX_PLUGIN_JSON_BYTES {
         return Err(DomainError::new(
@@ -277,7 +600,9 @@ pub fn parse_strict_plugin_str(text: &str) -> DomainResult<PluginManifest> {
                 "$",
                 "json_syntax",
                 msg,
-                Some("Ensure valid UTF-8 standard JSON without comments or trailing commas.".into()),
+                Some(
+                    "Ensure valid UTF-8 standard JSON without comments or trailing commas.".into(),
+                ),
             )],
         )
     })?;
@@ -294,7 +619,6 @@ pub fn parse_strict_plugin_str(text: &str) -> DomainResult<PluginManifest> {
         )
     })?;
 
-    // JSON Schema Draft 2020-12 check
     let schema_errors: Vec<ValidationIssue> = validator()
         .iter_errors(&value)
         .map(|err| {
@@ -329,7 +653,192 @@ pub fn parse_strict_plugin_str(text: &str) -> DomainResult<PluginManifest> {
     Ok(manifest)
 }
 
-/// Independent business-layer validation beyond JSON Schema syntax.
+/// Derives minimum permissions required by a declarative action.
+pub fn derive_action_permissions(action: &ActionSpec) -> Vec<Permission> {
+    match action {
+        ActionSpec::OpenUrl { url } => {
+            let scheme = Url::parse(url)
+                .map(|u| u.scheme().to_ascii_lowercase())
+                .unwrap_or_else(|_| "https".to_string());
+            vec![Permission::OpenUrl {
+                schemes: vec![scheme],
+            }]
+        }
+        ActionSpec::SearchTemplate { url_template, .. } => {
+            let sample = url_template.replace("{query}", "test");
+            let scheme = Url::parse(&sample)
+                .map(|u| u.scheme().to_ascii_lowercase())
+                .unwrap_or_else(|_| "https".to_string());
+            vec![Permission::OpenUrl {
+                schemes: vec![scheme],
+            }]
+        }
+        ActionSpec::OpenPath { path } => vec![Permission::OpenPath {
+            allowed_roots: vec![path.clone()],
+        }],
+        ActionSpec::LaunchApp { app_id, .. } => vec![Permission::LaunchApp {
+            allowed_apps: vec![app_id.clone()],
+        }],
+        ActionSpec::WaitWindow { .. } => vec![Permission::WindowInspect],
+        ActionSpec::Notify { .. } => vec![Permission::Notify],
+        ActionSpec::ClipboardSet { .. } => vec![Permission::ClipboardWrite],
+        ActionSpec::InvokeTarget { target_id, .. } => vec![Permission::GuiAutomation {
+            target_ids: vec![target_id.clone()],
+        }],
+        ActionSpec::Delay { .. }
+        | ActionSpec::PromptHandover { .. }
+        | ActionSpec::RunPlugin { .. } => Vec::new(),
+    }
+}
+
+/// Validates whether declared manifest permissions cover a specific action.
+pub fn permissions_cover_action(
+    declared: &[Permission],
+    action: &ActionSpec,
+) -> Result<(), String> {
+    match action {
+        ActionSpec::OpenUrl { url } => {
+            let scheme = Url::parse(url)
+                .map(|u| u.scheme().to_ascii_lowercase())
+                .map_err(|e| format!("invalid url `{url}`: {e}"))?;
+            let ok = declared.iter().any(|p| match p {
+                Permission::OpenUrl { schemes } => {
+                    schemes.iter().any(|s| s.eq_ignore_ascii_case(&scheme))
+                }
+                _ => false,
+            });
+            if !ok {
+                return Err(format!(
+                    "missing permission `open_url` allowing scheme `{scheme}`"
+                ));
+            }
+        }
+        ActionSpec::SearchTemplate { url_template, .. } => {
+            let sample = url_template.replace("{query}", "test");
+            let scheme = Url::parse(&sample)
+                .map(|u| u.scheme().to_ascii_lowercase())
+                .map_err(|e| format!("invalid url_template `{url_template}`: {e}"))?;
+            let ok = declared.iter().any(|p| match p {
+                Permission::OpenUrl { schemes } => {
+                    schemes.iter().any(|s| s.eq_ignore_ascii_case(&scheme))
+                }
+                _ => false,
+            });
+            if !ok {
+                return Err(format!(
+                    "missing permission `open_url` allowing scheme `{scheme}` for search_template"
+                ));
+            }
+        }
+        ActionSpec::OpenPath { path } => {
+            let ok = declared.iter().any(|p| match p {
+                Permission::OpenPath { allowed_roots } => {
+                    !allowed_roots.is_empty()
+                        && allowed_roots
+                            .iter()
+                            .any(|root| path_within_root(path, root))
+                }
+                _ => false,
+            });
+            if !ok {
+                return Err(format!(
+                    "missing permission `open_path` with `allowed_roots` covering `{path}`"
+                ));
+            }
+        }
+        ActionSpec::LaunchApp { app_id, .. } => {
+            let ok = declared.iter().any(|p| match p {
+                Permission::LaunchApp { allowed_apps } => {
+                    !allowed_apps.is_empty()
+                        && allowed_apps
+                            .iter()
+                            .any(|a| a == app_id || a.eq_ignore_ascii_case(app_id))
+                }
+                _ => false,
+            });
+            if !ok {
+                return Err(format!(
+                    "missing permission `launch_app` allowing `{app_id}`"
+                ));
+            }
+        }
+        ActionSpec::WaitWindow { .. } => {
+            if !declared
+                .iter()
+                .any(|p| matches!(p, Permission::WindowInspect))
+            {
+                return Err("missing permission `window_inspect` for `wait_window`".into());
+            }
+        }
+        ActionSpec::Notify { .. } => {
+            if !declared.iter().any(|p| matches!(p, Permission::Notify)) {
+                return Err("missing permission `notify` for `notify` action".into());
+            }
+        }
+        ActionSpec::ClipboardSet { .. } => {
+            if !declared
+                .iter()
+                .any(|p| matches!(p, Permission::ClipboardWrite))
+            {
+                return Err(
+                    "missing permission `clipboard_write` for `clipboard_set` action".into(),
+                );
+            }
+        }
+        ActionSpec::InvokeTarget { target_id, .. } => {
+            let ok = declared.iter().any(|p| match p {
+                Permission::GuiAutomation { target_ids } => target_ids.contains(target_id),
+                _ => false,
+            });
+            if !ok {
+                return Err(format!(
+                    "missing permission `gui_automation` allowing target `{target_id}`"
+                ));
+            }
+        }
+        ActionSpec::Delay { .. }
+        | ActionSpec::PromptHandover { .. }
+        | ActionSpec::RunPlugin { .. } => {}
+    }
+    Ok(())
+}
+
+/// Validates a concrete expanded URL (e.g. after `{query}` substitution) against allowed schemes.
+pub fn validate_expanded_url(raw: &str, declared: &[Permission]) -> DomainResult<Url> {
+    let mut issues = Vec::new();
+    validate_url_syntax_and_scheme("$", raw, &mut issues);
+    if !issues.is_empty() {
+        return Err(DomainError::validation(
+            "expanded URL failed validation",
+            issues,
+        ));
+    }
+    let parsed = Url::parse(raw).expect("validated above");
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let allowed = declared.iter().any(|p| match p {
+        Permission::OpenUrl { schemes } => schemes.iter().any(|s| s.eq_ignore_ascii_case(&scheme)),
+        _ => false,
+    });
+    if !allowed {
+        return Err(DomainError::new(
+            ErrorCode::PermissionDenied,
+            format!("URL scheme `{scheme}` is not permitted by plugin permissions"),
+        ));
+    }
+    Ok(parsed)
+}
+
+fn path_within_root(path: &str, root: &str) -> bool {
+    let norm_p = path.replace('\\', "/");
+    let norm_r = root.replace('\\', "/");
+    let r = norm_r.trim_end_matches('/');
+    if r.is_empty() {
+        return false;
+    }
+    norm_p == r || norm_p.starts_with(&format!("{r}/"))
+}
+
+/// Independent business-layer & permission consistency validation beyond JSON Schema syntax.
 pub fn validate_manifest(manifest: &PluginManifest) -> DomainResult<()> {
     let mut issues = Vec::new();
 
@@ -351,7 +860,6 @@ pub fn validate_manifest(manifest: &PluginManifest) -> DomainResult<()> {
         ));
     }
 
-    // Runtime-specific requirements
     match manifest.runtime {
         PluginRuntime::Declarative => {
             if manifest.action.is_none() && manifest.workflow.is_none() {
@@ -382,7 +890,6 @@ pub fn validate_manifest(manifest: &PluginManifest) -> DomainResult<()> {
         },
     }
 
-    // Validate triggers
     for (idx, trigger) in manifest.triggers.iter().enumerate() {
         let base = format!("/triggers/{idx}");
         match trigger {
@@ -446,11 +953,17 @@ pub fn validate_manifest(manifest: &PluginManifest) -> DomainResult<()> {
         }
     }
 
-    // Validate actions & workflows
     let declared_targets: HashSet<&str> = manifest.targets.iter().map(|t| t.id.as_str()).collect();
     if let Some(action) = &manifest.action {
-        validate_action("/action", action, &declared_targets, &mut issues);
+        validate_action(
+            "/action",
+            action,
+            &manifest.permissions,
+            &declared_targets,
+            &mut issues,
+        );
     }
+
     if let Some(wf) = &manifest.workflow {
         if wf.steps.is_empty() {
             issues.push(ValidationIssue::new(
@@ -478,14 +991,19 @@ pub fn validate_manifest(manifest: &PluginManifest) -> DomainResult<()> {
             issues.push(ValidationIssue::new(
                 "/workflow/max_duration_ms",
                 "duration_exceeded",
-                format!("workflow max_duration_ms {max_dur} exceeds limit {MAX_WORKFLOW_DURATION_MS}"),
-                Some(format!("Set max_duration_ms <= {MAX_WORKFLOW_DURATION_MS}.")),
+                format!(
+                    "workflow max_duration_ms {max_dur} exceeds limit {MAX_WORKFLOW_DURATION_MS}"
+                ),
+                Some(format!(
+                    "Set max_duration_ms <= {MAX_WORKFLOW_DURATION_MS}."
+                )),
             ));
         }
-        let mut step_ids = HashSet::new();
+
+        let mut seen_step_ids = HashSet::new();
         for (idx, step) in wf.steps.iter().enumerate() {
             let base = format!("/workflow/steps/{idx}");
-            if !step_ids.insert(step.id.as_str()) {
+            if !seen_step_ids.insert(step.id.as_str()) {
                 issues.push(ValidationIssue::new(
                     format!("{base}/id"),
                     "duplicate_step_id",
@@ -503,19 +1021,55 @@ pub fn validate_manifest(manifest: &PluginManifest) -> DomainResult<()> {
                     Some(format!("Set timeout_ms <= {MAX_STEP_TIMEOUT_MS}.")),
                 ));
             }
-            if step.irreversible && matches!(step.on_error, StepErrorPolicy::Retry { .. }) {
-                issues.push(ValidationIssue::new(
-                    format!("{base}/on_error"),
-                    "irreversible_retry_forbidden",
-                    "irreversible workflow steps must not configure automatic retry",
-                    Some("Use `stop` or `handover` for irreversible steps.".into()),
-                ));
+            if let Some(cond) = &step.when {
+                match cond {
+                    StepCondition::StepSucceeded { step_id }
+                    | StepCondition::StepFailed { step_id }
+                    | StepCondition::StepSkipped { step_id } => {
+                        if step_id == &step.id || !seen_step_ids.contains(step_id.as_str()) {
+                            issues.push(ValidationIssue::new(
+                                format!("{base}/when/step_id"),
+                                "invalid_condition_step_ref",
+                                format!(
+                                    "condition references unknown or non-preceding step `{step_id}`"
+                                ),
+                                Some(
+                                    "Reference the `id` of an earlier step in `workflow.steps`."
+                                        .into(),
+                                ),
+                            ));
+                        }
+                    }
+                    StepCondition::Platform { .. } => {}
+                }
             }
-            validate_action(&format!("{base}/action"), &step.action, &declared_targets, &mut issues);
+            if let StepErrorPolicy::Retry { max_attempts } = step.on_error {
+                if step.is_effective_irreversible() {
+                    issues.push(ValidationIssue::new(
+                        format!("{base}/on_error"),
+                        "irreversible_retry_forbidden",
+                        "non-idempotent or irreversible workflow steps must not configure automatic retry",
+                        Some("Use `stop`, `skip`, or `handover`; retry is only allowed on idempotent wait/delay steps.".into()),
+                    ));
+                } else if max_attempts == 0 || max_attempts > MAX_RETRY_ATTEMPTS {
+                    issues.push(ValidationIssue::new(
+                        format!("{base}/on_error/retry/max_attempts"),
+                        "retry_limit_exceeded",
+                        format!("max_attempts must be between 1 and {MAX_RETRY_ATTEMPTS}"),
+                        Some(format!("Set max_attempts <= {MAX_RETRY_ATTEMPTS}.")),
+                    ));
+                }
+            }
+            validate_action(
+                &format!("{base}/action"),
+                &step.action,
+                &manifest.permissions,
+                &declared_targets,
+                &mut issues,
+            );
         }
     }
 
-    // Validate permission consistency for L3
     if manifest.runtime == PluginRuntime::Stdio
         && !manifest
             .permissions
@@ -541,7 +1095,13 @@ pub fn validate_manifest(manifest: &PluginManifest) -> DomainResult<()> {
 }
 
 fn validate_relative_path(path_ptr: &str, rel: &str, issues: &mut Vec<ValidationIssue>) {
-    if rel.starts_with('/') || rel.starts_with('\\') || rel.contains("..") || rel.contains(':') {
+    if rel.is_empty()
+        || rel.contains('\0')
+        || rel.starts_with('/')
+        || rel.starts_with('\\')
+        || rel.contains("..")
+        || rel.contains(':')
+    {
         issues.push(ValidationIssue::new(
             path_ptr,
             "unsafe_relative_path",
@@ -551,17 +1111,29 @@ fn validate_relative_path(path_ptr: &str, rel: &str, issues: &mut Vec<Validation
     }
 }
 
+fn validate_safe_target_path(path_ptr: &str, path: &str, issues: &mut Vec<ValidationIssue>) {
+    if path.trim().is_empty() || path.contains('\0') || path.contains("..") {
+        issues.push(ValidationIssue::new(
+            path_ptr,
+            "unsafe_target_path",
+            format!("target path `{path}` is empty, contains NUL, or contains traversal `..`"),
+            Some("Provide a clean canonical path without `..` segments.".into()),
+        ));
+    }
+}
+
 fn validate_action(
     base: &str,
     action: &ActionSpec,
+    declared_permissions: &[Permission],
     declared_targets: &HashSet<&str>,
     issues: &mut Vec<ValidationIssue>,
 ) {
     match action {
-        ActionSpec::OpenUrl { url } => validate_url(&format!("{base}/url"), url, issues),
+        ActionSpec::OpenUrl { url } => {
+            validate_url_syntax_and_scheme(&format!("{base}/url"), url, issues);
+        }
         ActionSpec::SearchTemplate { url_template, .. } => {
-            let sample = url_template.replace("{query}", "test");
-            validate_url(&format!("{base}/url_template"), &sample, issues);
             if !url_template.contains("{query}") {
                 issues.push(ValidationIssue::new(
                     format!("{base}/url_template"),
@@ -570,33 +1142,28 @@ fn validate_action(
                     Some("Include `{query}` where the search term should be substituted.".into()),
                 ));
             }
+            let sample = url_template.replace("{query}", "dotools_test");
+            validate_url_syntax_and_scheme(&format!("{base}/url_template"), &sample, issues);
         }
         ActionSpec::OpenPath { path } => {
-            if path.trim().is_empty() {
-                issues.push(ValidationIssue::new(
-                    format!("{base}/path"),
-                    "empty_path",
-                    "open_path cannot be empty",
-                    Some("Provide a valid target file or directory path.".into()),
-                ));
-            }
+            validate_safe_target_path(&format!("{base}/path"), path, issues);
         }
         ActionSpec::LaunchApp { app_id, .. } => {
-            if app_id.trim().is_empty() {
+            if app_id.trim().is_empty() || app_id.contains('\0') {
                 issues.push(ValidationIssue::new(
                     format!("{base}/app_id"),
                     "empty_app_id",
-                    "launch_app requires non-empty `app_id`",
+                    "launch_app requires non-empty `app_id` without control bytes",
                     Some("Specify an application identifier, bundle ID, or AUMID.".into()),
                 ));
             }
         }
         ActionSpec::Delay { duration_ms } => {
-            if *duration_ms > MAX_STEP_TIMEOUT_MS {
+            if *duration_ms == 0 || *duration_ms > MAX_STEP_TIMEOUT_MS {
                 issues.push(ValidationIssue::new(
                     format!("{base}/duration_ms"),
                     "delay_too_long",
-                    format!("delay {duration_ms}ms exceeds limit {MAX_STEP_TIMEOUT_MS}ms"),
+                    format!("delay {duration_ms}ms must be between 1 and {MAX_STEP_TIMEOUT_MS}ms"),
                     Some(format!("Keep delay <= {MAX_STEP_TIMEOUT_MS}ms.")),
                 ));
             }
@@ -632,14 +1199,19 @@ fn validate_action(
                 ));
             }
         }
-        ActionSpec::ClipboardSet { .. } | ActionSpec::PromptHandover { .. } => {}
+        ActionSpec::ClipboardSet { .. }
+        | ActionSpec::PromptHandover { .. }
+        | ActionSpec::RunPlugin { .. } => {}
         ActionSpec::InvokeTarget { target_id, action } => {
             if !declared_targets.contains(target_id.as_str()) {
                 issues.push(ValidationIssue::new(
                     format!("{base}/target_id"),
                     "undeclared_target",
                     format!("target `{target_id}` is not declared in manifest `targets`"),
-                    Some("Declare the logical target in top-level `targets` before referencing it.".into()),
+                    Some(
+                        "Declare the logical target in top-level `targets` before referencing it."
+                            .into(),
+                    ),
                 ));
             }
             if action.trim().is_empty() {
@@ -652,18 +1224,47 @@ fn validate_action(
             }
         }
     }
+
+    if let Err(reason) = permissions_cover_action(declared_permissions, action) {
+        issues.push(ValidationIssue::new(
+            base,
+            "undeclared_permission",
+            reason,
+            Some(
+                "Add the corresponding least-privilege entry into top-level `permissions`.".into(),
+            ),
+        ));
+    }
 }
 
-fn validate_url(path: &str, raw: &str, issues: &mut Vec<ValidationIssue>) {
+fn validate_url_syntax_and_scheme(path: &str, raw: &str, issues: &mut Vec<ValidationIssue>) {
     match Url::parse(raw) {
         Ok(parsed) => {
             let scheme = parsed.scheme().to_ascii_lowercase();
-            if matches!(scheme.as_str(), "javascript" | "data" | "vbscript") {
+            let allowed_syntax = matches!(scheme.as_str(), "https" | "http")
+                || (scheme.len() >= 2
+                    && scheme.len() <= 32
+                    && scheme
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+                    && !matches!(
+                        scheme.as_str(),
+                        "javascript" | "data" | "vbscript" | "file" | "blob"
+                    ));
+            if !allowed_syntax {
                 issues.push(ValidationIssue::new(
                     path,
                     "forbidden_url_scheme",
-                    format!("URL scheme `{scheme}:` is forbidden"),
-                    Some("Use `https://` or an explicit approved URI scheme.".into()),
+                    format!("URL scheme `{scheme}:` is forbidden in `open_url`"),
+                    Some("Use `https://` or an explicit approved app URI scheme (use `open_path` for local files).".into()),
+                ));
+            }
+            if matches!(scheme.as_str(), "https" | "http") && parsed.host_str().is_none() {
+                issues.push(ValidationIssue::new(
+                    path,
+                    "missing_url_host",
+                    format!("URL `{raw}` must include a valid host"),
+                    Some("Provide a full URL such as `https://example.com`.".into()),
                 ));
             }
         }
@@ -679,7 +1280,9 @@ fn validate_url(path: &str, raw: &str, issues: &mut Vec<ValidationIssue>) {
 }
 
 /// Computes deterministic SHA-256 hex digest over canonical pretty-printed manifest JSON.
-pub fn canonical_manifest_json_and_hash(manifest: &PluginManifest) -> DomainResult<(String, String)> {
+pub fn canonical_manifest_json_and_hash(
+    manifest: &PluginManifest,
+) -> DomainResult<(String, String)> {
     let canonical = serde_json::to_string_pretty(manifest).map_err(|e| {
         DomainError::new(
             ErrorCode::Internal,

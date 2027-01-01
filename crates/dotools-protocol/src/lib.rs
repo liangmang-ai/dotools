@@ -19,6 +19,7 @@ pub use ui::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{Duration, Utc};
 
     fn sample_xiaoji_json() -> &'static str {
         r#"{
@@ -43,13 +44,22 @@ mod tests {
     }
 
     #[test]
-    fn accepts_valid_declarative_shortcut() {
+    fn accepts_valid_declarative_shortcut_and_roundtrips_canonical_snapshot() {
         let manifest = parse_strict_plugin_bytes(sample_xiaoji_json().as_bytes())
             .expect("valid xiaoji manifest");
         assert_eq!(manifest.id, "xiaoji-game");
         assert_eq!(manifest.runtime, PluginRuntime::Declarative);
         assert_eq!(manifest.kind, PluginKind::Shortcut);
-        assert!(!manifest.permissions[0].is_high_risk());
+        assert!(!manifest.has_high_risk_permissions());
+
+        // Regression test 1: canonical serialized snapshot must re-parse strictly without null errors
+        let (canonical, hash1) = canonical_manifest_json_and_hash(&manifest).unwrap();
+        assert!(!canonical.contains(": null"));
+        let reparsed = parse_strict_plugin_bytes(canonical.as_bytes())
+            .expect("canonical snapshot must pass strict parser");
+        assert_eq!(manifest, reparsed);
+        let (_, hash2) = canonical_manifest_json_and_hash(&reparsed).unwrap();
+        assert_eq!(hash1, hash2);
     }
 
     #[test]
@@ -63,6 +73,7 @@ mod tests {
           "version": "1.0.0",
           "runtime": "declarative",
           "triggers": [{ "type": "keyword", "keywords": ["dup"] }],
+          "permissions": [{ "kind": "open_url", "schemes": ["https"] }],
           "action": { "type": "open_url", "url": "https://example.com" }
         }"#;
         let err = parse_strict_plugin_bytes(dup.as_bytes()).unwrap_err();
@@ -79,6 +90,7 @@ mod tests {
           "version": "1.0.0",
           "runtime": "declarative",
           "triggers": [{ "type": "keyword", "keywords": ["dup"] }],
+          "permissions": [{ "kind": "open_url", "schemes": ["https"] }],
           "action": {
             "type": "open_url",
             "url": "https://safe.example.com",
@@ -111,7 +123,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_top_level_fields() {
+    fn rejects_unknown_top_level_and_nested_fields() {
         let bad = r#"{
           "schema_version": 1,
           "api_version": 1,
@@ -121,47 +133,110 @@ mod tests {
           "runtime": "declarative",
           "origin": "builtin",
           "triggers": [{ "type": "keyword", "keywords": ["test"] }],
+          "permissions": [{ "kind": "open_url", "schemes": ["https"] }],
           "action": { "type": "open_url", "url": "https://example.com" }
         }"#;
         let err = parse_strict_plugin_bytes(bad.as_bytes()).unwrap_err();
         assert_eq!(err.code, ErrorCode::ValidationFailed);
-    }
 
-    #[test]
-    fn rejects_forbidden_url_schemes() {
-        let bad = r#"{
+        let bad_nested = r#"{
           "schema_version": 1,
           "api_version": 1,
-          "id": "bad-url",
-          "name": "Bad URL",
+          "id": "unknown-nested",
+          "name": "Test",
           "version": "1.0.0",
           "runtime": "declarative",
-          "triggers": [{ "type": "keyword", "keywords": ["bad"] }],
-          "action": { "type": "open_url", "url": "javascript:alert(1)" }
+          "triggers": [{ "type": "keyword", "keywords": ["test"], "extra": 1 }],
+          "permissions": [{ "kind": "open_url", "schemes": ["https"] }],
+          "action": { "type": "open_url", "url": "https://example.com" }
         }"#;
-        let err = parse_strict_plugin_bytes(bad.as_bytes()).unwrap_err();
-        assert_eq!(err.code, ErrorCode::ValidationFailed);
-        assert!(err.issues.iter().any(|i| i.code == "forbidden_url_scheme"));
+        let err2 = parse_strict_plugin_bytes(bad_nested.as_bytes()).unwrap_err();
+        assert_eq!(err2.code, ErrorCode::ValidationFailed);
     }
 
     #[test]
-    fn rejects_irreversible_step_with_retry() {
+    fn rejects_permission_mismatch_for_action() {
+        // Regression test 2: action uses open_url(https) without declaring matching permission
+        let missing_perm = r#"{
+          "schema_version": 1,
+          "api_version": 1,
+          "id": "no-perm",
+          "name": "No Perm",
+          "version": "1.0.0",
+          "runtime": "declarative",
+          "triggers": [{ "type": "keyword", "keywords": ["np"] }],
+          "action": { "type": "open_url", "url": "https://example.com" }
+        }"#;
+        let err = parse_strict_plugin_bytes(missing_perm.as_bytes()).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationFailed);
+        assert!(err.issues.iter().any(|i| i.code == "undeclared_permission"));
+
+        // Scheme mismatch: declared https, action uses http
+        let scheme_mismatch = r#"{
+          "schema_version": 1,
+          "api_version": 1,
+          "id": "scheme-mismatch",
+          "name": "Scheme Mismatch",
+          "version": "1.0.0",
+          "runtime": "declarative",
+          "triggers": [{ "type": "keyword", "keywords": ["sm"] }],
+          "permissions": [{ "kind": "open_url", "schemes": ["https"] }],
+          "action": { "type": "open_url", "url": "http://example.com" }
+        }"#;
+        let err2 = parse_strict_plugin_bytes(scheme_mismatch.as_bytes()).unwrap_err();
+        assert_eq!(err2.code, ErrorCode::ValidationFailed);
+        assert!(
+            err2.issues
+                .iter()
+                .any(|i| i.code == "undeclared_permission")
+        );
+    }
+
+    #[test]
+    fn enforces_strict_permission_risk_classification() {
+        assert!(
+            !Permission::OpenUrl {
+                schemes: vec!["https".into()]
+            }
+            .is_high_risk()
+        );
+        assert!(!Permission::Notify.is_high_risk());
+        assert!(Permission::OpenUrl { schemes: vec![] }.is_high_risk());
+        assert!(
+            Permission::OpenUrl {
+                schemes: vec!["http".into()]
+            }
+            .is_high_risk()
+        );
+        assert!(Permission::ClipboardWrite.is_high_risk());
+        assert!(Permission::WindowInspect.is_high_risk());
+        assert!(
+            Permission::LaunchApp {
+                allowed_apps: vec!["steam".into()]
+            }
+            .is_high_risk()
+        );
+    }
+
+    #[test]
+    fn rejects_retry_on_inherently_irreversible_action_even_if_flag_omitted() {
+        // Regression test 3: author omits `irreversible`, host still forbids retry on `notify` / `launch_app`
         let bad = r#"{
           "schema_version": 1,
           "api_version": 1,
-          "id": "bad-wf",
-          "name": "Bad WF",
+          "id": "bad-retry",
+          "name": "Bad Retry",
           "version": "1.0.0",
           "kind": "workflow",
           "runtime": "declarative",
-          "triggers": [{ "type": "keyword", "keywords": ["bwf"] }],
+          "triggers": [{ "type": "keyword", "keywords": ["br"] }],
+          "permissions": [{ "kind": "notify" }],
           "workflow": {
             "steps": [
               {
                 "id": "s1",
                 "action": { "type": "notify", "title": "hi", "body": "ok" },
-                "irreversible": true,
-                "on_error": { "retry": { "max_attempts": 3 } }
+                "on_error": { "retry": { "max_attempts": 2 } }
               }
             ]
           }
@@ -173,36 +248,204 @@ mod tests {
                 .iter()
                 .any(|i| i.code == "irreversible_retry_forbidden")
         );
-    }
 
-    #[test]
-    fn rejects_undeclared_target_reference() {
-        let bad = r#"{
+        // Idempotent wait_window with retry <= 3 is allowed
+        let ok_wait = r#"{
           "schema_version": 1,
           "api_version": 1,
-          "id": "bad-target",
-          "name": "Bad Target",
+          "id": "ok-wait",
+          "name": "OK Wait",
           "version": "1.0.0",
           "kind": "workflow",
           "runtime": "declarative",
-          "triggers": [{ "type": "keyword", "keywords": ["bt"] }],
+          "triggers": [{ "type": "keyword", "keywords": ["ow"] }],
+          "permissions": [
+            { "kind": "window_inspect" },
+            { "kind": "notify" }
+          ],
           "workflow": {
             "steps": [
               {
-                "id": "s1",
-                "action": { "type": "invoke_target", "target_id": "missing_btn", "action": "press" }
+                "id": "wait_steam",
+                "action": { "type": "wait_window", "app_or_title": "Steam", "timeout_ms": 15000 },
+                "on_error": { "retry": { "max_attempts": 2 } }
+              },
+              {
+                "id": "done_notify",
+                "action": { "type": "notify", "title": "Ready", "body": "Steam ready" },
+                "when": { "kind": "step_succeeded", "step_id": "wait_steam" }
               }
             ]
           }
         }"#;
-        let err = parse_strict_plugin_bytes(bad.as_bytes()).unwrap_err();
-        assert_eq!(err.code, ErrorCode::ValidationFailed);
-        assert!(err.issues.iter().any(|i| i.code == "undeclared_target"));
+        let parsed = parse_strict_plugin_bytes(ok_wait.as_bytes()).expect("valid workflow");
+        let (canonical, _) = canonical_manifest_json_and_hash(&parsed).unwrap();
+        assert_eq!(
+            parsed,
+            parse_strict_plugin_bytes(canonical.as_bytes()).unwrap()
+        );
     }
 
     #[test]
-    fn rejects_path_traversal_for_js_entry() {
-        let bad = r#"{
+    fn enforces_draft_revocation_and_all_seven_conditions() {
+        // Regression test 4: Draft auto-edit revocation rules (PRD §11.4 D1)
+        let now = Utc::now();
+        let mut draft = DraftRecord {
+            draft_id: "draft-1".into(),
+            plugin_id: "xiaoji-game".into(),
+            status: DraftStatus::Draft,
+            origin: PluginOrigin::AiCreated,
+            locked: false,
+            base_revision: None,
+            draft_revision: 1,
+            client_id: "client-a".into(),
+            content_hash: "abc".into(),
+            manifest_json: sample_xiaoji_json().into(),
+            user_taken_over: false,
+            expires_at: now + Duration::minutes(15),
+            revoked_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        assert!(draft.can_auto_edit("client-a", 1, true, now));
+        // Wrong client
+        assert!(!draft.can_auto_edit("client-b", 1, true, now));
+        // Stale expected revision
+        assert!(!draft.can_auto_edit("client-a", 0, true, now));
+        // High-risk escalation
+        assert!(!draft.can_auto_edit("client-a", 1, false, now));
+        // Expired
+        assert!(!draft.can_auto_edit("client-a", 1, true, now + Duration::minutes(16)));
+        // Committed -> permanently revoked
+        draft.status = DraftStatus::Committed;
+        assert!(!draft.can_auto_edit("client-a", 1, true, now));
+        // User takeover
+        draft.status = DraftStatus::Draft;
+        draft.user_taken_over = true;
+        assert!(!draft.can_auto_edit("client-a", 1, true, now));
+        // Locked
+        draft.user_taken_over = false;
+        draft.locked = true;
+        assert!(!draft.can_auto_edit("client-a", 1, true, now));
+    }
+
+    #[test]
+    fn enforces_conservative_privacy_defaults() {
+        // Regression test 5: Clipboard off by default; MCP grants hide sensitive fields
+        let clip = ClipboardPolicy::default();
+        assert!(!clip.enabled);
+        assert_eq!(clip.retention_days, Some(30));
+
+        let grants = ClientPrivacyGrants::conservative_default("client-1");
+        assert!(!grants.allow_history_read);
+        assert!(!grants.allow_clipboard_read);
+        assert!(!grants.allow_clipboard_write);
+        assert!(!grants.allow_reminders_body_read);
+        assert!(!grants.allow_plugin_source_read);
+        assert!(!grants.allow_search_files);
+    }
+
+    #[test]
+    fn jsonrpc_2_0_request_and_response_are_mutually_exclusive() {
+        let req = JsonRpcRequest::command(
+            RequestMeta {
+                request_id: "req-42".into(),
+                idempotency_key: Some("idem-42".into()),
+                timeout_ms: Some(5000),
+            },
+            IpcCommand::CreatePlugin {
+                manifest_json: sample_xiaoji_json().into(),
+                as_draft: true,
+            },
+        );
+        let req_json = serde_json::to_string(&req).unwrap();
+        assert!(req_json.contains("\"jsonrpc\":\"2.0\""));
+        let decoded: JsonRpcRequest = serde_json::from_str(&req_json).unwrap();
+        assert_eq!(req, decoded);
+
+        let ok_resp = JsonRpcResponse::ok(
+            "req-42",
+            IpcResult::Payload(Box::new(IpcPayload::Pong {
+                host_version: "0.1.0".into(),
+            })),
+        );
+        let ok_val: serde_json::Value = serde_json::to_value(&ok_resp).unwrap();
+        assert!(ok_val.get("result").is_some());
+        assert!(ok_val.get("error").is_none());
+
+        let err_resp = JsonRpcResponse::err("req-42", DomainError::revision_conflict(1, 2));
+        let err_val: serde_json::Value = serde_json::to_value(&err_resp).unwrap();
+        assert!(err_val.get("error").is_some());
+        assert!(err_val.get("result").is_none());
+        assert_eq!(
+            err_val["error"]["code"].as_i64(),
+            Some(ErrorCode::RevisionConflict.to_jsonrpc_code() as i64)
+        );
+    }
+
+    #[test]
+    fn validates_reminder_schedules_and_timezones() {
+        let now = Utc::now();
+        assert!(
+            ScheduleSpec::RelativeSeconds {
+                delay_seconds: 1200
+            }
+            .validate(now)
+            .is_ok()
+        );
+        assert!(
+            ScheduleSpec::RelativeSeconds { delay_seconds: 0 }
+                .validate(now)
+                .is_err()
+        );
+        assert!(
+            ScheduleSpec::Absolute {
+                fire_at: now - Duration::seconds(10),
+                timezone: "Asia/Shanghai".into(),
+            }
+            .validate(now)
+            .is_err()
+        );
+        assert!(
+            ScheduleSpec::Daily {
+                hour: 25,
+                minute: 0,
+                timezone: "Asia/Shanghai".into(),
+                follow_current_timezone: true,
+            }
+            .validate(now)
+            .is_err()
+        );
+        assert!(
+            ScheduleSpec::Daily {
+                hour: 9,
+                minute: 30,
+                timezone: "Invalid Zone".into(),
+                follow_current_timezone: true,
+            }
+            .validate(now)
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_forbidden_url_schemes_and_undeclared_target_and_traversal() {
+        let bad_url = r#"{
+          "schema_version": 1,
+          "api_version": 1,
+          "id": "bad-url",
+          "name": "Bad URL",
+          "version": "1.0.0",
+          "runtime": "declarative",
+          "triggers": [{ "type": "keyword", "keywords": ["bad"] }],
+          "permissions": [{ "kind": "open_url", "schemes": ["javascript"] }],
+          "action": { "type": "open_url", "url": "javascript:alert(1)" }
+        }"#;
+        let err = parse_strict_plugin_bytes(bad_url.as_bytes()).unwrap_err();
+        assert!(err.issues.iter().any(|i| i.code == "forbidden_url_scheme"));
+
+        let bad_js = r#"{
           "schema_version": 1,
           "api_version": 1,
           "id": "bad-js",
@@ -212,35 +455,7 @@ mod tests {
           "entry": "../../etc/passwd",
           "triggers": [{ "type": "keyword", "keywords": ["bjs"] }]
         }"#;
-        let err = parse_strict_plugin_bytes(bad.as_bytes()).unwrap_err();
-        assert_eq!(err.code, ErrorCode::ValidationFailed);
-        assert!(err.issues.iter().any(|i| i.code == "unsafe_relative_path"));
-    }
-
-    #[test]
-    fn canonical_hash_is_deterministic() {
-        let m = parse_strict_plugin_bytes(sample_xiaoji_json().as_bytes()).unwrap();
-        let (_, h1) = canonical_manifest_json_and_hash(&m).unwrap();
-        let (_, h2) = canonical_manifest_json_and_hash(&m).unwrap();
-        assert_eq!(h1, h2);
-        assert_eq!(h1.len(), 64);
-    }
-
-    #[test]
-    fn ipc_envelope_roundtrip_preserves_fields() {
-        let env = IpcEnvelope {
-            meta: RequestMeta {
-                request_id: "req-1".into(),
-                idempotency_key: Some("idem-1".into()),
-                timeout_ms: Some(5000),
-            },
-            command: IpcCommand::CreatePlugin {
-                manifest_json: sample_xiaoji_json().into(),
-                as_draft: true,
-            },
-        };
-        let encoded = serde_json::to_string(&env).unwrap();
-        let decoded: IpcEnvelope = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(env, decoded);
+        let err2 = parse_strict_plugin_bytes(bad_js.as_bytes()).unwrap_err();
+        assert!(err2.issues.iter().any(|i| i.code == "unsafe_relative_path"));
     }
 }

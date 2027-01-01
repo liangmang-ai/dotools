@@ -32,13 +32,46 @@ pub enum ErrorCode {
     Internal,
 }
 
+impl ErrorCode {
+    /// Deterministic JSON-RPC 2.0 numeric error code mapping (-32000..-32099 server errors).
+    pub fn to_jsonrpc_code(self) -> i32 {
+        match self {
+            Self::ValidationFailed => -32602,
+            Self::DuplicateKey => -32001,
+            Self::PayloadTooLarge => -32002,
+            Self::DepthExceeded => -32003,
+            Self::InvalidUtf8 => -32004,
+            Self::RevisionConflict => -32010,
+            Self::IdempotencyConflict => -32011,
+            Self::PermissionDenied => -32020,
+            Self::ApprovalRequired => -32021,
+            Self::DraftExpired => -32022,
+            Self::DraftRevoked => -32023,
+            Self::DraftTakenOver => -32024,
+            Self::KeywordConflict => -32025,
+            Self::PluginLocked => -32026,
+            Self::BuiltinProtected => -32027,
+            Self::NotFound => -32030,
+            Self::HostNotRunning => -32040,
+            Self::ProtocolMismatch => -32041,
+            Self::OperationCancelled => -32050,
+            Self::Timeout => -32051,
+            Self::OutcomeUnknown => -32052,
+            Self::PlatformUnsupported => -32060,
+            Self::QuotaExceeded => -32061,
+            Self::StorageError => -32070,
+            Self::Internal => -32603,
+        }
+    }
+}
+
 /// Structured validation issue with JSON Path, reason, and actionable remediation hint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidationIssue {
     pub path: String,
     pub code: String,
     pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggestion: Option<String>,
 }
 
@@ -66,9 +99,9 @@ pub struct DomainError {
     pub message: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub issues: Vec<ValidationIssue>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_revision: Option<u64>,
 }
 
