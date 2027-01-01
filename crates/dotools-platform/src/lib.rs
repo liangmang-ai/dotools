@@ -88,7 +88,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let (stream, peer) = listener.accept().await.expect("accept peer");
             assert!(!peer.os_uid_or_sid.is_empty());
-            let (r, mut w) = stream.into_split();
+            let (r, mut w) = tokio::io::split(stream);
             let mut reader = BufReader::new(r);
 
             let hello = read_jsonrpc_request(&mut reader)
@@ -130,7 +130,7 @@ mod tests {
         });
 
         let client_stream = transport::connect_local_ipc(&dir).await.expect("connect");
-        let (r, mut w) = client_stream.into_split();
+        let (r, mut w) = tokio::io::split(client_stream);
         let mut reader = BufReader::new(r);
 
         let hello_req = JsonRpcRequest::hello(

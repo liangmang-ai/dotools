@@ -1,9 +1,41 @@
-use crate::plugins::{parse_ts, ser_err, storage_err};
+use crate::plugins::{decode_sql_err, parse_ts_strict, ser_err, storage_err};
 use chrono::Utc;
-use dotools_protocol::{ClientPrivacyGrants, DomainResult, OperationRecord, OperationStatus};
+use dotools_protocol::{
+    ClientPrivacyGrants, DomainError, DomainResult, ErrorCode, OperationRecord, OperationStatus,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 
+/// Upserts an operation record while preventing accidental overwrite of terminal states (ST-05).
 pub fn upsert_operation(conn: &Connection, op: &OperationRecord) -> DomainResult<()> {
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT status FROM operations WHERE operation_id = ?1",
+            params![op.operation_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(storage_err)?;
+    if let Some(st_s) = existing {
+        let prev: OperationStatus = serde_json::from_str(&st_s).map_err(ser_err)?;
+        let is_terminal = matches!(
+            prev,
+            OperationStatus::Succeeded
+                | OperationStatus::Failed
+                | OperationStatus::Rejected
+                | OperationStatus::Cancelled
+                | OperationStatus::Expired
+        );
+        if is_terminal && prev != op.status {
+            return Err(DomainError::new(
+                ErrorCode::RevisionConflict,
+                format!(
+                    "operation `{}` is already in terminal state `{prev:?}`",
+                    op.operation_id
+                ),
+            ));
+        }
+    }
+
     let status_s = serde_json::to_string(&op.status).map_err(ser_err)?;
     let err_s = op
         .error
@@ -86,26 +118,30 @@ pub fn list_pending_operations_for_client(
     Ok(out)
 }
 
+/// Inserts conservative default grants with `ON CONFLICT DO NOTHING` to avoid clobbering concurrent updates (ST-19).
 pub fn get_or_create_client_grants(
     conn: &Connection,
     client_id: &str,
 ) -> DomainResult<ClientPrivacyGrants> {
-    let existing: Option<String> = conn
+    let now_str = Utc::now().to_rfc3339();
+    let default_grants = ClientPrivacyGrants::conservative_default(client_id);
+    let default_json = serde_json::to_string(&default_grants).map_err(ser_err)?;
+    conn.execute(
+        "INSERT INTO mcp_clients (client_id, grants_json, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?3)
+         ON CONFLICT(client_id) DO NOTHING",
+        params![client_id, default_json, now_str],
+    )
+    .map_err(storage_err)?;
+
+    let raw: String = conn
         .query_row(
             "SELECT grants_json FROM mcp_clients WHERE client_id = ?1",
             params![client_id],
             |r| r.get(0),
         )
-        .optional()
         .map_err(storage_err)?;
-
-    if let Some(raw) = existing {
-        return serde_json::from_str(&raw).map_err(ser_err);
-    }
-
-    let grants = ClientPrivacyGrants::conservative_default(client_id);
-    save_client_grants(conn, &grants)?;
-    Ok(grants)
+    serde_json::from_str(&raw).map_err(ser_err)
 }
 
 pub fn save_client_grants(conn: &Connection, grants: &ClientPrivacyGrants) -> DomainResult<()> {
@@ -164,11 +200,14 @@ fn row_to_operation(r: &rusqlite::Row<'_>) -> rusqlite::Result<OperationRecord> 
         operation_id: r.get(0)?,
         client_id: r.get(1)?,
         kind: r.get(2)?,
-        status: serde_json::from_str(&status_s).unwrap_or(OperationStatus::OutcomeUnknown),
+        status: serde_json::from_str(&status_s).map_err(|e| decode_sql_err(3, e))?,
         summary: r.get(4)?,
         result_json: r.get(5)?,
-        error: err_s.and_then(|s| serde_json::from_str(&s).ok()),
-        created_at: parse_ts(&created_s),
-        updated_at: parse_ts(&updated_s),
+        error: err_s
+            .map(|s| serde_json::from_str(&s))
+            .transpose()
+            .map_err(|e| decode_sql_err(6, e))?,
+        created_at: parse_ts_strict(&created_s).map_err(|e| decode_sql_err(7, e))?,
+        updated_at: parse_ts_strict(&updated_s).map_err(|e| decode_sql_err(8, e))?,
     })
 }

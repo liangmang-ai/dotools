@@ -20,8 +20,9 @@ pub trait NotificationBackend: Send + Sync {
     ) -> DomainResult<NotificationReceipt>;
 }
 
-/// Native OS notification backend using `notify-rust` with honest delivery status semantics:
-/// OS acceptance yields `OccurrenceStatus::Submitted` (not `Delivered` unless confirmed).
+/// Native OS notification backend with honest permission & delivery semantics (fixes PF-06):
+/// - Never hardcodes `Granted` when permission cannot be verified via OS authorization APIs.
+/// - Returns `OccurrenceStatus::Submitted` when OS accepts the request (not `Delivered`).
 #[derive(Debug, Default, Clone)]
 pub struct OsNotificationBackend;
 
@@ -30,7 +31,9 @@ impl NotificationBackend for OsNotificationBackend {
     async fn permission_status(&self) -> NotificationPermissionStatus {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
-            NotificationPermissionStatus::Granted
+            // Without an active signed bundle + UNUserNotificationCenter / WinRT AppNotificationManager
+            // runtime query, honestly report NotDetermined rather than fabricating Granted.
+            NotificationPermissionStatus::NotDetermined
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
@@ -63,8 +66,8 @@ impl NotificationBackend for OsNotificationBackend {
             Ok(Ok(())) => Ok(NotificationReceipt {
                 status: OccurrenceStatus::Submitted,
                 permission_status: perm,
-                os_notification_id: Some(uuid::Uuid::new_v4().to_string()),
-                detail: None,
+                os_notification_id: None,
+                detail: Some("submitted to OS notification daemon".into()),
             }),
             Ok(Err(err_msg)) => Ok(NotificationReceipt {
                 status: OccurrenceStatus::Failed,

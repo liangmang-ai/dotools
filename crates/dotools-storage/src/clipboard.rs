@@ -1,5 +1,5 @@
 use crate::paths::DataPaths;
-use crate::plugins::{parse_ts, ser_err, storage_err};
+use crate::plugins::{decode_sql_err, parse_ts_strict, ser_err, storage_err};
 use chrono::{Duration, Utc};
 use dotools_protocol::{
     ClipboardEntry, ClipboardKind, ClipboardPolicy, ClipboardStats, DomainError, DomainResult,
@@ -7,11 +7,71 @@ use dotools_protocol::{
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::fs;
+use std::path::Path;
 use uuid::Uuid;
 
-/// Records a text clipboard entry with deduplication and quota enforcement (PRD §7.3).
-/// Pinned items count toward quota and are NEVER automatically deleted; if pinned items fill
-/// the quota, returns `ErrorCode::QuotaExceeded` so the UI pauses recording and warns the user.
+const MAX_RETENTION_DAYS: u32 = 3650;
+
+/// Checks available disk space on the filesystem hosting `path` (fixes ST-13).
+#[cfg(unix)]
+fn available_disk_bytes(path: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: StatVfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { statvfs(c_path.as_ptr(), &mut stat) };
+    if rc == 0 {
+        Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+#[repr(C)]
+struct StatVfs {
+    f_bsize: std::ffi::c_ulong,
+    f_frsize: std::ffi::c_ulong,
+    f_blocks: u32,
+    f_bfree: u32,
+    f_bavail: u32,
+    f_files: u32,
+    f_ffree: u32,
+    f_favail: u32,
+    f_fsid: std::ffi::c_ulong,
+    f_flag: std::ffi::c_ulong,
+    f_namemax: std::ffi::c_ulong,
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn statvfs(path: *const std::ffi::c_char, buf: *mut StatVfs) -> std::ffi::c_int;
+}
+
+#[cfg(not(unix))]
+fn available_disk_bytes(_path: &Path) -> Option<u64> {
+    None
+}
+
+fn is_safe_image_rel_path(rel: &str) -> bool {
+    !rel.is_empty()
+        && !rel.starts_with('/')
+        && !rel.starts_with('\\')
+        && !rel.contains("..")
+        && !rel.contains('\0')
+        && !rel.contains(':')
+}
+
+fn delete_pending_images(paths: &DataPaths, rel_paths: Vec<String>) {
+    for rel in rel_paths {
+        if is_safe_image_rel_path(&rel) {
+            let _ = fs::remove_file(paths.clipboard_images_dir.join(rel));
+        }
+    }
+}
+
+/// Records a text clipboard entry with deduplication, disk-space protection (ST-13),
+/// post-commit image deletion (ST-14), and quota enforcement.
 pub fn record_text_clipboard(
     conn: &mut Connection,
     paths: &DataPaths,
@@ -41,6 +101,19 @@ pub fn record_text_clipboard(
         ));
     }
 
+    // Enforce minimum free disk space (fixes ST-13)
+    if let Some(avail) = available_disk_bytes(&paths.root)
+        && avail < policy.min_free_disk_bytes
+    {
+        return Err(DomainError::new(
+            ErrorCode::QuotaExceeded,
+            format!(
+                "available disk space ({avail} bytes) is below minimum free threshold ({} bytes)",
+                policy.min_free_disk_bytes
+            ),
+        ));
+    }
+
     let hash = sha256_hex(text.as_bytes());
     let now = Utc::now();
     let now_str = now.to_rfc3339();
@@ -48,7 +121,8 @@ pub fn record_text_clipboard(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage_err)?;
 
-    // Deduplicate existing entry by moving it to top
+    let mut images_to_delete = evict_expired_tx(&tx, policy)?;
+
     let existing: Option<String> = tx
         .query_row(
             "SELECT id FROM clipboard_items WHERE content_hash = ?1",
@@ -66,11 +140,12 @@ pub fn record_text_clipboard(
         .map_err(storage_err)?;
         let entry = get_clipboard_entry(&tx, &id)?.expect("existing clipboard entry");
         tx.commit().map_err(storage_err)?;
+        delete_pending_images(paths, images_to_delete);
         return Ok(Some(entry));
     }
 
-    // Evict expired/oldest unpinned items before inserting
-    enforce_quota_tx(&tx, paths, policy, size_bytes)?;
+    let mut quota_imgs = enforce_size_quota_tx(&tx, policy, size_bytes)?;
+    images_to_delete.append(&mut quota_imgs);
 
     let id = Uuid::new_v4().to_string();
     let kind_s = serde_json::to_string(&ClipboardKind::Text).map_err(ser_err)?;
@@ -93,38 +168,59 @@ pub fn record_text_clipboard(
 
     let entry = get_clipboard_entry(&tx, &id)?.expect("inserted clipboard entry");
     tx.commit().map_err(storage_err)?;
+    // ST-14: Delete image files strictly after SQLite transaction commits
+    delete_pending_images(paths, images_to_delete);
     Ok(Some(entry))
 }
 
-fn enforce_quota_tx(
-    conn: &Connection,
+/// Periodic retention sweep callable on startup or policy change (fixes ST-13).
+pub fn prune_expired_clipboard(
+    conn: &mut Connection,
     paths: &DataPaths,
     policy: &ClipboardPolicy,
-    incoming_bytes: u64,
-) -> DomainResult<()> {
-    // 1. Age-based eviction (never deletes pinned items)
-    if let Some(days) = policy.retention_days {
-        let cutoff = (Utc::now() - Duration::days(days as i64)).to_rfc3339();
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, image_rel_path FROM clipboard_items WHERE pinned = 0 AND last_used_at < ?1",
-            )
+) -> DomainResult<usize> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage_err)?;
+    let imgs = evict_expired_tx(&tx, policy)?;
+    let removed = tx.changes() as usize;
+    tx.commit().map_err(storage_err)?;
+    delete_pending_images(paths, imgs);
+    Ok(removed)
+}
+
+fn evict_expired_tx(conn: &Connection, policy: &ClipboardPolicy) -> DomainResult<Vec<String>> {
+    let Some(days) = policy.retention_days else {
+        return Ok(Vec::new());
+    };
+    let clamped_days = days.min(MAX_RETENTION_DAYS) as i64;
+    let cutoff = (Utc::now() - Duration::days(clamped_days)).to_rfc3339();
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, image_rel_path FROM clipboard_items WHERE pinned = 0 AND last_used_at < ?1",
+        )
+        .map_err(storage_err)?;
+    let expired: Vec<(String, Option<String>)> = stmt
+        .query_map(params![cutoff], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(storage_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(storage_err)?;
+    let mut imgs = Vec::new();
+    for (id, img) in expired {
+        conn.execute("DELETE FROM clipboard_items WHERE id = ?1", params![id])
             .map_err(storage_err)?;
-        let expired: Vec<(String, Option<String>)> = stmt
-            .query_map(params![cutoff], |r| Ok((r.get(0)?, r.get(1)?)))
-            .map_err(storage_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(storage_err)?;
-        for (id, img) in expired {
-            conn.execute("DELETE FROM clipboard_items WHERE id = ?1", params![id])
-                .map_err(storage_err)?;
-            if let Some(rel) = img {
-                let _ = fs::remove_file(paths.clipboard_images_dir.join(rel));
-            }
+        if let Some(rel) = img {
+            imgs.push(rel);
         }
     }
+    Ok(imgs)
+}
 
-    // 2. Size quota eviction (pinned items count toward quota and are never auto-deleted)
+fn enforce_size_quota_tx(
+    conn: &Connection,
+    policy: &ClipboardPolicy,
+    incoming_bytes: u64,
+) -> DomainResult<Vec<String>> {
     let (total_bytes, pinned_bytes): (i64, i64) = conn
         .query_row(
             "SELECT COALESCE(SUM(size_bytes), 0), COALESCE(SUM(CASE WHEN pinned = 1 THEN size_bytes ELSE 0 END), 0)
@@ -143,7 +239,7 @@ fn enforce_quota_tx(
 
     let mut current_total = total_bytes as u64;
     if current_total.saturating_add(incoming_bytes) <= policy.max_storage_bytes {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     let mut stmt = conn
@@ -160,6 +256,7 @@ fn enforce_quota_tx(
         .collect::<Result<Vec<_>, _>>()
         .map_err(storage_err)?;
 
+    let mut imgs = Vec::new();
     for (id, sz, img) in candidates {
         if current_total.saturating_add(incoming_bytes) <= policy.max_storage_bytes {
             break;
@@ -167,7 +264,7 @@ fn enforce_quota_tx(
         conn.execute("DELETE FROM clipboard_items WHERE id = ?1", params![id])
             .map_err(storage_err)?;
         if let Some(rel) = img {
-            let _ = fs::remove_file(paths.clipboard_images_dir.join(rel));
+            imgs.push(rel);
         }
         current_total = current_total.saturating_sub(sz);
     }
@@ -178,42 +275,56 @@ fn enforce_quota_tx(
             "clipboard storage quota exceeded",
         ));
     }
-    Ok(())
+    Ok(imgs)
 }
 
+/// Filters matching clipboard records BEFORE applying `limit` (fixes ST-15).
 pub fn list_clipboard(
     conn: &Connection,
     query: Option<&str>,
     limit: usize,
 ) -> DomainResult<Vec<ClipboardEntry>> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, kind, content_hash, text_content, image_rel_path,
-                    size_bytes, source_app, pinned, created_at, last_used_at
-             FROM clipboard_items ORDER BY pinned DESC, last_used_at DESC LIMIT ?1",
-        )
-        .map_err(storage_err)?;
-    let rows = stmt
-        .query_map(params![limit as i64], row_to_clipboard)
-        .map_err(storage_err)?;
-    let q_lower = query.map(|q| q.to_ascii_lowercase());
-    let mut out = Vec::new();
-    for r in rows {
-        let entry = r.map_err(storage_err)?;
-        if let Some(q) = &q_lower
-            && !q.is_empty()
-        {
+    let q_trimmed = query.map(str::trim).filter(|q| !q.is_empty());
+    if let Some(q) = q_trimmed {
+        let q_lower = q.to_ascii_lowercase();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, kind, content_hash, text_content, image_rel_path,
+                        size_bytes, source_app, pinned, created_at, last_used_at
+                 FROM clipboard_items
+                 WHERE text_content IS NOT NULL
+                 ORDER BY pinned DESC, last_used_at DESC",
+            )
+            .map_err(storage_err)?;
+        let rows = stmt.query_map([], row_to_clipboard).map_err(storage_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            let entry = r.map_err(storage_err)?;
             let matched = entry
                 .text_content
                 .as_deref()
-                .is_some_and(|t| t.to_ascii_lowercase().contains(q));
-            if !matched {
-                continue;
+                .is_some_and(|t| t.to_ascii_lowercase().contains(&q_lower));
+            if matched {
+                out.push(entry);
+                if out.len() >= limit {
+                    break;
+                }
             }
         }
-        out.push(entry);
+        Ok(out)
+    } else {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, kind, content_hash, text_content, image_rel_path,
+                        size_bytes, source_app, pinned, created_at, last_used_at
+                 FROM clipboard_items ORDER BY pinned DESC, last_used_at DESC LIMIT ?1",
+            )
+            .map_err(storage_err)?;
+        let rows = stmt
+            .query_map(params![limit as i64], row_to_clipboard)
+            .map_err(storage_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)
     }
-    Ok(out)
 }
 
 pub fn set_clipboard_pinned(conn: &Connection, id: &str, pinned: bool) -> DomainResult<()> {
@@ -232,30 +343,36 @@ pub fn set_clipboard_pinned(conn: &Connection, id: &str, pinned: bool) -> Domain
     Ok(())
 }
 
+/// Transactional clipboard clear with post-commit safe image deletion (fixes ST-14).
 pub fn clear_clipboard(
-    conn: &Connection,
+    conn: &mut Connection,
     paths: &DataPaths,
     include_pinned: bool,
 ) -> DomainResult<usize> {
-    let sql = if include_pinned {
-        "SELECT id, image_rel_path FROM clipboard_items"
-    } else {
-        "SELECT id, image_rel_path FROM clipboard_items WHERE pinned = 0"
-    };
-    let mut stmt = conn.prepare(sql).map_err(storage_err)?;
-    let rows: Vec<(String, Option<String>)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .map_err(storage_err)?
-        .collect::<Result<Vec<_>, _>>()
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage_err)?;
-    let count = rows.len();
-    for (id, img) in rows {
-        conn.execute("DELETE FROM clipboard_items WHERE id = ?1", params![id])
+    let (select_sql, delete_sql) = if include_pinned {
+        (
+            "SELECT image_rel_path FROM clipboard_items WHERE image_rel_path IS NOT NULL",
+            "DELETE FROM clipboard_items",
+        )
+    } else {
+        (
+            "SELECT image_rel_path FROM clipboard_items WHERE pinned = 0 AND image_rel_path IS NOT NULL",
+            "DELETE FROM clipboard_items WHERE pinned = 0",
+        )
+    };
+    let imgs: Vec<String> = {
+        let mut stmt = tx.prepare(select_sql).map_err(storage_err)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
             .map_err(storage_err)?;
-        if let Some(rel) = img {
-            let _ = fs::remove_file(paths.clipboard_images_dir.join(rel));
-        }
-    }
+        rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)?
+    };
+    let count = tx.execute(delete_sql, []).map_err(storage_err)?;
+    tx.commit().map_err(storage_err)?;
+    delete_pending_images(paths, imgs);
     Ok(count)
 }
 
@@ -301,14 +418,14 @@ fn row_to_clipboard(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClipboardEntry> {
     let last_s: String = r.get(9)?;
     Ok(ClipboardEntry {
         id: r.get(0)?,
-        kind: serde_json::from_str(&kind_s).unwrap_or(ClipboardKind::Text),
+        kind: serde_json::from_str::<ClipboardKind>(&kind_s).map_err(|e| decode_sql_err(1, e))?,
         content_hash: r.get(2)?,
         text_content: r.get(3)?,
         image_rel_path: r.get(4)?,
         size_bytes: r.get::<_, i64>(5)? as u64,
         source_app: r.get(6)?,
         pinned: r.get::<_, i64>(7)? != 0,
-        created_at: parse_ts(&created_s),
-        last_used_at: parse_ts(&last_s),
+        created_at: parse_ts_strict(&created_s).map_err(|e| decode_sql_err(8, e))?,
+        last_used_at: parse_ts_strict(&last_s).map_err(|e| decode_sql_err(9, e))?,
     })
 }

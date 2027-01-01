@@ -43,6 +43,32 @@ pub enum IdempotencyLookup {
     Matched(String),
 }
 
+/// RAII cleanup guard ensuring a newly created snapshot file is removed if the DB transaction fails (fixes ST-06).
+struct SnapshotRollbackGuard {
+    path: Option<PathBuf>,
+}
+
+impl SnapshotRollbackGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for SnapshotRollbackGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = fs::remove_file(&p);
+            if let Some(parent) = p.parent() {
+                let _ = fs::remove_dir(parent);
+            }
+        }
+    }
+}
+
 pub fn check_idempotency_tx(
     conn: &Connection,
     client_id: &str,
@@ -76,6 +102,23 @@ pub fn check_idempotency_tx(
     }
 }
 
+fn validate_safe_plugin_id(plugin_id: &str) -> DomainResult<()> {
+    let valid = !plugin_id.is_empty()
+        && plugin_id.len() <= 64
+        && !plugin_id.contains("..")
+        && !plugin_id.ends_with('.')
+        && plugin_id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'));
+    if !valid {
+        return Err(DomainError::new(
+            ErrorCode::ValidationFailed,
+            format!("unsafe plugin_id `{plugin_id}` for snapshot path"),
+        ));
+    }
+    Ok(())
+}
+
 /// Writes an immutable revision snapshot file without ever overwriting an existing file.
 pub fn write_immutable_snapshot(
     paths: &DataPaths,
@@ -83,6 +126,7 @@ pub fn write_immutable_snapshot(
     revision: u64,
     canonical_json: &str,
 ) -> DomainResult<PathBuf> {
+    validate_safe_plugin_id(plugin_id)?;
     let target = paths.revision_file(plugin_id, revision);
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(|e| {
@@ -121,14 +165,22 @@ pub fn write_immutable_snapshot(
 }
 
 /// Atomically writes immutable snapshot + activates revision in SQLite IMMEDIATE transaction
-/// with CAS (`expected_revision`), audit log, operation update, and idempotency record.
+/// with mandatory CAS on updates (ST-03), paired idempotency validation (ST-10),
+/// rollback cleanup guard (ST-06), authoritative re-read (ST-11), and approval sync (ST-05).
 pub fn activate_plugin(
     conn: &mut Connection,
     paths: &DataPaths,
     plan: &ActivationPlan,
 ) -> DomainResult<(PluginRecord, Option<String>)> {
+    // Enforce paired idempotency arguments (fixes ST-10)
+    if plan.idempotency_key.is_some() != plan.request_hash.is_some() {
+        return Err(DomainError::new(
+            ErrorCode::ValidationFailed,
+            "idempotency_key and request_hash must either both be present or both be None",
+        ));
+    }
+
     let (canonical_json, content_hash) = canonical_manifest_json_and_hash(&plan.manifest)?;
-    // Verify canonical output still passes strict validation before touching disk/DB
     let _ = parse_strict_plugin_bytes(canonical_json.as_bytes())?;
 
     let now = Utc::now();
@@ -151,7 +203,7 @@ pub fn activate_plugin(
         return Ok((cached, Some(cached_json)));
     }
 
-    // 2. CAS check on existing plugin record
+    // 2. CAS check on existing plugin record (ST-03: updates MUST specify expected_revision)
     let existing: Option<(u64, u64, String, i64, String)> = tx
         .query_row(
             "SELECT active_revision, latest_revision, origin, locked, created_at FROM plugins WHERE id = ?1",
@@ -184,9 +236,16 @@ pub fn activate_plugin(
             )
         }
         Some((active_rev, latest_rev, stored_origin, locked, created_at)) => {
-            if let Some(exp) = plan.expected_revision
-                && exp != active_rev
-            {
+            let exp = plan.expected_revision.ok_or_else(|| {
+                DomainError::new(
+                    ErrorCode::RevisionConflict,
+                    format!(
+                        "updating existing plugin `{}` requires explicit expected_revision (current: {active_rev})",
+                        plan.manifest.id
+                    ),
+                )
+            })?;
+            if exp != active_rev {
                 return Err(DomainError::revision_conflict(exp, active_rev));
             }
             if locked != 0 && plan.actor_client_id != "host_ui" {
@@ -209,14 +268,14 @@ pub fn activate_plugin(
                     ),
                 ));
             }
-            // Monotonic revision increment even for rollbacks
             (latest_rev + 1, created_at, stored_origin, locked)
         }
     };
 
-    // 3. Write immutable snapshot file before DB commit
+    // 3. Write immutable snapshot with rollback guard (fixes ST-06)
     let snapshot_path =
         write_immutable_snapshot(paths, &plan.manifest.id, next_revision, &canonical_json)?;
+    let mut snapshot_guard = SnapshotRollbackGuard::new(snapshot_path.clone());
     let snapshot_str = snapshot_path.to_string_lossy().to_string();
 
     let kind_str = serde_json::to_string(&plan.manifest.kind).map_err(ser_err)?;
@@ -273,40 +332,50 @@ pub fn activate_plugin(
     )
     .map_err(storage_err)?;
 
+    // ST-04: Draft commit must verify draft exists and is still active (affected rows == 1)
     if let Some(draft_id) = &plan.commit_draft_id {
-        let committed_str = serde_json::to_string(&DraftStatus::Committed).map_err(ser_err)?;
-        tx.execute(
-            "UPDATE plugin_drafts SET status = ?1, revoked_at = ?2, updated_at = ?2 WHERE draft_id = ?3",
-            params![committed_str, now_str, draft_id],
-        )
-        .map_err(storage_err)?;
+        let draft_s = serde_json::to_string(&DraftStatus::Draft).map_err(ser_err)?;
+        let committed_s = serde_json::to_string(&DraftStatus::Committed).map_err(ser_err)?;
+        let affected = tx
+            .execute(
+                "UPDATE plugin_drafts
+                 SET status = ?1, revoked_at = ?2, updated_at = ?2
+                 WHERE draft_id = ?3 AND plugin_id = ?4 AND status = ?5 AND revoked_at IS NULL AND locked = 0 AND user_taken_over = 0",
+                params![committed_s, now_str, draft_id, plan.manifest.id, draft_s],
+            )
+            .map_err(storage_err)?;
+        if affected != 1 {
+            return Err(DomainError::new(
+                ErrorCode::DraftRevoked,
+                format!("draft `{draft_id}` is no longer active or eligible to commit"),
+            ));
+        }
     }
 
-    let final_origin: PluginOrigin = serde_json::from_str(&effective_origin).map_err(ser_err)?;
-    let created_at = DateTime::parse_from_rfc3339(&created_at_str)
-        .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or(now);
-
-    let record = PluginRecord {
-        id: plan.manifest.id.clone(),
-        name: plan.manifest.name.clone(),
-        kind: plan.manifest.kind,
-        runtime: plan.manifest.runtime,
-        origin: final_origin,
-        status: plan.status,
-        locked: locked_flag != 0,
-        active_revision: next_revision,
-        content_hash: content_hash.clone(),
-        approved_permissions: plan.approved_permissions.clone(),
-        created_by_client: Some(plan.actor_client_id.clone()),
-        created_at,
-        updated_at: now,
-    };
+    // ST-11: Re-read authoritative PluginRecord from DB so `created_by_client` matches persisted truth
+    let record = get_plugin(&tx, &plan.manifest.id)?
+        .ok_or_else(|| DomainError::new(ErrorCode::StorageError, "activated plugin missing"))?;
     let record_json = serde_json::to_string(&record).map_err(ser_err)?;
 
-    // Record operation if present
+    // ST-05: Update operation & transition matching Pending approval atomically
     if let Some(op_id) = &plan.operation_id {
         let ok_status = serde_json::to_string(&OperationStatus::Succeeded).map_err(ser_err)?;
+        let pending_app_s = serde_json::to_string(&ApprovalStatus::Pending).map_err(ser_err)?;
+        let approved_app_s = serde_json::to_string(&ApprovalStatus::Approved).map_err(ser_err)?;
+        tx.execute(
+            "UPDATE approvals SET status = ?1, decided_at = ?2
+             WHERE operation_id = ?3 AND status = ?4 AND plugin_id = ?5 AND content_hash = ?6",
+            params![
+                approved_app_s,
+                now_str,
+                op_id,
+                pending_app_s,
+                plan.manifest.id,
+                content_hash,
+            ],
+        )
+        .map_err(storage_err)?;
+
         tx.execute(
             "INSERT INTO operations (operation_id, client_id, kind, status, summary, result_json, error_json, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?7)
@@ -328,7 +397,6 @@ pub fn activate_plugin(
         .map_err(storage_err)?;
     }
 
-    // Record audit log
     let detail_json = serde_json::json!({
         "revision": next_revision,
         "content_hash": content_hash,
@@ -348,7 +416,6 @@ pub fn activate_plugin(
     )
     .map_err(storage_err)?;
 
-    // Record idempotency entry inside the same transaction
     if let (Some(idem_key), Some(req_hash)) = (&plan.idempotency_key, &plan.request_hash) {
         tx.execute(
             "INSERT INTO idempotency_records (client_id, idempotency_key, request_hash, response_json, created_at)
@@ -365,6 +432,13 @@ pub fn activate_plugin(
     }
 
     tx.commit().map_err(storage_err)?;
+    snapshot_guard.disarm();
+    if let Some(op_id) = &plan.operation_id {
+        let candidate = paths.candidate_file(op_id);
+        if candidate.exists() {
+            let _ = fs::remove_file(&candidate);
+        }
+    }
     Ok((record, None))
 }
 
@@ -434,17 +508,10 @@ pub fn get_plugin_revision(
         params![plugin_id, revision as i64],
         |r| {
             let manifest_json: String = r.get(4)?;
-            let manifest: PluginManifest = serde_json::from_str(&manifest_json).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    4,
-                    rusqlite::types::Type::Text,
-                    Box::new(e),
-                )
-            })?;
+            let manifest: PluginManifest =
+                serde_json::from_str(&manifest_json).map_err(|e| decode_sql_err(4, e))?;
             let created_str: String = r.get(5)?;
-            let created_at = DateTime::parse_from_rfc3339(&created_str)
-                .map(|dt| dt.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now());
+            let created_at = parse_ts_strict(&created_str).map_err(|e| decode_sql_err(5, e))?;
             Ok(PluginRevisionRecord {
                 plugin_id: r.get(0)?,
                 revision: r.get::<_, i64>(1)? as u64,
@@ -459,6 +526,7 @@ pub fn get_plugin_revision(
     .map_err(storage_err)
 }
 
+/// Updates plugin status with monotonic revision increment (fixes ST-09 concurrent status race).
 pub fn update_plugin_status_cas(
     conn: &mut Connection,
     plugin_id: &str,
@@ -498,14 +566,41 @@ pub fn update_plugin_status_cas(
         ));
     }
 
+    let latest_rev: i64 = tx
+        .query_row(
+            "SELECT latest_revision FROM plugins WHERE id = ?1",
+            params![plugin_id],
+            |r| r.get(0),
+        )
+        .map_err(storage_err)?;
+    let next_rev = (latest_rev as u64) + 1;
+
+    // Preserve immutable revision entry pointing to the same manifest snapshot
+    if let Some(prev_rev) = get_plugin_revision(&tx, plugin_id, current.active_revision)? {
+        let canonical = serde_json::to_string_pretty(&prev_rev.manifest).map_err(ser_err)?;
+        tx.execute(
+            "INSERT INTO plugin_revisions (plugin_id, revision, content_hash, snapshot_path, manifest_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                plugin_id,
+                next_rev as i64,
+                prev_rev.content_hash,
+                prev_rev.snapshot_path,
+                canonical,
+                now_str,
+            ],
+        )
+        .map_err(storage_err)?;
+    }
+
     let status_str = serde_json::to_string(&new_status).map_err(ser_err)?;
     tx.execute(
-        "UPDATE plugins SET status = ?1, updated_at = ?2 WHERE id = ?3",
-        params![status_str, now_str, plugin_id],
+        "UPDATE plugins SET status = ?1, active_revision = ?2, latest_revision = ?2, updated_at = ?3 WHERE id = ?4",
+        params![status_str, next_rev as i64, now_str, plugin_id],
     )
     .map_err(storage_err)?;
 
-    let detail = serde_json::json!({ "new_status": new_status }).to_string();
+    let detail = serde_json::json!({ "new_status": new_status, "revision": next_rev }).to_string();
     tx.execute(
         "INSERT INTO audit_logs (actor_client_id, action, target_id, detail_json, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -539,9 +634,42 @@ pub fn set_plugin_locked(
     get_plugin(conn, plugin_id)?.ok_or_else(|| DomainError::new(ErrorCode::NotFound, "not found"))
 }
 
+/// CAS-aware draft save preventing stale overwrites or resurrection of revoked/committed drafts (ST-04).
 pub fn save_draft(conn: &Connection, draft: &DraftRecord) -> DomainResult<()> {
     let status_str = serde_json::to_string(&draft.status).map_err(ser_err)?;
     let origin_str = serde_json::to_string(&draft.origin).map_err(ser_err)?;
+
+    let existing: Option<(i64, String, Option<String>)> = conn
+        .query_row(
+            "SELECT draft_revision, status, revoked_at FROM plugin_drafts WHERE draft_id = ?1",
+            params![draft.draft_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(storage_err)?;
+
+    if let Some((cur_rev, cur_status_s, cur_revoked)) = existing {
+        let cur_status: DraftStatus = serde_json::from_str(&cur_status_s).map_err(ser_err)?;
+        if cur_status == DraftStatus::Committed && draft.status != DraftStatus::Committed {
+            return Err(DomainError::new(
+                ErrorCode::DraftRevoked,
+                format!("committed draft `{}` cannot be resurrected", draft.draft_id),
+            ));
+        }
+        if cur_revoked.is_some() && draft.revoked_at.is_none() {
+            return Err(DomainError::new(
+                ErrorCode::DraftRevoked,
+                format!("revoked draft `{}` cannot be un-revoked", draft.draft_id),
+            ));
+        }
+        if (draft.draft_revision as i64) < cur_rev {
+            return Err(DomainError::revision_conflict(
+                draft.draft_revision,
+                cur_rev as u64,
+            ));
+        }
+    }
+
     conn.execute(
         "INSERT INTO plugin_drafts (
             draft_id, plugin_id, status, origin, locked, base_revision, draft_revision,
@@ -597,8 +725,8 @@ pub fn get_draft(conn: &Connection, draft_id: &str) -> DomainResult<Option<Draft
             Ok(DraftRecord {
                 draft_id: r.get(0)?,
                 plugin_id: r.get(1)?,
-                status: serde_json::from_str(&status_s).unwrap_or(DraftStatus::Revoked),
-                origin: serde_json::from_str(&origin_s).unwrap_or(PluginOrigin::AiCreated),
+                status: serde_json::from_str(&status_s).map_err(|e| decode_sql_err(2, e))?,
+                origin: serde_json::from_str(&origin_s).map_err(|e| decode_sql_err(3, e))?,
                 locked: r.get::<_, i64>(4)? != 0,
                 base_revision: r.get::<_, Option<i64>>(5)?.map(|v| v as u64),
                 draft_revision: r.get::<_, i64>(6)? as u64,
@@ -606,10 +734,14 @@ pub fn get_draft(conn: &Connection, draft_id: &str) -> DomainResult<Option<Draft
                 content_hash: r.get(8)?,
                 manifest_json: r.get(9)?,
                 user_taken_over: r.get::<_, i64>(10)? != 0,
-                expires_at: parse_ts(&expires_s),
-                revoked_at: revoked_s.as_deref().map(parse_ts),
-                created_at: parse_ts(&created_s),
-                updated_at: parse_ts(&updated_s),
+                expires_at: parse_ts_strict(&expires_s).map_err(|e| decode_sql_err(11, e))?,
+                revoked_at: revoked_s
+                    .as_deref()
+                    .map(parse_ts_strict)
+                    .transpose()
+                    .map_err(|e| decode_sql_err(12, e))?,
+                created_at: parse_ts_strict(&created_s).map_err(|e| decode_sql_err(13, e))?,
+                updated_at: parse_ts_strict(&updated_s).map_err(|e| decode_sql_err(14, e))?,
             })
         },
     )
@@ -617,6 +749,7 @@ pub fn get_draft(conn: &Connection, draft_id: &str) -> DomainResult<Option<Draft
     .map_err(storage_err)
 }
 
+/// Prevents overwriting terminal approvals (Approved/Rejected/Expired/Cancelled) (fixes ST-05).
 pub fn save_approval_and_operation(
     conn: &mut Connection,
     approval: &ApprovalRecord,
@@ -625,6 +758,30 @@ pub fn save_approval_and_operation(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage_err)?;
+
+    let existing_status: Option<(String, String)> = tx
+        .query_row(
+            "SELECT status, content_hash FROM approvals WHERE operation_id = ?1",
+            params![approval.operation_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(storage_err)?;
+    if let Some((st_s, existing_hash)) = existing_status {
+        let st: ApprovalStatus = serde_json::from_str(&st_s).map_err(ser_err)?;
+        if st != ApprovalStatus::Pending
+            && (st != approval.status || existing_hash != approval.content_hash)
+        {
+            return Err(DomainError::new(
+                ErrorCode::RevisionConflict,
+                format!(
+                    "approval `{}` is already in terminal state `{st:?}` and cannot be overwritten",
+                    approval.operation_id
+                ),
+            ));
+        }
+    }
+
     let action_s = serde_json::to_string(&approval.action).map_err(ser_err)?;
     let perms_s = serde_json::to_string(&approval.requested_permissions).map_err(ser_err)?;
     let app_status_s = serde_json::to_string(&approval.status).map_err(ser_err)?;
@@ -718,7 +875,8 @@ pub fn list_pending_approvals(conn: &Connection) -> DomainResult<Vec<ApprovalRec
     rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)
 }
 
-/// Cleans up orphan revision snapshot files on startup that are not referenced by SQLite.
+/// Safely cleans up orphan `rev_<n>` snapshot directories on startup (fixes ST-07).
+/// Refuses symlinks and only touches valid plugin dirs containing `rev_<digits>` directories.
 pub fn cleanup_orphan_snapshots(conn: &Connection, paths: &DataPaths) -> DomainResult<usize> {
     let mut referenced = HashSet::new();
     let mut stmt = conn
@@ -736,14 +894,51 @@ pub fn cleanup_orphan_snapshots(conn: &Connection, paths: &DataPaths) -> DomainR
         return Ok(0);
     };
     for p_entry in plugin_dirs.flatten() {
-        let Ok(rev_dirs) = fs::read_dir(p_entry.path()) else {
+        let p_path = p_entry.path();
+        if fs::symlink_metadata(&p_path)
+            .map(|m| m.file_type().is_symlink() || !m.is_dir())
+            .unwrap_or(true)
+        {
+            continue;
+        }
+        let Some(plugin_dir_name) = p_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if validate_safe_plugin_id(plugin_dir_name).is_err() {
+            continue;
+        }
+        let Ok(rev_dirs) = fs::read_dir(&p_path) else {
             continue;
         };
         for r_entry in rev_dirs.flatten() {
-            let file_path = r_entry.path().join("plugin.json");
+            let r_path = r_entry.path();
+            if fs::symlink_metadata(&r_path)
+                .map(|m| m.file_type().is_symlink() || !m.is_dir())
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            let Some(rev_name) = r_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let is_valid_rev = rev_name.strip_prefix("rev_").is_some_and(|digits| {
+                !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+            });
+            if !is_valid_rev {
+                continue;
+            }
+            let file_path = r_path.join("plugin.json");
             let key = file_path.to_string_lossy().to_string();
             if !referenced.contains(&key) {
-                let _ = fs::remove_dir_all(r_entry.path());
+                fs::remove_dir_all(&r_path).map_err(|e| {
+                    DomainError::new(
+                        ErrorCode::StorageError,
+                        format!(
+                            "failed removing orphan snapshot `{}`: {e}",
+                            r_path.display()
+                        ),
+                    )
+                })?;
                 removed += 1;
             }
         }
@@ -762,17 +957,20 @@ fn row_to_plugin_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<PluginRecord>
     Ok(PluginRecord {
         id: r.get(0)?,
         name: r.get(1)?,
-        kind: serde_json::from_str(&kind_s).unwrap_or(PluginKind::Plugin),
-        runtime: serde_json::from_str(&runtime_s).unwrap_or(PluginRuntime::Declarative),
-        origin: serde_json::from_str(&origin_s).unwrap_or(PluginOrigin::UserManual),
-        status: serde_json::from_str(&status_s).unwrap_or(PluginStatus::Disabled),
+        kind: serde_json::from_str::<PluginKind>(&kind_s).map_err(|e| decode_sql_err(2, e))?,
+        runtime: serde_json::from_str::<PluginRuntime>(&runtime_s)
+            .map_err(|e| decode_sql_err(3, e))?,
+        origin: serde_json::from_str::<PluginOrigin>(&origin_s)
+            .map_err(|e| decode_sql_err(4, e))?,
+        status: serde_json::from_str::<PluginStatus>(&status_s)
+            .map_err(|e| decode_sql_err(5, e))?,
         locked: r.get::<_, i64>(6)? != 0,
         active_revision: r.get::<_, i64>(7)? as u64,
         content_hash: r.get(8)?,
-        approved_permissions: serde_json::from_str(&perms_s).unwrap_or_default(),
+        approved_permissions: serde_json::from_str(&perms_s).map_err(|e| decode_sql_err(9, e))?,
         created_by_client: r.get(10)?,
-        created_at: parse_ts(&created_s),
-        updated_at: parse_ts(&updated_s),
+        created_at: parse_ts_strict(&created_s).map_err(|e| decode_sql_err(11, e))?,
+        updated_at: parse_ts_strict(&updated_s).map_err(|e| decode_sql_err(12, e))?,
     })
 }
 
@@ -787,25 +985,36 @@ fn row_to_approval(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRecord> {
         operation_id: r.get(0)?,
         plugin_id: r.get(1)?,
         client_id: r.get(2)?,
-        action: serde_json::from_str(&action_s).unwrap_or(ApprovalAction::UpdatePlugin),
+        action: serde_json::from_str::<ApprovalAction>(&action_s)
+            .map_err(|e| decode_sql_err(3, e))?,
         action_summary: r.get(4)?,
         base_revision: r.get::<_, Option<i64>>(5)?.map(|v| v as u64),
         target_revision: r.get::<_, i64>(6)? as u64,
         candidate_snapshot_path: r.get(7)?,
         content_hash: r.get(8)?,
-        requested_permissions: serde_json::from_str(&perms_s).unwrap_or_default(),
+        requested_permissions: serde_json::from_str(&perms_s).map_err(|e| decode_sql_err(9, e))?,
         diff_summary: r.get(10)?,
-        status: serde_json::from_str(&status_s).unwrap_or(ApprovalStatus::Pending),
-        expires_at: parse_ts(&exp_s),
-        created_at: parse_ts(&created_s),
-        decided_at: decided_s.as_deref().map(parse_ts),
+        status: serde_json::from_str::<ApprovalStatus>(&status_s)
+            .map_err(|e| decode_sql_err(11, e))?,
+        expires_at: parse_ts_strict(&exp_s).map_err(|e| decode_sql_err(12, e))?,
+        created_at: parse_ts_strict(&created_s).map_err(|e| decode_sql_err(13, e))?,
+        decided_at: decided_s
+            .as_deref()
+            .map(parse_ts_strict)
+            .transpose()
+            .map_err(|e| decode_sql_err(14, e))?,
     })
 }
 
-pub(crate) fn parse_ts(s: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(s)
-        .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now())
+pub(crate) fn parse_ts_strict(s: &str) -> Result<DateTime<Utc>, chrono::ParseError> {
+    DateTime::parse_from_rfc3339(s).map(|dt| dt.with_timezone(&Utc))
+}
+
+pub(crate) fn decode_sql_err(
+    col: usize,
+    e: impl std::error::Error + Send + Sync + 'static,
+) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(col, rusqlite::types::Type::Text, Box::new(e))
 }
 
 pub(crate) fn storage_err(e: rusqlite::Error) -> DomainError {

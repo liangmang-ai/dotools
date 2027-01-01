@@ -2,7 +2,6 @@ use crate::paths::DataPaths;
 use chrono::Utc;
 use dotools_protocol::{DomainError, DomainResult, ErrorCode};
 use rusqlite::Connection;
-use std::fs;
 
 pub const LATEST_DB_VERSION: i64 = 1;
 
@@ -199,38 +198,66 @@ pub fn configure_connection(conn: &Connection) -> DomainResult<()> {
     .map_err(|e| DomainError::new(ErrorCode::StorageError, format!("PRAGMA init failed: {e}")))
 }
 
+/// Checks migration table existence properly (fixes ST-01), rejects newer DB versions,
+/// and performs a consistent WAL-safe `VACUUM INTO` backup before upgrading (fixes ST-02).
 pub fn run_migrations(conn: &mut Connection, paths: &DataPaths) -> DomainResult<()> {
-    let current: i64 = conn
+    let has_table: i64 = conn
         .query_row(
-            "SELECT COALESCE(MAX(version), 0) FROM sqlite_master WHERE type='table' AND name='schema_migrations'",
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')",
             [],
             |r| r.get(0),
         )
-        .unwrap_or(0);
+        .map_err(|e| {
+            DomainError::new(
+                ErrorCode::StorageError,
+                format!("failed probing schema_migrations: {e}"),
+            )
+        })?;
 
-    let applied_version: i64 = if current > 0 {
+    let applied_version: i64 = if has_table != 0 {
         conn.query_row(
             "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
             [],
             |r| r.get(0),
         )
-        .unwrap_or(0)
+        .map_err(|e| {
+            DomainError::new(
+                ErrorCode::StorageError,
+                format!("failed reading schema_migrations version: {e}"),
+            )
+        })?
     } else {
         0
     };
 
-    if applied_version >= LATEST_DB_VERSION {
+    if applied_version > LATEST_DB_VERSION {
+        return Err(DomainError::new(
+            ErrorCode::ProtocolMismatch,
+            format!(
+                "database schema version {applied_version} is newer than supported version {LATEST_DB_VERSION}"
+            ),
+        ));
+    }
+
+    if applied_version == LATEST_DB_VERSION {
         return Ok(());
     }
 
-    // Back up existing database prior to schema migration (PRD §15.3)
-    if applied_version > 0 && paths.db_path.exists() {
+    // Consistent WAL-safe backup before upgrading an existing schema (ST-02)
+    if applied_version > 0 {
         let backup_name = format!(
             "data_v{applied_version}_{}.db.bak",
             Utc::now().format("%Y%m%dT%H%M%SZ")
         );
         let backup_path = paths.backups_dir.join(backup_name);
-        let _ = fs::copy(&paths.db_path, &backup_path);
+        let escaped = backup_path.to_string_lossy().replace('\'', "''");
+        conn.execute(&format!("VACUUM INTO '{escaped}'"), [])
+            .map_err(|e| {
+                DomainError::new(
+                    ErrorCode::StorageError,
+                    format!("consistent pre-migration backup failed: {e}"),
+                )
+            })?;
     }
 
     let tx = conn.transaction().map_err(|e| {
@@ -243,7 +270,7 @@ pub fn run_migrations(conn: &mut Connection, paths: &DataPaths) -> DomainResult<
         DomainError::new(ErrorCode::StorageError, format!("migration v1 failed: {e}"))
     })?;
     tx.execute(
-        "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+        "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
         rusqlite::params![LATEST_DB_VERSION, Utc::now().to_rfc3339()],
     )
     .map_err(|e| {

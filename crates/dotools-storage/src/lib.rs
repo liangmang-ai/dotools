@@ -216,8 +216,13 @@ impl Storage {
     }
 
     pub fn clear_clipboard(&self, include_pinned: bool) -> DomainResult<usize> {
-        let conn = self.lock_conn()?;
-        clipboard::clear_clipboard(&conn, &self.paths, include_pinned)
+        let mut conn = self.lock_conn()?;
+        clipboard::clear_clipboard(&mut conn, &self.paths, include_pinned)
+    }
+
+    pub fn prune_expired_clipboard(&self, policy: &ClipboardPolicy) -> DomainResult<usize> {
+        let mut conn = self.lock_conn()?;
+        clipboard::prune_expired_clipboard(&mut conn, &self.paths, policy)
     }
 
     pub fn clipboard_stats(&self, policy: &ClipboardPolicy) -> DomainResult<ClipboardStats> {
@@ -267,8 +272,8 @@ impl Storage {
         subtitle: Option<&str>,
         target: &ItemTarget,
     ) -> DomainResult<PinnedItem> {
-        let conn = self.lock_conn()?;
-        history::pin_item(&conn, item_id, kind, title, subtitle, target)
+        let mut conn = self.lock_conn()?;
+        history::pin_item(&mut conn, item_id, kind, title, subtitle, target)
     }
 
     pub fn unpin_item(&self, item_id: &str) -> DomainResult<()> {
@@ -656,5 +661,109 @@ mod tests {
         store.clear_history().unwrap();
         assert!(store.list_recent_history(10).unwrap().is_empty());
         assert_eq!(store.list_pinned_items().unwrap().len(), 1);
+
+        // Regression ST-08: cancelling reminder must exclude old due occurrences
+        store.cancel_reminder_cas("rem-1", 1).unwrap();
+        assert!(store.list_due_occurrences(now).unwrap().is_empty());
+
+        // Regression ST-18: re-pinning returns persisted sort_order & pinned_at
+        let p1 = store
+            .pin_item(&id, ItemKind::Application, "WeChat", None, &target)
+            .unwrap();
+        let p2 = store
+            .pin_item(&id, ItemKind::Application, "WeChat 2", None, &target)
+            .unwrap();
+        assert_eq!(p1.sort_order, p2.sort_order);
+        assert_eq!(p1.pinned_at, p2.pinned_at);
+    }
+
+    #[test]
+    fn regressions_migrations_status_cas_clipboard_search_and_disk_guard() {
+        let dir = std::env::temp_dir().join(format!("dotools-storage-reg-{}", Uuid::new_v4()));
+        let store1 = Storage::open(&dir).unwrap();
+        drop(store1);
+        // ST-01: reopening must not re-run migration v1 or fail
+        let store = Storage::open(&dir).unwrap();
+
+        // ST-09 & ST-11: status update increments revision and preserves created_by_client
+        let m1 = xiaoji_manifest("https://example.com/v1");
+        let (rec1, _) = store
+            .activate_plugin(&ActivationPlan {
+                manifest: m1.clone(),
+                origin: PluginOrigin::AiCreated,
+                status: PluginStatus::Active,
+                approved_permissions: m1.permissions.clone(),
+                expected_revision: Some(0),
+                actor_client_id: "creator-client".into(),
+                idempotency_key: None,
+                request_hash: None,
+                operation_id: None,
+                audit_action: "create".into(),
+                commit_draft_id: None,
+            })
+            .unwrap();
+        let disabled = store
+            .update_plugin_status_cas(
+                "xiaoji-game",
+                rec1.active_revision,
+                PluginStatus::Disabled,
+                "other-client",
+                "disable",
+            )
+            .unwrap();
+        assert_eq!(disabled.active_revision, 2);
+        assert_eq!(
+            disabled.created_by_client.as_deref(),
+            Some("creator-client")
+        );
+        // Stale revision 1 now fails CAS
+        assert_eq!(
+            store
+                .update_plugin_status_cas(
+                    "xiaoji-game",
+                    1,
+                    PluginStatus::Active,
+                    "other-client",
+                    "enable",
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::RevisionConflict
+        );
+
+        // ST-15: clipboard search filters before LIMIT so older matches are still found
+        let policy = ClipboardPolicy {
+            enabled: true,
+            min_free_disk_bytes: 0,
+            ..Default::default()
+        };
+        store
+            .record_text_clipboard(&policy, "alpha_needle_old", None)
+            .unwrap();
+        for i in 0..5 {
+            store
+                .record_text_clipboard(&policy, &format!("unrelated_item_{i}"), None)
+                .unwrap();
+        }
+        let hits = store.list_clipboard(Some("needle"), 2).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].text_content.as_deref(), Some("alpha_needle_old"));
+
+        // ST-13: min_free_disk_bytes guard triggers QuotaExceeded when threshold is unreachable
+        let strict_disk = ClipboardPolicy {
+            enabled: true,
+            min_free_disk_bytes: u64::MAX,
+            ..Default::default()
+        };
+        #[cfg(unix)]
+        assert_eq!(
+            store
+                .record_text_clipboard(&strict_disk, "blocked", None)
+                .unwrap_err()
+                .code,
+            ErrorCode::QuotaExceeded
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
