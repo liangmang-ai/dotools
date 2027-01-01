@@ -230,21 +230,12 @@ fn macos_frontmost_app() -> Option<ForegroundWindowIdentity> {
 
 #[cfg(target_os = "windows")]
 mod win_cb {
-    unsafe extern "system" {
-        pub fn GetClipboardSequenceNumber() -> u32;
-        pub fn RegisterClipboardFormatW(lpszFormat: *const u16) -> u32;
-        pub fn IsClipboardFormatAvailable(format: u32) -> i32;
-        pub fn GetForegroundWindow() -> *mut std::ffi::c_void;
-        pub fn GetWindowThreadProcessId(
-            hwnd: *mut std::ffi::c_void,
-            lpdwProcessId: *mut u32,
-        ) -> u32;
-        pub fn GetWindowTextW(
-            hwnd: *mut std::ffi::c_void,
-            lpString: *mut u16,
-            nMaxCount: i32,
-        ) -> i32;
-    }
+    pub use windows_sys::Win32::{
+        System::DataExchange::{
+            GetClipboardSequenceNumber, IsClipboardFormatAvailable, RegisterClipboardFormatW,
+        },
+        UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId},
+    };
 }
 
 #[cfg(target_os = "windows")]
@@ -272,6 +263,39 @@ fn windows_clipboard_has_exclusion_marker() -> bool {
 }
 
 #[cfg(target_os = "windows")]
+fn windows_executable_name(pid: u32) -> Option<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Threading::QueryFullProcessImageNameW;
+
+    let process = crate::windows::open_process_for_query(pid).ok()?;
+    let mut path = vec![0u16; 32_768];
+    let mut len = path.len() as u32;
+    if unsafe {
+        QueryFullProcessImageNameW(process.as_raw_handle(), 0, path.as_mut_ptr(), &mut len)
+    } == 0
+    {
+        return None;
+    }
+    let path = String::from_utf16_lossy(&path[..len as usize]);
+    Some(
+        std::path::Path::new(&path)
+            .file_name()?
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn foreground_identity_uses_executable_basename() {
+    let exe = std::env::current_exe().unwrap();
+    assert_eq!(
+        windows_executable_name(std::process::id()).unwrap(),
+        exe.file_name().unwrap().to_string_lossy()
+    );
+}
+
+#[cfg(target_os = "windows")]
 fn windows_foreground_app() -> Option<ForegroundWindowIdentity> {
     let hwnd = unsafe { win_cb::GetForegroundWindow() };
     if hwnd.is_null() {
@@ -284,12 +308,14 @@ fn windows_foreground_app() -> Option<ForegroundWindowIdentity> {
     if pid == 0 {
         return None;
     }
-    let mut buf = [0u16; 256];
-    let len = unsafe { win_cb::GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
-    let app_name = if len > 0 {
-        String::from_utf16_lossy(&buf[..len as usize])
-    } else {
-        format!("pid:{pid}")
-    };
+    let app_name = windows_executable_name(pid).unwrap_or_else(|| {
+        let mut buf = [0u16; 256];
+        let len = unsafe { win_cb::GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if len > 0 {
+            String::from_utf16_lossy(&buf[..len as usize])
+        } else {
+            format!("pid:{pid}")
+        }
+    });
     Some(ForegroundWindowIdentity { pid, app_name })
 }

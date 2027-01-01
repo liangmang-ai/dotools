@@ -125,6 +125,43 @@ impl PluginManager {
         self.store.get_plugin(id)?.ok_or_else(missing)
     }
 
+    /// Native UI only. Keep the ID and trigger checks under the same writer as
+    /// IPC mutations and approval decisions, through the activation commit.
+    pub fn create_local_shortcut_internal(&self, json: &str) -> DomainResult<PluginRecord> {
+        let manifest = parse_strict_plugin_str(json)?;
+        if manifest.kind != PluginKind::Shortcut || manifest.runtime != PluginRuntime::Declarative {
+            return Err(invalid(
+                "quick shortcut form only supports declarative shortcuts",
+            ));
+        }
+        if manifest.has_high_risk_permissions() {
+            return Err(DomainError::new(
+                ErrorCode::PermissionDenied,
+                "quick shortcut form only permits low-risk permissions",
+            ));
+        }
+
+        let _guard = writer()?;
+        if let Some(existing) = self.store.get_plugin(&manifest.id)? {
+            return Err(DomainError::revision_conflict(0, existing.active_revision));
+        }
+        self.check_trigger_conflicts(&manifest)?;
+        let (record, _) = self.store.activate_plugin(&ActivationPlan {
+            approved_permissions: manifest.permissions.clone(),
+            manifest,
+            expected_revision: Some(0),
+            origin: PluginOrigin::UserManual,
+            status: PluginStatus::Active,
+            actor_client_id: "host_ui".into(),
+            audit_action: "ui_create_shortcut".into(),
+            operation_id: None,
+            commit_draft_id: None,
+            idempotency_key: None,
+            request_hash: None,
+        })?;
+        Ok(record)
+    }
+
     /// Host UI only. Route lock changes through the same writer as approvals.
     pub fn set_plugin_locked_internal(&self, id: &str, locked: bool) -> DomainResult<PluginRecord> {
         let _guard = writer()?;

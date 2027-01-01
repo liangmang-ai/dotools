@@ -122,6 +122,90 @@ mod tests {
         (svc, actions, notifier)
     }
 
+    #[test]
+    fn concurrent_ui_shortcuts_and_approved_edit_claim_keyword_once() {
+        use dotools_plugin::MutationContext;
+        use std::sync::Barrier;
+
+        let (svc, _, _) = make_service(false);
+        let root = svc.storage.paths().root.clone();
+        let shortcut = |id: &str, keyword: &str| {
+            serde_json::json!({
+                "schema_version": 1, "api_version": 1, "version": "1.0.0",
+                "id": id, "name": id, "kind": "shortcut", "runtime": "declarative",
+                "triggers": [{"type":"keyword", "keywords":[keyword]}],
+                "permissions": [{"kind":"open_url", "schemes":["https"]}],
+                "action": {"type":"open_url", "url":"https://example.com"}
+            })
+            .to_string()
+        };
+        svc.create_local_shortcut_ui(&shortcut("existing", "before"))
+            .unwrap();
+        let pending = svc
+            .plugins
+            .update_plugin(
+                MutationContext::new("test-client"),
+                "existing",
+                &shortcut("existing", "shared"),
+                1,
+                None,
+            )
+            .unwrap();
+        let IpcPayload::ApprovalPending { approval, .. } = pending else {
+            panic!("expected approval for existing shortcut edit");
+        };
+
+        // Different IDs bypass the storage revision guard. Only the manager's
+        // writer can serialize the keyword check with the subsequent activation.
+        let start = Barrier::new(5);
+        let results = std::thread::scope(|scope| {
+            let mut writes = Vec::new();
+            for i in 0..4 {
+                let json = shortcut(&format!("shortcut-{i}"), "SHARED");
+                let start = &start;
+                let svc = &svc;
+                writes.push(scope.spawn(move || {
+                    start.wait();
+                    svc.create_local_shortcut_ui(&json).map(|_| ())
+                }));
+            }
+            writes.push(scope.spawn(|| {
+                start.wait();
+                svc.decide_approval_ui(&approval.operation_id, true)
+                    .map(|_| ())
+            }));
+            writes
+                .into_iter()
+                .map(|w| w.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            results.iter().filter(|r| r.is_ok()).count(),
+            1,
+            "{results:?}"
+        );
+        for error in results.into_iter().filter_map(Result::err) {
+            assert!(matches!(
+                error.code,
+                ErrorCode::PermissionDenied | ErrorCode::KeywordConflict
+            ));
+        }
+        let records = svc.plugins.list_plugins(None, None, None).unwrap();
+        let owners = records
+            .iter()
+            .filter(|record| {
+                let manifest = svc.plugins.current_manifest(record).unwrap();
+                manifest.triggers.iter().any(|trigger| {
+                    matches!(trigger, dotools_protocol::TriggerSpec::Keyword { keywords }
+                        if keywords.iter().any(|key| key.eq_ignore_ascii_case("shared")))
+                })
+            })
+            .count();
+        assert_eq!(owners, 1);
+        drop(svc);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn end_to_end_xiaoji_creation_search_execution_and_privacy_gates() {
         let (svc, actions, _notifier) = make_service(false);
@@ -676,12 +760,15 @@ mod tests {
         let moved_dir =
             std::env::temp_dir().join(format!("dotools-codex-moved-{}", Uuid::new_v4()));
         std::fs::remove_dir_all(&moved_dir).ok();
+        // Release all SQLite handles before moving the data directory on Windows.
+        drop(svc);
         std::fs::rename(&dir, &moved_dir).unwrap();
         let reopened = Storage::open(&moved_dir).unwrap();
         assert!(
             reopened.paths().revision_file("temp-game", 1).is_file(),
             "referenced snapshot must survive data_root relocation"
         );
-        let _ = std::fs::remove_dir_all(&moved_dir);
+        drop(reopened);
+        std::fs::remove_dir_all(&moved_dir).unwrap();
     }
 }

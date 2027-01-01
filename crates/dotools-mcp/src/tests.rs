@@ -1,16 +1,19 @@
 use super::*;
 use dotools_platform::{
-    SingleInstanceLock, read_jsonrpc_request, transport::LocalIpcListener, write_jsonrpc_response,
+    SingleInstanceLock, read_jsonrpc_request,
+    transport::{LocalIpcListener, LocalIpcStream},
+    write_jsonrpc_response,
 };
 use dotools_protocol::*;
 use rmcp::{ServiceExt, model::CallToolRequestParams};
 use serde_json::{Value, json};
+#[cfg(unix)]
 use std::sync::{Arc, OnceLock};
 use std::{collections::HashSet, fs, path::PathBuf, time::Duration};
+#[cfg(unix)]
 use tokio::sync::{Mutex, mpsc};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream},
-    net::UnixStream,
     time::{sleep, timeout},
 };
 use uuid::Uuid;
@@ -18,12 +21,14 @@ use uuid::Uuid;
 // Prefer the real filesystem listener and the platform connector. Sandboxed
 // macOS builds can deny bind(2) even for private writable directories. There
 // use real, anonymous AF_UNIX streams and keep all framing and I/O identical.
+#[cfg(unix)]
 #[derive(Debug, Default, Clone)]
-pub(crate) struct SocketPairs(Arc<OnceLock<mpsc::UnboundedSender<UnixStream>>>);
+pub(crate) struct SocketPairs(Arc<OnceLock<mpsc::UnboundedSender<LocalIpcStream>>>);
+#[cfg(unix)]
 impl SocketPairs {
-    pub(crate) fn connect(&self) -> Option<UnixStream> {
+    pub(crate) fn connect(&self) -> Option<LocalIpcStream> {
         let sender = self.0.get()?;
-        let (client, server) = UnixStream::pair().unwrap();
+        let (client, server) = LocalIpcStream::pair().unwrap();
         sender.send(server).unwrap();
         Some(client)
     }
@@ -31,31 +36,38 @@ impl SocketPairs {
 
 enum Listener {
     Named(LocalIpcListener),
-    Anonymous(Mutex<mpsc::UnboundedReceiver<UnixStream>>),
+    #[cfg(unix)]
+    Anonymous(Mutex<mpsc::UnboundedReceiver<LocalIpcStream>>),
 }
 
 impl Listener {
-    async fn accept(&self) -> UnixStream {
+    async fn accept(&self) -> LocalIpcStream {
         match self {
             Self::Named(l) => {
                 let (stream, peer) = l.accept().await.unwrap();
                 assert!(!peer.os_uid_or_sid.is_empty());
                 stream
             }
+            #[cfg(unix)]
             Self::Anonymous(rx) => rx.lock().await.recv().await.unwrap(),
         }
     }
 }
 
-struct Root(PathBuf, SocketPairs);
+struct Root(PathBuf, #[cfg(unix)] SocketPairs);
 impl Root {
     fn new() -> Self {
         let path = std::env::temp_dir().join(format!("dt-mcp-{}", Uuid::new_v4()));
-        Self(path, SocketPairs::default())
+        Self(
+            path,
+            #[cfg(unix)]
+            SocketPairs::default(),
+        )
     }
     fn listen(&self) -> Listener {
         match LocalIpcListener::bind(&self.0) {
             Ok(l) => Listener::Named(l),
+            #[cfg(unix)]
             Err(e)
                 if cfg!(target_os = "macos")
                     && e.message.starts_with("failed binding UDS")
@@ -70,17 +82,24 @@ impl Root {
         }
     }
     fn with_policy(&self, wake: AutoWakeConfig) -> HostClient {
-        let mut client = HostClient::new(&self.0, "configured-client", wake);
-        client.sockets = self.1.clone();
-        client
+        #[cfg(unix)]
+        {
+            let mut client = HostClient::new(&self.0, "configured-client", wake);
+            client.sockets = self.1.clone();
+            client
+        }
+        #[cfg(not(unix))]
+        {
+            HostClient::new(&self.0, "configured-client", wake)
+        }
     }
     fn client(&self) -> HostClient {
         self.with_policy(AutoWakeConfig::Disabled)
     }
-    fn wake(&self, binary: &str, ms: u64) -> HostClient {
+    fn wake(&self, binary: PathBuf, ms: u64) -> HostClient {
         self.with_policy(AutoWakeConfig::Enabled {
-            binary: binary.into(),
-            args: vec![],
+            binary,
+            args: vec!["--list".into()],
             timeout: Duration::from_millis(ms),
             poll_interval: Duration::from_millis(10),
         })
@@ -101,7 +120,7 @@ fn hello() -> HelloReply {
     }
 }
 
-async fn accept(listener: &Listener) -> (BufReader<UnixStream>, String) {
+async fn accept(listener: &Listener) -> (BufReader<LocalIpcStream>, String) {
     let stream = listener.accept().await;
     let mut r = BufReader::new(stream);
     let request = read_jsonrpc_request(&mut r).await.unwrap().unwrap();
@@ -115,7 +134,7 @@ async fn accept(listener: &Listener) -> (BufReader<UnixStream>, String) {
     (r, request.id)
 }
 
-async fn receive(listener: &Listener) -> (UnixStream, RequestMeta, IpcCommand) {
+async fn receive(listener: &Listener) -> (LocalIpcStream, RequestMeta, IpcCommand) {
     let (mut r, id) = accept(listener).await;
     write_jsonrpc_response(
         r.get_mut(),
@@ -132,7 +151,7 @@ async fn receive(listener: &Listener) -> (UnixStream, RequestMeta, IpcCommand) {
     (r.into_inner(), meta, command)
 }
 
-async fn reply(stream: &mut UnixStream, meta: RequestMeta, payload: IpcPayload) {
+async fn reply(stream: &mut LocalIpcStream, meta: RequestMeta, payload: IpcPayload) {
     write_jsonrpc_response(
         stream,
         &JsonRpcResponse::ok(meta.request_id, IpcResult::Payload(Box::new(payload))),
@@ -146,8 +165,8 @@ async fn disabled_missing_binary_and_startup_deadline_never_write_host_data() {
     let root = Root::new();
     for client in [
         root.client(),
-        root.wake("/does-not-exist/dotools", 500),
-        root.wake("/usr/bin/true", 80),
+        root.wake(root.0.join("missing.exe"), 500),
+        root.wake(std::env::current_exe().unwrap(), 80),
     ] {
         let error = client.command(IpcCommand::Ping).await.unwrap_err();
         assert_eq!(error.code, ErrorCode::HostNotRunning);
@@ -155,6 +174,7 @@ async fn disabled_missing_binary_and_startup_deadline_never_write_host_data() {
     }
 }
 
+#[cfg(unix)] // Uses /bin/sh as the stub launcher.
 #[tokio::test]
 async fn auto_wake_launches_host_polls_and_negotiates() {
     let root = Root::new();
@@ -204,7 +224,7 @@ async fn auto_wake_launches_host_polls_and_negotiates() {
 async fn running_host_lock_avoids_a_second_launch() {
     let root = Root::new();
     let _lock = SingleInstanceLock::try_acquire(&root.0).unwrap();
-    let host = root.wake("/must-not-spawn", 1000);
+    let host = root.wake(root.0.join("must-not-spawn.exe"), 1000);
     let serve = async {
         sleep(Duration::from_millis(45)).await;
         let listener = root.listen();
@@ -472,7 +492,7 @@ async fn start_server(host: HostClient) -> BufReader<DuplexStream> {
 }
 
 #[tokio::test]
-async fn every_tool_routes_over_rmcp_and_uds_with_lossless_errors() {
+async fn every_tool_routes_over_rmcp_and_local_ipc_with_lossless_errors() {
     let root = Root::new();
     let listener = root.listen();
     let mut io = start_server(root.client()).await;
@@ -776,7 +796,7 @@ async fn mismatched_command_payload_or_error_code_is_never_forwarded() {
 async fn silent_peer_times_out_during_handshake_without_waking_again() {
     let root = Root::new();
     let listener = root.listen();
-    let client = root.wake("/does-not-exist/dotools", 90);
+    let client = root.wake(root.0.join("missing.exe"), 90);
     let serve = async {
         let (_r, _id) = accept(&listener).await;
         sleep(Duration::from_millis(180)).await;

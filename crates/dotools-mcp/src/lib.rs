@@ -14,5 +14,5 @@ pub use server::{McpServer, run_stdio_server};
 
 pub const CRATE_NAME: &str = "dotools-mcp";
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests;

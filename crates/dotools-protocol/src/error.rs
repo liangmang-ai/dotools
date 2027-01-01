@@ -32,37 +32,53 @@ pub enum ErrorCode {
     Internal,
 }
 
-impl ErrorCode {
-    /// Deterministic JSON-RPC 2.0 numeric error code mapping (-32000..-32099 server errors).
-    pub fn to_jsonrpc_code(self) -> i32 {
-        match self {
-            Self::ValidationFailed => -32602,
-            Self::DuplicateKey => -32001,
-            Self::PayloadTooLarge => -32002,
-            Self::DepthExceeded => -32003,
-            Self::InvalidUtf8 => -32004,
-            Self::RevisionConflict => -32010,
-            Self::IdempotencyConflict => -32011,
-            Self::PermissionDenied => -32020,
-            Self::ApprovalRequired => -32021,
-            Self::DraftExpired => -32022,
-            Self::DraftRevoked => -32023,
-            Self::DraftTakenOver => -32024,
-            Self::KeywordConflict => -32025,
-            Self::PluginLocked => -32026,
-            Self::BuiltinProtected => -32027,
-            Self::NotFound => -32030,
-            Self::HostNotRunning => -32040,
-            Self::ProtocolMismatch => -32041,
-            Self::OperationCancelled => -32050,
-            Self::Timeout => -32051,
-            Self::OutcomeUnknown => -32052,
-            Self::PlatformUnsupported => -32060,
-            Self::QuotaExceeded => -32061,
-            Self::StorageError => -32070,
-            Self::Internal => -32603,
+// IPC carries a DomainError in error.data, but the worker sends only the
+// numeric code and message. Keep both directions on one exhaustive mapping.
+macro_rules! jsonrpc_codes {
+    ($($variant:ident => $code:literal,)+) => {
+        impl ErrorCode {
+            pub const fn to_jsonrpc_code(self) -> i32 {
+                match self {
+                    $(Self::$variant => $code,)+
+                }
+            }
+
+            pub const fn from_jsonrpc_code(code: i32) -> Option<Self> {
+                match code {
+                    $($code => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
         }
-    }
+    };
+}
+
+jsonrpc_codes! {
+    ValidationFailed => -32602,
+    DuplicateKey => -32001,
+    PayloadTooLarge => -32002,
+    DepthExceeded => -32003,
+    InvalidUtf8 => -32004,
+    RevisionConflict => -32010,
+    IdempotencyConflict => -32011,
+    PermissionDenied => -32020,
+    ApprovalRequired => -32021,
+    DraftExpired => -32022,
+    DraftRevoked => -32023,
+    DraftTakenOver => -32024,
+    KeywordConflict => -32025,
+    PluginLocked => -32026,
+    BuiltinProtected => -32027,
+    NotFound => -32030,
+    HostNotRunning => -32040,
+    ProtocolMismatch => -32041,
+    OperationCancelled => -32050,
+    Timeout => -32051,
+    OutcomeUnknown => -32052,
+    PlatformUnsupported => -32060,
+    QuotaExceeded => -32061,
+    StorageError => -32070,
+    Internal => -32603,
 }
 
 /// Structured validation issue with JSON Path, reason, and actionable remediation hint.

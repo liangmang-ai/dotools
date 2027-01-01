@@ -10,6 +10,7 @@ dotools-core = { workspace = true }
 gpui = { workspace = true }
 gpui_platform = { workspace = true }
 global-hotkey = { workspace = true }
+crossbeam-channel = "0.5"
 tray-icon = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

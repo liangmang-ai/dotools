@@ -3,6 +3,8 @@ pub mod clipboard;
 pub mod ipc;
 pub mod notifications;
 pub mod search;
+#[cfg(target_os = "windows")]
+mod windows;
 
 pub use apps::{
     DiscoveredApp, discover_installed_apps, is_window_or_app_running, launch_app_native,
@@ -76,18 +78,49 @@ mod tests {
         let lock1 = SingleInstanceLock::try_acquire(&dir).expect("first lock succeeds");
         assert!(SingleInstanceLock::try_acquire(&dir).is_err());
         drop(lock1);
-        let _lock2 = SingleInstanceLock::try_acquire(&dir).expect("re-acquire after drop");
-        let _ = std::fs::remove_dir_all(&dir);
+        let lock2 = SingleInstanceLock::try_acquire(&dir).expect("re-acquire after drop");
+        drop(lock2);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
-    async fn local_ipc_uds_roundtrip_and_peer_uid_verification() {
+    async fn local_ipc_roundtrip_and_peer_verification() {
         let dir = std::env::temp_dir().join(format!("dotools-ipc-test-{}", Uuid::new_v4()));
-        let listener = transport::LocalIpcListener::bind(&dir).expect("bind UDS");
+        let ((stream, peer), client_stream) = match transport::LocalIpcListener::bind(&dir) {
+            Ok(listener) => {
+                let (server, client) =
+                    tokio::join!(listener.accept(), transport::connect_local_ipc(&dir));
+                (server.expect("accept peer"), client.expect("connect"))
+            }
+            // Some macOS sandboxes deny bind(2). Exercise the same kernel peer
+            // credential checks and wire protocol on an anonymous socket pair.
+            #[cfg(target_os = "macos")]
+            Err(e)
+                if e.message.starts_with("failed binding UDS")
+                    && e.message.contains("(os error 1)") =>
+            {
+                let (server, client) = tokio::net::UnixStream::pair().unwrap();
+                let peer = transport::verify_unix_peer(&server).unwrap();
+                assert_eq!(
+                    peer.os_uid_or_sid,
+                    transport::verify_unix_peer(&client).unwrap().os_uid_or_sid
+                );
+                ((server, peer), client)
+            }
+            Err(e) => panic!("bind local IPC: {e}"),
+        };
 
         let server = tokio::spawn(async move {
-            let (stream, peer) = listener.accept().await.expect("accept peer");
             assert!(!peer.os_uid_or_sid.is_empty());
+            #[cfg(windows)]
+            {
+                assert_eq!(peer.peer_pid, Some(std::process::id()));
+                assert!(peer.os_uid_or_sid.starts_with("S-1-"));
+                assert_eq!(
+                    peer.os_uid_or_sid,
+                    windows::process_user_sid(std::process::id()).unwrap()
+                );
+            }
             let (r, mut w) = tokio::io::split(stream);
             let mut reader = BufReader::new(r);
 
@@ -129,7 +162,6 @@ mod tests {
             .unwrap();
         });
 
-        let client_stream = transport::connect_local_ipc(&dir).await.expect("connect");
         let (r, mut w) = tokio::io::split(client_stream);
         let mut reader = BufReader::new(r);
 

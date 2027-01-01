@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export CARGO_TERM_COLOR=never PYTHONUTF8=1
+
+# Capture the tree first so a Cargo failure cannot pass a negated grep check.
+tree="$(cargo tree --offline --locked -p dotools-mcp --target all --edges all --prefix none)"
+if grep -E '^dotools-(core|storage)([[:space:]]|$)' <<<"$tree" >&2; then
+    echo "dotools-mcp must not depend on core or storage" >&2
+    exit 1
+fi
+echo "MCP dependency boundary OK"
+
+python=python3
+if ! command -v "$python" >/dev/null; then python=python; fi
+"$python" - <<'PY'
+import json
+import re
+import subprocess
+from pathlib import Path
+
+
+def check(condition, message):
+    if not condition:
+        raise SystemExit(message)
+
+
+# Cargo reports the actual executable paths, including custom target dirs and .exe.
+build = subprocess.run(
+    ["cargo", "build", "--offline", "--locked", "-p", "dotools", "--bins",
+     "--message-format=json-render-diagnostics"],
+    stdout=subprocess.PIPE, check=True, encoding="utf-8",
+)
+bins = {
+    msg["target"]["name"]: msg["executable"]
+    for msg in map(json.loads, build.stdout.splitlines())
+    if msg["reason"] == "compiler-artifact" and msg.get("executable")
+}
+cli, worker = bins["dotools"], bins["dotools-plugin-worker"]
+
+examples = Path("examples/plugins")
+projects = sorted(path for path in examples.iterdir() if path.is_dir())
+check({"cs-prepare", "exchange-rate", "xiaoji-game"} <= {p.name for p in projects},
+      "Missing required example plugin")
+for project in projects:
+    result = json.loads(subprocess.check_output(
+        [cli, "plugin", "validate", str(project)], timeout=15, encoding="utf-8",
+    ))
+    check(result.get("valid") is True and result.get("id") == project.name,
+          f"Invalid example {project}: {result}")
+    print(f"Validated {project.name}")
+
+
+def render(request_id, source, value):
+    request = {"jsonrpc": "2.0", "id": request_id, "method": "render",
+               "params": {"source": source, "input": value}}
+    output = subprocess.check_output(
+        [worker], input=json.dumps(request) + "\n", encoding="utf-8", timeout=10,
+    )
+    check(output.endswith("\n") and len(output.splitlines()) == 1,
+          f"{request_id}: expected exactly one worker frame")
+    frame = json.loads(output)
+    check(frame.get("id") == request_id and frame.get("jsonrpc") == "2.0"
+          and "error" not in frame and "result" in frame,
+          f"{request_id}: unexpected worker response {frame}")
+    return frame["result"]
+
+
+source = (examples / "exchange-rate/main.js").read_text(encoding="utf-8")
+detail = render("exchange", source, "200")
+check(detail.get("view") == "detail" and "200 USD" in detail["body"]
+      and detail["metadata"] == [["USD -> CNY", "¥1444.00"], ["EUR -> CNY", "¥1562.00"],
+                                 ["JPY -> CNY", "¥9.60"], ["HKD -> CNY", "¥184.00"]],
+      f"Unexpected exchange result: {detail}")
+print("Exchange-rate worker OK")
+
+targets = {
+    "application": {"app_id": "sample", "path": "/Applications/Sample.app"},
+    "file": {"path": "/tmp/示例.txt"},
+    "directory": {"path": "/tmp"},
+    "plugin": {"plugin_id": "xiaoji-game"},
+    "url": {"url": "https://example.com/"},
+    "builtin": {"command_id": "uuid"},
+}
+sdk = Path("sdk/dotools.d.ts").read_text(encoding="utf-8")
+declared = re.findall(r'target_kind\s*:\s*"([^"]+)"', sdk)
+check(sorted(declared) == sorted(targets), f"SDK ItemTarget coverage mismatch: {declared}")
+items = [
+    {"id": kind, "title": kind, "pinned": False, "stale": False,
+     "kind": {"builtin": "builtin_command", "url": "shortcut"}.get(kind, kind),
+     "target": {"target_kind": kind, **fields},
+     "primary_action": {"type": "clipboard_set", "text": kind}}
+    for kind, fields in targets.items()
+]
+items[0]["primary_action"] = {"type": "launch_app", "app_id": "sample", "if_running": "launch_new"}
+items[0]["secondary_actions"] = [
+    {"id": "copy", "title": "Copy", "destructive": False,
+     "action": {"type": "clipboard_set", "text": "sample"}}
+]
+view = {"view": "list", "state": {"state": "ready"}, "items": items,
+        "pagination": {"query_id": 1, "offset": 0, "limit": 10, "total": 6, "has_more": False}}
+reply = render("sdk", "function main(input) { return JSON.parse(input); }", json.dumps(view))
+check(reply == view, f"Lossy SDK round trip: {reply}")
+print("Worker round-tripped all 6 SDK ItemTarget variants")
+PY

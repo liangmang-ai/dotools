@@ -838,6 +838,12 @@ mod tests {
             min_free_disk_bytes: 0,
             ..Default::default()
         };
+        assert!(
+            store
+                .record_text_clipboard(&policy, "sensitive", Some("1Password.EXE".into()))
+                .unwrap()
+                .is_none()
+        );
         store
             .record_text_clipboard(&policy, "alpha_needle_old", None)
             .unwrap();
@@ -851,7 +857,7 @@ mod tests {
         assert_eq!(hits[0].text_content.as_deref(), Some("alpha_needle_old"));
 
         // ST-13: min_free_disk_bytes guard triggers QuotaExceeded when threshold is unreachable
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let strict_disk = ClipboardPolicy {
                 enabled: true,
@@ -867,6 +873,7 @@ mod tests {
             );
         }
 
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

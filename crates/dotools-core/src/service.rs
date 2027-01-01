@@ -26,6 +26,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
+const WORKER_REQUEST_ID: &str = "host-js-1";
 
 /// Single authoritative DoTools host service (PRD §11.1 & §13.1).
 /// All UI, MCP IPC, and CLI state mutations go through `AppService`.
@@ -430,43 +431,7 @@ impl AppService {
     /// Native host-UI entrypoint for creating a brand-new low-risk local User shortcut
     /// (refuses overwriting existing plugin IDs and enforces reserved/active keyword conflict checks).
     pub fn create_local_shortcut_ui(&self, manifest_json: &str) -> DomainResult<PluginRecord> {
-        let manifest = dotools_protocol::parse_strict_plugin_bytes(manifest_json.as_bytes())?;
-        if manifest.kind != dotools_protocol::PluginKind::Shortcut
-            || manifest.runtime != dotools_protocol::PluginRuntime::Declarative
-        {
-            return Err(DomainError::new(
-                ErrorCode::ValidationFailed,
-                "quick shortcut form only supports declarative shortcuts",
-            ));
-        }
-        if manifest
-            .permissions
-            .iter()
-            .any(dotools_protocol::Permission::is_high_risk)
-        {
-            return Err(DomainError::new(
-                ErrorCode::PermissionDenied,
-                "quick shortcut form only permits low-risk permissions",
-            ));
-        }
-        if let Some(existing) = self.storage.get_plugin(&manifest.id)? {
-            return Err(DomainError::revision_conflict(0, existing.active_revision));
-        }
-        self.plugins.check_trigger_conflicts(&manifest)?;
-        let plan = dotools_storage::ActivationPlan {
-            manifest: manifest.clone(),
-            expected_revision: None,
-            origin: dotools_protocol::PluginOrigin::UserManual,
-            status: PluginStatus::Active,
-            approved_permissions: manifest.permissions.clone(),
-            actor_client_id: "host_ui".to_string(),
-            audit_action: "ui_create_shortcut".to_string(),
-            operation_id: None,
-            commit_draft_id: None,
-            idempotency_key: None,
-            request_hash: None,
-        };
-        let (record, _) = self.storage.activate_plugin(&plan)?;
+        let record = self.plugins.create_local_shortcut_internal(manifest_json)?;
         let _ = self.refresh_index_from_storage();
         Ok(record)
     }
@@ -1187,7 +1152,7 @@ impl AppService {
 
         let req = serde_json::json!({
             "jsonrpc": "2.0",
-            "id": "host-js-1",
+            "id": WORKER_REQUEST_ID,
             "method": "render",
             "params": { "source": source, "input": input }
         })
@@ -1270,26 +1235,56 @@ impl AppService {
             }
         };
 
-        let val: serde_json::Value = serde_json::from_slice(&raw_stdout).map_err(|e| {
+        parse_worker_response(&raw_stdout)
+    }
+}
+
+fn parse_worker_response(raw: &[u8]) -> DomainResult<dotools_protocol::ViewSpec> {
+    #[derive(serde::Deserialize)]
+    struct WorkerError {
+        code: i32,
+        message: String,
+    }
+
+    let mut frame: serde_json::Value = serde_json::from_slice(raw).map_err(|e| {
+        DomainError::new(
+            ErrorCode::ValidationFailed,
+            format!("invalid worker JSON output: {e}"),
+        )
+    })?;
+    if frame["jsonrpc"] != dotools_protocol::JSONRPC_VERSION || frame["id"] != WORKER_REQUEST_ID {
+        return Err(DomainError::new(
+            ErrorCode::ProtocolMismatch,
+            "unexpected worker version or request ID",
+        ));
+    }
+    match (frame.get("result"), frame.get("error")) {
+        (Some(_), None) => serde_json::from_value(frame["result"].take()).map_err(|e| {
             DomainError::new(
                 ErrorCode::ValidationFailed,
-                format!("invalid worker JSON output: {e}"),
+                format!("invalid ViewSpec from worker: {e}"),
             )
-        })?;
-        if let Some(result) = val.get("result") {
-            let view: dotools_protocol::ViewSpec =
-                serde_json::from_value(result.clone()).map_err(|e| {
+        }),
+        (None, Some(_)) => {
+            let error: WorkerError =
+                serde_json::from_value(frame["error"].take()).map_err(|e| {
                     DomainError::new(
-                        ErrorCode::ValidationFailed,
-                        format!("invalid ViewSpec from worker: {e}"),
+                        ErrorCode::ProtocolMismatch,
+                        format!("invalid worker error: {e}"),
                     )
                 })?;
-            return Ok(view);
+            let code = ErrorCode::from_jsonrpc_code(error.code).ok_or_else(|| {
+                DomainError::new(
+                    ErrorCode::ProtocolMismatch,
+                    format!("unknown worker error code {}", error.code),
+                )
+            })?;
+            Err(DomainError::new(code, error.message))
         }
-        Err(DomainError::new(
-            ErrorCode::ValidationFailed,
-            "JS plugin worker returned an error",
-        ))
+        _ => Err(DomainError::new(
+            ErrorCode::ProtocolMismatch,
+            "worker response must contain exactly one result or error",
+        )),
     }
 }
 
@@ -1302,4 +1297,90 @@ fn redact_log_line(line: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn worker_protocol_preserves_numeric_errors_and_messages() {
+        for (number, code, message) in [
+            (
+                -32002,
+                ErrorCode::PayloadTooLarge,
+                "worker input exceeds limit",
+            ),
+            (
+                -32051,
+                ErrorCode::Timeout,
+                "worker execution deadline exceeded",
+            ),
+            (
+                -32602,
+                ErrorCode::ValidationFailed,
+                "worker rejected script or view",
+            ),
+            (-32020, ErrorCode::PermissionDenied, "denied"),
+            (-32603, ErrorCode::Internal, "runtime failed"),
+        ] {
+            let frame = json!({"jsonrpc":"2.0","id":WORKER_REQUEST_ID,"error":{"code":number,"message":message}});
+            assert_eq!(
+                parse_worker_response(frame.to_string().as_bytes()).unwrap_err(),
+                DomainError::new(code, message)
+            );
+        }
+    }
+
+    #[test]
+    fn worker_frames_round_trip_success_and_rejected_views() {
+        let render = |source: &str| {
+            let req = json!({"jsonrpc":"2.0", "id":WORKER_REQUEST_ID, "method":"render", "params":{"source":source,"input":"hello"}});
+            let mut reply = Vec::new();
+            dotools_plugin::quickjs_worker::run_once(format!("{req}\n").as_bytes(), &mut reply)
+                .unwrap();
+            parse_worker_response(&reply)
+        };
+        assert!(matches!(
+            render("function main(input){return {view:'detail',title:'x',body:input}}").unwrap(),
+            dotools_protocol::ViewSpec::Detail {body,..} if body == "hello"
+        ));
+        assert_eq!(
+            render("function main(){return {view:'detail',title:'x',body:'a'.repeat(300000)}}")
+                .unwrap_err(),
+            DomainError::new(ErrorCode::PayloadTooLarge, "worker view exceeds limit")
+        );
+        assert_eq!(
+            render("function main(){return {view:'unknown'}}")
+                .unwrap_err()
+                .code,
+            ErrorCode::ValidationFailed
+        );
+    }
+
+    #[test]
+    fn worker_protocol_rejects_ambiguous_or_unmatched_errors() {
+        let frame = json!({"jsonrpc":"2.0","id":WORKER_REQUEST_ID,"error":{"code":-32051,"message":"timeout"}});
+        for (key, value) in [
+            ("id", json!("different")),
+            ("jsonrpc", json!("1.0")),
+            ("result", json!(null)),
+            ("error", json!({"code":1,"message":"unknown"})),
+            ("error", json!({"code":-32051})),
+            (
+                "error",
+                json!({"code":4294935245_i64,"message":"out of range"}),
+            ),
+        ] {
+            let mut invalid = frame.clone();
+            invalid[key] = value;
+            assert_eq!(
+                parse_worker_response(invalid.to_string().as_bytes())
+                    .unwrap_err()
+                    .code,
+                ErrorCode::ProtocolMismatch
+            );
+        }
+    }
 }

@@ -72,9 +72,9 @@ clap = { version = "4.6.10", features = ["derive"] }
 # Plugin L2 QuickJS
 rquickjs = { version = "0.15.0", features = ["futures", "macro"] }
 
-# UI (GPUI 0.3.0; runtime_shaders enables macOS dev builds without full Xcode.app)
+# UI (GPUI 0.3.0; runtime_shaders enables macOS dev builds without Xcode.app, font-kit enables macOS text rendering)
 gpui = "0.3.0"
-gpui_platform = { version = "0.3.0", features = ["runtime_shaders"] }
+gpui_platform = { version = "0.3.0", features = ["runtime_shaders", "font-kit"] }
 
 [profile.release]
 lto = "thin"

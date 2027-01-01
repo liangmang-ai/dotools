@@ -10,9 +10,10 @@ use gpui::{AppContext, Bounds, Global, WindowBounds, WindowKind, WindowOptions, 
 use launcher::LauncherWindow;
 use state::LauncherView;
 use std::sync::Arc;
-use std::time::Duration;
+use std::thread::{self, JoinHandle};
 use tokio::runtime::Handle as TokioHandle;
-use tray::HostShellHandles;
+use tokio::sync::mpsc;
+use tray::{HostShellHandles, TrayMenuIds};
 use tray_icon::menu::MenuEvent;
 
 pub const CRATE_NAME: &str = "dotools-ui";
@@ -21,6 +22,86 @@ pub const CRATE_NAME: &str = "dotools-ui";
 /// entire application lifecycle and are never dropped when the startup `FnOnce` returns (P0-04).
 struct ShellGlobal(#[allow(dead_code)] HostShellHandles);
 impl Global for ShellGlobal {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellEvent {
+    Toggle,
+    Open(Option<LauncherView>),
+    Quit,
+}
+
+impl TrayMenuIds {
+    fn action(&self, id: &str) -> Option<ShellEvent> {
+        if id == self.open_id {
+            Some(ShellEvent::Open(None))
+        } else if id == self.approvals_id {
+            Some(ShellEvent::Open(Some(LauncherView::Approvals)))
+        } else if id == self.diagnostics_id {
+            Some(ShellEvent::Open(Some(LauncherView::Diagnostics)))
+        } else if id == self.quit_id {
+            Some(ShellEvent::Quit)
+        } else {
+            None
+        }
+    }
+}
+
+/// Block one thread on the native receivers. Only actionable events wake GPUI.
+/// A separate stop signal lets the task shut down even when both sources are idle.
+struct ShellEvents {
+    events: mpsc::UnboundedReceiver<ShellEvent>,
+    stop: crossbeam_channel::Sender<()>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ShellEvents {
+    fn start(
+        hotkeys: crossbeam_channel::Receiver<GlobalHotKeyEvent>,
+        menus: crossbeam_channel::Receiver<MenuEvent>,
+        hotkey_id: Option<u32>,
+        menu_ids: Option<TrayMenuIds>,
+    ) -> std::io::Result<Self> {
+        let (sender, events) = mpsc::unbounded_channel();
+        let (stop, shutdown) = crossbeam_channel::bounded(1);
+        let thread = thread::Builder::new()
+            .name("dotools-shell-events".into())
+            .spawn(move || {
+                loop {
+                    let event = crossbeam_channel::select! {
+                        recv(shutdown) -> _ => break,
+                        recv(hotkeys) -> event => {
+                            let Ok(event) = event else { break };
+                            (Some(event.id) == hotkey_id && event.state == HotKeyState::Pressed)
+                                .then_some(ShellEvent::Toggle)
+                        }
+                        recv(menus) -> event => {
+                            let Ok(event) = event else { break };
+                            menu_ids.as_ref().and_then(|ids| ids.action(&event.id.0))
+                        }
+                    };
+                    if let Some(event) = event
+                        && sender.send(event).is_err()
+                    {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            events,
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for ShellEvents {
+    fn drop(&mut self) {
+        let _ = self.stop.try_send(());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
 
 /// Launches the native pure-Rust GPUI 0.3.0 floating launcher UI with system tray & global hotkey.
 pub fn run_gui(
@@ -32,8 +113,19 @@ pub fn run_gui(
         // P0-04: Initialize tray & global hotkey AFTER GPUI event loop starts and store in App global
         let shell = HostShellHandles::initialize();
         service.set_hotkey_registered(shell.hotkey_registered);
-        let hotkey_id = shell.toggle_hotkey_id;
-        let menu_ids = shell.menu_ids.clone();
+        let mut shell_events = match ShellEvents::start(
+            GlobalHotKeyEvent::receiver().clone(),
+            MenuEvent::receiver().clone(),
+            shell.toggle_hotkey_id,
+            shell.menu_ids.clone(),
+        ) {
+            Ok(events) => events,
+            Err(error) => {
+                tracing::error!("cannot start shell event thread: {error}");
+                cx.quit();
+                return;
+            }
+        };
         cx.set_global(ShellGlobal(shell));
 
         let bounds = Bounds::centered(None, size(px(720.0), px(480.0)), cx);
@@ -65,82 +157,30 @@ pub fn run_gui(
                 });
             }
 
-            let mut ticks: u64 = 0;
-            loop {
-                // Slow poll cadence when hidden to minimize idle background CPU/wakeups (P0-04)
-                let currently_visible = cx.update(|cx| {
-                    window_handle
-                        .read_with(cx, |view, _| view.is_visible())
-                        .unwrap_or(false)
-                });
-                let sleep_ms = if currently_visible { 50 } else { 150 };
-                cx.background_executor()
-                    .timer(Duration::from_millis(sleep_ms))
-                    .await;
-                ticks = ticks.wrapping_add(1);
-
-                // Every ~2 seconds check long-hide 30s cache trim lifecycle
-                if ticks.is_multiple_of(15) {
-                    cx.update(|cx| {
-                        let _ = window_handle.update(cx, |view, _win, cx| view.tick_lifecycle(cx));
-                    });
+            while let Some(event) = shell_events.events.recv().await {
+                if event == ShellEvent::Quit {
+                    cx.update(|cx| cx.quit());
+                    return;
                 }
-
-                while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
-                    if Some(ev.id) == hotkey_id && ev.state == HotKeyState::Pressed {
-                        cx.update(|cx| {
-                            let is_vis = window_handle
-                                .read_with(cx, |view, _| view.is_visible())
-                                .unwrap_or(false);
-                            if is_vis {
-                                let _ = window_handle
-                                    .update(cx, |view, _win, cx| view.on_window_hidden(cx));
-                                cx.hide();
-                            } else {
-                                cx.activate(true);
-                                let _ = window_handle.update(cx, |view, win, cx| {
-                                    win.activate_window();
-                                    view.on_window_shown(win, cx);
-                                });
-                            }
-                        });
+                cx.update(|cx| {
+                    if event == ShellEvent::Toggle
+                        && window_handle
+                            .read_with(cx, |view, _| view.is_visible())
+                            .unwrap_or(false)
+                    {
+                        let _ = window_handle.update(cx, |view, _, cx| view.on_window_hidden(cx));
+                        cx.hide();
+                        return;
                     }
-                }
-                if let Some(ref ids) = menu_ids {
-                    while let Ok(ev) = MenuEvent::receiver().try_recv() {
-                        let clicked = ev.id.0.as_str();
-                        if clicked == ids.quit_id {
-                            cx.update(|cx| cx.quit());
-                            return;
-                        } else if clicked == ids.open_id {
-                            cx.update(|cx| {
-                                cx.activate(true);
-                                let _ = window_handle.update(cx, |view, win, cx| {
-                                    win.activate_window();
-                                    view.on_window_shown(win, cx);
-                                });
-                            });
-                        } else if clicked == ids.approvals_id {
-                            cx.update(|cx| {
-                                cx.activate(true);
-                                let _ = window_handle.update(cx, |view, win, cx| {
-                                    win.activate_window();
-                                    view.on_window_shown(win, cx);
-                                    view.switch_view(LauncherView::Approvals, cx);
-                                });
-                            });
-                        } else if clicked == ids.diagnostics_id {
-                            cx.update(|cx| {
-                                cx.activate(true);
-                                let _ = window_handle.update(cx, |view, win, cx| {
-                                    win.activate_window();
-                                    view.on_window_shown(win, cx);
-                                    view.switch_view(LauncherView::Diagnostics, cx);
-                                });
-                            });
+                    cx.activate(true);
+                    let _ = window_handle.update(cx, |view, win, cx| {
+                        win.activate_window();
+                        view.on_window_shown(win, cx);
+                        if let ShellEvent::Open(Some(target)) = event {
+                            view.switch_view(target, cx);
                         }
-                    }
-                }
+                    });
+                });
             }
         })
         .detach();
@@ -160,6 +200,100 @@ mod tests {
     };
     use dotools_protocol::{ActionSpec, ItemId, ItemKind, ItemTarget, SearchItem};
     use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn hotkey_forwarding_latency_sample() {
+        use super::{GlobalHotKeyEvent, HotKeyState, ShellEvent, ShellEvents};
+
+        let (hotkeys, hotkey_rx) = crossbeam_channel::unbounded();
+        let mut bridge =
+            ShellEvents::start(hotkey_rx, crossbeam_channel::never(), Some(7), None).unwrap();
+        // Time a single in-flight event through the real forwarding thread.
+        // OS delivery and window rendering are outside this sample. Scheduler
+        // jitter on shared CI runners should not determine test success.
+        let mut samples = Vec::with_capacity(100);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for _ in 0..100 {
+                let start = Instant::now();
+                hotkeys
+                    .send(GlobalHotKeyEvent {
+                        id: 7,
+                        state: HotKeyState::Pressed,
+                    })
+                    .unwrap();
+                assert_eq!(bridge.events.recv().await, Some(ShellEvent::Toggle));
+                samples.push(start.elapsed());
+            }
+        })
+        .await
+        .unwrap();
+        samples.sort_unstable();
+        eprintln!(
+            "hotkey forwarding p50={:?} p95={:?} max={:?}",
+            samples[49], samples[94], samples[99]
+        );
+    }
+
+    #[tokio::test]
+    async fn shell_events_filter_releases_and_forward_hotkey_and_tray_actions() {
+        use super::{
+            GlobalHotKeyEvent, HotKeyState, MenuEvent, ShellEvent, ShellEvents, TrayMenuIds,
+        };
+        let (hotkeys, hotkey_rx) = crossbeam_channel::unbounded();
+        let (menus, menu_rx) = crossbeam_channel::unbounded();
+        let ids = TrayMenuIds {
+            open_id: "show".into(),
+            approvals_id: "approvals".into(),
+            diagnostics_id: "diagnostics".into(),
+            quit_id: "quit".into(),
+        };
+        let mut bridge = ShellEvents::start(hotkey_rx, menu_rx, Some(7), Some(ids)).unwrap();
+        let deadline = Duration::from_secs(2);
+        for (id, state) in [
+            (7, HotKeyState::Released),
+            (8, HotKeyState::Pressed),
+            (7, HotKeyState::Pressed),
+        ] {
+            hotkeys.send(GlobalHotKeyEvent { id, state }).unwrap();
+        }
+        assert_eq!(
+            tokio::time::timeout(deadline, bridge.events.recv())
+                .await
+                .unwrap(),
+            Some(ShellEvent::Toggle)
+        );
+        menus
+            .send(MenuEvent {
+                id: "ignored".into(),
+            })
+            .unwrap();
+        for (id, expected) in [
+            ("show", ShellEvent::Open(None)),
+            ("approvals", ShellEvent::Open(Some(LauncherView::Approvals))),
+            (
+                "diagnostics",
+                ShellEvent::Open(Some(LauncherView::Diagnostics)),
+            ),
+            ("quit", ShellEvent::Quit),
+        ] {
+            menus.send(MenuEvent { id: id.into() }).unwrap();
+            assert_eq!(
+                tokio::time::timeout(deadline, bridge.events.recv())
+                    .await
+                    .unwrap(),
+                Some(expected)
+            );
+        }
+        drop(bridge);
+        assert!(
+            hotkeys
+                .send(GlobalHotKeyEvent {
+                    id: 7,
+                    state: HotKeyState::Pressed
+                })
+                .is_err()
+        );
+    }
 
     fn sample_item(id: &str, title: &str) -> SearchItem {
         SearchItem {

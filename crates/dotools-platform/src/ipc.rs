@@ -335,6 +335,8 @@ pub mod transport {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use tokio::net::{UnixListener, UnixStream};
 
+    pub type LocalIpcStream = UnixStream;
+
     /// Verifies that `dir` is a real directory owned by `expected_uid` with strict 0700 mode (PF-03).
     fn ensure_verified_private_dir(dir: &Path, expected_uid: u32) -> DomainResult<()> {
         if !dir.exists() {
@@ -442,31 +444,32 @@ pub mod transport {
             let (stream, _) = self.listener.accept().await.map_err(|e| {
                 DomainError::new(ErrorCode::Internal, format!("UDS accept failed: {e}"))
             })?;
-            let cred = stream.peer_cred().map_err(|e| {
-                DomainError::new(
-                    ErrorCode::PermissionDenied,
-                    format!("failed verifying peer credentials: {e}"),
-                )
-            })?;
-            let current_uid = unsafe { libc_geteuid() };
-            if cred.uid() != current_uid {
-                return Err(DomainError::new(
-                    ErrorCode::PermissionDenied,
-                    format!(
-                        "rejected IPC peer with uid {} (expected {})",
-                        cred.uid(),
-                        current_uid
-                    ),
-                ));
-            }
-            Ok((
-                stream,
-                VerifiedPeerIdentity {
-                    os_uid_or_sid: format!("uid:{}", cred.uid()),
-                    peer_pid: cred.pid().map(|p| p as u32),
-                },
-            ))
+            let peer = verify_unix_peer(&stream)?;
+            Ok((stream, peer))
         }
+    }
+
+    pub(crate) fn verify_unix_peer(stream: &UnixStream) -> DomainResult<VerifiedPeerIdentity> {
+        let cred = stream.peer_cred().map_err(|e| {
+            DomainError::new(
+                ErrorCode::PermissionDenied,
+                format!("failed verifying peer credentials: {e}"),
+            )
+        })?;
+        let current_uid = unsafe { libc_geteuid() };
+        if cred.uid() != current_uid {
+            return Err(DomainError::new(
+                ErrorCode::PermissionDenied,
+                format!(
+                    "rejected IPC peer with uid {} (expected {current_uid})",
+                    cred.uid()
+                ),
+            ));
+        }
+        Ok(VerifiedPeerIdentity {
+            os_uid_or_sid: format!("uid:{}", cred.uid()),
+            peer_pid: cred.pid().map(|p| p as u32),
+        })
     }
 
     impl Drop for LocalIpcListener {
@@ -482,7 +485,6 @@ pub mod transport {
 
     /// Connects to the local UDS and verifies the server's peer UID matches our own (PF-03).
     pub async fn connect_local_ipc(data_root: &Path) -> DomainResult<UnixStream> {
-        let current_uid = unsafe { libc_geteuid() };
         let socket_path = ipc_socket_path(data_root);
         let stream = UnixStream::connect(&socket_path).await.map_err(|e| {
             DomainError::new(
@@ -490,22 +492,7 @@ pub mod transport {
                 format!("DoTools host is not running: {e}"),
             )
         })?;
-        let cred = stream.peer_cred().map_err(|e| {
-            DomainError::new(
-                ErrorCode::PermissionDenied,
-                format!("failed verifying host peer UID: {e}"),
-            )
-        })?;
-        if cred.uid() != current_uid {
-            return Err(DomainError::new(
-                ErrorCode::PermissionDenied,
-                format!(
-                    "refusing to talk to IPC server owned by uid {} (expected {})",
-                    cred.uid(),
-                    current_uid
-                ),
-            ));
-        }
+        verify_unix_peer(&stream)?;
         Ok(stream)
     }
 
@@ -515,13 +502,46 @@ pub mod transport {
     }
 }
 
-#[cfg(windows)]
+#[cfg(target_os = "windows")]
 pub mod transport {
     use super::*;
+    use crate::windows::process_user_sid;
     use interprocess::local_socket::{
         GenericNamespaced, ListenerOptions, ToNsName,
         tokio::{Listener, Stream, prelude::*},
     };
+    use interprocess::os::windows::{
+        local_socket::ListenerOptionsExt, security_descriptor::SecurityDescriptor,
+    };
+    use widestring::U16CString;
+
+    pub type LocalIpcStream = Stream;
+
+    fn auth_error(error: impl std::fmt::Display) -> DomainError {
+        DomainError::new(
+            ErrorCode::PermissionDenied,
+            format!("named pipe authentication failed: {error}"),
+        )
+    }
+
+    fn verify_peer(stream: &Stream, expected_sid: &str) -> DomainResult<VerifiedPeerIdentity> {
+        // Interprocess uses GetNamedPipeClientProcessId on accepted pipes and
+        // GetNamedPipeServerProcessId on connected pipes. Never trust hello.pid.
+        let pid = stream
+            .peer_creds()
+            .map_err(auth_error)?
+            .pid()
+            .filter(|pid| *pid != 0)
+            .ok_or_else(|| auth_error("missing peer PID"))?;
+        let sid = process_user_sid(pid).map_err(auth_error)?;
+        if sid != expected_sid {
+            return Err(auth_error("peer belongs to a different user"));
+        }
+        Ok(VerifiedPeerIdentity {
+            os_uid_or_sid: sid,
+            peer_pid: Some(pid),
+        })
+    }
 
     fn windows_pipe_name(data_root: &Path) -> String {
         let hash = dotools_protocol::sha256_hex(data_root.to_string_lossy().as_bytes());
@@ -531,10 +551,18 @@ pub mod transport {
     pub struct LocalIpcListener {
         socket_path: PathBuf,
         listener: Listener,
+        owner_sid: String,
     }
 
     impl LocalIpcListener {
         pub fn bind(data_root: &Path) -> DomainResult<Self> {
+            let owner_sid = process_user_sid(std::process::id()).map_err(auth_error)?;
+            // Protected DACL with one ACE for the token user, even if the default
+            // owner is a group. Interprocess calls ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            // owns the resulting ACL and applies it to every new pipe instance.
+            let sddl =
+                U16CString::from_str(format!("D:P(A;;GA;;;{owner_sid})")).map_err(auth_error)?;
+            let descriptor = SecurityDescriptor::deserialize(&sddl).map_err(auth_error)?;
             let pipe_name = windows_pipe_name(data_root);
             let ns_name = pipe_name
                 .as_str()
@@ -544,6 +572,7 @@ pub mod transport {
                 })?;
             let listener = ListenerOptions::new()
                 .name(ns_name)
+                .security_descriptor(descriptor)
                 .create_tokio()
                 .map_err(|e| {
                     DomainError::new(
@@ -554,6 +583,7 @@ pub mod transport {
             Ok(Self {
                 socket_path: PathBuf::from(format!(r"\\.\pipe\{pipe_name}")),
                 listener,
+                owner_sid,
             })
         }
 
@@ -565,13 +595,8 @@ pub mod transport {
             let stream = self.listener.accept().await.map_err(|e| {
                 DomainError::new(ErrorCode::Internal, format!("IPC accept failed: {e}"))
             })?;
-            Ok((
-                stream,
-                VerifiedPeerIdentity {
-                    os_uid_or_sid: "win-local-session".into(),
-                    peer_pid: None,
-                },
-            ))
+            let peer = verify_peer(&stream, &self.owner_sid)?;
+            Ok((stream, peer))
         }
     }
 
@@ -583,11 +608,65 @@ pub mod transport {
             .map_err(|e| {
                 DomainError::new(ErrorCode::Internal, format!("invalid pipe name: {e}"))
             })?;
-        Stream::connect(ns_name).await.map_err(|e| {
+        let stream = Stream::connect(ns_name).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                return auth_error(e);
+            }
             DomainError::new(
                 ErrorCode::HostNotRunning,
                 format!("DoTools host is not running: {e}"),
             )
-        })
+        })?;
+        let owner_sid = process_user_sid(std::process::id()).map_err(auth_error)?;
+        verify_peer(&stream, &owner_sid)?;
+        Ok(stream)
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    async fn named_pipe_verifies_child_pid_and_rejects_wrong_sid() {
+        use tokio::io::AsyncReadExt;
+
+        const CHILD_ROOT: &str = "DOTOOLS_TEST_NAMED_PIPE_CHILD";
+        let deadline = Duration::from_secs(10);
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            let mut client = connect_local_ipc(Path::new(&root)).await.unwrap();
+            // Stay alive until the server has opened our process token.
+            let ack = tokio::time::timeout(deadline, client.read_u8())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(ack, 1);
+            return;
+        }
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let listener = LocalIpcListener::bind(&root).unwrap();
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "ipc::transport::named_pipe_verifies_child_pid_and_rejects_wrong_sid",
+            ])
+            .env(CHILD_ROOT, &root)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (mut stream, peer) = tokio::time::timeout(deadline, listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(peer.peer_pid, child.id());
+        assert_eq!(peer.os_uid_or_sid, listener.owner_sid);
+        assert_eq!(
+            verify_peer(&stream, "S-1-0-0").unwrap_err().code,
+            ErrorCode::PermissionDenied
+        );
+        stream.write_u8(1).await.unwrap();
+        assert!(
+            tokio::time::timeout(deadline, child.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
     }
 }

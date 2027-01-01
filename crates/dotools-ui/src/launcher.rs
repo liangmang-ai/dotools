@@ -29,6 +29,7 @@ pub struct LauncherWindow {
     search_input: Entity<SearchInputView>,
     _input_sub: Subscription,
     state: LauncherState,
+    trim_task: Option<gpui::Task<()>>,
     clipboard_items: Vec<ClipboardEntry>,
     reminders: Vec<ReminderDefinition>,
     reminder_perm: NotificationPermissionStatus,
@@ -64,6 +65,7 @@ impl LauncherWindow {
             search_input,
             _input_sub: input_sub,
             state: LauncherState::default(),
+            trim_task: None,
             clipboard_items: Vec::new(),
             reminders: Vec::new(),
             reminder_perm: NotificationPermissionStatus::NotDetermined,
@@ -80,6 +82,7 @@ impl LauncherWindow {
     }
 
     pub fn on_window_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.trim_task = None;
         self.state.on_show();
         let input_focus = self.search_input.read(cx).focus_handle(cx);
         window.focus(&input_focus, cx);
@@ -91,10 +94,18 @@ impl LauncherWindow {
 
     pub fn on_window_hidden(&mut self, cx: &mut Context<Self>) {
         self.state.on_hide(Instant::now());
+        // Arm one timer per hide, including Escape. Showing the window drops
+        // the task and cancels it. Long-hidden windows need no periodic wakeup.
+        self.trim_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(LifecycleTier::LONG_HIDE_THRESHOLD)
+                .await;
+            let _ = this.update(cx, |view, cx| view.tick_lifecycle(cx));
+        }));
         cx.notify();
     }
 
-    /// Driven periodically by the GPUI shell timer; drops cached lists after 30s hidden (PRD §4.3).
+    /// Drops cached lists after 30s hidden (PRD §4.3).
     pub fn tick_lifecycle(&mut self, cx: &mut Context<Self>) {
         if self.state.tick_lifecycle(Instant::now()) {
             self.clipboard_items.clear();

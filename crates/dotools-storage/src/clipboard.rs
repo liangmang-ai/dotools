@@ -29,9 +29,50 @@ fn available_disk_bytes(path: &Path) -> Option<u64> {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(target_os = "windows")]
+fn available_disk_bytes(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory: *const u16,
+            available_to_caller: *mut u64,
+            total_bytes: *mut u64,
+            total_free: *mut u64,
+        ) -> i32;
+    }
+
+    let mut directory: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if directory.is_empty() || directory.contains(&0) {
+        return None;
+    }
+    // UNC shares require a trailing separator. Use the caller's quota-adjusted space.
+    if !directory.ends_with(&[b'\\' as u16]) && !directory.ends_with(&[b'/' as u16]) {
+        directory.push(b'\\' as u16);
+    }
+    directory.push(0);
+    let mut available = 0;
+    let ok =
+        unsafe { GetDiskFreeSpaceExW(directory.as_ptr(), &mut available, null_mut(), null_mut()) };
+    (ok != 0).then_some(available)
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
 fn available_disk_bytes(_path: &Path) -> Option<u64> {
     None
+}
+
+fn app_is_excluded(app: &str, excluded: &[String]) -> bool {
+    // Windows reports executable names, while the default policy uses display names.
+    let base = app
+        .rsplit_once('.')
+        .filter(|(_, extension)| extension.eq_ignore_ascii_case("exe"))
+        .map_or(app, |(name, _)| name);
+    excluded
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(app) || name.eq_ignore_ascii_case(base))
 }
 
 fn is_safe_image_rel_path(rel: &str) -> bool {
@@ -64,10 +105,7 @@ pub fn record_text_clipboard(
         return Ok(None);
     }
     if let Some(app) = &source_app
-        && policy
-            .excluded_apps
-            .iter()
-            .any(|ex| ex.eq_ignore_ascii_case(app))
+        && app_is_excluded(app, &policy.excluded_apps)
     {
         return Ok(None);
     }
