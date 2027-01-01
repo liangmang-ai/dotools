@@ -1,0 +1,786 @@
+use super::*;
+use dotools_platform::{
+    SingleInstanceLock, read_jsonrpc_request, transport::LocalIpcListener, write_jsonrpc_response,
+};
+use dotools_protocol::*;
+use rmcp::{ServiceExt, model::CallToolRequestParams};
+use serde_json::{Value, json};
+use std::sync::{Arc, OnceLock};
+use std::{collections::HashSet, fs, path::PathBuf, time::Duration};
+use tokio::sync::{Mutex, mpsc};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream},
+    net::UnixStream,
+    time::{sleep, timeout},
+};
+use uuid::Uuid;
+
+// Prefer the real filesystem listener and the platform connector. Sandboxed
+// macOS builds can deny bind(2) even for private writable directories. There
+// use real, anonymous AF_UNIX streams and keep all framing and I/O identical.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct SocketPairs(Arc<OnceLock<mpsc::UnboundedSender<UnixStream>>>);
+impl SocketPairs {
+    pub(crate) fn connect(&self) -> Option<UnixStream> {
+        let sender = self.0.get()?;
+        let (client, server) = UnixStream::pair().unwrap();
+        sender.send(server).unwrap();
+        Some(client)
+    }
+}
+
+enum Listener {
+    Named(LocalIpcListener),
+    Anonymous(Mutex<mpsc::UnboundedReceiver<UnixStream>>),
+}
+
+impl Listener {
+    async fn accept(&self) -> UnixStream {
+        match self {
+            Self::Named(l) => {
+                let (stream, peer) = l.accept().await.unwrap();
+                assert!(!peer.os_uid_or_sid.is_empty());
+                stream
+            }
+            Self::Anonymous(rx) => rx.lock().await.recv().await.unwrap(),
+        }
+    }
+}
+
+struct Root(PathBuf, SocketPairs);
+impl Root {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("dt-mcp-{}", Uuid::new_v4()));
+        Self(path, SocketPairs::default())
+    }
+    fn listen(&self) -> Listener {
+        match LocalIpcListener::bind(&self.0) {
+            Ok(l) => Listener::Named(l),
+            Err(e)
+                if cfg!(target_os = "macos")
+                    && e.message.starts_with("failed binding UDS")
+                    && e.message.contains("(os error 1)") =>
+            {
+                eprintln!("Sandbox denied UDS bind, using an AF_UNIX socket pair.");
+                let (tx, rx) = mpsc::unbounded_channel();
+                self.1.0.set(tx).unwrap();
+                Listener::Anonymous(Mutex::new(rx))
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+    fn with_policy(&self, wake: AutoWakeConfig) -> HostClient {
+        let mut client = HostClient::new(&self.0, "configured-client", wake);
+        client.sockets = self.1.clone();
+        client
+    }
+    fn client(&self) -> HostClient {
+        self.with_policy(AutoWakeConfig::Disabled)
+    }
+    fn wake(&self, binary: &str, ms: u64) -> HostClient {
+        self.with_policy(AutoWakeConfig::Enabled {
+            binary: binary.into(),
+            args: vec![],
+            timeout: Duration::from_millis(ms),
+            poll_interval: Duration::from_millis(10),
+        })
+    }
+}
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn hello() -> HelloReply {
+    HelloReply {
+        protocol_version: IPC_PROTOCOL_VERSION,
+        host_version: "test-host".into(),
+        safe_mode: true,
+        assigned_client_id: "verified-123".into(),
+    }
+}
+
+async fn accept(listener: &Listener) -> (BufReader<UnixStream>, String) {
+    let stream = listener.accept().await;
+    let mut r = BufReader::new(stream);
+    let request = read_jsonrpc_request(&mut r).await.unwrap().unwrap();
+    let IpcParams::Hello(h) = request.params else {
+        panic!("hello required")
+    };
+    assert_eq!(h.protocol_version, IPC_PROTOCOL_VERSION);
+    assert_eq!(h.client_name, "configured-client");
+    assert!(!h.client_version.is_empty());
+    assert!(h.pid > 0);
+    (r, request.id)
+}
+
+async fn receive(listener: &Listener) -> (UnixStream, RequestMeta, IpcCommand) {
+    let (mut r, id) = accept(listener).await;
+    write_jsonrpc_response(
+        r.get_mut(),
+        &JsonRpcResponse::ok(id, IpcResult::Hello(hello())),
+    )
+    .await
+    .unwrap();
+    let request = read_jsonrpc_request(&mut r).await.unwrap().unwrap();
+    let IpcParams::Command { meta, command } = request.params else {
+        panic!("command required")
+    };
+    assert_eq!(request.id, meta.request_id);
+    assert_eq!(request.method, command.method_name());
+    (r.into_inner(), meta, command)
+}
+
+async fn reply(stream: &mut UnixStream, meta: RequestMeta, payload: IpcPayload) {
+    write_jsonrpc_response(
+        stream,
+        &JsonRpcResponse::ok(meta.request_id, IpcResult::Payload(Box::new(payload))),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn disabled_missing_binary_and_startup_deadline_never_write_host_data() {
+    let root = Root::new();
+    for client in [
+        root.client(),
+        root.wake("/does-not-exist/dotools", 500),
+        root.wake("/usr/bin/true", 80),
+    ] {
+        let error = client.command(IpcCommand::Ping).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::HostNotRunning);
+        assert!(!root.0.exists());
+    }
+}
+
+#[tokio::test]
+async fn auto_wake_launches_host_polls_and_negotiates() {
+    let root = Root::new();
+    fs::create_dir_all(&root.0).unwrap();
+    let wake = AutoWakeConfig::Enabled {
+        binary: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            r#"printf ready > "$DOTOOLS_DATA_DIR/ready""#.into(),
+        ],
+        timeout: Duration::from_secs(3),
+        poll_interval: Duration::from_millis(10),
+    };
+    let host = root.with_policy(wake);
+    let serve = async {
+        while !root.0.join("ready").is_file() {
+            sleep(Duration::from_millis(10)).await;
+        }
+        let _lock = SingleInstanceLock::try_acquire(&root.0).unwrap();
+        sleep(Duration::from_millis(40)).await;
+        let listener = root.listen();
+        let (mut stream, meta, cmd) = receive(&listener).await;
+        assert_eq!(cmd, IpcCommand::Ping);
+        reply(
+            &mut stream,
+            meta,
+            IpcPayload::Pong {
+                host_version: "launched".into(),
+            },
+        )
+        .await;
+    };
+    let ((), reply) = timeout(Duration::from_secs(4), async {
+        tokio::join!(serve, host.command(IpcCommand::Ping))
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        reply.unwrap(),
+        IpcPayload::Pong {
+            host_version: "launched".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn running_host_lock_avoids_a_second_launch() {
+    let root = Root::new();
+    let _lock = SingleInstanceLock::try_acquire(&root.0).unwrap();
+    let host = root.wake("/must-not-spawn", 1000);
+    let serve = async {
+        sleep(Duration::from_millis(45)).await;
+        let listener = root.listen();
+        let (mut r, id) = accept(&listener).await;
+        write_jsonrpc_response(
+            r.get_mut(),
+            &JsonRpcResponse::ok(id, IpcResult::Hello(hello())),
+        )
+        .await
+        .unwrap();
+    };
+    let (session, ()) = tokio::join!(host.connect(), serve);
+    assert_eq!(session.unwrap().assigned_client_id(), "verified-123");
+}
+
+#[tokio::test]
+async fn verified_handshake_and_command_forwarding() {
+    let root = Root::new();
+    let listener = root.listen();
+    let meta = RequestMeta {
+        request_id: "request:123".into(),
+        idempotency_key: Some("key".into()),
+        timeout_ms: Some(1000),
+    };
+    let serve = async {
+        let (mut stream, received, cmd) = receive(&listener).await;
+        assert_eq!(meta, received);
+        assert_eq!(cmd, IpcCommand::ListPendingOperations);
+        reply(
+            &mut stream,
+            received,
+            IpcPayload::Operations { operations: vec![] },
+        )
+        .await;
+    };
+    let call = async {
+        let session = root.client().connect().await.unwrap();
+        assert_eq!(session.hello(), &hello());
+        assert_eq!(
+            session
+                .send(meta.clone(), IpcCommand::ListPendingOperations)
+                .await
+                .unwrap(),
+            IpcPayload::Operations { operations: vec![] }
+        );
+    };
+    tokio::join!(serve, call);
+}
+
+#[tokio::test]
+async fn rejects_wrong_id_version_envelope_truncation_and_hello_shape() {
+    let root = Root::new();
+    let listener = root.listen();
+    for (case, code) in [
+        ("id", ErrorCode::ProtocolMismatch),
+        ("version", ErrorCode::ProtocolMismatch),
+        ("protocol", ErrorCode::ProtocolMismatch),
+        ("blank", ErrorCode::ProtocolMismatch),
+        ("both", ErrorCode::ValidationFailed),
+        ("truncated", ErrorCode::ValidationFailed),
+        ("payload", ErrorCode::ProtocolMismatch),
+        ("error-id", ErrorCode::ProtocolMismatch),
+    ] {
+        let serve = async {
+            let (r, id) = accept(&listener).await;
+            let mut frame = json!(JsonRpcResponse::ok(&id, IpcResult::Hello(hello())));
+            match case {
+                "id" => frame["id"] = json!("wrong"),
+                "error-id" => {
+                    frame = json!(JsonRpcResponse::err(
+                        "wrong",
+                        DomainError::new(ErrorCode::NotFound, "not found")
+                    ))
+                }
+                "version" => frame["jsonrpc"] = json!("1.0"),
+                "protocol" => frame["result"]["protocol_version"] = json!(99),
+                "blank" => frame["result"]["assigned_client_id"] = json!("  "),
+                "both" => frame["error"] = Value::Null,
+                "payload" => {
+                    frame["result"] =
+                        json!(IpcResult::Payload(Box::new(IpcPayload::ClipboardWritten)))
+                }
+                _ => (),
+            }
+            let mut raw = frame.to_string();
+            if case != "truncated" {
+                raw.push('\n');
+            }
+            r.into_inner().write_all(raw.as_bytes()).await.unwrap();
+        };
+        let client = root.client();
+        let ((), result) = tokio::join!(serve, client.connect());
+        assert_eq!(result.err().unwrap().code, code, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn command_deadline_does_not_block_cancel_or_retry_a_write() {
+    let root = Root::new();
+    let listener = root.listen();
+    let client = root.client();
+    let serve = async {
+        let (_slow, _, cmd) = receive(&listener).await;
+        assert!(matches!(cmd, IpcCommand::RunPlugin { .. }));
+        let (mut stream, meta, cmd) = receive(&listener).await;
+        assert!(matches!(cmd, IpcCommand::CancelOperation { .. }));
+        write_jsonrpc_response(
+            &mut stream,
+            &JsonRpcResponse::err(
+                meta.request_id,
+                DomainError::new(ErrorCode::NotFound, "missing"),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(
+            timeout(Duration::from_millis(180), listener.accept())
+                .await
+                .is_err()
+        );
+    };
+    let run = client.send(
+        RequestMeta {
+            request_id: "slow".into(),
+            idempotency_key: None,
+            timeout_ms: Some(100),
+        },
+        IpcCommand::RunPlugin {
+            plugin_id: "p1".into(),
+            input: None,
+        },
+    );
+    let cancel = async {
+        sleep(Duration::from_millis(15)).await;
+        client
+            .command(IpcCommand::CancelOperation {
+                operation_id: "a".into(),
+            })
+            .await
+    };
+    let ((), run, cancel) = tokio::join!(serve, run, cancel);
+    assert_eq!(run.unwrap_err().code, ErrorCode::Timeout);
+    assert_eq!(cancel.unwrap_err().code, ErrorCode::NotFound);
+}
+
+fn cases() -> Vec<(&'static str, Value)> {
+    let raw = r#"{"id":"original","id":"duplicate"}"#;
+    vec![
+        (
+            "list_plugins",
+            json!({"runtime":"declarative","status":"active","keyword":"小鸡"}),
+        ),
+        ("get_plugin", json!({"plugin_id":"xj"})),
+        (
+            "create_plugin",
+            json!({"manifest_json":raw,"as_draft":true}),
+        ),
+        (
+            "update_plugin",
+            json!({"plugin_id":"xj","manifest_json":raw,"expected_revision":4,"draft_id":"d1"}),
+        ),
+        (
+            "commit_draft",
+            json!({"draft_id":"d1","expected_draft_revision":5}),
+        ),
+        (
+            "toggle_plugin",
+            json!({"plugin_id":"xj","enabled":false,"expected_revision":6}),
+        ),
+        (
+            "delete_plugin",
+            json!({"plugin_id":"xj","expected_revision":7}),
+        ),
+        (
+            "restore_plugin",
+            json!({"plugin_id":"xj","expected_revision":8,"target_revision":3}),
+        ),
+        (
+            "test_plugin",
+            json!({"target":{"target":"active_plugin","plugin_id":"xj"},"mock_input":"a"}),
+        ),
+        (
+            "test_plugin",
+            json!({"target":{"target":"draft","draft_id":"d1"}}),
+        ),
+        (
+            "test_plugin",
+            json!({"target":{"target":"candidate_json","manifest_json":raw}}),
+        ),
+        ("run_plugin", json!({"plugin_id":"xj","input":"go"})),
+        ("get_plugin_logs", json!({"plugin_id":"xj","limit":7})),
+        ("get_operation", json!({"operation_id":"o1"})),
+        ("list_pending_operations", json!({})),
+        ("cancel_operation", json!({"operation_id":"o1"})),
+        ("list_reminders", json!({"include_inactive":true})),
+        (
+            "create_reminder",
+            json!({"title":"tea","body":"break","schedule":{"kind":"relative_seconds","delay_seconds":20},"on_click_url":"https://example.com/"}),
+        ),
+        (
+            "create_reminder",
+            json!({"title":"early","schedule":{"kind":"absolute","fire_at":"2035-01-01T01:02:03Z","timezone":"UTC"}}),
+        ),
+        (
+            "update_reminder",
+            json!({"reminder_id":"r1","expected_revision":9,"title":"title","body":"body","schedule":{"kind":"daily","hour":1,"minute":5,"timezone":"Asia/Shanghai","follow_current_timezone":false}}),
+        ),
+        (
+            "delete_reminder",
+            json!({"reminder_id":"r1","expected_revision":10}),
+        ),
+        (
+            "send_notification",
+            json!({"title":"tea","body":"time","on_click_url":"https://example.com/"}),
+        ),
+        ("search_items", json!({"query":"xj","limit":3})),
+        ("clipboard_read", json!({"limit":2})),
+        ("clipboard_write", json!({"text":"中文\nnew line"})),
+        ("get_diagnostics", json!({})),
+    ]
+}
+
+async fn rpc(io: &mut BufReader<DuplexStream>, id: u64, method: &str, params: Value) -> Value {
+    let frame = json!({"jsonrpc":"2.0","method":method,"id":id,"params":params});
+    io.get_mut()
+        .write_all(format!("{frame}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    timeout(Duration::from_secs(5), io.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    let result: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(result["jsonrpc"], "2.0");
+    assert_eq!(result["id"], id);
+    result
+}
+
+fn transport(host: HostClient) -> BufReader<DuplexStream> {
+    let (server, stream) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        McpServer::new(host)
+            .serve(server)
+            .await
+            .unwrap()
+            .waiting()
+            .await
+            .unwrap();
+    });
+    BufReader::new(stream)
+}
+
+async fn start_server(host: HostClient) -> BufReader<DuplexStream> {
+    let mut io = transport(host);
+    let init = rpc(&mut io, 1, "initialize", json!({
+        "protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"untrusted-name","version":"1"}
+    })).await;
+    assert_eq!(init["result"]["serverInfo"]["name"], "dotools");
+    io.get_mut()
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .await
+        .unwrap();
+    io
+}
+
+#[tokio::test]
+async fn every_tool_routes_over_rmcp_and_uds_with_lossless_errors() {
+    let root = Root::new();
+    let listener = root.listen();
+    let mut io = start_server(root.client()).await;
+    let list = rpc(&mut io, 2, "tools/list", json!({})).await;
+    let listed = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(listed.len(), 23);
+    assert_eq!(
+        listed
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect::<HashSet<_>>(),
+        cases().iter().map(|(name, _)| *name).collect()
+    );
+    let mut request_ids = HashSet::new();
+    for (index, (name, original)) in cases().into_iter().enumerate() {
+        let mut args = original.clone();
+        let schema = &listed.iter().find(|t| t["name"] == name).unwrap()["inputSchema"];
+        assert_eq!(schema["additionalProperties"], false);
+        let with_key = schema["properties"].get("idempotency_key").is_some();
+        if with_key {
+            args["idempotency_key"] = json!("retry-safe");
+        }
+        args["timeout_ms"] = json!(2500);
+        let mut error = DomainError::revision_conflict(2, 7);
+        error.operation_id = Some("op-id".into());
+        error.issues.push(ValidationIssue::new(
+            "/action",
+            "invalid",
+            "bad action",
+            Some("fix".into()),
+        ));
+        let serve = async {
+            let (mut stream, meta, command) = receive(&listener).await;
+            assert!(request_ids.insert(meta.request_id.clone()));
+            assert_eq!(
+                meta.idempotency_key.as_deref(),
+                with_key.then_some("retry-safe")
+            );
+            assert_eq!(meta.timeout_ms, Some(2500));
+            let mut expected = original;
+            expected["op"] = json!(name);
+            assert_eq!(json!(command), expected);
+            write_jsonrpc_response(
+                &mut stream,
+                &JsonRpcResponse::err(meta.request_id, error.clone()),
+            )
+            .await
+            .unwrap();
+        };
+        let call = rpc(
+            &mut io,
+            index as u64 + 3,
+            "tools/call",
+            json!({"name":name,"arguments":args}),
+        );
+        let ((), frame) = timeout(Duration::from_secs(5), async { tokio::join!(serve, call) })
+            .await
+            .unwrap();
+        let result = &frame["result"];
+        assert_eq!(result["isError"], true, "{name}: {frame}");
+        assert_eq!(result["structuredContent"], json!(error));
+        assert_eq!(result["content"][0]["text"], json!(error).to_string());
+    }
+}
+
+#[tokio::test]
+async fn all_resources_forward_and_history_denial_is_structured() {
+    let root = Root::new();
+    let listener = root.listen();
+    let mut io = start_server(root.client()).await;
+    let list = rpc(&mut io, 2, "resources/list", json!({})).await;
+    let resources = list["result"]["resources"].as_array().unwrap();
+    assert_eq!(resources.len(), 4);
+    for (i, (uri, cmd, payload)) in [
+        (
+            "dotools://schema/plugin",
+            IpcCommand::GetPluginSchema,
+            IpcPayload::Schema {
+                json_schema: PLUGIN_JSON_SCHEMA_2020_12.into(),
+            },
+        ),
+        (
+            "dotools://plugins/index",
+            IpcCommand::ListPlugins {
+                runtime: None,
+                status: None,
+                keyword: None,
+            },
+            IpcPayload::Plugins { plugins: vec![] },
+        ),
+        (
+            "dotools://reminders/active",
+            IpcCommand::ListReminders {
+                include_inactive: false,
+            },
+            IpcPayload::Reminders {
+                reminders: vec![],
+                occurrences: vec![],
+                permission_status: NotificationPermissionStatus::Denied,
+            },
+        ),
+        (
+            "dotools://history/recent",
+            IpcCommand::ListRecentHistory { limit: None },
+            IpcPayload::History { entries: vec![] },
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(resources.iter().any(|r| r["uri"] == uri));
+        let serve = async {
+            let (mut stream, meta, command) = receive(&listener).await;
+            assert_eq!(cmd, command);
+            reply(&mut stream, meta, payload.clone()).await;
+        };
+        let ((), response) = tokio::join!(
+            serve,
+            rpc(&mut io, 3 + i as u64, "resources/read", json!({"uri":uri}))
+        );
+        let content = &response["result"]["contents"][0];
+        assert_eq!(content["uri"], uri);
+        assert_eq!(content["mimeType"], "application/json");
+        let text = content["text"].as_str().unwrap();
+        if i == 0 {
+            assert_eq!(text, PLUGIN_JSON_SCHEMA_2020_12);
+        } else {
+            assert_eq!(serde_json::from_str::<Value>(text).unwrap(), json!(payload));
+        }
+    }
+    let serve = async {
+        let (mut stream, meta, _) = receive(&listener).await;
+        write_jsonrpc_response(
+            &mut stream,
+            &JsonRpcResponse::err(
+                meta.request_id,
+                DomainError::new(ErrorCode::PermissionDenied, "private"),
+            ),
+        )
+        .await
+        .unwrap();
+    };
+    let ((), denial) = tokio::join!(
+        serve,
+        rpc(
+            &mut io,
+            7,
+            "resources/read",
+            json!({"uri":"dotools://history/recent"})
+        )
+    );
+    assert_eq!(denial["error"]["data"]["code"], "permission_denied");
+    assert_eq!(
+        denial["error"]["code"],
+        ErrorCode::PermissionDenied.to_jsonrpc_code()
+    );
+    let unknown = rpc(
+        &mut io,
+        8,
+        "resources/read",
+        json!({"uri":"file:///private"}),
+    )
+    .await;
+    assert_eq!(unknown["error"]["data"]["code"], "not_found");
+}
+
+#[tokio::test]
+async fn offline_discovery_and_validation_never_dispatch_unlisted_commands() {
+    let root = Root::new();
+    let server = McpServer::new(root.client());
+    for (name, args) in [
+        ("create_plugin", json!({"manifest_json":{"id":"lost"}})),
+        ("list_plugins", json!({"op":"clipboard_read"})),
+        ("delete_plugin", json!({"plugin_id":"missing-cas"})),
+        ("search_items", json!({"query":"x","client_id":"host_ui"})),
+        (
+            "test_plugin",
+            json!({"target":{"target":"draft","draft_id":"id","manifest_json":"{}"}}),
+        ),
+        ("get_diagnostics", json!({"timeout_ms":0})),
+        ("clipboard_read", json!({"limit":u64::MAX})),
+        (
+            "test_plugin",
+            json!({"target":{"target":"draft","draft_id":" "}}),
+        ),
+        (
+            "create_reminder",
+            json!({"schedule":{"kind":"other"},"title":"bad"}),
+        ),
+    ] {
+        let req =
+            CallToolRequestParams::new(name).with_arguments(args.as_object().unwrap().clone());
+        let res = server.invoke(req).await.unwrap();
+        assert_eq!(res.structured_content.unwrap()["code"], "validation_failed");
+    }
+    for name in ["decide_approval", "ping", "list_recent_history", "hello"] {
+        assert!(
+            server
+                .invoke(CallToolRequestParams::new(name))
+                .await
+                .is_err()
+        );
+    }
+    let err = server
+        .invoke(CallToolRequestParams::new("list_plugins"))
+        .await
+        .unwrap();
+    assert_eq!(err.structured_content.unwrap()["code"], "host_not_running");
+    assert!(!root.0.exists());
+}
+
+#[tokio::test]
+async fn stateless_mcp_without_initialize_returns_structured_tool_success() {
+    let root = Root::new();
+    let listener = root.listen();
+    let mut io = transport(root.client());
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+        "io.modelcontextprotocol/clientInfo":{"name":"untrusted","version":"1"},
+        "io.modelcontextprotocol/clientCapabilities":{}
+    });
+    let list = rpc(&mut io, 1, "tools/list", json!({"_meta":meta})).await;
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 23);
+    let serve = async {
+        let (mut stream, meta, command) = receive(&listener).await;
+        assert_eq!(
+            command,
+            IpcCommand::ListPlugins {
+                runtime: None,
+                status: None,
+                keyword: None
+            }
+        );
+        reply(&mut stream, meta, IpcPayload::Plugins { plugins: vec![] }).await;
+    };
+    let call = rpc(
+        &mut io,
+        2,
+        "tools/call",
+        json!({"_meta":meta,"name":"list_plugins","arguments":{}}),
+    );
+    let ((), frame) = timeout(Duration::from_secs(5), async { tokio::join!(serve, call) })
+        .await
+        .unwrap();
+    assert_eq!(frame["result"]["isError"], false);
+    assert_eq!(
+        frame["result"]["structuredContent"],
+        json!({"kind":"plugins","plugins":[]})
+    );
+}
+
+#[tokio::test]
+async fn mismatched_command_payload_or_error_code_is_never_forwarded() {
+    let root = Root::new();
+    let listener = root.listen();
+    let client = root.client();
+    for case in ["kind", "error", "id", "repeat-hello"] {
+        let serve = async {
+            let (mut stream, meta, _) = receive(&listener).await;
+            let mut response = JsonRpcResponse::ok(
+                &meta.request_id,
+                IpcResult::Payload(Box::new(IpcPayload::History { entries: vec![] })),
+            );
+            match case {
+                "error" => {
+                    response = JsonRpcResponse::err(
+                        &meta.request_id,
+                        DomainError::new(ErrorCode::PermissionDenied, "private"),
+                    );
+                    if let JsonRpcResponse::Err { error, .. } = &mut response {
+                        error.code = -1;
+                    }
+                }
+                "id" => {
+                    response = JsonRpcResponse::ok(
+                        "another-command",
+                        IpcResult::Payload(Box::new(IpcPayload::Pong {
+                            host_version: "1".into(),
+                        })),
+                    )
+                }
+                "repeat-hello" => {
+                    response = JsonRpcResponse::ok(&meta.request_id, IpcResult::Hello(hello()))
+                }
+                _ => (),
+            }
+            write_jsonrpc_response(&mut stream, &response)
+                .await
+                .unwrap();
+        };
+        let ((), reply) = tokio::join!(serve, client.command(IpcCommand::Ping));
+        assert_eq!(
+            reply.unwrap_err().code,
+            ErrorCode::ProtocolMismatch,
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn silent_peer_times_out_during_handshake_without_waking_again() {
+    let root = Root::new();
+    let listener = root.listen();
+    let client = root.wake("/does-not-exist/dotools", 90);
+    let serve = async {
+        let (_r, _id) = accept(&listener).await;
+        sleep(Duration::from_millis(180)).await;
+    };
+    let ((), result) = tokio::join!(serve, client.connect());
+    assert_eq!(result.err().unwrap().code, ErrorCode::Timeout);
+}

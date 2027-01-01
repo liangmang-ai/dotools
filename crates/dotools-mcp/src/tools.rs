@@ -1,0 +1,291 @@
+//! The advertised tool catalog is also the dispatch allowlist. The caller
+//! never supplies an IPC opcode, client identity, or approval decision.
+use dotools_protocol::{
+    DomainError, DomainResult, ErrorCode, IpcCommand, MAX_RELATIVE_REMINDER_SECONDS,
+    MAX_WORKFLOW_DURATION_MS, RequestMeta, ValidationIssue,
+};
+use rmcp::model::{JsonObject, Tool};
+use serde_json::{Value, json};
+use std::sync::LazyLock;
+use uuid::Uuid;
+
+fn object(properties: Value, required: &[&str]) -> Value {
+    json!({"type":"object", "properties":properties, "required":required, "additionalProperties":false})
+}
+
+fn schedule() -> Value {
+    let timezone = json!({"type":"string","description":"IANA timezone, UTC or Local"});
+    json!({"oneOf":[
+        object(json!({
+            "kind":{"const":"relative_seconds"},
+            "delay_seconds":{"type":"integer","minimum":1,"maximum":MAX_RELATIVE_REMINDER_SECONDS}
+        }), &["kind","delay_seconds"]),
+        object(json!({
+            "kind":{"const":"absolute"}, "fire_at":{"type":"string","format":"date-time"},
+            "timezone":timezone
+        }), &["kind","fire_at","timezone"]),
+        object(json!({
+            "kind":{"const":"daily"}, "hour":{"type":"integer","minimum":0,"maximum":23},
+            "minute":{"type":"integer","minimum":0,"maximum":59}, "timezone":timezone,
+            "follow_current_timezone":{"type":"boolean","default":true}
+        }), &["kind","hour","minute","timezone"])
+    ]})
+}
+
+pub(crate) static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
+    let mut tools = Vec::new();
+    let mut add = |name: &'static str,
+                   description: &'static str,
+                   mut props: Value,
+                   required: &[&str]| {
+        props["timeout_ms"] = json!({"type":"integer","minimum":1,"maximum":MAX_WORKFLOW_DURATION_MS,
+            "description":"Command deadline in milliseconds. A timeout does not undo side effects."});
+        let Value::Object(schema) = object(props, required) else {
+            unreachable!()
+        };
+        tools.push(Tool::new(name, description, schema));
+    };
+    let text = json!({"type":"string"});
+    let id = json!({"type":"string","minLength":1});
+    let rev = json!({"type":"integer","minimum":0});
+    let limit = json!({"type":"integer","minimum":1,"maximum":i64::MAX});
+    let manifest = json!({"type":"string","description":"Raw UTF-8 plugin.json text. Preserve all keys, including duplicates, for strict host validation."});
+    let key = json!({"type":"string","minLength":1,"description":"Reuse only for identical retries of one business intent."});
+    let url = json!({"type":"string","pattern":"^https://"});
+    add(
+        "list_plugins",
+        "List plugins with optional runtime, status and keyword filters.",
+        json!({
+            "runtime":{"type":"string","enum":["declarative","js","stdio"]},
+            "status":{"type":"string","enum":["active","disabled","pending_approval","quarantined","deleted"]},
+            "keyword":text
+        }),
+        &[],
+    );
+    add(
+        "get_plugin",
+        "Read plugin metadata and source when authorized.",
+        json!({"plugin_id":id}),
+        &["plugin_id"],
+    );
+    add(
+        "create_plugin",
+        "Create a low-risk plugin, request approval, or create an editable draft.",
+        json!({
+            "manifest_json":manifest, "as_draft":{"type":"boolean","default":false}, "idempotency_key":key
+        }),
+        &["manifest_json"],
+    );
+    add(
+        "update_plugin",
+        "Submit a revision-checked update. For a draft supply draft_id and its revision.",
+        json!({
+            "plugin_id":id, "manifest_json":manifest, "expected_revision":rev, "draft_id":id, "idempotency_key":key
+        }),
+        &["plugin_id", "manifest_json", "expected_revision"],
+    );
+    add(
+        "commit_draft",
+        "Commit a draft or request native approval. Activation revokes its edit grant.",
+        json!({
+            "draft_id":id, "expected_draft_revision":rev, "idempotency_key":key
+        }),
+        &["draft_id", "expected_draft_revision"],
+    );
+    add(
+        "toggle_plugin",
+        "Request enabling or disabling a plugin.",
+        json!({
+            "plugin_id":id, "enabled":{"type":"boolean"}, "expected_revision":rev, "idempotency_key":key
+        }),
+        &["plugin_id", "enabled", "expected_revision"],
+    );
+    add(
+        "delete_plugin",
+        "Request deletion of a plugin at a known revision.",
+        json!({
+            "plugin_id":id, "expected_revision":rev, "idempotency_key":key
+        }),
+        &["plugin_id", "expected_revision"],
+    );
+    add(
+        "restore_plugin",
+        "Restore a snapshot subject to current host policy and approval.",
+        json!({
+            "plugin_id":id, "expected_revision":rev, "target_revision":rev, "idempotency_key":key
+        }),
+        &["plugin_id", "expected_revision"],
+    );
+    add(
+        "test_plugin",
+        "Simulate an active plugin, draft or unsaved candidate without external effects.",
+        json!({
+            "target":{"oneOf":[
+                object(json!({"target":{"const":"active_plugin"},"plugin_id":id}), &["target","plugin_id"]),
+                object(json!({"target":{"const":"draft"},"draft_id":id}), &["target","draft_id"]),
+                object(json!({"target":{"const":"candidate_json"},"manifest_json":manifest}), &["target","manifest_json"])
+            ]}, "mock_input":text
+        }),
+        &["target"],
+    );
+    add(
+        "run_plugin",
+        "Run an active plugin with real effects under host policy.",
+        json!({"plugin_id":id,"input":text}),
+        &["plugin_id"],
+    );
+    add(
+        "get_plugin_logs",
+        "Get recent redacted plugin logs.",
+        json!({"plugin_id":id,"limit":limit}),
+        &["plugin_id"],
+    );
+    add(
+        "get_operation",
+        "Inspect your own operation by ID.",
+        json!({"operation_id":id}),
+        &["operation_id"],
+    );
+    add(
+        "list_pending_operations",
+        "List your running operations and pending approvals.",
+        json!({}),
+        &[],
+    );
+    add(
+        "cancel_operation",
+        "Request cancellation of your own pending or running operation.",
+        json!({"operation_id":id}),
+        &["operation_id"],
+    );
+    add(
+        "list_reminders",
+        "Read authorized reminders, occurrences and notification permission status.",
+        json!({
+            "include_inactive":{"type":"boolean","default":false}
+        }),
+        &[],
+    );
+    add(
+        "create_reminder",
+        "Schedule a reminder. Supply an idempotency key for safe retries and inspect the returned schedule status.",
+        json!({
+            "title":id, "body":text, "schedule":schedule(), "on_click_url":url, "idempotency_key":key
+        }),
+        &["title", "schedule"],
+    );
+    add(
+        "update_reminder",
+        "Update a reminder at its current revision.",
+        json!({
+            "reminder_id":id, "expected_revision":rev, "title":id, "body":text, "schedule":schedule()
+        }),
+        &["reminder_id", "expected_revision"],
+    );
+    add(
+        "delete_reminder",
+        "Cancel a reminder at its current revision.",
+        json!({
+            "reminder_id":id, "expected_revision":rev
+        }),
+        &["reminder_id", "expected_revision"],
+    );
+    add(
+        "send_notification",
+        "Submit a system notification and return the actual permission and submission status.",
+        json!({
+            "title":id, "body":text, "on_click_url":url
+        }),
+        &["title", "body"],
+    );
+    add(
+        "search_items",
+        "Search the launcher within the client's privacy grants.",
+        json!({"query":text,"limit":limit}),
+        &["query"],
+    );
+    add(
+        "clipboard_read",
+        "Read authorized clipboard history.",
+        json!({"limit":limit}),
+        &[],
+    );
+    add(
+        "clipboard_write",
+        "Write text to the system clipboard when authorized.",
+        json!({"text":text}),
+        &["text"],
+    );
+    add(
+        "get_diagnostics",
+        "Read host diagnostics. Restricted counters may be reported as zero.",
+        json!({}),
+        &[],
+    );
+    tools
+});
+
+fn invalid(path: &str) -> DomainError {
+    DomainError::validation(
+        "Invalid tool arguments",
+        vec![ValidationIssue::new(
+            path,
+            "invalid_argument",
+            "Missing, unknown or incorrectly typed argument",
+            Some("Check the tool input schema. Pass plugin manifests as raw JSON strings.".into()),
+        )],
+    )
+}
+
+pub(crate) fn route(name: &str, mut args: JsonObject) -> DomainResult<(RequestMeta, IpcCommand)> {
+    let tool = TOOLS
+        .iter()
+        .find(|tool| tool.name == name)
+        .ok_or_else(|| DomainError::new(ErrorCode::NotFound, "Unknown DoTools tool"))?;
+    let props = &tool.input_schema["properties"];
+    for (field, value) in &args {
+        let Some(schema) = props.get(field) else {
+            return Err(invalid("$"));
+        };
+        if value.is_null()
+            || (schema.get("minLength").is_some()
+                && value.as_str().is_none_or(|s| s.trim().is_empty()))
+            || (schema.get("minimum").is_some()
+                && value.as_u64().is_none_or(|n| {
+                    n < schema["minimum"].as_u64().unwrap()
+                        || n > schema["maximum"].as_u64().unwrap_or(u64::MAX)
+                }))
+            || (field == "on_click_url"
+                && value.as_str().is_none_or(|s| !s.starts_with("https://")))
+        {
+            return Err(invalid(&format!("/{field}")));
+        }
+    }
+    // The protocol's internally tagged enums ignore unknown fields by
+    // default. Do not let a target combine a draft and a different candidate.
+    if let Some(target) = args.get("target") {
+        let field = match target["target"].as_str() {
+            Some("active_plugin") => "plugin_id",
+            Some("draft") => "draft_id",
+            Some("candidate_json") => "manifest_json",
+            _ => return Err(invalid("/target/target")),
+        };
+        if target.as_object().is_none_or(|o| o.len() != 2)
+            || target[field]
+                .as_str()
+                .is_none_or(|s| field != "manifest_json" && s.trim().is_empty())
+        {
+            return Err(invalid(&format!("/target/{field}")));
+        }
+    }
+    let meta = RequestMeta {
+        request_id: Uuid::new_v4().to_string(),
+        idempotency_key: args
+            .remove("idempotency_key")
+            .and_then(|v| v.as_str().map(str::to_owned)),
+        timeout_ms: args.remove("timeout_ms").and_then(|v| v.as_u64()),
+    };
+    args.insert("op".into(), Value::String(name.into()));
+    let command = serde_json::from_value(Value::Object(args)).map_err(|_| invalid("$"))?;
+    Ok((meta, command))
+}

@@ -1,0 +1,188 @@
+use crate::{
+    HostClient,
+    tools::{TOOLS, route},
+};
+use dotools_protocol::{DomainError, DomainResult, ErrorCode, IpcCommand, IpcPayload};
+use rmcp::{
+    ErrorData, RoleServer, ServerHandler, ServiceExt,
+    handler::server::common::reject_cursor,
+    model::{
+        CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, Implementation,
+        ListResourcesResult, ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams,
+        ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ServerCapabilities,
+        ServerConfig, Tool,
+    },
+    service::{QuitReason, RequestContext},
+};
+use serde_json::json;
+
+const RESOURCES: [(&str, &str, IpcCommand); 4] = [
+    (
+        "dotools://schema/plugin",
+        "Plugin JSON Schema",
+        IpcCommand::GetPluginSchema,
+    ),
+    (
+        "dotools://plugins/index",
+        "Plugin index",
+        IpcCommand::ListPlugins {
+            runtime: None,
+            status: None,
+            keyword: None,
+        },
+    ),
+    (
+        "dotools://reminders/active",
+        "Active reminders",
+        IpcCommand::ListReminders {
+            include_inactive: false,
+        },
+    ),
+    (
+        "dotools://history/recent",
+        "Recent history (requires authorization)",
+        IpcCommand::ListRecentHistory { limit: None },
+    ),
+];
+
+#[derive(Clone)]
+pub struct McpServer {
+    host: HostClient,
+}
+
+fn rpc_error(error: DomainError) -> ErrorData {
+    let data = json!(error);
+    ErrorData::new(
+        rmcp::model::ErrorCode(error.code.to_jsonrpc_code()),
+        error.message,
+        Some(data),
+    )
+}
+
+fn cancelled() -> DomainError {
+    DomainError::new(ErrorCode::OperationCancelled, "MCP request cancelled")
+}
+
+impl McpServer {
+    pub fn new(host: HostClient) -> Self {
+        Self { host }
+    }
+
+    pub(crate) async fn read(&self, uri: &str) -> Result<ReadResourceResult, ErrorData> {
+        let (_, _, command) = RESOURCES
+            .into_iter()
+            .find(|(u, _, _)| *u == uri)
+            .ok_or_else(|| {
+                ErrorData::resource_not_found(
+                    "Unknown DoTools resource",
+                    Some(json!(DomainError::new(
+                        ErrorCode::NotFound,
+                        "Unknown DoTools resource"
+                    ))),
+                )
+            })?;
+        let payload = self.host.command(command).await.map_err(rpc_error)?;
+        let text = match payload {
+            IpcPayload::Schema { json_schema } => json_schema,
+            _ => json!(payload).to_string(),
+        };
+        Ok(ReadResourceResult::new(vec![
+            ResourceContents::text(text, uri).with_mime_type("application/json"),
+        ])
+        .with_cache_scope(CacheScope::Private)
+        .with_ttl_ms(0))
+    }
+
+    pub(crate) async fn invoke(
+        &self,
+        request: CallToolRequestParams,
+    ) -> Result<CallToolResult, ErrorData> {
+        let result = match route(&request.name, request.arguments.unwrap_or_default()) {
+            Ok((meta, command)) => self.host.send(meta, command).await,
+            Err(e) if e.code == ErrorCode::NotFound => {
+                return Err(ErrorData::invalid_params(
+                    "Unknown DoTools tool",
+                    Some(json!(e)),
+                ));
+            }
+            Err(e) => Err(e),
+        };
+        Ok(match result {
+            Ok(payload) => CallToolResult::structured(json!(payload)),
+            Err(error) => CallToolResult::structured_error(json!(error)),
+        })
+    }
+}
+
+impl ServerHandler for McpServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_resources().enable_tools().build())
+            .with_server_info(Implementation::new("dotools", env!("CARGO_PKG_VERSION")))
+            .with_instructions("Local DoTools host. Test raw manifests with test_plugin before saving. Approval decisions are made in the native UI. Use operation_id to check status. Data read here may be forwarded to a remote AI provider.")
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        TOOLS.iter().find(|tool| tool.name == name).cloned()
+    }
+
+    async fn list_tools(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        reject_cursor(request.as_ref())?;
+        Ok(ListToolsResult::with_all_items(TOOLS.clone()))
+    }
+
+    async fn list_resources(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        reject_cursor(request.as_ref())?;
+        Ok(ListResourcesResult::with_all_items(
+            RESOURCES
+                .into_iter()
+                .map(|(uri, name, _)| Resource::new(uri, name).with_mime_type("application/json"))
+                .collect(),
+        ))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        tokio::select! {
+            biased;
+            _ = context.ct.cancelled() => Err(rpc_error(cancelled())),
+            result = self.read(&request.uri) => result.map(Into::into),
+        }
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        tokio::select! {
+            biased;
+            _ = context.ct.cancelled() => Err(rpc_error(cancelled())),
+            result = self.invoke(request) => result.map(Into::into),
+        }
+    }
+}
+
+/// Stdio is owned exclusively by rmcp. Host availability is checked on use,
+/// so discovery works even while the launcher is offline.
+pub async fn run_stdio_server(host: HostClient) -> DomainResult<()> {
+    let failed = || DomainError::new(ErrorCode::Internal, "MCP stdio service failed");
+    let service = McpServer::new(host)
+        .serve(rmcp::transport::stdio())
+        .await
+        .map_err(|_| failed())?;
+    match service.waiting().await {
+        Ok(QuitReason::Closed | QuitReason::Cancelled) => Ok(()),
+        _ => Err(failed()),
+    }
+}

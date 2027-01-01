@@ -1,0 +1,370 @@
+use dotools_platform::{
+    ipc::read_jsonrpc_response_timeout, transport::connect_local_ipc, write_jsonrpc_request,
+};
+use dotools_protocol::{
+    DEFAULT_IPC_TIMEOUT_MS, DomainError, DomainResult, ErrorCode, HelloReply, HelloRequest,
+    IPC_PROTOCOL_VERSION, IpcCommand, IpcParams, IpcPayload, IpcResult, JsonRpcRequest,
+    JsonRpcResponse, MAX_WORKFLOW_DURATION_MS, RequestMeta,
+};
+use std::{
+    ffi::OsString,
+    fs::{File, TryLockError},
+    io::ErrorKind,
+    path::PathBuf,
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, BufReader},
+    process::Command,
+    sync::Mutex,
+    time::{Instant, sleep, timeout},
+};
+use uuid::Uuid;
+
+const DEFAULT_TIMEOUT: Duration = Duration::from_millis(DEFAULT_IPC_TIMEOUT_MS);
+
+/// Only the embedding application selects the executable and arguments.
+/// The launched host must take the platform single-instance lock before opening storage.
+#[derive(Debug, Clone, Default)]
+pub enum AutoWakeConfig {
+    #[default]
+    Disabled,
+    Enabled {
+        binary: PathBuf,
+        args: Vec<OsString>,
+        timeout: Duration,
+        poll_interval: Duration,
+    },
+}
+
+impl AutoWakeConfig {
+    pub fn enabled(binary: impl Into<PathBuf>) -> Self {
+        Self::Enabled {
+            binary: binary.into(),
+            args: Vec::new(),
+            timeout: DEFAULT_TIMEOUT,
+            poll_interval: Duration::from_millis(100),
+        }
+    }
+}
+
+/// A cloneable, lazy connection factory. Each call owns a fresh session so a
+/// pending workflow never blocks a concurrent cancel and aborted reads cannot
+/// leave a stale response for the next caller. No command is ever replayed.
+#[derive(Debug, Clone)]
+pub struct HostClient {
+    data_root: PathBuf,
+    client_name: String,
+    wake: AutoWakeConfig,
+    starting: Arc<Mutex<()>>,
+    #[cfg(all(test, unix))]
+    pub(crate) sockets: crate::tests::SocketPairs,
+}
+
+trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+
+pub struct HostSession {
+    stream: BufReader<Box<dyn Stream>>,
+    hello: HelloReply,
+}
+
+fn mismatch() -> DomainError {
+    DomainError::new(
+        ErrorCode::ProtocolMismatch,
+        "unexpected IPC response or request ID",
+    )
+}
+
+fn unavailable() -> DomainError {
+    DomainError::new(
+        ErrorCode::HostNotRunning,
+        "DoTools host is not running or did not become ready",
+    )
+}
+
+fn timed_out() -> DomainError {
+    DomainError::new(ErrorCode::Timeout, "host IPC deadline exceeded")
+}
+
+impl HostClient {
+    pub fn new(
+        data_root: impl Into<PathBuf>,
+        client_name: impl Into<String>,
+        wake: AutoWakeConfig,
+    ) -> Self {
+        Self {
+            data_root: data_root.into(),
+            client_name: client_name.into(),
+            wake,
+            starting: Arc::new(Mutex::new(())),
+            #[cfg(all(test, unix))]
+            sockets: Default::default(),
+        }
+    }
+
+    async fn open(&self) -> DomainResult<Box<dyn Stream>> {
+        #[cfg(all(test, unix))]
+        if let Some(stream) = self.sockets.connect() {
+            return Ok(Box::new(stream));
+        }
+        connect_local_ipc(&self.data_root)
+            .await
+            .map(|s| Box::new(s) as Box<dyn Stream>)
+            .map_err(|e| {
+                if e.code == ErrorCode::HostNotRunning {
+                    unavailable()
+                } else {
+                    e
+                }
+            })
+    }
+
+    // Check for a host that already holds the lock but has not bound its
+    // socket yet. Never create, truncate or hold the host's lock during spawn.
+    fn host_starting(&self) -> DomainResult<bool> {
+        let lock_path = self.data_root.join("run/host.lock");
+        if let Ok(meta) = lock_path.symlink_metadata()
+            && !meta.is_file()
+        {
+            return Err(DomainError::new(
+                ErrorCode::PermissionDenied,
+                "invalid host lock",
+            ));
+        }
+        let file = match File::open(lock_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(_) => {
+                return Err(DomainError::new(
+                    ErrorCode::PermissionDenied,
+                    "cannot inspect host lock",
+                ));
+            }
+        };
+        match file.try_lock_shared() {
+            Ok(()) => Ok(false),
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(_)) => Err(DomainError::new(
+                ErrorCode::Internal,
+                "cannot check host lock",
+            )),
+        }
+    }
+
+    async fn open_or_wake(&self) -> DomainResult<Box<dyn Stream>> {
+        match self.open().await {
+            Err(e) if e.code == ErrorCode::HostNotRunning => (),
+            result => return result,
+        }
+        let AutoWakeConfig::Enabled {
+            binary,
+            args,
+            poll_interval,
+            ..
+        } = &self.wake
+        else {
+            return Err(unavailable());
+        };
+        let _guard = self.starting.lock().await;
+        match self.open().await {
+            Err(e) if e.code == ErrorCode::HostNotRunning => (),
+            result => return result,
+        }
+        if !self.host_starting()? {
+            if !binary.is_absolute() {
+                return Err(DomainError::new(
+                    ErrorCode::ValidationFailed,
+                    "host binary path must be absolute",
+                ));
+            }
+            let mut child = Command::new(binary)
+                .args(args)
+                .env("DOTOOLS_DATA_DIR", &self.data_root)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|_| unavailable())?;
+            // Reap a short-lived launcher without tying the host's lifetime
+            // to an MCP request or the stdio proxy.
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+            });
+        }
+        loop {
+            sleep((*poll_interval).max(Duration::from_millis(1))).await;
+            match self.open().await {
+                Err(e) if e.code == ErrorCode::HostNotRunning => continue,
+                result => return result,
+            }
+        }
+    }
+
+    pub async fn connect(&self) -> DomainResult<HostSession> {
+        let budget = match self.wake {
+            AutoWakeConfig::Disabled => DEFAULT_TIMEOUT,
+            AutoWakeConfig::Enabled { timeout, .. } => timeout,
+        };
+        let started = Instant::now();
+        let stream = timeout(budget, self.open_or_wake())
+            .await
+            .map_err(|_| unavailable())??;
+        let mut stream = BufReader::new(stream);
+        let req = JsonRpcRequest::hello(
+            Uuid::new_v4().to_string(),
+            HelloRequest {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                client_name: self.client_name.clone(),
+                client_version: env!("CARGO_PKG_VERSION").into(),
+                pid: std::process::id(),
+            },
+        );
+        let remaining = budget
+            .saturating_sub(started.elapsed())
+            .min(DEFAULT_TIMEOUT);
+        let IpcResult::Hello(hello) = exchange(&mut stream, &req, remaining).await? else {
+            return Err(mismatch());
+        };
+        if hello.protocol_version != IPC_PROTOCOL_VERSION
+            || hello.host_version.trim().is_empty()
+            || hello.assigned_client_id.trim().is_empty()
+        {
+            return Err(mismatch());
+        }
+        Ok(HostSession { stream, hello })
+    }
+
+    /// Send caller-supplied tracing and idempotency metadata unchanged.
+    pub async fn send(&self, meta: RequestMeta, command: IpcCommand) -> DomainResult<IpcPayload> {
+        self.connect().await?.send(meta, command).await
+    }
+
+    pub async fn command(&self, command: IpcCommand) -> DomainResult<IpcPayload> {
+        self.send(
+            RequestMeta {
+                request_id: Uuid::new_v4().to_string(),
+                idempotency_key: None,
+                timeout_ms: None,
+            },
+            command,
+        )
+        .await
+    }
+
+    /// Adapter for `dotools_cli::run_plugin_command(command, host.sender())`.
+    pub fn sender(&self) -> impl AsyncFn(IpcCommand) -> DomainResult<IpcPayload> + '_ {
+        async move |cmd| self.command(cmd).await
+    }
+}
+
+impl HostSession {
+    pub fn hello(&self) -> &HelloReply {
+        &self.hello
+    }
+
+    pub fn assigned_client_id(&self) -> &str {
+        &self.hello.assigned_client_id
+    }
+
+    pub async fn send(
+        mut self,
+        meta: RequestMeta,
+        command: IpcCommand,
+    ) -> DomainResult<IpcPayload> {
+        let ms = meta.timeout_ms.unwrap_or(DEFAULT_IPC_TIMEOUT_MS);
+        if !(1..=MAX_WORKFLOW_DURATION_MS).contains(&ms)
+            || meta.request_id.trim().is_empty()
+            || meta
+                .idempotency_key
+                .as_ref()
+                .is_some_and(|key| key.trim().is_empty())
+        {
+            return Err(DomainError::new(
+                ErrorCode::ValidationFailed,
+                "invalid IPC request ID or timeout",
+            ));
+        }
+        let req = JsonRpcRequest::command(meta, command);
+        match exchange(&mut self.stream, &req, Duration::from_millis(ms)).await? {
+            IpcResult::Payload(payload) if matches!(&req.params, IpcParams::Command {command,..} if accepts(command, &payload)) => {
+                Ok(*payload)
+            }
+            _ => Err(mismatch()),
+        }
+    }
+}
+
+// A valid response for a different command must never become a resource or
+// tool result merely because its JSON-RPC id matches.
+fn accepts(command: &IpcCommand, payload: &IpcPayload) -> bool {
+    use IpcCommand as C;
+    use IpcPayload as P;
+    match command {
+        C::Ping => matches!(payload, P::Pong { .. }),
+        C::GetPluginSchema => matches!(payload, P::Schema { .. }),
+        C::ListPlugins { .. } => matches!(payload, P::Plugins { .. }),
+        C::GetPlugin { .. } => matches!(payload, P::PluginDetail { .. }),
+        C::CreatePlugin { as_draft: true, .. } => matches!(payload, P::DraftCreated { .. }),
+        C::UpdatePlugin {
+            draft_id: Some(_), ..
+        } => matches!(payload, P::DraftCreated { .. } | P::ApprovalPending { .. }),
+        C::CreatePlugin { .. }
+        | C::UpdatePlugin { .. }
+        | C::CommitDraft { .. }
+        | C::TogglePlugin { .. }
+        | C::DeletePlugin { .. }
+        | C::RestorePlugin { .. } => {
+            matches!(payload, P::PluginMutated { .. } | P::ApprovalPending { .. })
+        }
+        C::TestPlugin { .. } => matches!(payload, P::TestResult { result } if result.dry_run),
+        C::RunPlugin { .. } => matches!(payload, P::RunResult { .. } | P::ApprovalPending { .. }),
+        C::GetPluginLogs { .. } => matches!(payload, P::Logs { .. }),
+        C::GetOperation { .. } | C::CancelOperation { .. } => {
+            matches!(payload, P::Operation { .. })
+        }
+        C::ListPendingOperations => matches!(payload, P::Operations { .. }),
+        C::ListReminders { .. } => matches!(payload, P::Reminders { .. }),
+        C::CreateReminder { .. } | C::UpdateReminder { .. } => matches!(
+            payload,
+            P::ReminderMutated { .. } | P::ApprovalPending { .. }
+        ),
+        C::DeleteReminder { .. } => matches!(
+            payload,
+            P::ReminderDeleted { .. } | P::ApprovalPending { .. }
+        ),
+        C::SendNotification { .. } => matches!(payload, P::NotificationSent { .. }),
+        C::SearchItems { .. } => matches!(payload, P::SearchResults { .. }),
+        C::ListRecentHistory { .. } => matches!(payload, P::History { .. }),
+        C::ListPinnedItems => matches!(payload, P::Pinned { .. }),
+        C::ClipboardRead { .. } => matches!(payload, P::ClipboardEntries { .. }),
+        C::ClipboardWrite { .. } => matches!(payload, P::ClipboardWritten),
+        C::GetDiagnostics => matches!(payload, P::Diagnostics { .. }),
+    }
+}
+
+// A single deadline includes both writes (even when a peer stops reading)
+// and the complete bounded response. The platform parser checks JSON-RPC 2.0,
+// frame size, newline termination and result/error exclusivity.
+async fn exchange(
+    stream: &mut BufReader<Box<dyn Stream>>,
+    req: &JsonRpcRequest,
+    budget: Duration,
+) -> DomainResult<IpcResult> {
+    timeout(budget, async {
+        write_jsonrpc_request(stream.get_mut(), req).await?;
+        match read_jsonrpc_response_timeout(stream, budget).await? {
+            JsonRpcResponse::Ok { id, result, .. } if id == req.id => Ok(*result),
+            JsonRpcResponse::Err { id, error, .. }
+                if id == req.id && error.code == error.data.code.to_jsonrpc_code() =>
+            {
+                Err(error.data)
+            }
+            _ => Err(mismatch()),
+        }
+    })
+    .await
+    .map_err(|_| timed_out())?
+}

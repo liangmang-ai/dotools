@@ -1,116 +1,1068 @@
-//! Authoritative host local IPC server module (JSON-RPC 2.0 over verified UDS / Named Pipe).
-//! Implemented in Phase 2 together with `dotools-mcp`.
-
+//! JSON-RPC over a platform-verified local stream. A connection owns its
+//! authenticated identity. Never accept a client ID or grants from a command.
 use crate::service::{AppService, HOST_VERSION};
 use dotools_platform::{
     VerifiedPeerIdentity, read_jsonrpc_request, transport::LocalIpcListener, write_jsonrpc_response,
 };
 use dotools_protocol::{
-    DomainError, DomainResult, ErrorCode, HelloReply, IPC_PROTOCOL_VERSION, IpcParams, IpcResult,
-    JsonRpcResponse, sha256_hex,
+    ActionSpec, ClientPrivacyGrants, DEFAULT_IPC_TIMEOUT_MS, DomainError, DomainResult, ErrorCode,
+    HelloReply, IPC_PROTOCOL_VERSION, IpcCommand, IpcParams, IpcPayload, IpcResult, ItemId,
+    ItemKind, ItemTarget, JsonRpcRequest, JsonRpcResponse, MAX_STRING_LEN,
+    MAX_WORKFLOW_DURATION_MS, OperationRecord, Permission, PluginManifest, PluginRecord,
+    PreferenceType, ReminderDefinition, RequestMeta, sha256_hex,
 };
-use std::sync::Arc;
-use tokio::io::BufReader;
+use std::{collections::HashSet, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, BufReader},
+    sync::{Mutex, OwnedSemaphorePermit, Semaphore},
+    time::{Instant, timeout, timeout_at},
+};
 
-/// Serves local IPC clients against the single authoritative `AppService`.
+const IO_TIMEOUT: Duration = Duration::from_millis(DEFAULT_IPC_TIMEOUT_MS);
+const CONNECTION_LIMIT: usize = 64;
+
+struct Host {
+    service: Arc<AppService>,
+    // Bridge the check/insert gap for concurrent IPC requests. Durable crash
+    // consistency still requires a single storage transaction in AppService.
+    reminder_creates: Mutex<()>,
+}
+
 pub async fn serve_local_ipc(
     service: Arc<AppService>,
     listener: LocalIpcListener,
 ) -> DomainResult<()> {
+    let host = Arc::new(Host {
+        service,
+        reminder_creates: Mutex::new(()),
+    });
+    let slots = Arc::new(Semaphore::new(CONNECTION_LIMIT));
     loop {
-        let (stream, peer) = listener.accept().await?;
-        let svc = service.clone();
-        tokio::spawn(async move {
-            let _ = handle_connection(svc, stream, peer).await;
-        });
+        let (stream, peer) = match listener.accept().await {
+            // A failed credential check rejects this peer, not the listener.
+            Err(e) if e.code == ErrorCode::PermissionDenied => continue,
+            result => result?,
+        };
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            continue;
+        };
+        tokio::spawn(handle_connection(
+            host.clone(),
+            stream,
+            peer,
+            Arc::new(slot),
+        ));
     }
 }
 
-async fn handle_connection<S>(
-    service: Arc<AppService>,
-    stream: S,
+fn identify(
+    peer: &VerifiedPeerIdentity,
+    req: JsonRpcRequest,
+    safe_mode: bool,
+) -> DomainResult<HelloReply> {
+    let IpcParams::Hello(hello) = req.params else {
+        return Err(DomainError::new(
+            ErrorCode::ProtocolMismatch,
+            "first IPC frame must be hello",
+        ));
+    };
+    if hello.protocol_version != IPC_PROTOCOL_VERSION {
+        return Err(DomainError::new(
+            ErrorCode::ProtocolMismatch,
+            "unsupported IPC version",
+        ));
+    }
+    if hello.pid == 0 || peer.peer_pid.is_some_and(|pid| pid != hello.pid) {
+        return Err(DomainError::new(
+            ErrorCode::PermissionDenied,
+            "IPC peer PID mismatch",
+        ));
+    }
+    let label = hello.client_name.trim();
+    if req.id.trim().is_empty()
+        || label.is_empty()
+        || label.len() > 256
+        || label.chars().any(char::is_control)
+        || hello.client_version.trim().is_empty()
+    {
+        return Err(DomainError::new(
+            ErrorCode::ValidationFailed,
+            "invalid IPC hello metadata",
+        ));
+    }
+    // Keep the existing stable grant namespace across reconnects. The label
+    // distinguishes configured clients but is not an OS-authenticated credential.
+    let fingerprint = sha256_hex(format!("{}::{label}", peer.os_uid_or_sid).as_bytes());
+    Ok(HelloReply {
+        protocol_version: IPC_PROTOCOL_VERSION,
+        host_version: HOST_VERSION.to_string(),
+        assigned_client_id: format!("mcp-{}", &fingerprint[..16]),
+        safe_mode,
+    })
+}
+
+async fn write_frame(
+    w: &mut (impl AsyncWrite + Unpin),
+    response: JsonRpcResponse,
+) -> DomainResult<()> {
+    timeout(IO_TIMEOUT, async {
+        match write_jsonrpc_response(w, &response).await {
+            // The platform checks size before writing the first byte.
+            Err(e) if e.code == ErrorCode::PayloadTooLarge => {
+                let id = match response {
+                    JsonRpcResponse::Ok { id, .. } | JsonRpcResponse::Err { id, .. } => id,
+                };
+                write_jsonrpc_response(w, &JsonRpcResponse::err(id, e)).await
+            }
+            result => result,
+        }
+    })
+    .await
+    .map_err(|_| DomainError::new(ErrorCode::Timeout, "IPC write timed out"))?
+}
+
+async fn handle_connection(
+    host: Arc<Host>,
+    stream: impl AsyncRead + AsyncWrite + Unpin,
     peer: VerifiedPeerIdentity,
-) -> DomainResult<()>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
+    slot: Arc<OwnedSemaphorePermit>,
+) -> DomainResult<()> {
     let (r, mut w) = tokio::io::split(stream);
     let mut reader = BufReader::new(r);
-
-    // 1. Mandatory Hello handshake
-    let Some(hello_req) = read_jsonrpc_request(&mut reader).await? else {
+    let Some(first) = read_jsonrpc_request(&mut reader).await? else {
         return Ok(());
     };
-    let assigned_client_id = match hello_req.params {
-        IpcParams::Hello(hello) => {
-            if hello.protocol_version != IPC_PROTOCOL_VERSION {
-                let resp = JsonRpcResponse::err(
-                    hello_req.id,
-                    DomainError::new(
-                        ErrorCode::ProtocolMismatch,
-                        format!(
-                            "unsupported IPC protocol version {}; host supports {}",
-                            hello.protocol_version, IPC_PROTOCOL_VERSION
-                        ),
-                    ),
-                );
-                let _ = write_jsonrpc_response(&mut w, &resp).await;
-                return Ok(());
-            }
-            // Bind client ID deterministically to verified OS peer identity + client label
-            let fingerprint = sha256_hex(
-                format!("{}::{}", peer.os_uid_or_sid, hello.client_name.trim()).as_bytes(),
-            );
-            let cid = format!("mcp-{}", &fingerprint[..16]);
-            let _ = service.storage.get_or_create_client_grants(&cid);
-            let resp = JsonRpcResponse::ok(
-                hello_req.id,
-                IpcResult::Hello(HelloReply {
-                    protocol_version: IPC_PROTOCOL_VERSION,
-                    host_version: HOST_VERSION.to_string(),
-                    assigned_client_id: cid.clone(),
-                    safe_mode: service.safe_mode,
-                }),
-            );
-            write_jsonrpc_response(&mut w, &resp).await?;
-            cid
-        }
-        _ => {
-            let resp = JsonRpcResponse::err(
-                hello_req.id,
-                DomainError::new(
-                    ErrorCode::ProtocolMismatch,
-                    "first IPC frame must be a `hello` handshake",
-                ),
-            );
-            let _ = write_jsonrpc_response(&mut w, &resp).await;
-            return Ok(());
-        }
+    let id = first.id.clone();
+    let hello = match identify(&peer, first, host.service.safe_mode) {
+        Ok(hello) => hello,
+        Err(e) => return write_frame(&mut w, JsonRpcResponse::err(id, e)).await,
     };
-
-    // 2. Command loop
-    while let Some(req) = read_jsonrpc_request(&mut reader).await? {
-        let resp = match req.params {
-            IpcParams::Command { meta, command } => {
-                match service
-                    .dispatch_ipc_command(&assigned_client_id, &meta, command)
-                    .await
-                {
-                    Ok(payload) => {
-                        JsonRpcResponse::ok(req.id, IpcResult::Payload(Box::new(payload)))
-                    }
-                    Err(err) => JsonRpcResponse::err(req.id, err),
-                }
-            }
-            IpcParams::Hello(_) => JsonRpcResponse::err(
-                req.id,
-                DomainError::new(
-                    ErrorCode::ProtocolMismatch,
-                    "duplicate `hello` handshake on established IPC session",
-                ),
+    let cid = hello.assigned_client_id.clone();
+    // Do not acknowledge a session for which grants cannot be loaded.
+    if host
+        .service
+        .storage
+        .get_or_create_client_grants(&cid)
+        .is_err()
+    {
+        return write_frame(
+            &mut w,
+            JsonRpcResponse::err(
+                id,
+                DomainError::new(ErrorCode::StorageError, "cannot load client authorization"),
             ),
+        )
+        .await;
+    }
+    write_frame(&mut w, JsonRpcResponse::ok(id, IpcResult::Hello(hello))).await?;
+    while let Some(req) = read_jsonrpc_request(&mut reader).await? {
+        let IpcParams::Command { meta, command } = req.params else {
+            return write_frame(
+                &mut w,
+                JsonRpcResponse::err(
+                    req.id,
+                    DomainError::new(ErrorCode::ProtocolMismatch, "duplicate hello"),
+                ),
+            )
+            .await;
         };
-        write_jsonrpc_response(&mut w, &resp).await?;
+        let result = host
+            .clone()
+            .dispatch(cid.clone(), meta, command, slot.clone())
+            .await;
+        let close = matches!(&result, Err(e) if matches!(e.code, ErrorCode::Timeout | ErrorCode::OutcomeUnknown));
+        let response = match result {
+            Ok(payload) => JsonRpcResponse::ok(req.id, IpcResult::Payload(Box::new(payload))),
+            Err(mut e) => {
+                redact_error(&mut e);
+                JsonRpcResponse::err(req.id, e)
+            }
+        };
+        write_frame(&mut w, response).await?;
+        if close {
+            break;
+        }
     }
     Ok(())
+}
+
+impl Host {
+    async fn dispatch(
+        self: Arc<Self>,
+        cid: String,
+        meta: RequestMeta,
+        command: IpcCommand,
+        slot: Arc<OwnedSemaphorePermit>,
+    ) -> DomainResult<IpcPayload> {
+        let ms = meta.timeout_ms.unwrap_or(DEFAULT_IPC_TIMEOUT_MS);
+        if !(1..=MAX_WORKFLOW_DURATION_MS).contains(&ms)
+            || meta.request_id.trim().is_empty()
+            || meta
+                .idempotency_key
+                .as_ref()
+                .is_some_and(|k| k.trim().is_empty())
+        {
+            return Err(DomainError::new(
+                ErrorCode::ValidationFailed,
+                "invalid IPC request metadata",
+            ));
+        }
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        let read_only = matches!(
+            command,
+            IpcCommand::Ping
+                | IpcCommand::GetPluginSchema
+                | IpcCommand::GetPlugin { .. }
+                | IpcCommand::ListPlugins { .. }
+                | IpcCommand::TestPlugin { .. }
+                | IpcCommand::GetPluginLogs { .. }
+                | IpcCommand::GetOperation { .. }
+                | IpcCommand::ListPendingOperations
+                | IpcCommand::ListReminders { .. }
+                | IpcCommand::SearchItems { .. }
+                | IpcCommand::ListRecentHistory { .. }
+                | IpcCommand::ListPinnedItems
+                | IpcCommand::ClipboardRead { .. }
+                | IpcCommand::GetDiagnostics
+        );
+        // Dropping dispatch mid-mutation could strand a Running operation or a
+        // half-rescheduled reminder. Keep its slot until it finalizes, even if
+        // the client times out or disconnects. Never replay a timed-out write.
+        let mut work = tokio::spawn(async move {
+            let _slot = slot;
+            let _guard = if matches!(command, IpcCommand::CreateReminder { .. })
+                && meta.idempotency_key.is_some()
+            {
+                Some(
+                    timeout_at(deadline, self.reminder_creates.lock())
+                        .await
+                        .map_err(|_| {
+                            DomainError::new(ErrorCode::Timeout, "command expired in queue")
+                        })?,
+                )
+            } else {
+                None
+            };
+            if Instant::now() >= deadline {
+                return Err(DomainError::new(
+                    ErrorCode::Timeout,
+                    "command expired before dispatch",
+                ));
+            }
+            check_command(&self.service, &cid, &command)?;
+            let mut payload = self
+                .service
+                .dispatch_ipc_command(&cid, &meta, command)
+                .await?;
+            let grants = self.service.storage.get_or_create_client_grants(&cid)?;
+            project(&mut payload, &grants)?;
+            Ok(payload)
+        });
+        match timeout_at(deadline, &mut work).await {
+            Ok(result) => {
+                result.map_err(|_| DomainError::new(ErrorCode::Internal, "IPC command failed"))?
+            }
+            Err(_) if read_only => {
+                work.abort();
+                Err(DomainError::new(
+                    ErrorCode::Timeout,
+                    "IPC read deadline exceeded",
+                ))
+            }
+            Err(_) => Err(DomainError::new(
+                ErrorCode::OutcomeUnknown,
+                "command is still finalizing, check operation status before retrying",
+            )),
+        }
+    }
+}
+
+fn check_command(service: &AppService, cid: &str, command: &IpcCommand) -> DomainResult<()> {
+    match command {
+        IpcCommand::SearchItems { query, .. }
+            if query.len() > MAX_STRING_LEN
+                || query.bytes().filter(|b| matches!(b, b'(' | b'-')).count() > 128 =>
+        {
+            return Err(DomainError::new(
+                ErrorCode::PayloadTooLarge,
+                "search expression exceeds safe limits",
+            ));
+        }
+        IpcCommand::SendNotification { on_click_url, .. } => {
+            if !service
+                .storage
+                .get_or_create_client_grants(cid)?
+                .allow_reminders_write
+            {
+                return Err(DomainError::new(
+                    ErrorCode::PermissionDenied,
+                    "notification access denied",
+                ));
+            }
+            if on_click_url
+                .as_ref()
+                .is_some_and(|url| !url::Url::parse(url).is_ok_and(|u| u.scheme() == "https"))
+            {
+                return Err(DomainError::new(
+                    ErrorCode::ValidationFailed,
+                    "notification action requires HTTPS",
+                ));
+            }
+        }
+        IpcCommand::UpdateReminder { reminder_id, .. }
+        | IpcCommand::DeleteReminder { reminder_id, .. } => {
+            if service
+                .storage
+                .get_reminder(reminder_id)?
+                .is_none_or(|r| r.created_by_client.as_deref() != Some(cid))
+            {
+                return Err(DomainError::new(
+                    ErrorCode::PermissionDenied,
+                    "cannot change another owner's reminder",
+                ));
+            }
+        }
+        IpcCommand::RunPlugin { plugin_id, .. } => {
+            // Activation grants are not a per-call user confirmation.
+            if service
+                .plugins
+                .execution_manifest(plugin_id)?
+                .has_high_risk_permissions()
+            {
+                return Err(DomainError::new(
+                    ErrorCode::PermissionDenied,
+                    "high-risk execution requires confirmation in DoTools",
+                ));
+            }
+        }
+        _ => (),
+    }
+    Ok(())
+}
+
+fn redact_error(error: &mut DomainError) {
+    if matches!(
+        error.code,
+        ErrorCode::Internal | ErrorCode::StorageError | ErrorCode::PlatformUnsupported
+    ) {
+        error.message = "Host operation failed. See local diagnostics.".into();
+    }
+}
+
+fn project_operation(op: &mut OperationRecord) {
+    // result_json is an internal snapshot, not a second, trusted IPC envelope.
+    op.result_json = None;
+    if op.kind.starts_with("run_plugin:") {
+        op.summary = None;
+    }
+    if let Some(error) = &mut op.error {
+        redact_error(error);
+    }
+}
+
+fn project_permissions(permissions: &mut [Permission], grants: &ClientPrivacyGrants) {
+    if !grants.allow_search_files {
+        for p in permissions {
+            match p {
+                Permission::OpenPath { allowed_roots }
+                | Permission::FsRead { allowed_roots }
+                | Permission::FsWrite { allowed_roots } => allowed_roots.clear(),
+                Permission::LaunchApp { allowed_apps } => allowed_apps.clear(),
+                _ => (),
+            }
+        }
+    }
+}
+
+fn project_record(record: &mut PluginRecord, grants: &ClientPrivacyGrants) {
+    project_permissions(&mut record.approved_permissions, grants);
+    record.created_by_client = record
+        .created_by_client
+        .take()
+        .filter(|id| id == &grants.client_id);
+}
+
+fn project_manifest(manifest: &mut PluginManifest, grants: &ClientPrivacyGrants) {
+    for pref in &mut manifest.preferences {
+        if pref.field_type == PreferenceType::Secret
+            || (pref.field_type == PreferenceType::Path && !grants.allow_search_files)
+        {
+            pref.default = None;
+            pref.options.clear();
+        }
+    }
+    if !grants.allow_search_files {
+        manifest.icon = None;
+        project_permissions(&mut manifest.permissions, grants);
+        for action in manifest.action.iter_mut().chain(
+            manifest
+                .workflow
+                .iter_mut()
+                .flat_map(|w| w.steps.iter_mut().map(|s| &mut s.action)),
+        ) {
+            match action {
+                ActionSpec::OpenPath { path } => path.clear(),
+                ActionSpec::LaunchApp { app_id, args, .. } => {
+                    app_id.clear();
+                    args.clear();
+                }
+                _ => (),
+            }
+        }
+    }
+}
+
+fn project_reminder(reminder: &mut ReminderDefinition, grants: &ClientPrivacyGrants) {
+    if !grants.allow_reminders_body_read {
+        reminder.body = None;
+        reminder.on_click_action = None;
+    }
+    reminder.created_by_client = reminder
+        .created_by_client
+        .take()
+        .filter(|id| id == &grants.client_id);
+}
+
+// History, pins and search use the same targets. A history grant alone does
+// not authorize file paths, which may also occur in the item ID and subtitle.
+fn project_target(
+    grants: &ClientPrivacyGrants,
+    kind: ItemKind,
+    target: &mut ItemTarget,
+    id: &mut ItemId,
+    subtitle: &mut Option<String>,
+) -> bool {
+    match kind {
+        ItemKind::Application if !grants.allow_search_apps => return false,
+        ItemKind::File | ItemKind::Directory if !grants.allow_search_files => return false,
+        ItemKind::Clipboard if !grants.allow_clipboard_read => return false,
+        ItemKind::Reminder if !grants.allow_reminders_summary_read => return false,
+        _ => (),
+    }
+    match target {
+        ItemTarget::File { .. } | ItemTarget::Directory { .. } => grants.allow_search_files,
+        ItemTarget::Application { app_id, path } => {
+            if !grants.allow_search_files {
+                *subtitle = None;
+                *id = ItemId::new(sha256_hex(id.0.as_bytes()));
+                path.clear();
+                if app_id.contains(['/', '\\']) {
+                    app_id.clone_from(&id.0);
+                }
+            }
+            grants.allow_search_apps
+        }
+        // URL targets in this index are reconstructed from stored history/pins.
+        ItemTarget::Url { url } => {
+            grants.allow_history_read
+                && (grants.allow_search_files
+                    || url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "https" | "http")))
+        }
+        ItemTarget::Plugin { .. } | ItemTarget::Builtin { .. } => true,
+    }
+}
+
+/// Final IPC projection also applies to cached mutations and nested DTOs.
+fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) -> DomainResult<()> {
+    // Permission may have been revoked while an asynchronous command ran.
+    let authorized = match payload {
+        IpcPayload::History { .. } | IpcPayload::Pinned { .. } => grants.allow_history_read,
+        IpcPayload::ClipboardEntries { .. } => grants.allow_clipboard_read,
+        IpcPayload::Reminders { .. } => grants.allow_reminders_summary_read,
+        _ => true,
+    };
+    if !authorized {
+        return Err(DomainError::new(
+            ErrorCode::PermissionDenied,
+            "read access revoked",
+        ));
+    }
+    match payload {
+        IpcPayload::ApprovalPending {
+            operation,
+            approval,
+        } => {
+            approval.candidate_snapshot_path = None;
+            project_permissions(&mut approval.requested_permissions, grants);
+            project_operation(operation);
+        }
+        IpcPayload::Plugins { plugins } => {
+            for record in plugins {
+                project_record(record, grants);
+            }
+        }
+        IpcPayload::PluginMutated { record, .. } => project_record(record, grants),
+        IpcPayload::PluginDetail {
+            record,
+            manifest,
+            raw_manifest_json,
+        } => {
+            project_record(record, grants);
+            if !grants.allow_plugin_source_read {
+                *manifest = None;
+            }
+            *raw_manifest_json = if let Some(m) = manifest {
+                project_manifest(m, grants);
+                serde_json::to_string_pretty(m).ok()
+            } else {
+                None
+            };
+        }
+        IpcPayload::DraftCreated { draft } => {
+            let mut manifest: PluginManifest = serde_json::from_str(&draft.manifest_json)
+                .map_err(|_| DomainError::new(ErrorCode::StorageError, "invalid draft"))?;
+            project_manifest(&mut manifest, grants);
+            draft.manifest_json = serde_json::to_string_pretty(&manifest)
+                .map_err(|_| DomainError::new(ErrorCode::Internal, "invalid draft"))?;
+        }
+        IpcPayload::TestResult { result } => {
+            project_permissions(&mut result.detected_permissions, grants);
+            for step in &mut result.step_traces {
+                project_permissions(&mut step.required_permissions, grants);
+            }
+        }
+        IpcPayload::RunResult {
+            message, outcome, ..
+        } => *message = format!("Workflow outcome: {outcome:?}"),
+        IpcPayload::Logs { lines } => {
+            for line in lines {
+                if let Some(end) = [" msg=", " error="]
+                    .iter()
+                    .filter_map(|key| line.find(key))
+                    .min()
+                {
+                    line.truncate(end);
+                } else {
+                    *line = "[redacted]".into();
+                }
+            }
+        }
+        IpcPayload::Operation { operation } => project_operation(operation),
+        IpcPayload::Operations { operations } => {
+            for op in operations {
+                project_operation(op);
+            }
+        }
+        IpcPayload::Reminders {
+            reminders,
+            occurrences,
+            ..
+        } => {
+            let mut visible = HashSet::new();
+            for r in reminders {
+                project_reminder(r, grants);
+                visible.insert((&r.id, r.revision));
+            }
+            occurrences.retain_mut(|o| {
+                o.error_message = None;
+                visible.contains(&(&o.reminder_id, o.definition_revision))
+            });
+        }
+        IpcPayload::ReminderMutated {
+            reminder,
+            occurrence,
+            ..
+        } => {
+            project_reminder(reminder, grants);
+            if let Some(o) = occurrence {
+                o.error_message = None;
+            }
+        }
+        IpcPayload::History { entries } => {
+            entries.retain_mut(|item| {
+                project_target(
+                    grants,
+                    item.kind,
+                    &mut item.target,
+                    &mut item.item_id,
+                    &mut item.subtitle,
+                )
+            });
+        }
+        IpcPayload::Pinned { items } => {
+            items.retain_mut(|item| {
+                project_target(
+                    grants,
+                    item.kind,
+                    &mut item.target,
+                    &mut item.item_id,
+                    &mut item.subtitle,
+                )
+            });
+        }
+        IpcPayload::ClipboardEntries { entries } if !grants.allow_search_files => {
+            for entry in entries {
+                entry.image_rel_path = None;
+                entry.source_app = None;
+            }
+        }
+        IpcPayload::SearchResults { items } => {
+            items.retain_mut(|item| {
+                if !project_target(
+                    grants,
+                    item.kind,
+                    &mut item.target,
+                    &mut item.id,
+                    &mut item.subtitle,
+                ) {
+                    return false;
+                }
+                if !grants.allow_history_read {
+                    if matches!(item.target, ItemTarget::Builtin { .. })
+                        && matches!(item.primary_action, ActionSpec::PromptHandover { .. })
+                    {
+                        return false;
+                    }
+                    item.pinned = false;
+                    item.stale = false;
+                }
+                if !grants.allow_search_files {
+                    item.source_hint = None;
+                    item.icon = None;
+                    item.secondary_actions.clear();
+                    if let ItemTarget::Application { app_id, .. } = &item.target
+                        && let ActionSpec::LaunchApp {
+                            app_id: launch,
+                            args,
+                            ..
+                        } = &mut item.primary_action
+                    {
+                        launch.clone_from(app_id);
+                        args.clear();
+                    }
+                }
+                true
+            });
+        }
+        IpcPayload::Diagnostics { report } => {
+            report
+                .connected_mcp_clients
+                .retain(|id| id == &grants.client_id);
+            if !grants.allow_clipboard_read {
+                report.clipboard_stats = dotools_protocol::ClipboardStats {
+                    total_entries: 0,
+                    pinned_entries: 0,
+                    total_bytes: 0,
+                    pinned_bytes: 0,
+                    quota_paused: false,
+                };
+            }
+            if !grants.allow_reminders_summary_read {
+                report.active_reminders = 0;
+            }
+            if !grants.allow_search_apps {
+                report.indexed_apps = 0;
+            }
+            if !grants.allow_search_files {
+                report.indexed_files = 0;
+            }
+        }
+        _ => (),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dotools_platform::{DiscoveredApp, read_jsonrpc_response, write_jsonrpc_request};
+    use dotools_protocol::{HelloRequest, OperationStatus, ScheduleSpec};
+    use dotools_storage::PluginStore;
+    use serde_json::json;
+    use tokio::io::DuplexStream;
+    use uuid::Uuid;
+
+    struct Fixture(Arc<Host>);
+    impl Fixture {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("dotools-ipc-{}", Uuid::new_v4()));
+            Self(Arc::new(Host {
+                service: AppService::open_default(root, false).unwrap(),
+                reminder_creates: Mutex::new(()),
+            }))
+        }
+
+        fn connect(&self) -> BufReader<DuplexStream> {
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            let peer = VerifiedPeerIdentity {
+                os_uid_or_sid: "uid:test".into(),
+                peer_pid: Some(23),
+            };
+            tokio::spawn(handle_connection(self.0.clone(), server, peer, slot()));
+            BufReader::new(client)
+        }
+
+        async fn command(&self, cid: &str, cmd: IpcCommand) -> DomainResult<IpcPayload> {
+            self.0
+                .clone()
+                .dispatch(cid.into(), meta(), cmd, slot())
+                .await
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0.service.storage.paths().root);
+        }
+    }
+
+    fn slot() -> Arc<OwnedSemaphorePermit> {
+        Arc::new(Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap())
+    }
+    fn meta() -> RequestMeta {
+        RequestMeta {
+            request_id: Uuid::new_v4().to_string(),
+            idempotency_key: None,
+            timeout_ms: None,
+        }
+    }
+    fn hello(label: &str, pid: u32, version: u32) -> JsonRpcRequest {
+        JsonRpcRequest::hello(
+            "first",
+            HelloRequest {
+                protocol_version: version,
+                client_name: label.into(),
+                client_version: "test".into(),
+                pid,
+            },
+        )
+    }
+    async fn exchange(
+        io: &mut BufReader<DuplexStream>,
+        req: JsonRpcRequest,
+    ) -> DomainResult<IpcResult> {
+        write_jsonrpc_request(io.get_mut(), &req).await.unwrap();
+        match read_jsonrpc_response(io).await.unwrap() {
+            JsonRpcResponse::Ok { id, result, .. } => {
+                assert_eq!(req.id, id);
+                Ok(*result)
+            }
+            JsonRpcResponse::Err { id, error, .. } => {
+                assert_eq!(req.id, id);
+                Err(error.data)
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn hello_is_mandatory_pid_checked_and_session_bound() {
+        let f = Fixture::new();
+        for (req, code) in [
+            (
+                JsonRpcRequest::command(meta(), IpcCommand::Ping),
+                ErrorCode::ProtocolMismatch,
+            ),
+            (hello("client", 23, 999), ErrorCode::ProtocolMismatch),
+            (
+                hello("client", 24, IPC_PROTOCOL_VERSION),
+                ErrorCode::PermissionDenied,
+            ),
+            (
+                hello("  ", 23, IPC_PROTOCOL_VERSION),
+                ErrorCode::ValidationFailed,
+            ),
+        ] {
+            assert_eq!(
+                exchange(&mut f.connect(), req).await.unwrap_err().code,
+                code
+            );
+        }
+        let mut io = f.connect();
+        let IpcResult::Hello(reply) = exchange(&mut io, hello("client", 23, IPC_PROTOCOL_VERSION))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(reply.assigned_client_id.starts_with("mcp-"));
+        let mut bad = meta();
+        bad.timeout_ms = Some(0);
+        assert_eq!(
+            exchange(&mut io, JsonRpcRequest::command(bad, IpcCommand::Ping))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::ValidationFailed
+        );
+        let IpcResult::Payload(payload) =
+            exchange(&mut io, JsonRpcRequest::command(meta(), IpcCommand::Ping))
+                .await
+                .unwrap()
+        else {
+            panic!()
+        };
+        assert!(matches!(*payload, IpcPayload::Pong { .. }));
+        assert_eq!(
+            exchange(&mut io, hello("other", 23, IPC_PROTOCOL_VERSION))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::ProtocolMismatch
+        );
+    }
+
+    #[tokio::test]
+    async fn reminder_replays_are_private_and_concurrent_retries_create_once() {
+        let f = Fixture::new();
+        let create = || {
+            f.0.clone().dispatch(
+                "owner".into(),
+                RequestMeta {
+                    idempotency_key: Some("same".into()),
+                    ..meta()
+                },
+                IpcCommand::CreateReminder {
+                    title: "tea".into(),
+                    body: Some("private".into()),
+                    on_click_url: Some("https://example.com/private".into()),
+                    schedule: ScheduleSpec::RelativeSeconds { delay_seconds: 60 },
+                },
+                slot(),
+            )
+        };
+        let (a, b) = tokio::join!(create(), create());
+        let a = a.unwrap();
+        assert_eq!(a, b.unwrap());
+        assert!(!json!(a).to_string().contains("private"));
+        let IpcPayload::ReminderMutated { reminder, .. } = a else {
+            panic!()
+        };
+        let storage = &f.0.service.storage;
+        assert_eq!(storage.list_reminders(true).unwrap().len(), 1);
+        assert_eq!(
+            storage
+                .get_reminder(&reminder.id)
+                .unwrap()
+                .unwrap()
+                .body
+                .as_deref(),
+            Some("private")
+        );
+        let change = IpcCommand::UpdateReminder {
+            reminder_id: reminder.id,
+            expected_revision: 1,
+            title: Some("changed".into()),
+            body: None,
+            schedule: None,
+        };
+        assert_eq!(
+            f.command("other", change.clone()).await.unwrap_err().code,
+            ErrorCode::PermissionDenied
+        );
+        let result = f.command("owner", change).await.unwrap();
+        assert!(!json!(result).to_string().contains("private"));
+        let IpcPayload::Reminders { occurrences, .. } = f
+            .command(
+                "owner",
+                IpcCommand::ListReminders {
+                    include_inactive: false,
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(occurrences.len(), 1);
+        assert_eq!(occurrences[0].definition_revision, 2);
+    }
+
+    fn manifest() -> String {
+        json!({
+            "schema_version":1,"api_version":1,"id":"test-plugin","name":"demo","version":"1",
+            "runtime":"declarative","triggers":[{"type":"keyword","keywords":["hello"]}],
+            "preferences":[{"key":"password","label":"Password","type":"secret","default":"hidden-secret"}],
+            "action":{"type":"delay","duration_ms":180}
+        }).to_string()
+    }
+
+    #[tokio::test]
+    async fn source_grant_never_releases_secret_defaults_or_candidate_paths() {
+        let f = Fixture::new();
+        let create = |as_draft| IpcCommand::CreatePlugin {
+            manifest_json: manifest(),
+            as_draft,
+        };
+        let draft = f.command("owner", create(true)).await.unwrap();
+        assert!(!json!(draft).to_string().contains("hidden-secret"));
+        f.command("owner", create(false)).await.unwrap();
+        let read = IpcCommand::GetPlugin {
+            plugin_id: "test-plugin".into(),
+        };
+        assert!(matches!(
+            f.command("owner", read.clone()).await.unwrap(),
+            IpcPayload::PluginDetail {
+                manifest: None,
+                raw_manifest_json: None,
+                ..
+            }
+        ));
+        let mut grants = ClientPrivacyGrants::conservative_default("owner");
+        grants.allow_plugin_source_read = true;
+        f.0.service.set_client_grants_ui(&grants).unwrap();
+        let detail = f.command("owner", read).await.unwrap();
+        assert!(matches!(
+            detail,
+            IpcPayload::PluginDetail {
+                manifest: Some(_),
+                raw_manifest_json: Some(_),
+                ..
+            }
+        ));
+        assert!(!json!(detail).to_string().contains("hidden-secret"));
+        let approval = f
+            .command(
+                "owner",
+                IpcCommand::DeletePlugin {
+                    plugin_id: "test-plugin".into(),
+                    expected_revision: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let IpcPayload::ApprovalPending { approval, .. } = approval else {
+            panic!()
+        };
+        assert!(approval.candidate_snapshot_path.is_none());
+        assert!(
+            f.0.service.list_pending_approvals_ui().unwrap()[0]
+                .candidate_snapshot_path
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn timeout_does_not_strand_an_in_flight_workflow() {
+        let f = Fixture::new();
+        f.command(
+            "owner",
+            IpcCommand::CreatePlugin {
+                manifest_json: manifest(),
+                as_draft: false,
+            },
+        )
+        .await
+        .unwrap();
+        let err =
+            f.0.clone()
+                .dispatch(
+                    "owner".into(),
+                    RequestMeta {
+                        timeout_ms: Some(40),
+                        ..meta()
+                    },
+                    IpcCommand::RunPlugin {
+                        plugin_id: "test-plugin".into(),
+                        input: None,
+                    },
+                    slot(),
+                )
+                .await
+                .unwrap_err();
+        assert_eq!(err.code, ErrorCode::OutcomeUnknown);
+        let storage = &f.0.service.storage;
+        let id = storage.list_pending_operations(Some("owner")).unwrap()[0]
+            .operation_id
+            .clone();
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if storage.get_operation(&id).unwrap().unwrap().status == OperationStatus::Succeeded
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn history_and_pins_require_separate_path_access() {
+        let f = Fixture::new();
+        let service = &f.0.service;
+        for (kind, target, title) in [
+            (
+                ItemKind::File,
+                ItemTarget::File {
+                    path: "/private/notes".into(),
+                },
+                "notes",
+            ),
+            (
+                ItemKind::Application,
+                ItemTarget::Application {
+                    app_id: "app:demo".into(),
+                    path: "/private/Demo.app".into(),
+                },
+                "Demo",
+            ),
+        ] {
+            let id = ItemId::new(format!("/private/{title}"));
+            service
+                .storage
+                .record_history_launch(&id, kind, title, Some("/private"), &target)
+                .unwrap();
+            service
+                .storage
+                .pin_item(&id, kind, title, Some("/private"), &target)
+                .unwrap();
+        }
+        for command in [
+            IpcCommand::ListRecentHistory { limit: None },
+            IpcCommand::ListPinnedItems,
+        ] {
+            let mut grants = ClientPrivacyGrants::conservative_default("reader");
+            grants.allow_history_read = true;
+            service.set_client_grants_ui(&grants).unwrap();
+            let restricted = json!(f.command("reader", command.clone()).await.unwrap()).to_string();
+            assert!(restricted.contains("Demo"));
+            assert!(!restricted.contains("private") && !restricted.contains("notes"));
+            grants.allow_search_files = true;
+            service.set_client_grants_ui(&grants).unwrap();
+            let mut payload = f.command("reader", command).await.unwrap();
+            assert!(json!(payload).to_string().contains("/private/notes"));
+            grants.allow_history_read = false;
+            assert_eq!(
+                project(&mut payload, &grants).unwrap_err().code,
+                ErrorCode::PermissionDenied
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn hides_application_paths_and_blocks_unsafe_input_before_dispatch() {
+        let f = Fixture::new();
+        f.0.service
+            .index_discovered_apps(&[DiscoveredApp {
+                app_id: "app:demo".into(),
+                name: "Demo".into(),
+                localized_name: None,
+                path: "/private/User/Demo.app".into(),
+                icon: Some("/private/icon".into()),
+            }])
+            .unwrap();
+        let search = |query: String| IpcCommand::SearchItems { query, limit: None };
+        let hits = f.command("client", search("Demo".into())).await.unwrap();
+        assert!(json!(hits).to_string().contains("Demo"));
+        assert!(!json!(hits).to_string().contains("/private"));
+        assert_eq!(
+            f.command("client", search("-".repeat(4096)))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::PayloadTooLarge
+        );
+        let unsafe_notification = IpcCommand::SendNotification {
+            title: "test".into(),
+            body: "test".into(),
+            on_click_url: Some("file:///tmp/private".into()),
+        };
+        assert_eq!(
+            f.command("client", unsafe_notification)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::ValidationFailed
+        );
+    }
 }
