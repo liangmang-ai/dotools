@@ -192,6 +192,13 @@ impl PluginManager {
     /// Load only a runnable, revision-bound version. Drafts and pending candidates
     /// have no execution entry point. Recheck client authorization in the host.
     pub fn execution_manifest(&self, id: &str) -> DomainResult<PluginManifest> {
+        self.execution_snapshot(id).map(|(_, manifest)| manifest)
+    }
+
+    /// Atomically returns the bound `(PluginRecord, PluginManifest)` execution snapshot so
+    /// both L1 and L2 executors operate strictly on the exact same `active_revision` and
+    /// `content_hash` verified during authorization (P0-03).
+    pub fn execution_snapshot(&self, id: &str) -> DomainResult<(PluginRecord, PluginManifest)> {
         let record = self.get_plugin(id)?;
         let manifest = self.current_manifest(&record)?;
         if record.status != PluginStatus::Active
@@ -203,7 +210,7 @@ impl PluginManager {
             ));
         }
         allowed(&manifest)?;
-        Ok(manifest)
+        Ok((record, manifest))
     }
 
     fn conflicts(&self, m: &PluginManifest) -> DomainResult<Vec<String>> {

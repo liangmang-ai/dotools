@@ -427,6 +427,49 @@ impl AppService {
         self.storage.save_client_grants(grants)
     }
 
+    /// Native host-UI entrypoint for creating a low-risk local User shortcut (bypasses MCP actor restrictions).
+    pub fn create_local_shortcut_ui(&self, manifest_json: &str) -> DomainResult<PluginRecord> {
+        let manifest = dotools_protocol::parse_strict_plugin_bytes(manifest_json.as_bytes())?;
+        if manifest.kind != dotools_protocol::PluginKind::Shortcut
+            || manifest.runtime != dotools_protocol::PluginRuntime::Declarative
+        {
+            return Err(DomainError::new(
+                ErrorCode::ValidationFailed,
+                "quick shortcut form only supports declarative shortcuts",
+            ));
+        }
+        if manifest
+            .permissions
+            .iter()
+            .any(dotools_protocol::Permission::is_high_risk)
+        {
+            return Err(DomainError::new(
+                ErrorCode::PermissionDenied,
+                "quick shortcut form only permits low-risk permissions",
+            ));
+        }
+        let existing_rev = self
+            .storage
+            .get_plugin(&manifest.id)?
+            .map(|r| r.active_revision);
+        let plan = dotools_storage::ActivationPlan {
+            manifest: manifest.clone(),
+            expected_revision: existing_rev,
+            origin: dotools_protocol::PluginOrigin::UserManual,
+            status: PluginStatus::Active,
+            approved_permissions: manifest.permissions.clone(),
+            actor_client_id: "host_ui".to_string(),
+            audit_action: "ui_create_shortcut".to_string(),
+            operation_id: None,
+            commit_draft_id: None,
+            idempotency_key: None,
+            request_hash: None,
+        };
+        let (record, _) = self.storage.activate_plugin(&plan)?;
+        let _ = self.refresh_index_from_storage();
+        Ok(record)
+    }
+
     // --- Plugin Execution & Logs ---
 
     pub async fn run_plugin_by_id(
@@ -441,8 +484,8 @@ impl AppService {
                 "third-party plugins are disabled in Safe Mode",
             ));
         }
-        // P0-03: Bind ONE immutable manifest snapshot before risk check and execution (eliminates TOCTOU).
-        let manifest = self.plugins.execution_manifest(plugin_id)?;
+        // P0-03: Bind ONE immutable `(record, manifest)` snapshot before risk check and execution (eliminates TOCTOU).
+        let (record, manifest) = self.plugins.execution_snapshot(plugin_id)?;
         if actor_client_id != "host_ui"
             && manifest
                 .permissions
@@ -481,9 +524,11 @@ impl AppService {
             return Err(e);
         }
 
-        // P1-07: Support L2 QuickJS plugins via isolated worker execution in addition to L1 declarative workflows.
+        // P1-07 & P0-03: Execute L2 QuickJS strictly on the bound `active_revision` inside isolated worker subprocess.
         if manifest.runtime == dotools_protocol::PluginRuntime::Js {
-            let js_res = self.execute_js_plugin(&manifest, input).await;
+            let js_res = self
+                .execute_js_plugin(&manifest, record.active_revision, input, cancel_rx)
+                .await;
             if let Ok(mut map) = self.active_cancellations.lock() {
                 map.remove(&op_id);
             }
@@ -1091,16 +1136,18 @@ impl AppService {
     async fn execute_js_plugin(
         &self,
         manifest: &PluginManifest,
+        bound_revision: u64,
         input: &str,
+        mut cancel_rx: watch::Receiver<bool>,
     ) -> DomainResult<dotools_protocol::ViewSpec> {
         let entry = manifest.entry.as_deref().ok_or_else(|| {
             DomainError::new(ErrorCode::ValidationFailed, "JS plugin missing `entry`")
         })?;
-        let rec = self.plugins.get_plugin(&manifest.id)?;
+        // P0-03: Use the exact bound_revision from `execution_snapshot` — never re-query active_revision.
         let rev_dir = self
             .storage
             .paths()
-            .revision_file(&manifest.id, rec.active_revision)
+            .revision_file(&manifest.id, bound_revision)
             .parent()
             .map(Path::to_path_buf)
             .ok_or_else(|| DomainError::new(ErrorCode::StorageError, "missing revision dir"))?;
@@ -1108,82 +1155,119 @@ impl AppService {
         let source = std::fs::read_to_string(&script_path).map_err(|e| {
             DomainError::new(
                 ErrorCode::NotFound,
-                format!("JS entry `{}` not found in active revision: {e}", entry),
+                format!(
+                    "JS entry `{}` not found in bound revision {bound_revision}: {e}",
+                    entry
+                ),
             )
         })?;
-        let input_owned = input.to_string();
-        let timeout = std::time::Duration::from_secs(3);
 
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(dir) = exe.parent()
-        {
-            let worker_name = if cfg!(windows) {
-                "dotools-plugin-worker.exe"
-            } else {
-                "dotools-plugin-worker"
-            };
-            let worker_path = dir.join(worker_name);
-            if worker_path.is_file() {
-                let req = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": "host-js-1",
-                    "method": "render",
-                    "params": { "source": source, "input": input_owned }
-                })
-                .to_string();
-                let mut child = tokio::process::Command::new(worker_path)
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                    .map_err(|e| {
-                        DomainError::new(
-                            ErrorCode::Internal,
-                            format!("failed spawning dotools-plugin-worker: {e}"),
-                        )
-                    })?;
-                if let Some(mut stdin) = child.stdin.take() {
-                    use tokio::io::AsyncWriteExt;
-                    let _ = stdin.write_all(format!("{req}\n").as_bytes()).await;
-                    let _ = stdin.shutdown().await;
-                }
-                let output = tokio::time::timeout(timeout, child.wait_with_output())
-                    .await
-                    .map_err(|_| {
-                        DomainError::new(ErrorCode::Timeout, "JS plugin worker timed out (3s)")
-                    })?
-                    .map_err(|e| {
-                        DomainError::new(ErrorCode::Internal, format!("worker wait failed: {e}"))
-                    })?;
-                let val: serde_json::Value =
-                    serde_json::from_slice(&output.stdout).map_err(|e| {
-                        DomainError::new(
-                            ErrorCode::ValidationFailed,
-                            format!("invalid worker JSON output: {e}"),
-                        )
-                    })?;
-                if let Some(result) = val.get("result") {
-                    let view: dotools_protocol::ViewSpec = serde_json::from_value(result.clone())
-                        .map_err(|e| {
-                        DomainError::new(
-                            ErrorCode::ValidationFailed,
-                            format!("invalid ViewSpec from worker: {e}"),
-                        )
-                    })?;
-                    return Ok(view);
-                }
+        // Strict subprocess isolation (PRD §9.2): NEVER execute plugin JS in-process inside the host.
+        let worker_path = std::env::var_os("DOTOOLS_WORKER_BIN")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let exe = std::env::current_exe().ok()?;
+                let dir = exe.parent()?;
+                let name = if cfg!(windows) {
+                    "dotools-plugin-worker.exe"
+                } else {
+                    "dotools-plugin-worker"
+                };
+                let candidate = dir.join(name);
+                candidate.is_file().then_some(candidate)
+            })
+            .ok_or_else(|| {
+                DomainError::new(
+                    ErrorCode::Internal,
+                    "isolated `dotools-plugin-worker` binary not found; refusing in-process JS execution",
+                )
+            })?;
+
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "host-js-1",
+            "method": "render",
+            "params": { "source": source, "input": input }
+        })
+        .to_string();
+        let mut child = tokio::process::Command::new(worker_path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| {
+                DomainError::new(
+                    ErrorCode::Internal,
+                    format!("failed spawning dotools-plugin-worker: {e}"),
+                )
+            })?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use tokio::io::AsyncWriteExt;
+            let _ = stdin.write_all(format!("{req}\n").as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        }
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| DomainError::new(ErrorCode::Internal, "missing worker stdout pipe"))?;
+        let read_fut = async {
+            use tokio::io::AsyncReadExt;
+            let mut buf = Vec::new();
+            let mut limited = (&mut stdout).take(128 * 1024 + 1);
+            limited.read_to_end(&mut buf).await.map_err(|e| {
+                DomainError::new(ErrorCode::Internal, format!("worker read failed: {e}"))
+            })?;
+            let status = child.wait().await.map_err(|e| {
+                DomainError::new(ErrorCode::Internal, format!("worker wait failed: {e}"))
+            })?;
+            if !status.success() {
                 return Err(DomainError::new(
-                    ErrorCode::ValidationFailed,
-                    "JS plugin worker returned an error",
+                    ErrorCode::Internal,
+                    format!("worker exited with status {status}"),
                 ));
             }
-        }
+            Ok(buf)
+        };
 
-        tokio::task::spawn_blocking(move || {
-            dotools_plugin::quickjs_worker::execute(&source, &input_owned, timeout)
-        })
-        .await
-        .map_err(|e| DomainError::new(ErrorCode::Internal, format!("JS task join failed: {e}")))?
+        let raw_stdout = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                let _ = child.kill().await;
+                return Err(DomainError::new(ErrorCode::OperationCancelled, "JS plugin execution cancelled"));
+            }
+            res = tokio::time::timeout(std::time::Duration::from_secs(3), read_fut) => {
+                match res {
+                    Ok(inner) => inner?,
+                    Err(_) => {
+                        let _ = child.kill().await;
+                        return Err(DomainError::new(ErrorCode::Timeout, "JS plugin worker timed out (3s)"));
+                    }
+                }
+            }
+        };
+
+        let val: serde_json::Value = serde_json::from_slice(&raw_stdout).map_err(|e| {
+            DomainError::new(
+                ErrorCode::ValidationFailed,
+                format!("invalid worker JSON output: {e}"),
+            )
+        })?;
+        if let Some(result) = val.get("result") {
+            let view: dotools_protocol::ViewSpec =
+                serde_json::from_value(result.clone()).map_err(|e| {
+                    DomainError::new(
+                        ErrorCode::ValidationFailed,
+                        format!("invalid ViewSpec from worker: {e}"),
+                    )
+                })?;
+            return Ok(view);
+        }
+        Err(DomainError::new(
+            ErrorCode::ValidationFailed,
+            "JS plugin worker returned an error",
+        ))
     }
 }
 

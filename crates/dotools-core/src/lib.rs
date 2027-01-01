@@ -564,6 +564,60 @@ mod tests {
             "deleted plugin must not remain in search index"
         );
 
+        // Verify native host UI QuickShortcutForm creation works end-to-end without MCP host_ui rejection
+        let ui_sc_manifest = r#"{
+            "schema_version": 1,
+            "api_version": 1,
+            "id": "ui-shortcut-demo",
+            "name": "本地快捷指令",
+            "version": "1.0.0",
+            "kind": "shortcut",
+            "runtime": "declarative",
+            "triggers": [{"type": "keyword", "keywords": ["bdkj"]}],
+            "permissions": [{"kind": "open_url", "schemes": ["https"]}],
+            "action": {"type": "open_url", "url": "https://example.com"}
+        }"#;
+        let ui_rec = svc.create_local_shortcut_ui(ui_sc_manifest).unwrap();
+        assert_eq!(ui_rec.origin, dotools_protocol::PluginOrigin::UserManual);
+        assert!(
+            svc.search_local("bdkj", 5)
+                .unwrap()
+                .iter()
+                .any(|i| i.title == "本地快捷指令")
+        );
+
+        // Verify SDK `SecondaryAction` (`title`, `clipboard_set`, `destructive`) and `Pagination` match worker protocol 1:1
+        let sdk_js = r#"
+            function main(input) {
+                return {
+                    view: "list",
+                    title: "SDK Check",
+                    state: { state: "ready" },
+                    items: [{
+                        id: "item-1",
+                        kind: "plugin",
+                        target: { target_kind: "url", url: "https://example.com" },
+                        title: "Copy",
+                        primary_action: { type: "clipboard_set", text: input || "ok" },
+                        secondary_actions: [{
+                            id: "a1",
+                            title: "Copy Value",
+                            action: { type: "clipboard_set", text: "v" },
+                            destructive: false
+                        }]
+                    }],
+                    pagination: { query_id: 1, offset: 0, limit: 10, total: 1, has_more: false }
+                };
+            }
+        "#;
+        let sdk_view = dotools_plugin::quickjs_worker::execute(
+            sdk_js,
+            "hello",
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        assert!(matches!(sdk_view, dotools_protocol::ViewSpec::List { .. }));
+
         // P0-01: Relocating data_root must NOT delete referenced snapshots on reopen
         let moved_dir =
             std::env::temp_dir().join(format!("dotools-codex-moved-{}", Uuid::new_v4()));

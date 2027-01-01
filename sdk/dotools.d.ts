@@ -1,7 +1,7 @@
 /**
  * DoTools L2 QuickJS Plugin SDK Type Definitions (API v1)
  *
- * Matches `crates/dotools-protocol/src/ui.rs` and `plugin.rs` 1:1.
+ * Matches `crates/dotools-protocol/src/ui.rs` and `crates/dotools-protocol/src/plugin.rs` 1:1.
  * Runtime Sandbox Guarantees (PRD §9.2):
  * - Executed inside isolated `dotools-plugin-worker` subprocess (QuickJS)
  * - Hard memory cap: 32 MiB; hard CPU/wall timeout: 3,000 ms
@@ -21,40 +21,59 @@ export type ItemKind =
   | "calculator"
   | "builtin_command";
 
+export type IfRunningPolicy = "focus" | "new_instance" | "skip";
+
 export type ActionSpec =
-  | { type: "open_url"; url: string; allow_retry?: boolean }
-  | { type: "open_path"; path: string; allow_retry?: boolean }
-  | { type: "launch_app"; app_id: string; args?: string[]; allow_retry?: boolean }
-  | { type: "notify"; title: string; body: string; allow_retry?: boolean }
-  | { type: "copy_text"; text: string; allow_retry?: boolean }
-  | { type: "prompt_handover"; message: string };
+  | { type: "open_url"; url: string }
+  | { type: "open_path"; path: string }
+  | { type: "launch_app"; app_id: string; args?: string[]; if_running?: IfRunningPolicy }
+  | { type: "search_template"; url_template: string; encode_query?: boolean }
+  | { type: "delay"; duration_ms: number }
+  | { type: "wait_window"; app_or_title: string; timeout_ms: number }
+  | { type: "notify"; title: string; body: string }
+  | { type: "clipboard_set"; text: string }
+  | { type: "prompt_handover"; message: string }
+  | { type: "run_plugin"; plugin_id: string; input?: string }
+  | { type: "invoke_target"; target_id: string; action: string };
 
 export interface SecondaryAction {
   id: string;
   title: string;
   shortcut_hint?: string;
-  destructive?: boolean;
   action: ActionSpec;
+  destructive?: boolean;
 }
+
+export type ItemTarget =
+  | { target_kind: "application"; app_id: string; executable_path?: string }
+  | { target_kind: "file"; path: string }
+  | { target_kind: "directory"; path: string }
+  | { target_kind: "url"; url: string }
+  | { target_kind: "plugin"; plugin_id: string }
+  | { target_kind: "clipboard_entry"; entry_id: string }
+  | { target_kind: "reminder"; reminder_id: string }
+  | { target_kind: "builtin"; command: string };
 
 export interface SearchItem {
   id: string;
   kind: ItemKind;
+  target: ItemTarget;
   title: string;
   subtitle?: string;
-  icon?: string;
-  target: Record<string, unknown>;
-  primary_action: ActionSpec;
-  secondary_actions?: SecondaryAction[];
   source_hint?: string;
+  icon?: string;
   badge?: string;
   pinned?: boolean;
   stale?: boolean;
+  primary_action: ActionSpec;
+  secondary_actions?: SecondaryAction[];
 }
 
 export interface Pagination {
-  page: number;
-  page_size: number;
+  query_id: number;
+  offset: number;
+  limit: number;
+  total: number;
   has_more: boolean;
 }
 

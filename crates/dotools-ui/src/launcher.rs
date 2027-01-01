@@ -177,22 +177,36 @@ impl LauncherWindow {
                                 .collect::<Vec<_>>()
                                 .join(", ")
                         };
-                        let preview_summary =
-                            match self.service.preview_approval_ui(&record.operation_id) {
-                                Ok(preview) => {
-                                    let m = &preview.candidate;
-                                    let before_ver = preview
-                                        .before
-                                        .as_ref()
-                                        .map(|b| format!("v{} -> ", b.version))
-                                        .unwrap_or_default();
-                                    format!(
-                                        "{} ({before_ver}v{}, {:?}/{:?}) — {}",
-                                        m.name, m.version, m.kind, m.runtime, record.diff_summary
-                                    )
-                                }
-                                Err(_) => record.diff_summary.clone(),
-                            };
+                        let preview_summary = match self
+                            .service
+                            .preview_approval_ui(&record.operation_id)
+                        {
+                            Ok(preview) => {
+                                let m = &preview.candidate;
+                                let before_ver = preview
+                                    .before
+                                    .as_ref()
+                                    .map(|b| format!("v{} -> ", b.version))
+                                    .unwrap_or_default();
+                                let action_detail = if let Some(ref act) = m.action {
+                                    format!("动作: {act:?}")
+                                } else if let Some(ref wf) = m.workflow {
+                                    let steps = wf
+                                        .steps
+                                        .iter()
+                                        .map(|s| format!("{}:{:?}", s.id, s.action))
+                                        .collect::<Vec<_>>()
+                                        .join(" -> ");
+                                    format!("工作流({}步): {steps}", wf.steps.len())
+                                } else if let Some(ref entry) = m.entry {
+                                    format!("JS入口: {entry}")
+                                } else {
+                                    record.action_summary.clone()
+                                };
+                                format!("{} ({before_ver}v{}) · {action_detail}", m.name, m.version)
+                            }
+                            Err(_) => record.diff_summary.clone(),
+                        };
                         ApprovalDisplayItem {
                             record,
                             preview_summary,
@@ -431,21 +445,8 @@ impl LauncherWindow {
         };
         let svc = self.service.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.tokio.spawn(async move {
-            let res = svc
-                .dispatch_ipc_command(
-                    "host_ui",
-                    &dotools_protocol::RequestMeta {
-                        request_id: uuid::Uuid::new_v4().to_string(),
-                        idempotency_key: None,
-                        timeout_ms: None,
-                    },
-                    dotools_protocol::IpcCommand::CreatePlugin {
-                        manifest_json,
-                        as_draft: false,
-                    },
-                )
-                .await;
+        self.tokio.spawn_blocking(move || {
+            let res = svc.create_local_shortcut_ui(&manifest_json);
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
