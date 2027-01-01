@@ -1,0 +1,11 @@
+DoTools
+Copyright 2026-2027 DoTools Contributors (liangmang-ai)
+
+This product includes software developed under the Apache License, Version 2.0.
+
+Third-Party Notices:
+- `nucleo-matcher` (MPL-2.0): Used as an unmodified library dependency for fuzzy
+  search matching. In accordance with Mozilla Public License 2.0 §3.2, source
+  code for `nucleo-matcher` is publicly available from crates.io and
+  https://github.com/helix-editor/nucleo.
+- Full third-party license audit: see `docs/THIRD_PARTY_LICENSES.md`.

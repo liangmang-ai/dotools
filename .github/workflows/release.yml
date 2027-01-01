@@ -1,0 +1,68 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package-macos:
+    strategy:
+      matrix:
+        include:
+          - os: macos-14
+            arch: arm64
+          - os: macos-15-intel
+            arch: x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binaries
+        run: cargo build --release --locked
+      - name: Package DoTools.app & tarball
+        run: ./scripts/package-macos.sh "dist" "${{ matrix.arch }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dotools-macos-${{ matrix.arch }}
+          path: dist/*
+
+  package-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binaries
+        run: cargo build --release --locked
+      - name: Package portable Windows ZIP
+        shell: pwsh
+        run: ./scripts/package-windows.ps1 -OutDir "dist" -Arch "x64"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dotools-windows-x64
+          path: dist/*
+
+  publish-release:
+    needs: [package-macos, package-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate combined SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" release-assets/* \
+            --title "DoTools ${GITHUB_REF_NAME}" \
+            --generate-notes

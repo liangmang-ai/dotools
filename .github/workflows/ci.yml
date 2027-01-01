@@ -24,8 +24,14 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run workspace unit & integration tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
       - name: Run Clippy with warnings denied
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run architectural, example & SDK worker checks
+        shell: bash
+        run: ./scripts/ci-check.sh
+      - name: Run benchmark script unit tests
+        shell: bash
+        run: python3 -m unittest benchmarks/test_benchmark.py || python -m unittest benchmarks/test_benchmark.py
       - name: Build release binaries
-        run: cargo build --release
+        run: cargo build --release --locked

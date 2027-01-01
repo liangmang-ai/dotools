@@ -1,0 +1,37 @@
+name: Community Plugin Showcase / Submission
+description: Share an L1 declarative or L2 QuickJS plugin with the DoTools community
+labels: ["plugin"]
+body:
+  - type: input
+    id: plugin_id
+    attributes:
+      label: Plugin ID & Name
+      placeholder: "e.g., exchange-rate — Offline Currency Converter"
+    validations:
+      required: true
+  - type: dropdown
+    id: runtime
+    attributes:
+      label: Plugin Runtime
+      options:
+        - L1 Declarative Shortcut (plugin.json)
+        - L1 Declarative Workflow (plugin.json)
+        - L2 Isolated QuickJS (plugin.json + main.js)
+    validations:
+      required: true
+  - type: input
+    id: repo_url
+    attributes:
+      label: Repository / Bundle URL
+      placeholder: "https://github.com/..."
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Validation Checklist
+      options:
+        - label: Passes `dotools plugin validate` with zero errors
+          required: true
+        - label: Uses least-privilege permissions only
+          required: true

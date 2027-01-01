@@ -1,0 +1,35 @@
+name: Bug Report
+description: Report a bug on macOS or Windows
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel x86_64)
+        - Windows 11 (x64)
+        - Windows 10 (x64)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: DoTools Version / Commit
+      placeholder: "v0.1.0 or git commit hash"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: "1. Start DoTools...\n2. Type...\n3. Observe..."
+    validations:
+      required: true
+  - type: textarea
+    id: diag
+    attributes:
+      label: Redacted Diagnostics (`dotools diag`)
+      description: Output of `dotools diag` (automatically redacted).
+      render: json
