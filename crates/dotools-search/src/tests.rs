@@ -1,0 +1,399 @@
+use super::*;
+use crate::index::file_item;
+use chrono::{Duration, Utc};
+use dotools_platform::{DiscoveredApp, NoopPlatformSearch, PlatformFileHit, PlatformSearch};
+use dotools_protocol::*;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "dotools-search-{}-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_micros(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+    fn file(&self, path: &str) -> PathBuf {
+        let p = self.0.join(path);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, []).unwrap();
+        p
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn app(path: &str) -> DiscoveredApp {
+    DiscoveredApp {
+        app_id: "app:wechat".into(),
+        name: "WeChat".into(),
+        localized_name: Some("微信".into()),
+        path: path.into(),
+        icon: None,
+    }
+}
+
+#[test]
+fn s04_chinese_pinyin_initials_resolve_distinct_launch_targets() {
+    let mut index = SearchIndex::default();
+    let first = index.index_app(&app("/Applications/WeChat.app"));
+    index.index_app(&app("/other/WeChat.app"));
+    for q in ["wx", "WX", "微信", "weixin", "wexn", "WeChat"] {
+        let hits = index.search(q, 5);
+        assert_eq!(hits.len(), 2, "{q}");
+        assert_ne!(hits[0].source_hint, hits[1].source_hint);
+        let item = hits.iter().find(|item| item.id == first).unwrap();
+        assert!(
+            matches!(&item.primary_action, ActionSpec::LaunchApp { app_id, .. } if app_id == "/Applications/WeChat.app")
+        );
+    }
+}
+
+#[test]
+fn shortcuts_aliases_prefixes_win_over_pins_and_frecency() {
+    let mut index = SearchIndex::default();
+    let mut m = parse_strict_plugin_str(r#"{
+        "schema_version":1,"api_version":1,"version":"1","id":"chick","name":"小鸡",
+        "runtime":"declarative","kind":"shortcut","triggers":[{"type":"keyword","keywords":["game"]},{"type":"prefix","keywords":["find"]}],
+        "metadata":{"aliases":"chick,play"},"action":{"type":"open_url","url":"https://example.org"},
+        "permissions":[{"kind":"open_url","schemes":["https"]}]}"#).unwrap();
+    let id = index.index_plugin(&m);
+    let item = file_item(Path::new("/gameplay"), false);
+    index.upsert(item.clone(), &[]);
+    index.set_pinned(&item, Some(1));
+    for _ in 0..100 {
+        index.record_execution(&item, ExecutionOutcome::Succeeded, false);
+    }
+    for q in ["xj", "xiaoji", "game", "PLAY", "小鸡"] {
+        assert_eq!(index.search(q, 1)[0].id, id, "{q}");
+    }
+    let hit = index.search("FIND Rust 中文", 1).pop().unwrap();
+    assert!(
+        matches!(hit.primary_action, ActionSpec::RunPlugin { input: Some(s), .. } if s=="Rust 中文")
+    );
+    m.kind = PluginKind::Plugin;
+    m.id = "other".into();
+    m.name = "插件".into();
+    index.index_plugin(&m);
+    assert_eq!(index.search("chajian", 1)[0].kind, ItemKind::Plugin);
+}
+
+struct Platform(Vec<PathBuf>);
+impl PlatformSearch for Platform {
+    fn search_files<'s, 'q, 'f>(
+        &'s self,
+        _: &'q str,
+        limit: usize,
+    ) -> Pin<Box<dyn Future<Output = DomainResult<Vec<PlatformFileHit>>> + Send + 'f>>
+    where
+        's: 'f,
+        'q: 'f,
+        Self: 'f,
+    {
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            Ok(self
+                .0
+                .iter()
+                .take(limit)
+                .map(|p| PlatformFileHit {
+                    name: p.file_name().unwrap().to_string_lossy().into_owned(),
+                    path: p.clone(),
+                    is_dir: false,
+                })
+                .collect())
+        })
+    }
+}
+
+#[tokio::test]
+async fn s05_custom_directory_pinyin_and_system_fusion() {
+    let temp = Temp::new();
+    let local = temp.file("docs/项目预算明细.xlsx");
+    let mut index = SearchIndex::default();
+    index.scan_directory(&temp.0).unwrap();
+    for q in [
+        "项目",
+        "预算明细",
+        "xiangmuyusuanmingxi",
+        "xmysmx",
+        "xmysmx.xlsx",
+        "xlsx",
+    ] {
+        assert_eq!(index.search(q, 10)[0].title, "项目预算明细.xlsx", "{q}");
+    }
+    let remote = PathBuf::from("/other/项目预算明细.xlsx");
+    let mut session = SearchSession::new(Arc::new(Platform(vec![
+        local,
+        remote.clone(),
+        remote,
+        "/src/.git/项目预算明细.xlsx".into(),
+    ])));
+    let first = session.begin(&index, "xmysmx", 10);
+    assert!(!first.is_final);
+    assert_eq!(first.items.len(), 1);
+    let late = session.take_extension().unwrap().await;
+    let merged = session.merge(late).unwrap();
+    assert!(merged.is_final);
+    assert_eq!(merged.items.len(), 2);
+    assert_ne!(merged.items[0].source_hint, merged.items[1].source_hint);
+}
+
+#[test]
+fn s06_history_requires_success_and_never_clears_pins_or_leaks_private_items() {
+    let mut index = SearchIndex::default();
+    let a = file_item(Path::new("/a/target"), false);
+    let b = file_item(Path::new("/b/target"), false);
+    index.upsert(a.clone(), &[]);
+    index.upsert(b.clone(), &[]);
+    assert_eq!(index.search("target", 2)[0].id, a.id);
+    assert!(!index.record_execution(&b, ExecutionOutcome::Failed, false));
+    assert!(!index.record_execution(&b, ExecutionOutcome::OutcomeUnknown, false));
+    assert!(!index.record_execution(&b, ExecutionOutcome::Succeeded, true));
+    for kind in [ItemKind::Clipboard, ItemKind::Reminder] {
+        let mut private = b.clone();
+        private.kind = kind;
+        assert!(!index.record_execution(&private, ExecutionOutcome::Succeeded, false));
+    }
+    assert!(index.search("", 5).is_empty());
+    assert!(index.record_execution(&b, ExecutionOutcome::Succeeded, false));
+    assert_eq!(index.search("target", 2)[0].id, b.id);
+    index.set_pinned(&a, Some(1));
+    assert!(index.search("  ", 2)[0].pinned);
+    index.remove_history(&b.id);
+    assert_eq!(index.search("", 2).len(), 1);
+    index.record_execution(&b, ExecutionOutcome::Succeeded, false);
+    index.clear_history();
+    assert_eq!(index.search("", 2)[0].id, a.id);
+    index.set_pinned(&a, None);
+    assert!(index.search("", 2).is_empty());
+    assert_eq!(index.search("target", 2)[0].id, a.id);
+}
+
+#[test]
+fn s06_storage_snapshot_stale_and_frequency_decay() {
+    let mut index = SearchIndex::default();
+    let history = |path, days, count, stale| {
+        let item = file_item(Path::new(path), false);
+        HistoryEntry {
+            item_id: item.id,
+            kind: item.kind,
+            title: item.title,
+            subtitle: None,
+            target: item.target,
+            use_count: count,
+            last_used_at: Utc::now() - Duration::days(days),
+            stale,
+        }
+    };
+    let recent = history("/z/doc", 0, 3, false);
+    let old = history("/a/doc", 365, 200, false);
+    let stale = history("/b/gone", 1, 2, true);
+    let pin = PinnedItem {
+        item_id: old.item_id.clone(),
+        kind: old.kind,
+        title: old.title.clone(),
+        subtitle: None,
+        target: old.target.clone(),
+        sort_order: 0,
+        pinned_at: Utc::now(),
+    };
+    index.set_recent(&[old.clone(), recent.clone(), stale], &[]);
+    assert_eq!(index.search("doc", 2)[0].id, recent.item_id);
+    assert!(index.search("gone", 1)[0].stale);
+    index.set_recent(&[recent], &[pin]);
+    assert_eq!(index.search("", 2)[0].id, old.item_id);
+    assert!(index.search("gone", 1).is_empty());
+}
+
+#[tokio::test]
+async fn s07_stale_and_cancelled_batches_cannot_replace_selection() {
+    let mut index = SearchIndex::default();
+    index.index_app(&app("/a"));
+    index.index_app(&app("/b"));
+    let mut session = SearchSession::new(Arc::new(Platform(vec!["/wx".into()])));
+    let old = session.begin(&index, "we", 3);
+    let previous = session.take_extension().unwrap();
+    let initial = session.begin(&index, "wx", 3);
+    assert!(initial.query_id > old.query_id);
+    assert!(session.merge(previous.await).is_none());
+    let selected = initial.items[1].clone();
+    assert!(session.select(Some(selected.id.clone())));
+    assert!(!session.select(Some(ItemId::new("missing"))));
+    let mut late = session.take_extension().unwrap().await;
+    let mut impostor = file_item(Path::new("/wrong"), false);
+    impostor.id = selected.id.clone();
+    late.items.insert(0, impostor);
+    let merged = session.merge(late.clone()).unwrap();
+    assert_eq!(merged.items[1], selected);
+    assert_eq!(session.selected_item_id(), Some(&selected.id));
+    assert_eq!(merged.items[2].title, "wx");
+    assert!(session.merge(late).is_none());
+    session.begin(&index, "wx", 3);
+    let next = session.take_extension().unwrap().await;
+    assert!(session.selected_item_id().is_none());
+    assert_eq!(session.merge(next).unwrap().items[0].title, "wx");
+    session.begin(&index, "wx", 1);
+    let future = session.take_extension().unwrap();
+    session.cancel();
+    assert!(session.merge(future.await).is_none());
+    assert!(session.begin(&index, "", 1).is_final);
+    assert!(session.take_extension().is_none());
+}
+
+#[test]
+fn exclusions_and_local_rescan_do_not_touch_siblings() {
+    let temp = Temp::new();
+    for name in [".git", "target", "node_modules", "Library/Caches", ".cache"] {
+        temp.file(&format!("{name}/private"));
+    }
+    let old = temp.file("a/old");
+    let unaffected = temp.file("b/keep");
+    let mut index = SearchIndex::default();
+    assert!(index.scan_volume(&temp.0, VolumeKind::Network).is_err());
+    assert_eq!(index.scan_directory(&temp.0).unwrap().indexed, 2);
+    assert!(index.search("private", 5).is_empty());
+    fs::remove_file(&old).unwrap();
+    fs::remove_file(unaffected).unwrap();
+    let new = temp.file("a/new");
+    let event = notify::Event::new(notify::EventKind::Any).add_path(new);
+    index.compensate(&temp.0, &event).unwrap();
+    assert!(index.search("old", 5).is_empty());
+    assert_eq!(index.search("new", 5).len(), 1);
+    assert_eq!(index.search("keep", 5).len(), 1);
+    fs::remove_dir_all(temp.0.join("a")).unwrap();
+    index.rescan_subtree(temp.0.join("a")).unwrap();
+    assert_eq!(index.indexed_files(), 1);
+    assert!(index.rescan_subtree(temp.0.parent().unwrap()).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn links_cannot_loop_or_escape_even_on_rescan() {
+    let root = Temp::new();
+    let outside = Temp::new();
+    root.file("a/ok");
+    outside.file("secret");
+    std::os::unix::fs::symlink(&root.0, root.0.join("a/loop")).unwrap();
+    std::os::unix::fs::symlink(&outside.0, root.0.join("link")).unwrap();
+    let mut index = SearchIndex::default();
+    assert_eq!(index.scan_directory(&root.0).unwrap().indexed, 1);
+    index.rescan_subtree(root.0.join("link")).unwrap();
+    assert!(index.search("secret", 1).is_empty());
+    assert_eq!(index.indexed_files(), 1);
+}
+
+#[tokio::test]
+async fn file_budget_and_disk_overflow_preserve_priority_and_rescan() {
+    let root = Temp::new();
+    let cache = Temp::new();
+    for i in 0..6 {
+        root.file(&format!("docs/文件{i}"));
+    }
+    let mut index = SearchIndex::new(IndexConfig {
+        max_indexed_files: 2,
+        ..Default::default()
+    });
+    let report = index.scan_directory(&root.0).unwrap();
+    assert!(report.truncated);
+    assert_eq!(index.indexed_files(), 2);
+    index.index_app(&app("/a"));
+    assert_eq!(index.search("wx", 1).len(), 1);
+    let mut index = SearchIndex::new(IndexConfig {
+        max_indexed_files: 0,
+        disk_cache_dir: Some(cache.0.clone()),
+        ..Default::default()
+    });
+    assert_eq!(index.scan_directory(&root.0).unwrap().spilled, 6);
+    let mut session = SearchSession::new(Arc::new(NoopPlatformSearch));
+    for expected in [6, 5] {
+        assert!(session.begin(&index, "wj", 10).items.is_empty());
+        let late = session.take_extension().unwrap().await;
+        assert_eq!(session.merge(late).unwrap().items.len(), expected);
+        if expected == 6 {
+            fs::remove_file(root.0.join("docs/文件0")).unwrap();
+            index.rescan_subtree(root.0.join("docs")).unwrap();
+        }
+    }
+    assert_eq!(index.indexed_files(), 0);
+}
+
+/// Run with cargo test -p dotools-search --release ten_thousand -- --nocapture.
+/// Keep wall-clock assertions out of CI, which runs on heterogeneous machines.
+#[test]
+fn ten_thousand_filenames_recall_and_latency_sample() {
+    let mut index = SearchIndex::default();
+    for i in 0..10_000 {
+        let title = format!("项目预算明细-{i:05}.xlsx");
+        index
+            .files
+            .hot
+            .insert(PathBuf::from(&title), crate::matching::Terms::new(&title));
+    }
+    for q in ["预算", "xiangmuyusuan", "xmysmx"] {
+        let mut elapsed = Vec::new();
+        let samples = if cfg!(debug_assertions) { 1 } else { 100 };
+        for _ in 0..samples {
+            let start = std::time::Instant::now();
+            let rows = index.search(q, 20);
+            elapsed.push(start.elapsed());
+            assert_eq!(rows.len(), 20);
+            assert_eq!(rows[0].title, "项目预算明细-00000.xlsx");
+        }
+        if samples > 1 {
+            elapsed.sort();
+            eprintln!("{q}   P95 {:?}", elapsed[94]);
+        }
+    }
+}
+
+#[test]
+fn s04_dispatched_application_only_enters_recents_after_success() {
+    use dotools_platform::PlatformActions;
+    struct Launcher;
+    impl PlatformActions for Launcher {
+        fn open_url(&self, _: &str) -> DomainResult<()> {
+            panic!()
+        }
+        fn open_path(&self, _: &str) -> DomainResult<()> {
+            panic!()
+        }
+        fn is_window_running(&self, _: &str) -> DomainResult<bool> {
+            panic!()
+        }
+        fn launch_app(&self, id: &str, args: &[String]) -> DomainResult<()> {
+            assert!(args.is_empty());
+            assert_eq!(id, "/Applications/WeChat.app");
+            Ok(())
+        }
+    }
+    let mut index = SearchIndex::default();
+    let id = index.index_app(&app("/Applications/WeChat.app"));
+    let selected = index.search("wx", 1).pop().unwrap();
+    let ActionSpec::LaunchApp { app_id, args, .. } = &selected.primary_action else {
+        panic!()
+    };
+    Launcher.launch_app(app_id, args).unwrap();
+    assert!(index.record_execution(&selected, ExecutionOutcome::Succeeded, false));
+    assert_eq!(index.search("", 1)[0].id, id);
+    index.mark_stale(&id, true);
+    assert!(index.search("", 1)[0].stale);
+    index.remove_history(&id);
+    assert!(index.search("", 1).is_empty());
+}

@@ -1,0 +1,452 @@
+use crate::{
+    IndexConfig,
+    files::FileIndex,
+    matching::{Query, Terms},
+};
+use chrono::{DateTime, Utc};
+use dotools_platform::DiscoveredApp;
+use dotools_protocol::*;
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+    path::Path,
+};
+
+#[derive(Default)]
+pub struct SearchIndex {
+    catalog: HashMap<ItemId, Entry>,
+    pub(crate) files: FileIndex,
+}
+
+struct Entry {
+    item: SearchItem,
+    title: Terms,
+    aliases: Vec<(String, Terms)>,
+    prefixes: Vec<String>,
+    registered: bool,
+    pin_order: Option<i64>,
+    history: Option<(u64, DateTime<Utc>, bool)>,
+}
+
+impl Entry {
+    fn new(item: SearchItem) -> Self {
+        Self {
+            title: Terms::new(&item.title),
+            item,
+            aliases: Vec::new(),
+            prefixes: Vec::new(),
+            registered: false,
+            pin_order: None,
+            history: None,
+        }
+    }
+
+    fn rank(&self, query: &mut Query, now: DateTime<Utc>) -> Option<Rank> {
+        if query.text.is_empty() {
+            return match self.pin_order {
+                Some(order) => Some((2, order.saturating_neg())),
+                None => self
+                    .history
+                    .map(|(_, used, _)| (1, used.timestamp_micros())),
+            };
+        }
+        let exact = self.aliases.iter().any(|(key, _)| *key == query.text);
+        let prefix = self.prefixes.iter().any(|key| {
+            query
+                .text
+                .strip_prefix(key)
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        });
+        let mut best = query.score(&self.title);
+        for (_, alias) in &self.aliases {
+            best = best.max(query.score(alias));
+        }
+        let group = if exact {
+            3
+        } else if prefix {
+            2
+        } else {
+            1
+        };
+        let relevance = if group > 1 { 0 } else { best? };
+        let frecency = self.history.map_or(0, |(count, used, _)| {
+            let hours = (now - used).num_hours().max(0) as f64;
+            ((24.0 + 14.0 * (count as f64).ln_1p()) / (1.0 + hours / 168.0)) as i64
+        });
+        let pinned = if self.pin_order.is_some() { 80 } else { 0 };
+        let stale = if self.item.stale || self.history.is_some_and(|(_, _, stale)| stale) {
+            200
+        } else {
+            0
+        };
+        Some((group, relevance + frecency + pinned - stale))
+    }
+
+    fn render(&self, query: &str) -> SearchItem {
+        let mut item = self.item.clone();
+        item.pinned = self.pin_order.is_some();
+        item.stale |= self.history.is_some_and(|(_, _, stale)| stale);
+        if let ActionSpec::RunPlugin { input, .. } = &mut item.primary_action
+            && let Some((key, rest)) = query.trim().split_once(char::is_whitespace)
+            && self.prefixes.contains(&key.to_lowercase())
+        {
+            *input = Some(rest.trim_start().to_owned());
+        }
+        item
+    }
+}
+
+pub(crate) type Rank = (u8, i64);
+pub(crate) type Ranked = (Rank, SearchItem);
+
+impl SearchIndex {
+    pub fn new(config: IndexConfig) -> Self {
+        Self {
+            catalog: HashMap::new(),
+            files: FileIndex::new(config),
+        }
+    }
+
+    /// Host-managed items (including aliases) have priority over the file budget.
+    pub fn upsert(&mut self, item: SearchItem, aliases: &[String]) {
+        if private(item.kind) {
+            return;
+        }
+        let mut entry = Entry::new(item);
+        entry.registered = true;
+        entry.aliases = aliases
+            .iter()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| (s.trim().to_lowercase(), Terms::new(s.trim())))
+            .collect();
+        if let Some(old) = self.catalog.get(&entry.item.id) {
+            entry.history = old.history;
+            entry.pin_order = old.pin_order;
+        }
+        if entry.item.pinned {
+            entry.pin_order.get_or_insert(0);
+        }
+        self.catalog.insert(entry.item.id.clone(), entry);
+    }
+
+    pub fn index_app(&mut self, app: &DiscoveredApp) -> ItemId {
+        let id = ItemId::new(format!("app:{}:{}", app.app_id, app.path));
+        let target = ItemTarget::Application {
+            app_id: app.app_id.clone(),
+            path: app.path.clone(),
+        };
+        let mut item = make_item(
+            id.clone(),
+            ItemKind::Application,
+            app.localized_name.as_ref().unwrap_or(&app.name).clone(),
+            None,
+            target,
+        );
+        item.icon = app.icon.clone();
+        self.upsert(item, std::slice::from_ref(&app.name));
+        id
+    }
+
+    /// Only call with a verified active manifest. Drafts never enter the catalog.
+    pub fn index_plugin(&mut self, m: &PluginManifest) -> ItemId {
+        let id = ItemId::new(format!("plugin:{}", m.id));
+        let kind = match m.kind {
+            PluginKind::Shortcut => ItemKind::Shortcut,
+            PluginKind::Workflow => ItemKind::Workflow,
+            PluginKind::Plugin => ItemKind::Plugin,
+        };
+        let mut item = make_item(
+            id.clone(),
+            kind,
+            m.name.clone(),
+            m.description.clone(),
+            ItemTarget::Plugin {
+                plugin_id: m.id.clone(),
+            },
+        );
+        item.icon = m.icon.clone();
+        let mut aliases = Vec::new();
+        let mut prefixes = Vec::new();
+        for trigger in &m.triggers {
+            match trigger {
+                TriggerSpec::Keyword { keywords } => aliases.extend(keywords.iter().cloned()),
+                TriggerSpec::Prefix { keywords, .. } => {
+                    aliases.extend(keywords.iter().cloned());
+                    prefixes.extend(keywords.iter().map(|s| s.trim().to_lowercase()));
+                }
+                _ => {}
+            }
+        }
+        for key in ["alias", "aliases"] {
+            if let Some(value) = m.metadata.get(key) {
+                aliases.extend(value.split(',').map(str::to_owned));
+            }
+        }
+        self.upsert(item, &aliases);
+        self.catalog.get_mut(&id).expect("indexed plugin").prefixes = prefixes;
+        id
+    }
+
+    pub fn remove(&mut self, id: &ItemId) {
+        if let Some(entry) = self.catalog.get_mut(id) {
+            entry.registered = false;
+            entry.item.stale = true;
+            entry.aliases.clear();
+            entry.prefixes.clear();
+            self.prune();
+        }
+    }
+
+    /// Mark missing history or pinned targets after a host-side availability
+    /// check. No filesystem or platform calls run on the query path.
+    pub fn mark_stale(&mut self, id: &ItemId, stale: bool) {
+        if let Some(entry) = self.catalog.get_mut(id) {
+            entry.item.stale = stale;
+            if let Some((_, _, old)) = &mut entry.history {
+                *old = stale;
+            }
+        }
+    }
+
+    /// Replace both snapshots after storage mutations. A missing history row
+    /// removes its entire frecency weight, independently of pinned state.
+    pub fn set_recent(&mut self, history: &[HistoryEntry], pins: &[PinnedItem]) {
+        self.catalog.retain(|_, e| e.registered);
+        for entry in self.catalog.values_mut() {
+            entry.history = None;
+            entry.pin_order = None;
+        }
+        for pin in pins.iter().filter(|p| !private(p.kind)) {
+            let entry = self.catalog.entry(pin.item_id.clone()).or_insert_with(|| {
+                Entry::new(make_item(
+                    pin.item_id.clone(),
+                    pin.kind,
+                    pin.title.clone(),
+                    pin.subtitle.clone(),
+                    pin.target.clone(),
+                ))
+            });
+            entry.pin_order = Some(pin.sort_order);
+        }
+        for h in history
+            .iter()
+            .filter(|h| !private(h.kind) && h.use_count > 0)
+        {
+            let entry = self.catalog.entry(h.item_id.clone()).or_insert_with(|| {
+                Entry::new(make_item(
+                    h.item_id.clone(),
+                    h.kind,
+                    h.title.clone(),
+                    h.subtitle.clone(),
+                    h.target.clone(),
+                ))
+            });
+            entry.history = Some((h.use_count, h.last_used_at, h.stale));
+        }
+    }
+
+    /// In-memory mirror only. Core owns persistence and should apply the same gate.
+    pub fn record_execution(
+        &mut self,
+        item: &SearchItem,
+        outcome: ExecutionOutcome,
+        privacy_mode: bool,
+    ) -> bool {
+        if outcome != ExecutionOutcome::Succeeded
+            || privacy_mode
+            || private(item.kind)
+            || item.stale
+        {
+            return false;
+        }
+        let entry = self
+            .catalog
+            .entry(item.id.clone())
+            .or_insert_with(|| Entry::new(item.clone()));
+        let count = entry.history.map_or(1, |(n, _, _)| n.saturating_add(1));
+        entry.history = Some((count, Utc::now(), false));
+        true
+    }
+
+    pub fn set_pinned(&mut self, item: &SearchItem, order: Option<i64>) {
+        if private(item.kind) {
+            return;
+        }
+        self.catalog
+            .entry(item.id.clone())
+            .or_insert_with(|| Entry::new(item.clone()))
+            .pin_order = order;
+        self.prune();
+    }
+
+    pub fn remove_history(&mut self, id: &ItemId) {
+        if let Some(entry) = self.catalog.get_mut(id) {
+            entry.history = None;
+        }
+        self.prune();
+    }
+
+    pub fn clear_history(&mut self) {
+        for entry in self.catalog.values_mut() {
+            entry.history = None;
+        }
+        self.prune();
+    }
+
+    fn prune(&mut self) {
+        self.catalog
+            .retain(|_, e| e.registered || e.pin_order.is_some() || e.history.is_some());
+    }
+
+    pub fn search(&self, text: &str, limit: usize) -> Vec<SearchItem> {
+        self.ranked(text, limit)
+            .into_iter()
+            .map(|(_, item)| item)
+            .collect()
+    }
+
+    pub(crate) fn ranked(&self, text: &str, limit: usize) -> Vec<Ranked> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut query = Query::new(text);
+        let now = Utc::now();
+        let mut rows = Vec::new();
+        let mut paths = HashSet::new();
+        for entry in self.catalog.values() {
+            if let Some(rank) = entry.rank(&mut query, now) {
+                if let Some(path) = file_target(&entry.item) {
+                    paths.insert(path);
+                }
+                rows.push((rank, entry.render(text)));
+            }
+        }
+        if !query.text.is_empty() {
+            // Rank borrowed filenames, then allocate UI models for only the top K.
+            let mut files = Vec::new();
+            for (path, terms) in &self.files.hot {
+                if let Some(score) = query.score(terms)
+                    && !paths.contains(path.as_path())
+                {
+                    files.push((Reverse(score), path.as_os_str()));
+                }
+            }
+            if files.len() > limit {
+                files.select_nth_unstable(limit);
+                files.truncate(limit);
+            }
+            rows.extend(
+                files
+                    .into_iter()
+                    .map(|(Reverse(score), path)| ((1, score), file_item(Path::new(path), false))),
+            );
+        }
+        sort_rows(&mut rows);
+        dedup(&mut rows);
+        rows.truncate(limit);
+        rows
+    }
+}
+
+pub(crate) fn sort_rows(rows: &mut [Ranked]) {
+    rows.sort_unstable_by(|(ar, a), (br, b)| br.cmp(ar).then_with(|| a.id.0.cmp(&b.id.0)));
+}
+
+pub(crate) fn dedup(rows: &mut Vec<Ranked>) {
+    let mut ids = HashSet::new();
+    let mut targets = HashSet::new();
+    rows.retain(|(_, item)| ids.insert(item.id.clone()) && targets.insert(item.target.clone()));
+}
+
+fn private(kind: ItemKind) -> bool {
+    matches!(kind, ItemKind::Clipboard | ItemKind::Reminder)
+}
+
+pub(crate) fn file_target(item: &SearchItem) -> Option<&Path> {
+    match &item.target {
+        ItemTarget::File { path } | ItemTarget::Directory { path } => Some(Path::new(path)),
+        _ => None,
+    }
+}
+
+pub(crate) fn file_item(path: &Path, is_dir: bool) -> SearchItem {
+    let title = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let path = path.to_string_lossy().into_owned();
+    let (kind, target) = if is_dir {
+        (
+            ItemKind::Directory,
+            ItemTarget::Directory { path: path.clone() },
+        )
+    } else {
+        (ItemKind::File, ItemTarget::File { path: path.clone() })
+    };
+    make_item(
+        ItemId::new(format!("path:{path}")),
+        kind,
+        title,
+        None,
+        target,
+    )
+}
+
+fn make_item(
+    id: ItemId,
+    kind: ItemKind,
+    title: String,
+    subtitle: Option<String>,
+    target: ItemTarget,
+) -> SearchItem {
+    let stale = matches!(target, ItemTarget::Builtin { .. });
+    let (primary_action, source_hint) = match &target {
+        ItemTarget::Application { app_id, path } => {
+            // Phase 1 discovery can supply a display-name ID. Prefer the unique
+            // discovered path when available, keeping the original ID in target.
+            let launch = if path.is_empty() { app_id } else { path };
+            (
+                ActionSpec::LaunchApp {
+                    app_id: launch.clone(),
+                    args: Vec::new(),
+                    if_running: IfRunningPolicy::Focus,
+                },
+                Some(path.clone()),
+            )
+        }
+        ItemTarget::File { path } | ItemTarget::Directory { path } => (
+            ActionSpec::OpenPath { path: path.clone() },
+            Some(path.clone()),
+        ),
+        ItemTarget::Plugin { plugin_id } => (
+            ActionSpec::RunPlugin {
+                plugin_id: plugin_id.clone(),
+                input: None,
+            },
+            Some(plugin_id.clone()),
+        ),
+        ItemTarget::Url { url } => (ActionSpec::OpenUrl { url: url.clone() }, Some(url.clone())),
+        // An unregistered built-in cannot be reconstructed as a plugin call.
+        ItemTarget::Builtin { .. } => (
+            ActionSpec::PromptHandover {
+                message: "Command unavailable".into(),
+            },
+            None,
+        ),
+    };
+    SearchItem {
+        id,
+        kind,
+        target,
+        title,
+        subtitle,
+        source_hint,
+        icon: None,
+        badge: None,
+        pinned: false,
+        stale,
+        primary_action,
+        secondary_actions: Vec::new(),
+    }
+}

@@ -1,7 +1,17 @@
-//! Two-tier search engine:
-//! - Tier 1: Bounded in-memory index with Chinese full-pinyin & initials matching (nucleo-matcher + pinyin)
-//! - Tier 2: Async OS file search fusion (Spotlight / Windows Search / optional Everything)
-//! - QueryId stale-result discarding & anti-jump selection stability
-//! - Frecency scoring & recent history/pinned integration
+//! Two-tier launcher search. Build or rescan the index off the UI thread.
+//! Begin a query synchronously, then spawn its owned extension future and pass
+//! the resulting batch back to the same session. No search writes history.
+
+mod files;
+mod index;
+mod matching;
+mod session;
+
+pub use files::{IndexConfig, ScanReport, VolumeKind};
+pub use index::SearchIndex;
+pub use session::{SearchMerger, SearchSession};
 
 pub const CRATE_NAME: &str = "dotools-search";
+
+#[cfg(test)]
+mod tests;

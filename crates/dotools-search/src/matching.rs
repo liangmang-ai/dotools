@@ -1,0 +1,97 @@
+use nucleo_matcher::{Matcher, Utf32Str, Utf32String};
+use pinyin::ToPinyin;
+
+/// Pre-segment once, not once per keystroke. Preserve Latin text and extensions
+/// on both phonetic forms (e.g. 项目预算明细.xlsx -> xmysmx.xlsx).
+pub(crate) struct Terms {
+    title: Utf32String,
+    phonetic: Option<Box<[Utf32String; 2]>>,
+}
+
+impl Terms {
+    pub fn new(text: &str) -> Self {
+        let lower = text.to_lowercase();
+        let mut full = String::new();
+        let mut initials = String::new();
+        if !lower.is_ascii() {
+            for c in lower.chars() {
+                if let Some(py) = c.to_pinyin() {
+                    full.push_str(py.plain());
+                    initials.push_str(py.first_letter());
+                } else {
+                    full.push(c);
+                    initials.push(c);
+                }
+            }
+        }
+        let phonetic =
+            (!full.is_empty() && full != lower).then(|| Box::new([full.into(), initials.into()]));
+        Self {
+            title: lower.into(),
+            phonetic,
+        }
+    }
+}
+
+pub(crate) struct Query {
+    pub text: String,
+    needle: Utf32String,
+    matcher: Matcher,
+}
+
+impl Query {
+    pub fn new(text: &str) -> Self {
+        let text = text.trim().to_lowercase();
+        let needle = Utf32String::from(text.as_str());
+        let mut matcher = Matcher::default();
+        matcher.config.normalize = false;
+        matcher.config.prefer_prefix = true;
+        Self {
+            text,
+            needle,
+            matcher,
+        }
+    }
+
+    pub fn score(&mut self, terms: &Terms) -> Option<i64> {
+        let needle = self.needle.slice(..);
+        if needle.is_empty() {
+            return None;
+        }
+        let title = terms.title.slice(..);
+        let forms = terms
+            .phonetic
+            .iter()
+            .flat_map(|p| p.iter())
+            .map(|s| s.slice(..));
+        // Literal matches have precedence. Avoid running three dynamic
+        // programming searches for every common filename prefix or substring.
+        if let Some(score) = literal(title, needle) {
+            return Some(score + 80);
+        }
+        if let Some(score) = forms.clone().filter_map(|s| literal(s, needle)).max() {
+            return Some(score);
+        }
+        std::iter::once(title)
+            .chain(forms)
+            .filter_map(|haystack| self.matcher.fuzzy_match(haystack, needle))
+            .max()
+            .map(i64::from)
+    }
+}
+
+fn literal(haystack: Utf32Str<'_>, needle: Utf32Str<'_>) -> Option<i64> {
+    let pos = match (haystack, needle) {
+        (Utf32Str::Ascii(h), Utf32Str::Ascii(n)) => h.windows(n.len()).position(|s| s == n)?,
+        (Utf32Str::Unicode(h), Utf32Str::Unicode(n)) => h.windows(n.len()).position(|s| s == n)?,
+        _ => return None,
+    };
+    let bonus = if needle.len() == haystack.len() {
+        240
+    } else if pos == 0 {
+        100
+    } else {
+        60
+    };
+    Some(bonus + needle.len() as i64 * 24)
+}
