@@ -1338,6 +1338,7 @@ dependencies = [
 name = "dotools"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "clap",
  "dotools-cli",
  "dotools-core",
@@ -1348,6 +1349,7 @@ dependencies = [
  "dotools-search",
  "dotools-storage",
  "dotools-ui",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1489,6 +1491,7 @@ dependencies = [
  "global-hotkey",
  "gpui",
  "gpui_platform",
+ "serde_json",
  "tokio",
  "tracing",
  "tray-icon",

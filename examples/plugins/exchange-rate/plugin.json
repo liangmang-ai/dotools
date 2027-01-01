@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "api_version": 1,
+  "id": "exchange-rate",
+  "name": "离线汇率快速换算",
+  "version": "1.0.0",
+  "kind": "plugin",
+  "runtime": "js",
+  "entry": "main.js",
+  "triggers": [
+    {
+      "type": "keyword",
+      "keywords": ["hl", "rate", "汇率"]
+    }
+  ],
+  "permissions": []
+}

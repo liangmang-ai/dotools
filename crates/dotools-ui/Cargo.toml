@@ -14,3 +14,4 @@ tray-icon = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 chrono = { workspace = true }
+serde_json = { workspace = true }

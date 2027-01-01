@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "api_version": 1,
+  "id": "xiaoji-game",
+  "name": "小鸡网页游戏",
+  "version": "1.0.0",
+  "kind": "shortcut",
+  "runtime": "declarative",
+  "triggers": [
+    {
+      "type": "keyword",
+      "keywords": ["小鸡", "xj", "xiaoji"]
+    }
+  ],
+  "permissions": [
+    {
+      "kind": "open_url",
+      "schemes": ["https"]
+    }
+  ],
+  "action": {
+    "type": "open_url",
+    "url": "https://example.com/xiaoji"
+  }
+}
