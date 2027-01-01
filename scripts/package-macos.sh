@@ -24,6 +24,10 @@ cp "$BIN_WORKER" "$APP_DIR/Contents/MacOS/dotools-plugin-worker"
 chmod +x "$APP_DIR/Contents/MacOS/dotools" "$APP_DIR/Contents/MacOS/dotools-plugin-worker"
 cp "$REPO_ROOT/LICENSE" "$APP_DIR/Contents/Resources/LICENSE"
 cp "$REPO_ROOT/NOTICE" "$APP_DIR/Contents/Resources/NOTICE"
+cp "$REPO_ROOT/docs/THIRD_PARTY_LICENSES.md" "$APP_DIR/Contents/Resources/THIRD_PARTY_LICENSES.md"
+python3 "$REPO_ROOT/scripts/generate-third-party-notices.py" \
+  --manifest-path "$REPO_ROOT/Cargo.toml" \
+  --out "$APP_DIR/Contents/Resources/THIRD_PARTY_NOTICES.txt"
 
 cat > "$APP_DIR/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

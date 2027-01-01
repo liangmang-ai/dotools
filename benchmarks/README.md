@@ -7,7 +7,7 @@ DoTools 的核心差异化之一是 **纯 Rust 原生（GPUI 0.3 + 无 Electron 
 ## 1. 同机三方实测结果（macOS `Darwin 25.6.0 x86_64`）
 
 > **统计口径说明**（全部在同一台 macOS `x86_64` 宿主机采集，完整统计整个进程树）：
-> - **DoTools GUI (`v0.1.0`, `font-kit` + `runtime_shaders`)**：通过 `python3 benchmarks/benchmark.py --mode gui` 实测（含真实 GPUI 0.3 悬浮窗、托盘、事件驱动热键、本地应用与桌面索引、活跃 MCP IPC 服务端，静置 32 秒后采样）。
+> - **DoTools GUI (`v0.1.0`, `font-kit` + `runtime_shaders`)**：通过 `python3 benchmarks/benchmark.py --mode gui` 实测（以 `--hidden` 托盘常驻模式启动真实 GPUI 0.3 窗口、托盘、事件驱动热键、本地应用与桌面索引、活跃 MCP IPC 服务端，等待 30 秒长隐藏缓存修剪触发后于第 32 秒采样）。
 > - **DoTools Headless (`v0.1.0`)**：通过 `python3 benchmarks/benchmark.py --mode headless` 实测（无界面单宿主后台进程，静置 2 秒后采样）。
 > - **ZTools (`v3.3.0`, macOS x64 官方发布包)**：隔离临时 `HOME` 干净冷启动后等待 8 秒，合并全部 4 个 Electron 进程（主进程 + GPU + Utility + Renderer）。
 > - **uTools（本机常驻版本）**：通过 `python3 benchmarks/benchmark.py --compare-app uTools` 采集本机运行中的 7 个 Electron 进程（主进程 + GPU + Network + 4 个 Renderer）。
@@ -15,8 +15,8 @@ DoTools 的核心差异化之一是 **纯 Rust 原生（GPUI 0.3 + 无 Electron 
 
 | 实测维度（同机 macOS `x86_64`） | **DoTools GUI** (Rust + GPUI 0.3) | **DoTools Headless** | **ZTools v3.3.0** (Electron 冷启动) | **uTools** (Electron 本机常驻) |
 |---|---:|---:|---:|---:|
-| 发行压缩包体积 | **7.8 MiB** (`.tar.gz`) | 同左 | **97.35 MiB** (`.zip`) | 官方安装包 |
-| 本地应用体积 (`.app` / 二进制) | **20 MiB** (`DoTools.app`) | 19.41 MiB 双二进制 | **228 MiB** (`ZTools.app`) | **279.09 MiB** (`uTools.app`) |
+| 发行压缩包体积 | **7.9 MiB** (`.tar.gz`) | 同左 | **97.35 MiB** (`.zip`) | 官方安装包 |
+| 本地应用体积 (`.app` / 二进制) | **21 MiB** (`DoTools.app`) | 19.41 MiB 双二进制 | **228 MiB** (`ZTools.app`) | **279.09 MiB** (`uTools.app`) |
 | 活跃进程数（完整进程树） | **1** | **1** | **4** | **7** |
 | 进程树总 RSS | **40.69 MiB** | **8.19 MiB** | **336.35 MiB** | **274.37 MiB** |
 | 进程树总 `phys_footprint` | **25.24 MiB** | **3.78 MiB** | **180.00 MiB** | **448.20 MiB** |
@@ -24,7 +24,7 @@ DoTools 的核心差异化之一是 **纯 Rust 原生（GPUI 0.3 + 无 Electron 
 | MCP Proxy 进程 RSS / Footprint | **6.44 / 2.52 MiB** | **6.45 / 2.53 MiB** | N/A | N/A |
 | MCP `search_items` 端到端 P50 / P95 | **3.01 / 3.78 ms** | **0.85 / 1.55 ms** | N/A | N/A |
 | 10,000 中文/拼音文件名搜索 P95 | **1.02 ms** (中文) / **1.37 ms** (全拼) / **2.10 ms** (首字母) | 同左 | — | — |
-| 热键事件转发 P95（进程内） | **0.118 ms**（事件驱动，空载 0.0% CPU） | N/A | — | — |
+| 热键事件转发 P95（进程内） | **0.118 ms**（事件驱动，非轮询） | N/A | — | — |
 
 ## 2. 一键复现步骤（macOS & Windows）
 
@@ -41,7 +41,10 @@ python3 benchmarks/benchmark.py --mode headless --compare-app uTools --compare-a
 # 4. 测量 10,000 中文/拼音文件名搜索 P95 延迟
 cargo test --release --locked -p dotools-search ten_thousand_filenames_recall_and_latency_sample -- --nocapture
 
-# 5. 运行基准脚本自带单元测试
+# 5. 测量事件驱动热键转发进程内 P50/P95 延迟
+cargo test --release --locked -p dotools-ui hotkey_forwarding_latency_sample -- --nocapture
+
+# 6. 运行基准脚本自带单元测试
 python3 -m unittest benchmarks/test_benchmark.py
 ```
 

@@ -23,17 +23,17 @@
 
 ## 核心亮点
 
-- **极低内存与原生响应**：纯 Rust 单进程 GUI，无 Electron/Node.js；macOS x86_64 实测完整 GUI 静置仅 **25.24 MiB Physical Footprint（40.69 MiB RSS）**，压缩安装包仅 **7.8 MiB**；事件驱动热键转发 P95 **0.118 ms**；10,000 中文/拼音文件名搜索 P95 **1.02–2.10 ms**。
+- **极低内存与原生响应**：纯 Rust 单进程 GUI，无 Electron/Node.js；macOS `x86_64` 实测完整 GUI 托盘常驻静置（`--hidden`）仅 **25.24 MiB Physical Footprint（40.69 MiB RSS）**，压缩安装包仅 **7.9 MiB**；事件驱动热键转发 P95 **0.118 ms**；10,000 中文/拼音文件名搜索 P95 **1.02–2.10 ms**。
 - **AI 原生本地 MCP（4 Resources + 23 Tools）**：
   - 对话创建系统级提醒并由本地宿主触发通知（支持 `jiff` 全量 IANA 时区与夏令时）；
   - 对话创建持久化本地快捷指令（如“小鸡” → 打开网页游戏，关闭 AI 客户端后永久生效）；
   - 编排 A/B 级声明式多步骤本地工作流（启动应用、等待窗口、用户接管提示，严禁模拟键鼠与自动过登录）；
-  - 支持插件完整 CRUD、零副作用试运行（`test_plugin`）、草稿编辑、原生 UI 审批预览与版本快照回滚。
+  - 支持 L1 声明式插件完整 CRUD、零副作用试运行（`test_plugin`）、草稿编辑、原生 UI 审批预览与版本快照回滚。
 - **严格安全与保守隐私边界**：
   - `dotools-mcp` 在编译期严格禁止依赖 `dotools-core` 或 `dotools-storage`，所有状态写入均经 OS 验证的本地 IPC（macOS UDS UID/PID 校验、Windows Named Pipe 用户 DACL + SID/PID 校验）转发至唯一权威宿主；
   - 剪贴板历史默认关闭，启用后原子级识别并跳过密码管理器敏感标记（macOS `ConcealedType`/`TransientType`、Windows 排除格式与真实进程名过滤）；
-  - L2 JS 插件严格运行于独立 `dotools-plugin-worker`（QuickJS）子进程，硬限 32 MiB 内存与 3 秒超时。
-- **社区友好插件生态**：内置 `dotools plugin init | validate | dev | pack` 开发者 CLI、1:1 协议对齐的 [TypeScript SDK](./sdk/dotools.d.ts) 与官方 L1/L2 [示例插件](./examples/plugins/)。
+  - L2 JS 插件运行于独立 `dotools-plugin-worker`（QuickJS）子进程，硬限 **32 MiB QuickJS 运行时堆内存**与 **3 秒执行超时**。
+- **社区友好插件生态**：内置 `dotools plugin init | validate | dev | pack` 开发者 CLI、1:1 协议对齐的 [TypeScript SDK](./sdk/dotools.d.ts) 与官方 L1/L2 [示例插件](./examples/plugins/)（M1 完整支持 L1 声明式端到端安装激活，L2 JS Bundle 端到端安装与代码审批见 [ROADMAP.md](./ROADMAP.md) M2）。
 
 ## 性能与内存实测对比（vs ZTools / uTools）
 
@@ -41,13 +41,13 @@
 
 | 实测维度（同机 macOS `x86_64`） | **DoTools GUI** (Rust + GPUI 0.3) | **DoTools Headless** | **ZTools v3.3.0** (Electron 冷启动) | **uTools** (Electron 本机常驻) |
 |---|---:|---:|---:|---:|
-| 发行压缩包体积 | **7.8 MiB** (`.tar.gz`) | 同左 | 97.35 MiB (`.zip`) | 官方安装包 |
-| 本地应用体积 (`.app`) | **20 MiB** | 19.41 MiB 双二进制 | 228 MiB | 279.09 MiB |
+| 发行压缩包体积 | **7.9 MiB** (`.tar.gz`) | 同左 | 97.35 MiB (`.zip`) | 官方安装包 |
+| 本地应用体积 (`.app`) | **21 MiB** | 19.41 MiB 双二进制 | 228 MiB | 279.09 MiB |
 | 活跃进程数（完整进程树） | **1** | **1** | 4 | 7 |
 | 进程树总 RSS | **40.69 MiB** | **8.19 MiB** | 336.35 MiB | 274.37 MiB |
 | 进程树总 `phys_footprint` | **25.24 MiB** | **3.78 MiB** | 180.00 MiB | 448.20 MiB |
 | 10,000 中文/拼音文件名搜索 P95 | **1.02–2.10 ms** | **1.02–2.10 ms** | — | — |
-| 原生本地 MCP | ✅ 23 Tools / 4 Resources | ✅ 23 Tools / 4 Resources | 无 | 无 |
+| 原生本地权威 MCP | ✅ 23 Tools / 4 Resources | ✅ 23 Tools / 4 Resources | 未对比测试 | 未对比测试 |
 
 ## 架构总览
 
@@ -75,7 +75,7 @@ flowchart LR
 | 本地权威 MCP (`4 Resources + 23 Tools`) | ✅ | ✅ | 11 项跨平台 MCP 测试覆盖双端 |
 | 本地安全 IPC（对端身份验证） | ✅ UDS UID/PID | ✅ Pipe DACL + SID/PID | 双端自动隔离同机其他用户 |
 | 剪贴板敏感过滤与磁盘空间保护 | ✅ 原子快照 + `statvfs` | ✅ Win32 排除格式 + `GetDiskFreeSpaceExW` | 默认关闭，显式启用 |
-| L1 快捷指令/工作流 & L2 隔离 QuickJS Worker | ✅ | ✅ | 32 MiB / 3s 进程级硬限 |
+| L1 快捷指令/工作流 & L2 QuickJS Worker | ✅ | ✅ | L1 全链路可用；L2 独立 Worker（32 MiB JS 堆 / 3s 超时）已交付，Bundle 端到端安装规划在 M2 |
 | 提醒三维度状态机 & `jiff` IANA 时区/DST | ✅ | ✅ | 原生 OS 定时调度回调规划在 M2 |
 
 ## 快速开始
@@ -116,12 +116,22 @@ pwsh ./scripts/package-windows.ps1 -OutDir dist -Arch x64
 
 ### 接入 AI Agent（Codex / Claude Desktop / Cursor）
 
+**Codex（`~/.codex/config.toml`）**：
+
+```toml
+[mcp_servers.dotools]
+command = "/path/to/dotools"
+args = ["mcp", "--client-name", "codex", "--auto-wake"]
+```
+
+**Claude Desktop / Cursor（JSON MCP 配置，建议为不同客户端设置独立 `--client-name`）**：
+
 ```json
 {
   "mcpServers": {
     "dotools": {
       "command": "/path/to/dotools",
-      "args": ["mcp", "--client-name", "codex", "--auto-wake"]
+      "args": ["mcp", "--client-name", "claude-desktop", "--auto-wake"]
     }
   }
 }

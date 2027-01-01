@@ -25,7 +25,41 @@ Copy-Item $BinMain (Join-Path $StageDir "dotools.exe")
 Copy-Item $BinWorker (Join-Path $StageDir "dotools-plugin-worker.exe")
 Copy-Item (Join-Path $RepoRoot "LICENSE") (Join-Path $StageDir "LICENSE")
 Copy-Item (Join-Path $RepoRoot "NOTICE") (Join-Path $StageDir "NOTICE")
-Copy-Item (Join-Path $RepoRoot "README.md") (Join-Path $StageDir "README.md")
+Copy-Item (Join-Path $RepoRoot "docs\THIRD_PARTY_LICENSES.md") (Join-Path $StageDir "THIRD_PARTY_LICENSES.md")
+
+$Python = if (Get-Command python -ErrorAction SilentlyContinue) { "python" } else { "python3" }
+& $Python (Join-Path $RepoRoot "scripts\generate-third-party-notices.py") `
+    --manifest-path (Join-Path $RepoRoot "Cargo.toml") `
+    --out (Join-Path $StageDir "THIRD_PARTY_NOTICES.txt")
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to generate THIRD_PARTY_NOTICES.txt"
+}
+
+$ReadmeText = @"
+DoTools v${Version} (Windows ${Arch} Portable)
+==============================================
+
+Pure-Rust, zero-server, local-first desktop launcher & local MCP host.
+
+Quick Start:
+1. Extract this ZIP to any local folder (keep dotools.exe and dotools-plugin-worker.exe together).
+2. Double-click dotools.exe or run .\dotools.exe in PowerShell.
+   - Default global hotkey: Alt+Space (press Esc or Alt+Space to hide; click tray icon to reopen).
+   - Headless background host: .\dotools.exe --headless
+   - Diagnostics: .\dotools.exe diag
+
+Local MCP (Codex ~/.codex/config.toml):
+  [mcp_servers.dotools]
+  command = "C:\\path\\to\\dotools.exe"
+  args = ["mcp", "--client-name", "codex", "--auto-wake"]
+
+Documentation, source code, and issue tracker:
+  https://github.com/liangmang-ai/dotools
+
+License & Third-Party Notices:
+  See LICENSE, NOTICE, THIRD_PARTY_LICENSES.md, and THIRD_PARTY_NOTICES.txt in this folder.
+"@
+Set-Content -Path (Join-Path $StageDir "README.txt") -Value $ReadmeText -Encoding utf8
 
 $ZipPath = Join-Path $OutDir "dotools-${Version}-windows-${Arch}.zip"
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }

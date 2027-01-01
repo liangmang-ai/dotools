@@ -152,8 +152,10 @@ pub fn run_gui(
             };
             if start_hidden {
                 cx.update(|cx| {
-                    let _ = window_handle.update(cx, |view, _win, cx| view.on_window_hidden(cx));
-                    cx.hide();
+                    let _ = window_handle.update(cx, |view, win, cx| {
+                        view.on_window_hidden(cx);
+                        hide_native_window(win, cx);
+                    });
                 });
             }
 
@@ -168,13 +170,14 @@ pub fn run_gui(
                             .read_with(cx, |view, _| view.is_visible())
                             .unwrap_or(false)
                     {
-                        let _ = window_handle.update(cx, |view, _, cx| view.on_window_hidden(cx));
-                        cx.hide();
+                        let _ = window_handle.update(cx, |view, win, cx| {
+                            view.on_window_hidden(cx);
+                            hide_native_window(win, cx);
+                        });
                         return;
                     }
-                    cx.activate(true);
                     let _ = window_handle.update(cx, |view, win, cx| {
-                        win.activate_window();
+                        show_native_window(win, cx);
                         view.on_window_shown(win, cx);
                         if let ShellEvent::Open(Some(target)) = event {
                             view.switch_view(target, cx);
@@ -190,6 +193,50 @@ pub fn run_gui(
         }
     });
     Ok(())
+}
+
+/// Hides the native launcher window on both macOS and Windows.
+/// `gpui_platform_windows 0.3.0`'s `Platform::hide()` is a no-op, so on Windows
+/// we hide the underlying HWND directly via Win32 `ShowWindow(hwnd, SW_HIDE)`.
+pub(crate) fn hide_native_window(window: &gpui::Window, cx: &mut gpui::App) {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+
+        if let Ok(handle) = HasWindowHandle::window_handle(window)
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            unsafe {
+                ShowWindow(win32.hwnd.get() as *mut core::ffi::c_void, SW_HIDE);
+            }
+        }
+        let _ = cx;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        cx.hide();
+    }
+}
+
+/// Restores and activates the native launcher window on both macOS and Windows.
+pub(crate) fn show_native_window(window: &mut gpui::Window, cx: &mut gpui::App) {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOW, ShowWindow};
+
+        if let Ok(handle) = HasWindowHandle::window_handle(window)
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            unsafe {
+                ShowWindow(win32.hwnd.get() as *mut core::ffi::c_void, SW_SHOW);
+            }
+        }
+    }
+    cx.activate(true);
+    window.activate_window();
 }
 
 #[cfg(test)]

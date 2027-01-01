@@ -482,7 +482,7 @@ impl LauncherWindow {
         .detach();
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.search_input.read(cx).is_composing() {
             // PRD §3.2: Never let Enter / arrows / shortcuts hijack an active CJK IME composition
             return;
@@ -509,7 +509,7 @@ impl LauncherWindow {
             }
             if self.state.handle_esc() == EscOutcome::HideWindow {
                 self.on_window_hidden(cx);
-                cx.hide();
+                crate::hide_native_window(window, cx);
             }
             return;
         }

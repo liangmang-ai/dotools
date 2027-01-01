@@ -103,3 +103,18 @@ reply = render("sdk", "function main(input) { return JSON.parse(input); }", json
 check(reply == view, f"Lossy SDK round trip: {reply}")
 print("Worker round-tripped all 6 SDK ItemTarget variants")
 PY
+
+notices_tmp="$(mktemp)"
+trap 'rm -f "$notices_tmp"' EXIT
+"$python" scripts/generate-third-party-notices.py --manifest-path Cargo.toml --out "$notices_tmp"
+for crate in "tokio" "rquickjs" "nucleo-matcher" "gpui"; do
+    grep -q "^- ${crate} " "$notices_tmp" || {
+        echo "Missing ${crate} in generated THIRD_PARTY_NOTICES.txt" >&2
+        exit 1
+    }
+done
+grep -q "Copyright" "$notices_tmp" || {
+    echo "Generated THIRD_PARTY_NOTICES.txt missing copyright notices" >&2
+    exit 1
+}
+echo "Third-party notice generation OK"

@@ -1496,11 +1496,13 @@ dependencies = [
  "global-hotkey",
  "gpui",
  "gpui_platform",
+ "raw-window-handle",
  "serde_json",
  "tokio",
  "tracing",
  "tray-icon",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
