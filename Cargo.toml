@@ -52,7 +52,7 @@ interprocess = { version = "2.4.11", features = ["tokio"] }
 # Storage & File Watching
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 notify = "9.0.1"
-dirs = "6"
+dirs = "7"
 
 # Search & Chinese Pinyin
 nucleo-matcher = "0.3.1"
