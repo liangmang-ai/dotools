@@ -461,6 +461,82 @@ pub fn cancel_reminder_cas(
     Ok(())
 }
 
+/// Atomically claims at most ONE due occurrence into `OutcomeUnknown` inside an IMMEDIATE
+/// transaction so a crash during delivery can never poison unrelated due occurrences (P1-01).
+pub fn claim_next_due_occurrence(
+    conn: &mut Connection,
+    now: DateTime<Utc>,
+) -> DomainResult<Option<(ReminderDefinition, ReminderOccurrence)>> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage_err)?;
+    let due = list_due_occurrences(&tx, now)?;
+    let unknown_s = serde_json::to_string(&OccurrenceStatus::OutcomeUnknown).map_err(ser_err)?;
+    let scheduled_s = serde_json::to_string(&OccurrenceStatus::Scheduled).map_err(ser_err)?;
+    let pending_s = serde_json::to_string(&OccurrenceStatus::PendingSchedule).map_err(ser_err)?;
+    let now_s = now.to_rfc3339();
+
+    for mut occ in due {
+        let affected = tx
+            .execute(
+                "UPDATE reminder_occurrences
+                 SET status = ?1, error_message = 'claimed for delivery', updated_at = ?2
+                 WHERE occurrence_id = ?3 AND status IN (?4, ?5)",
+                params![unknown_s, now_s, occ.occurrence_id, scheduled_s, pending_s],
+            )
+            .map_err(storage_err)?;
+        if affected == 1
+            && let Some(def) = get_reminder(&tx, &occ.reminder_id)?
+            && def.status == ReminderDefinitionStatus::Enabled
+            && def.revision == occ.definition_revision
+        {
+            occ.status = OccurrenceStatus::OutcomeUnknown;
+            occ.updated_at = now;
+            tx.commit().map_err(storage_err)?;
+            return Ok(Some((def, occ)));
+        }
+    }
+    tx.commit().map_err(storage_err)?;
+    Ok(None)
+}
+
+/// Atomically records an occurrence's final delivery outcome AND either marks a one-shot
+/// definition Completed or inserts the next recurring occurrence in ONE IMMEDIATE transaction (P1-01).
+pub fn finalize_occurrence_and_schedule_next(
+    conn: &mut Connection,
+    occ: &ReminderOccurrence,
+    next_occ: Option<&ReminderOccurrence>,
+    complete_def_revision: Option<u64>,
+) -> DomainResult<()> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage_err)?;
+    upsert_occurrence_in_conn(&tx, occ)?;
+    if let Some(next) = next_occ {
+        upsert_occurrence_in_conn(&tx, next)?;
+    }
+    if let Some(rev) = complete_def_revision {
+        let completed_s =
+            serde_json::to_string(&ReminderDefinitionStatus::Completed).map_err(ser_err)?;
+        let enabled_s =
+            serde_json::to_string(&ReminderDefinitionStatus::Enabled).map_err(ser_err)?;
+        tx.execute(
+            "UPDATE reminders SET status = ?1, updated_at = ?2
+             WHERE id = ?3 AND revision = ?4 AND status = ?5",
+            params![
+                completed_s,
+                Utc::now().to_rfc3339(),
+                occ.reminder_id,
+                rev as i64,
+                enabled_s,
+            ],
+        )
+        .map_err(storage_err)?;
+    }
+    tx.commit().map_err(storage_err)?;
+    Ok(())
+}
+
 /// Atomically claims due occurrences by transitioning them to `OutcomeUnknown` inside an
 /// IMMEDIATE transaction so concurrent reconcilers can never deliver twice and crashes during
 /// OS delivery leave an honest `OutcomeUnknown` state (P1-02).

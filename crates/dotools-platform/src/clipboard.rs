@@ -34,37 +34,54 @@ pub struct OsClipboardBackend;
 
 impl ClipboardBackend for OsClipboardBackend {
     fn read_text(&self) -> DomainResult<Option<String>> {
-        if self.has_sensitive_exclusion_marker() {
-            return Ok(None);
-        }
-        #[cfg(target_os = "macos")]
-        let before_count = macos_pasteboard_change_count();
-        let mut cb = arboard::Clipboard::new().map_err(|e| {
-            DomainError::new(ErrorCode::Internal, format!("clipboard open failed: {e}"))
-        })?;
-        let text = match cb.get_text() {
-            Ok(text) => text,
-            Err(arboard::Error::ContentNotAvailable) => return Ok(None),
-            Err(e) => {
-                return Err(DomainError::new(
-                    ErrorCode::Internal,
-                    format!("clipboard read failed: {e}"),
-                ));
-            }
-        };
-        // Re-check pasteboard version and markers after read so a concurrent sensitive write
-        // between marker check and text read is never captured (P0-07).
+        // P0-01: On macOS, inspect changeCount, pasteboard types, and string inside ONE atomic
+        // snapshot bracketed by `c1 === c2` (failing CLOSED if types or text metadata are missing).
         #[cfg(target_os = "macos")]
         {
-            let after_count = macos_pasteboard_change_count();
-            if before_count.is_none()
-                || before_count != after_count
-                || self.has_sensitive_exclusion_marker()
-            {
+            Ok(macos_atomic_safe_read_text())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let before = windows_clipboard_sequence();
+            if before == 0 || self.has_sensitive_exclusion_marker() {
                 return Ok(None);
             }
+            let mut cb = arboard::Clipboard::new().map_err(|e| {
+                DomainError::new(ErrorCode::Internal, format!("clipboard open failed: {e}"))
+            })?;
+            let text = match cb.get_text() {
+                Ok(text) => text,
+                Err(arboard::Error::ContentNotAvailable) => return Ok(None),
+                Err(e) => {
+                    return Err(DomainError::new(
+                        ErrorCode::Internal,
+                        format!("clipboard read failed: {e}"),
+                    ));
+                }
+            };
+            let after = windows_clipboard_sequence();
+            if after != before || self.has_sensitive_exclusion_marker() {
+                return Ok(None);
+            }
+            Ok(Some(text))
         }
-        Ok(Some(text))
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            if self.has_sensitive_exclusion_marker() {
+                return Ok(None);
+            }
+            let mut cb = arboard::Clipboard::new().map_err(|e| {
+                DomainError::new(ErrorCode::Internal, format!("clipboard open failed: {e}"))
+            })?;
+            match cb.get_text() {
+                Ok(text) => Ok(Some(text)),
+                Err(arboard::Error::ContentNotAvailable) => Ok(None),
+                Err(e) => Err(DomainError::new(
+                    ErrorCode::Internal,
+                    format!("clipboard read failed: {e}"),
+                )),
+            }
+        }
     }
 
     fn write_text(&self, text: &str) -> DomainResult<()> {
@@ -81,7 +98,11 @@ impl ClipboardBackend for OsClipboardBackend {
         {
             macos_pasteboard_has_concealed_marker()
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            windows_clipboard_has_exclusion_marker()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             false
         }
@@ -92,7 +113,11 @@ impl ClipboardBackend for OsClipboardBackend {
         {
             macos_frontmost_app()
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            windows_foreground_app()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             None
         }
@@ -117,6 +142,45 @@ impl ClipboardBackend for OsClipboardBackend {
     }
 }
 
+/// Atomically reads `changeCount`, verifies pasteboard types are present and contain no
+/// sensitive/concealed markers, reads text, and re-verifies `changeCount` unchanged (P0-01).
+#[cfg(target_os = "macos")]
+fn macos_atomic_safe_read_text() -> Option<String> {
+    let output = std::process::Command::new("osascript")
+        .arg("-l")
+        .arg("JavaScript")
+        .arg("-e")
+        .arg(
+            "ObjC.import('AppKit'); \
+             const pb = $.NSPasteboard.generalPasteboard; \
+             const c1 = pb.changeCount; \
+             const rawTypes = pb.types; \
+             if (!rawTypes) { 'BLOCK'; } else { \
+               const types = ObjC.deepUnwrap(rawTypes); \
+               const blocked = ['org.nspasteboard.ConcealedType','org.nspasteboard.TransientType','org.nspasteboard.AutoGeneratedType','com.agilebits.onepassword','de.petermaurer.TransientPasteboardType']; \
+               if (!Array.isArray(types) || types.length === 0 || types.some(t => blocked.includes(t))) { \
+                 'BLOCK'; \
+               } else { \
+                 const strObj = pb.stringForType($.NSPasteboardTypeString); \
+                 const c2 = pb.changeCount; \
+                 if (!strObj || c1 !== c2) { 'BLOCK'; } else { JSON.stringify({ ok: ObjC.unwrap(strObj) }); } \
+               } \
+             }",
+        )
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let trimmed = stdout.trim();
+    if trimmed == "BLOCK" || trimmed.is_empty() {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    parsed.get("ok")?.as_str().map(str::to_string)
+}
+
 #[cfg(target_os = "macos")]
 fn macos_pasteboard_has_concealed_marker() -> bool {
     let output = std::process::Command::new("osascript")
@@ -126,31 +190,19 @@ fn macos_pasteboard_has_concealed_marker() -> bool {
         .arg(
             "ObjC.import('AppKit'); \
              const pb = $.NSPasteboard.generalPasteboard; \
-             const types = ObjC.deepUnwrap(pb.types) || []; \
-             const blocked = ['org.nspasteboard.ConcealedType','org.nspasteboard.TransientType','org.nspasteboard.AutoGeneratedType','com.agilebits.onepassword']; \
-             types.some(t => blocked.includes(t)) ? '1' : '0';",
+             const rawTypes = pb.types; \
+             if (!rawTypes) { '1'; } else { \
+               const types = ObjC.deepUnwrap(rawTypes); \
+               const blocked = ['org.nspasteboard.ConcealedType','org.nspasteboard.TransientType','org.nspasteboard.AutoGeneratedType','com.agilebits.onepassword','de.petermaurer.TransientPasteboardType']; \
+               (!Array.isArray(types) || types.some(t => blocked.includes(t))) ? '1' : '0'; \
+             }",
         )
         .output();
-    // P0-07: Fail CLOSED when marker inspection fails so sensitive secrets are never captured blindly.
+    // P0-01: Fail CLOSED when marker inspection fails or returns unexpected output.
     match output {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim() != "0",
         _ => true,
     }
-}
-
-#[cfg(target_os = "macos")]
-fn macos_pasteboard_change_count() -> Option<i64> {
-    let output = std::process::Command::new("osascript")
-        .arg("-l")
-        .arg("JavaScript")
-        .arg("-e")
-        .arg("ObjC.import('AppKit'); String($.NSPasteboard.generalPasteboard.changeCount);")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
 }
 
 #[cfg(target_os = "macos")]
@@ -166,9 +218,78 @@ fn macos_frontmost_app() -> Option<ForegroundWindowIdentity> {
         )
         .output()
         .ok()?;
+    if !output.status.success() {
+        return None;
+    }
     let text = String::from_utf8_lossy(&output.stdout);
     let mut parts = text.trim().splitn(2, '\t');
     let pid: u32 = parts.next()?.parse().ok()?;
     let app_name = parts.next()?.to_string();
+    Some(ForegroundWindowIdentity { pid, app_name })
+}
+
+#[cfg(target_os = "windows")]
+mod win_cb {
+    unsafe extern "system" {
+        pub fn GetClipboardSequenceNumber() -> u32;
+        pub fn RegisterClipboardFormatW(lpszFormat: *const u16) -> u32;
+        pub fn IsClipboardFormatAvailable(format: u32) -> i32;
+        pub fn GetForegroundWindow() -> *mut std::ffi::c_void;
+        pub fn GetWindowThreadProcessId(
+            hwnd: *mut std::ffi::c_void,
+            lpdwProcessId: *mut u32,
+        ) -> u32;
+        pub fn GetWindowTextW(
+            hwnd: *mut std::ffi::c_void,
+            lpString: *mut u16,
+            nMaxCount: i32,
+        ) -> i32;
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_clipboard_sequence() -> u32 {
+    unsafe { win_cb::GetClipboardSequenceNumber() }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_clipboard_has_exclusion_marker() -> bool {
+    const FORMATS: [&str; 2] = [
+        "ExcludeClipboardContentFromMonitorProcessing",
+        "CanIncludeInClipboardHistory",
+    ];
+    for name in FORMATS {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let fmt = unsafe { win_cb::RegisterClipboardFormatW(wide.as_ptr()) };
+        if fmt == 0 {
+            return true; // Fail closed on Win32 error
+        }
+        if unsafe { win_cb::IsClipboardFormatAvailable(fmt) } != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn windows_foreground_app() -> Option<ForegroundWindowIdentity> {
+    let hwnd = unsafe { win_cb::GetForegroundWindow() };
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut pid: u32 = 0;
+    unsafe {
+        win_cb::GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    if pid == 0 {
+        return None;
+    }
+    let mut buf = [0u16; 256];
+    let len = unsafe { win_cb::GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    let app_name = if len > 0 {
+        String::from_utf16_lossy(&buf[..len as usize])
+    } else {
+        format!("pid:{pid}")
+    };
     Some(ForegroundWindowIdentity { pid, app_name })
 }

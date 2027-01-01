@@ -6,7 +6,7 @@ pub mod tray;
 use dotools_core::AppService;
 use dotools_protocol::DomainResult;
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
-use gpui::{AppContext, Bounds, WindowBounds, WindowKind, WindowOptions, px, size};
+use gpui::{AppContext, Bounds, Global, WindowBounds, WindowKind, WindowOptions, px, size};
 use launcher::LauncherWindow;
 use state::LauncherView;
 use std::sync::Arc;
@@ -17,21 +17,31 @@ use tray_icon::menu::MenuEvent;
 
 pub const CRATE_NAME: &str = "dotools-ui";
 
-/// Launches the native pure-Rust GPUI 0.3.0 floating launcher UI with system tray & global hotkey.
-pub fn run_gui(service: Arc<AppService>, tokio: TokioHandle) -> DomainResult<()> {
-    let shell = HostShellHandles::initialize();
-    service.set_hotkey_registered(shell.hotkey_registered);
-    let hotkey_id = shell.toggle_hotkey_id;
-    let menu_ids = shell.menu_ids.clone();
+/// Stored in GPUI App globals so system tray icon and global hotkey manager live for the
+/// entire application lifecycle and are never dropped when the startup `FnOnce` returns (P0-04).
+struct ShellGlobal(#[allow(dead_code)] HostShellHandles);
+impl Global for ShellGlobal {}
 
+/// Launches the native pure-Rust GPUI 0.3.0 floating launcher UI with system tray & global hotkey.
+pub fn run_gui(
+    service: Arc<AppService>,
+    tokio: TokioHandle,
+    start_hidden: bool,
+) -> DomainResult<()> {
     gpui_platform::application().run(move |cx| {
-        let _keep_shell_alive = &shell;
+        // P0-04: Initialize tray & global hotkey AFTER GPUI event loop starts and store in App global
+        let shell = HostShellHandles::initialize();
+        service.set_hotkey_registered(shell.hotkey_registered);
+        let hotkey_id = shell.toggle_hotkey_id;
+        let menu_ids = shell.menu_ids.clone();
+        cx.set_global(ShellGlobal(shell));
+
         let bounds = Bounds::centered(None, size(px(720.0), px(480.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: None,
-            focus: true,
-            show: true,
+            focus: !start_hidden,
+            show: !start_hidden,
             kind: WindowKind::PopUp,
             is_movable: true,
             ..Default::default()
@@ -41,23 +51,57 @@ pub fn run_gui(service: Arc<AppService>, tokio: TokioHandle) -> DomainResult<()>
         let open_task = cx.open_window(options, move |window, cx| {
             cx.new(|cx| LauncherWindow::new(svc, handle, window, cx))
         });
+
         cx.spawn(async move |cx| {
             let Ok(window_handle) = open_task.await else {
+                tracing::error!("failed to open GPUI launcher window; quitting GUI host");
+                cx.update(|cx| cx.quit());
                 return;
             };
-            let mut visible = true;
+            if start_hidden {
+                cx.update(|cx| {
+                    let _ = window_handle.update(cx, |view, _win, cx| view.on_window_hidden(cx));
+                    cx.hide();
+                });
+            }
+
+            let mut ticks: u64 = 0;
             loop {
+                // Slow poll cadence when hidden to minimize idle background CPU/wakeups (P0-04)
+                let currently_visible = cx.update(|cx| {
+                    window_handle
+                        .read_with(cx, |view, _| view.is_visible())
+                        .unwrap_or(false)
+                });
+                let sleep_ms = if currently_visible { 50 } else { 150 };
                 cx.background_executor()
-                    .timer(Duration::from_millis(50))
+                    .timer(Duration::from_millis(sleep_ms))
                     .await;
+                ticks = ticks.wrapping_add(1);
+
+                // Every ~2 seconds check long-hide 30s cache trim lifecycle
+                if ticks.is_multiple_of(15) {
+                    cx.update(|cx| {
+                        let _ = window_handle.update(cx, |view, _win, cx| view.tick_lifecycle(cx));
+                    });
+                }
+
                 while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
                     if Some(ev.id) == hotkey_id && ev.state == HotKeyState::Pressed {
-                        visible = !visible;
                         cx.update(|cx| {
-                            if visible {
-                                cx.activate(true);
-                            } else {
+                            let is_vis = window_handle
+                                .read_with(cx, |view, _| view.is_visible())
+                                .unwrap_or(false);
+                            if is_vis {
+                                let _ = window_handle
+                                    .update(cx, |view, _win, cx| view.on_window_hidden(cx));
                                 cx.hide();
+                            } else {
+                                cx.activate(true);
+                                let _ = window_handle.update(cx, |view, win, cx| {
+                                    win.activate_window();
+                                    view.on_window_shown(win, cx);
+                                });
                             }
                         });
                     }
@@ -69,21 +113,28 @@ pub fn run_gui(service: Arc<AppService>, tokio: TokioHandle) -> DomainResult<()>
                             cx.update(|cx| cx.quit());
                             return;
                         } else if clicked == ids.open_id {
-                            visible = true;
-                            cx.update(|cx| cx.activate(true));
-                        } else if clicked == ids.approvals_id {
-                            visible = true;
                             cx.update(|cx| {
                                 cx.activate(true);
-                                let _ = window_handle.update(cx, |view, _win, cx| {
+                                let _ = window_handle.update(cx, |view, win, cx| {
+                                    win.activate_window();
+                                    view.on_window_shown(win, cx);
+                                });
+                            });
+                        } else if clicked == ids.approvals_id {
+                            cx.update(|cx| {
+                                cx.activate(true);
+                                let _ = window_handle.update(cx, |view, win, cx| {
+                                    win.activate_window();
+                                    view.on_window_shown(win, cx);
                                     view.switch_view(LauncherView::Approvals, cx);
                                 });
                             });
                         } else if clicked == ids.diagnostics_id {
-                            visible = true;
                             cx.update(|cx| {
                                 cx.activate(true);
-                                let _ = window_handle.update(cx, |view, _win, cx| {
+                                let _ = window_handle.update(cx, |view, win, cx| {
+                                    win.activate_window();
+                                    view.on_window_shown(win, cx);
                                     view.switch_view(LauncherView::Diagnostics, cx);
                                 });
                             });
@@ -93,7 +144,10 @@ pub fn run_gui(service: Arc<AppService>, tokio: TokioHandle) -> DomainResult<()>
             }
         })
         .detach();
-        cx.activate(true);
+
+        if !start_hidden {
+            cx.activate(true);
+        }
     });
     Ok(())
 }

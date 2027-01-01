@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
 """
 DoTools Reproducible Performance & Memory Benchmark Suite
-Measures:
+Measures (in MiB and ms):
 1. Release binary size (dotools + dotools-plugin-worker)
 2. Idle headless host memory footprint (RSS & macOS physical footprint)
 3. Cold startup -> IPC ready latency
-4. Local MCP end-to-end roundtrip latency (initialize + tools/list + search_items + create_plugin)
-5. Tier-1 Chinese/Pinyin 10,000-file search latency (via release cargo test)
+4. Local MCP end-to-end roundtrip latency (initialize + tools/list + search_items verified result)
 """
 import json
-import os
+import math
 import platform
 import shutil
 import statistics
@@ -20,20 +19,28 @@ import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-BIN_MAIN = REPO_ROOT / "target" / "release" / "dotools"
-BIN_WORKER = REPO_ROOT / "target" / "release" / "dotools-plugin-worker"
+EXE_EXT = ".exe" if platform.system() == "Windows" else ""
+BIN_MAIN = REPO_ROOT / "target" / "release" / f"dotools{EXE_EXT}"
+BIN_WORKER = REPO_ROOT / "target" / "release" / f"dotools-plugin-worker{EXE_EXT}"
 
 
-def measure_rss_mb(pid: int) -> float:
-    out = subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)], text=True).strip()
+def measure_rss_mib(pid: int):
+    if platform.system() == "Windows":
+        return None
+    out = subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)], text=True, timeout=5).strip()
     return int(out) / 1024.0
 
 
-def measure_macos_footprint_mb(pid: int):
+def measure_macos_footprint_mib(pid: int):
     if platform.system() != "Darwin":
         return None
     try:
-        out = subprocess.check_output(["footprint", "-p", str(pid)], text=True, stderr=subprocess.DEVNULL)
+        out = subprocess.check_output(
+            ["footprint", "-p", str(pid)],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
         for line in out.splitlines():
             if "phys_footprint:" in line:
                 parts = line.split("phys_footprint:")[1].strip().split()
@@ -54,11 +61,12 @@ def main():
         print("Release binaries not found. Run `cargo build --release` first.", file=sys.stderr)
         sys.exit(1)
 
-    main_mb = BIN_MAIN.stat().st_size / (1024 * 1024)
-    worker_mb = BIN_WORKER.stat().st_size / (1024 * 1024)
+    main_mib = BIN_MAIN.stat().st_size / (1024 * 1024)
+    worker_mib = BIN_WORKER.stat().st_size / (1024 * 1024)
 
     data_dir = Path(tempfile.mkdtemp(prefix="dotools-bench-"))
     host_proc = None
+    mcp_proc = None
     try:
         t0 = time.perf_counter()
         host_proc = subprocess.Popen(
@@ -67,13 +75,13 @@ def main():
             stderr=subprocess.DEVNULL,
         )
 
-        # Wait until `dotools diag` succeeds (measures true cold startup -> IPC ready)
         ready_ms = None
         for _ in range(200):
             res = subprocess.run(
                 [str(BIN_MAIN), "--data-dir", str(data_dir), "diag"],
                 capture_output=True,
                 text=True,
+                timeout=5,
             )
             if res.returncode == 0:
                 ready_ms = (time.perf_counter() - t0) * 1000.0
@@ -83,12 +91,10 @@ def main():
         if ready_ms is None:
             raise RuntimeError("DoTools headless host did not become ready within 4s")
 
-        # Let background app indexing settle for 2s before sampling idle memory
         time.sleep(2.0)
-        idle_rss_mb = measure_rss_mb(host_proc.pid)
-        idle_footprint_mb = measure_macos_footprint_mb(host_proc.pid)
+        idle_rss_mib = measure_rss_mib(host_proc.pid)
+        idle_footprint_mib = measure_macos_footprint_mib(host_proc.pid)
 
-        # Measure 10 MCP stdio roundtrips (`tools/list` + `search_items`)
         mcp_proc = subprocess.Popen(
             [str(BIN_MAIN), "--data-dir", str(data_dir), "mcp", "--client-name", "bench-client"],
             stdin=subprocess.PIPE,
@@ -103,6 +109,8 @@ def main():
             mcp_proc.stdin.write(json.dumps(obj) + "\n")
             mcp_proc.stdin.flush()
             line = mcp_proc.stdout.readline()
+            if not line:
+                raise RuntimeError("MCP proxy closed stdout unexpectedly")
             return (time.perf_counter() - s) * 1000.0, json.loads(line)
 
         init_ms, _ = rpc({
@@ -122,38 +130,52 @@ def main():
         tool_count = len(list_resp.get("result", {}).get("tools", []))
 
         search_latencies = []
-        for i in range(10):
-            ms, _ = rpc({
+        for i in range(20):
+            ms, resp = rpc({
                 "jsonrpc": "2.0",
                 "id": 10 + i,
                 "method": "tools/call",
                 "params": {"name": "search_items", "arguments": {"query": "=12*34"}}
             })
+            assert not resp.get("result", {}).get("isError", False), resp
+            assert "408" in json.dumps(resp), resp
             search_latencies.append(ms)
 
-        mcp_rss_mb = measure_rss_mb(mcp_proc.pid)
+        mcp_rss_mib = measure_rss_mib(mcp_proc.pid)
         mcp_proc.stdin.close()
         mcp_proc.wait(timeout=3)
+        mcp_proc = None
+
+        sorted_lat = sorted(search_latencies)
+        p95_idx = min(len(sorted_lat) - 1, max(0, math.ceil(0.95 * len(sorted_lat)) - 1))
 
         report = {
             "platform": f"{platform.system()} {platform.release()} ({platform.machine()})",
-            "binary_size_mb": {
-                "dotools": round(main_mb, 2),
-                "dotools_plugin_worker": round(worker_mb, 2),
-                "total": round(main_mb + worker_mb, 2),
+            "mode": "headless_baseline",
+            "binary_size_mib": {
+                "dotools": round(main_mib, 2),
+                "dotools_plugin_worker": round(worker_mib, 2),
+                "total": round(main_mib + worker_mib, 2),
             },
             "cold_start_to_ipc_ready_ms": round(ready_ms, 2),
-            "idle_host_rss_mb": round(idle_rss_mb, 2),
-            "idle_host_phys_footprint_mb": round(idle_footprint_mb, 2) if idle_footprint_mb else None,
-            "mcp_proxy_rss_mb": round(mcp_rss_mb, 2),
+            "idle_headless_host_rss_mib": round(idle_rss_mib, 2) if idle_rss_mib is not None else None,
+            "idle_headless_host_phys_footprint_mib": round(idle_footprint_mib, 2) if idle_footprint_mib is not None else None,
+            "mcp_proxy_rss_mib": round(mcp_rss_mib, 2) if mcp_rss_mib is not None else None,
             "mcp_initialize_ms": round(init_ms, 2),
             "mcp_tools_list_ms": round(list_ms, 2),
             "mcp_tool_count": tool_count,
-            "mcp_search_p50_ms": round(statistics.median(search_latencies), 2),
-            "mcp_search_p95_ms": round(sorted(search_latencies)[int(len(search_latencies) * 0.95) - 1], 2),
+            "mcp_search_samples": len(sorted_lat),
+            "mcp_search_p50_ms": round(statistics.median(sorted_lat), 2),
+            "mcp_search_p95_ms": round(sorted_lat[p95_idx], 2),
         }
         print(json.dumps(report, indent=2, ensure_ascii=False))
     finally:
+        if mcp_proc is not None:
+            mcp_proc.terminate()
+            try:
+                mcp_proc.wait(timeout=3)
+            except Exception:
+                mcp_proc.kill()
         if host_proc is not None:
             host_proc.terminate()
             try:

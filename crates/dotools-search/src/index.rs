@@ -82,6 +82,45 @@ impl Entry {
         Some((group, relevance + frecency + pinned - stale))
     }
 
+    fn rank_without_history(&self, query: &mut Query) -> Option<Rank> {
+        if !self.registered || query.text.is_empty() {
+            return None;
+        }
+        let exact = self.aliases.iter().any(|(key, _)| *key == query.text);
+        let prefix = self.prefixes.iter().any(|key| {
+            query
+                .text
+                .strip_prefix(key)
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        });
+        let mut best = query.score(&self.title);
+        for (_, alias) in &self.aliases {
+            best = best.max(query.score(alias));
+        }
+        let group = if exact {
+            3
+        } else if prefix {
+            2
+        } else {
+            1
+        };
+        let relevance = if group > 1 { 0 } else { best? };
+        Some((group, relevance))
+    }
+
+    fn render_without_history(&self, query: &str) -> SearchItem {
+        let mut item = self.item.clone();
+        item.pinned = false;
+        item.stale = false;
+        if let ActionSpec::RunPlugin { input, .. } = &mut item.primary_action
+            && let Some((key, rest)) = query.trim().split_once(char::is_whitespace)
+            && self.prefixes.contains(&key.to_lowercase())
+        {
+            *input = Some(rest.trim_start().to_owned());
+        }
+        item
+    }
+
     fn render(&self, query: &str) -> SearchItem {
         let mut item = self.item.clone();
         item.pinned = self.pin_order.is_some();
@@ -318,6 +357,46 @@ impl SearchIndex {
             .into_iter()
             .map(|(_, item)| item)
             .collect()
+    }
+
+    /// Searches ONLY registered catalog entries and indexed files WITHOUT using history
+    /// frecency or pin weights (P0-07: zero history leakage for unauthorized MCP clients).
+    pub fn search_without_history(&self, text: &str, limit: usize) -> Vec<SearchItem> {
+        if limit == 0 || text.trim().is_empty() {
+            return Vec::new();
+        }
+        let mut query = Query::new(text);
+        let mut rows = Vec::new();
+        let mut paths = HashSet::new();
+        for entry in self.catalog.values() {
+            if let Some(rank) = entry.rank_without_history(&mut query) {
+                if let Some(path) = file_target(&entry.item) {
+                    paths.insert(path);
+                }
+                rows.push((rank, entry.render_without_history(text)));
+            }
+        }
+        let mut files = Vec::new();
+        for (path, terms) in &self.files.hot {
+            if let Some(score) = query.score(terms)
+                && !paths.contains(path.as_path())
+            {
+                files.push((Reverse(score), path.as_os_str()));
+            }
+        }
+        if files.len() > limit {
+            files.select_nth_unstable(limit);
+            files.truncate(limit);
+        }
+        rows.extend(
+            files
+                .into_iter()
+                .map(|(Reverse(score), path)| ((1, score), file_item(Path::new(path), false))),
+        );
+        sort_rows(&mut rows);
+        dedup(&mut rows);
+        rows.truncate(limit);
+        rows.into_iter().map(|(_, item)| item).collect()
     }
 
     pub(crate) fn ranked(&self, text: &str, limit: usize) -> Vec<Ranked> {

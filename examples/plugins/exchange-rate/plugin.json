@@ -9,7 +9,7 @@
   "entry": "main.js",
   "triggers": [
     {
-      "type": "keyword",
+      "type": "prefix",
       "keywords": ["hl", "rate", "汇率"]
     }
   ],

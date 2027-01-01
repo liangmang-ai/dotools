@@ -43,7 +43,7 @@ dotools/
 - `dotools-core` → `dotools-protocol`, `dotools-storage`, `dotools-platform`, `dotools-search`, `dotools-plugin`
 - `dotools-mcp` → `dotools-protocol`, `dotools-platform`（**严禁依赖 `dotools-core` 或 `dotools-storage`**；`stdio` 代理严格通过本机安全 IPC 与唯一宿主 `core::ipc` 通信，从编译期杜绝绕过宿主直写业务存储）
 - `dotools-ui` → `dotools-protocol`, `dotools-core`（仅通过 `AppService` 与 `tokio::sync::mpsc` 交互，UI 主线程严禁做文件扫描或长耗时 DB IO）
-- `dotools-cli` → `dotools-protocol`, `dotools-plugin`
+- `dotools-cli` → `dotools-protocol`, `dotools-platform`
 - `apps/dotools` → 组装全部模块 + 单独二进制目标 `dotools-plugin-worker`（L2 QuickJS 独立子进程）
 
 ---

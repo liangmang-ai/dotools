@@ -1,27 +1,38 @@
-use crate::input::SearchInputView;
-use crate::state::{EnterOutcome, EscOutcome, LauncherState, LauncherView};
+use crate::input::{InputChanged, SearchInputView};
+use crate::state::{EscOutcome, LauncherState, LauncherView, LifecycleTier};
 use dotools_core::AppService;
 use dotools_protocol::{
     ApprovalRecord, ClipboardEntry, DiagnosticReport, ItemKind, NotificationPermissionStatus,
-    ReminderDefinition, ScheduleSpec, SearchItem,
+    OperationStatus, ReminderDefinition, ScheduleSpec, SearchItem,
 };
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px, rgb,
+    KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window,
+    div, px, rgb,
 };
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::runtime::Handle as TokioHandle;
+
+const MAX_VISIBLE_SEARCH_ITEMS: usize = 9;
+
+struct ApprovalDisplayItem {
+    record: ApprovalRecord,
+    preview_summary: String,
+    permissions_label: String,
+}
 
 pub struct LauncherWindow {
     service: Arc<AppService>,
     tokio: TokioHandle,
     focus_handle: FocusHandle,
     search_input: Entity<SearchInputView>,
+    _input_sub: Subscription,
     state: LauncherState,
     clipboard_items: Vec<ClipboardEntry>,
     reminders: Vec<ReminderDefinition>,
     reminder_perm: NotificationPermissionStatus,
-    approvals: Vec<ApprovalRecord>,
+    approvals: Vec<ApprovalDisplayItem>,
     diagnostics: Option<DiagnosticReport>,
 }
 
@@ -33,19 +44,15 @@ impl LauncherWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
-        let weak_self = cx.entity().downgrade();
         let search_input = cx.new(|input_cx| {
             SearchInputView::new(
                 "搜索应用、文件、快捷指令、算式 (=1+1) 或输入指令…",
                 input_cx,
-                move |query, _window, app| {
-                    if let Some(view) = weak_self.upgrade() {
-                        view.update(app, |this, cx| {
-                            this.on_query_updated(&query, cx);
-                        });
-                    }
-                },
             )
+        });
+        // P0-05: Subscribe asynchronously via GPUI EventEmitter instead of synchronous parent re-entry
+        let input_sub = cx.subscribe(&search_input, |this, _input, ev: &InputChanged, cx| {
+            this.on_query_updated(&ev.0, cx);
         });
         let input_focus = search_input.read(cx).focus_handle(cx);
         window.focus(&input_focus, cx);
@@ -55,6 +62,7 @@ impl LauncherWindow {
             tokio,
             focus_handle,
             search_input,
+            _input_sub: input_sub,
             state: LauncherState::default(),
             clipboard_items: Vec::new(),
             reminders: Vec::new(),
@@ -67,18 +75,52 @@ impl LauncherWindow {
         this
     }
 
+    pub fn is_visible(&self) -> bool {
+        self.state.lifecycle == LifecycleTier::Visible
+    }
+
+    pub fn on_window_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.on_show();
+        let input_focus = self.search_input.read(cx).focus_handle(cx);
+        window.focus(&input_focus, cx);
+        let q = self.search_input.read(cx).text().to_string();
+        self.refresh_search(&q);
+        self.refresh_approvals();
+        cx.notify();
+    }
+
+    pub fn on_window_hidden(&mut self, cx: &mut Context<Self>) {
+        self.state.on_hide(Instant::now());
+        cx.notify();
+    }
+
+    /// Driven periodically by the GPUI shell timer; drops cached lists after 30s hidden (PRD §4.3).
+    pub fn tick_lifecycle(&mut self, cx: &mut Context<Self>) {
+        if self.state.tick_lifecycle(Instant::now()) {
+            self.clipboard_items.clear();
+            self.reminders.clear();
+            self.diagnostics = None;
+            cx.notify();
+        }
+    }
+
     fn on_query_updated(&mut self, query: &str, cx: &mut Context<Self>) {
         self.state.on_query_changed();
-        if self.state.view == LauncherView::Search {
-            self.refresh_search(query);
-        } else if self.state.view == LauncherView::Clipboard {
-            self.refresh_clipboard(Some(query));
+        match self.state.view {
+            LauncherView::Search => self.refresh_search(query),
+            LauncherView::Clipboard => self.refresh_clipboard(Some(query)),
+            LauncherView::QuickShortcutForm => match self.state.shortcut_form.active_field {
+                0 => self.state.shortcut_form.name = query.to_string(),
+                1 => self.state.shortcut_form.keyword = query.to_string(),
+                _ => self.state.shortcut_form.url = query.to_string(),
+            },
+            _ => {}
         }
         cx.notify();
     }
 
     fn refresh_search(&mut self, query: &str) {
-        match self.service.search_local(query, 18) {
+        match self.service.search_local(query, MAX_VISIBLE_SEARCH_ITEMS) {
             Ok(items) => self.state.set_results(items),
             Err(e) => self.state.status_message = Some(format!("搜索失败: {}", e.message)),
         }
@@ -91,30 +133,100 @@ impl LauncherWindow {
         }
     }
 
-    fn refresh_reminders(&mut self) {
+    /// Non-blocking async refresh via Tokio + GPUI `cx.spawn` (fixes P1-04).
+    fn refresh_reminders_async(&self, cx: &mut Context<Self>) {
         let svc = self.service.clone();
-        match self.tokio.block_on(svc.reminders.list_reminders(false)) {
-            Ok((defs, _, perm)) => {
-                self.reminders = defs;
-                self.reminder_perm = perm;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.tokio.spawn(async move {
+            let res = svc.reminders.list_reminders(false).await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok((defs, _, perm)) => {
+                            this.reminders = defs;
+                            this.reminder_perm = perm;
+                        }
+                        Err(e) => {
+                            this.state.status_message = Some(format!("读取提醒失败: {}", e.message))
+                        }
+                    }
+                    cx.notify();
+                });
             }
-            Err(e) => self.state.status_message = Some(format!("读取提醒失败: {}", e.message)),
-        }
+        })
+        .detach();
     }
 
+    /// Loads pending approvals WITH full `ApprovalPreview` permissions & diff details (fixes P0-06).
     fn refresh_approvals(&mut self) {
         match self.service.list_pending_approvals_ui() {
-            Ok(list) => self.approvals = list,
+            Ok(list) => {
+                self.approvals = list
+                    .into_iter()
+                    .map(|record| {
+                        let perms = if record.requested_permissions.is_empty() {
+                            "无额外权限".to_string()
+                        } else {
+                            record
+                                .requested_permissions
+                                .iter()
+                                .map(|p| format!("{p:?}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        };
+                        let preview_summary =
+                            match self.service.preview_approval_ui(&record.operation_id) {
+                                Ok(preview) => {
+                                    let m = &preview.candidate;
+                                    let before_ver = preview
+                                        .before
+                                        .as_ref()
+                                        .map(|b| format!("v{} -> ", b.version))
+                                        .unwrap_or_default();
+                                    format!(
+                                        "{} ({before_ver}v{}, {:?}/{:?}) — {}",
+                                        m.name, m.version, m.kind, m.runtime, record.diff_summary
+                                    )
+                                }
+                                Err(_) => record.diff_summary.clone(),
+                            };
+                        ApprovalDisplayItem {
+                            record,
+                            preview_summary,
+                            permissions_label: perms,
+                        }
+                    })
+                    .collect();
+            }
             Err(e) => self.state.status_message = Some(format!("读取审批列表失败: {}", e.message)),
         }
     }
 
-    fn refresh_diagnostics(&mut self) {
+    /// Non-blocking diagnostics collection (fixes P1-04).
+    fn refresh_diagnostics_async(&self, cx: &mut Context<Self>) {
         let svc = self.service.clone();
-        match self.tokio.block_on(svc.diagnostics_report()) {
-            Ok(rep) => self.diagnostics = Some(rep),
-            Err(e) => self.state.status_message = Some(format!("读取诊断失败: {}", e.message)),
-        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.tokio.spawn(async move {
+            let res = svc.diagnostics_report().await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(rep) => this.diagnostics = Some(rep),
+                        Err(e) => {
+                            this.state.status_message = Some(format!("读取诊断失败: {}", e.message))
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn switch_view(&mut self, view: LauncherView, cx: &mut Context<Self>) {
@@ -126,28 +238,98 @@ impl LauncherWindow {
                 self.refresh_search(&q);
             }
             LauncherView::Clipboard => self.refresh_clipboard(None),
-            LauncherView::Reminders => self.refresh_reminders(),
+            LauncherView::Reminders => self.refresh_reminders_async(cx),
             LauncherView::Approvals => self.refresh_approvals(),
-            LauncherView::Diagnostics => self.refresh_diagnostics(),
-            LauncherView::QuickShortcutForm => {}
+            LauncherView::Diagnostics => self.refresh_diagnostics_async(cx),
+            LauncherView::QuickShortcutForm => {
+                self.state.status_message =
+                    Some("点击下方字段并在顶部输入框填写名称、关键词与 https:// 网址".into());
+            }
         }
         cx.notify();
     }
 
+    /// Non-blocking item activation off GPUI UI thread (fixes P1-04).
     fn activate_item(&mut self, item: SearchItem, cx: &mut Context<Self>) {
         let input = self.search_input.read(cx).text().to_string();
         let svc = self.service.clone();
-        match self
-            .tokio
-            .block_on(svc.activate_ui_item(&item, &input, false))
-        {
-            Ok(res) => {
-                self.state.status_message = Some(res.message);
-                self.refresh_search(&input);
+        self.state.status_message = Some(format!("正在执行 {}…", item.title));
+        cx.notify();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let input_clone = input.clone();
+        self.tokio.spawn(async move {
+            let res = svc.activate_ui_item(&item, &input_clone, false).await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(res) => {
+                            this.state.status_message = Some(res.message);
+                            let q = this.search_input.read(cx).text().to_string();
+                            this.refresh_search(&q);
+                        }
+                        Err(e) => {
+                            this.state.status_message = Some(format!("执行失败: {}", e.message));
+                        }
+                    }
+                    cx.notify();
+                });
             }
-            Err(e) => {
-                self.state.status_message = Some(format!("执行失败: {}", e.message));
+        })
+        .detach();
+    }
+
+    fn toggle_pin_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.state.selected_item().cloned() else {
+            return;
+        };
+        let res = if item.pinned {
+            self.service.storage.unpin_item(&item.id.0)
+        } else {
+            self.service
+                .storage
+                .pin_item(
+                    &item.id,
+                    item.kind,
+                    &item.title,
+                    item.subtitle.as_deref(),
+                    &item.target,
+                )
+                .map(|_| ())
+        };
+        match res {
+            Ok(()) => {
+                let _ = self.service.refresh_index_from_storage();
+                let q = self.search_input.read(cx).text().to_string();
+                self.refresh_search(&q);
+                self.state.actions_panel_open = false;
+                self.state.status_message = Some(if item.pinned {
+                    format!("已取消置顶: {}", item.title)
+                } else {
+                    format!("已置顶: {}", item.title)
+                });
             }
+            Err(e) => self.state.status_message = Some(format!("置顶操作失败: {}", e.message)),
+        }
+        cx.notify();
+    }
+
+    fn remove_selected_history(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.state.selected_item().cloned() else {
+            return;
+        };
+        match self.service.storage.remove_history_entry(&item.id.0) {
+            Ok(_) => {
+                let _ = self.service.refresh_index_from_storage();
+                let q = self.search_input.read(cx).text().to_string();
+                self.refresh_search(&q);
+                self.state.actions_panel_open = false;
+                self.state.status_message = Some(format!("已从最近历史移除: {}", item.title));
+            }
+            Err(e) => self.state.status_message = Some(format!("移除历史失败: {}", e.message)),
         }
         cx.notify();
     }
@@ -155,10 +337,15 @@ impl LauncherWindow {
     fn decide_approval(&mut self, operation_id: String, approve: bool, cx: &mut Context<Self>) {
         match self.service.decide_approval_ui(&operation_id, approve) {
             Ok(rec) => {
-                self.state.status_message = Some(if approve {
-                    format!("已批准操作 {} ({:?})", rec.operation_id, rec.status)
-                } else {
-                    format!("已拒绝操作 {} ({:?})", rec.operation_id, rec.status)
+                // P0-06: Always report the authoritative returned OperationStatus (never claim Approved on Expired!)
+                self.state.status_message = Some(match rec.status {
+                    OperationStatus::Succeeded => format!("已批准并生效: {}", rec.operation_id),
+                    OperationStatus::Rejected => format!("已拒绝变更: {}", rec.operation_id),
+                    OperationStatus::Expired => {
+                        format!("审批已过期，未能生效: {}", rec.operation_id)
+                    }
+                    OperationStatus::Cancelled => format!("审批已被取消: {}", rec.operation_id),
+                    other => format!("操作 {} 状态: {:?}", rec.operation_id, other),
                 });
                 self.refresh_approvals();
                 let q = self.search_input.read(cx).text().to_string();
@@ -177,7 +364,7 @@ impl LauncherWindow {
         match self.service.set_clipboard_policy(policy.clone()) {
             Ok(()) => {
                 self.state.status_message = Some(if policy.enabled {
-                    "剪贴板历史已启用（本地存储，自动过滤敏感密码）".into()
+                    "剪贴板历史已启用（本地存储，OS 账号隔离，自动跳过敏感密码标记）".into()
                 } else {
                     "剪贴板历史已暂停采集".into()
                 });
@@ -198,27 +385,93 @@ impl LauncherWindow {
             raw
         };
         let svc = self.service.clone();
-        match self.tokio.block_on(svc.reminders.create_reminder(
-            None,
-            title.clone(),
-            None,
-            ScheduleSpec::RelativeSeconds { delay_seconds: 600 },
-            None,
-        )) {
-            Ok((def, _, _)) => {
-                self.state.status_message = Some(format!("已创建 10 分钟后提醒: {}", def.title));
-                self.refresh_reminders();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.tokio.spawn(async move {
+            let res = svc
+                .reminders
+                .create_reminder(
+                    None,
+                    title,
+                    None,
+                    ScheduleSpec::RelativeSeconds { delay_seconds: 600 },
+                    None,
+                )
+                .await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok((def, _, _)) => {
+                            this.state.status_message =
+                                Some(format!("已创建 10 分钟后提醒: {}", def.title));
+                            this.refresh_reminders_async(cx);
+                        }
+                        Err(e) => {
+                            this.state.status_message =
+                                Some(format!("创建提醒失败: {}", e.message));
+                        }
+                    }
+                    cx.notify();
+                });
             }
-            Err(e) => {
-                self.state.status_message = Some(format!("创建提醒失败: {}", e.message));
-            }
-        }
-        cx.notify();
+        })
+        .detach();
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let composing = self.search_input.read(cx).is_composing();
-        if composing {
+    fn submit_quick_shortcut(&mut self, cx: &mut Context<Self>) {
+        let manifest_json = match self.state.shortcut_form.build_manifest_json() {
+            Ok(j) => j,
+            Err(e) => {
+                self.state.status_message = Some(format!("快捷指令校验失败: {}", e.message));
+                cx.notify();
+                return;
+            }
+        };
+        let svc = self.service.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.tokio.spawn(async move {
+            let res = svc
+                .dispatch_ipc_command(
+                    "host_ui",
+                    &dotools_protocol::RequestMeta {
+                        request_id: uuid::Uuid::new_v4().to_string(),
+                        idempotency_key: None,
+                        timeout_ms: None,
+                    },
+                    dotools_protocol::IpcCommand::CreatePlugin {
+                        manifest_json,
+                        as_draft: false,
+                    },
+                )
+                .await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(_) => {
+                            this.state.shortcut_form = Default::default();
+                            this.state.view = LauncherView::Search;
+                            this.state.status_message = Some("快捷指令已创建并立即生效！".into());
+                            this.refresh_search("");
+                        }
+                        Err(e) => {
+                            this.state.status_message =
+                                Some(format!("创建快捷指令失败: {}", e.message));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_input.read(cx).is_composing() {
             // PRD §3.2: Never let Enter / arrows / shortcuts hijack an active CJK IME composition
             return;
         }
@@ -226,27 +479,43 @@ impl LauncherWindow {
         let mods = event.keystroke.modifiers;
 
         if key == "escape" {
-            if !self.search_input.read(cx).text().is_empty()
-                && self.state.view == LauncherView::Search
-                && !self.state.actions_panel_open
-            {
-                self.search_input
-                    .update(cx, |inp, icx| inp.clear(window, icx));
+            if self.state.actions_panel_open {
+                self.state.actions_panel_open = false;
+                cx.notify();
                 return;
             }
-            match self.state.handle_esc() {
-                EscOutcome::Consumed => cx.notify(),
-                EscOutcome::HideWindow => {
-                    self.state.on_hide(std::time::Instant::now());
-                    cx.hide();
-                }
+            if self.state.view != LauncherView::Search {
+                self.switch_view(LauncherView::Search, cx);
+                return;
+            }
+            if !self.search_input.read(cx).text().is_empty() {
+                let next = self
+                    .search_input
+                    .update(cx, |inp, icx| inp.clear_direct(icx));
+                self.on_query_updated(&next, cx);
+                return;
+            }
+            if self.state.handle_esc() == EscOutcome::HideWindow {
+                self.on_window_hidden(cx);
+                cx.hide();
             }
             return;
         }
 
         if key == "backspace" {
-            self.search_input
-                .update(cx, |inp, icx| inp.backspace(window, icx));
+            let next = self
+                .search_input
+                .update(cx, |inp, icx| inp.backspace_direct(icx));
+            self.on_query_updated(&next, cx);
+            return;
+        }
+
+        // P0-05: Scope Search navigation & quick-select strictly to Search view so other tabs never
+        // accidentally execute invisible search results.
+        if self.state.view != LauncherView::Search {
+            if key == "enter" && self.state.view == LauncherView::QuickShortcutForm {
+                self.submit_quick_shortcut(cx);
+            }
             return;
         }
 
@@ -275,7 +544,6 @@ impl LauncherWindow {
             return;
         }
         if key == "enter"
-            && self.state.handle_enter() == EnterOutcome::ActivateSelected
             && let Some(item) = self.state.selected_item().cloned()
         {
             self.activate_item(item, cx);
@@ -337,6 +605,12 @@ impl LauncherWindow {
                 self.state.view == LauncherView::Approvals,
             ))
             .child(tab(
+                "tab-shortcut",
+                "+ 快捷指令".into(),
+                LauncherView::QuickShortcutForm,
+                self.state.view == LauncherView::QuickShortcutForm,
+            ))
+            .child(tab(
                 "tab-diag",
                 "诊断".into(),
                 LauncherView::Diagnostics,
@@ -362,10 +636,17 @@ impl LauncherWindow {
                     .child("暂无匹配结果 — 试试输入应用名/拼音首字母、=1+2*3、uuid 或让 AI 通过 MCP 创建快捷指令。"),
             );
         } else {
-            for (idx, item) in self.state.items.iter().take(9).enumerate() {
+            for (idx, item) in self
+                .state
+                .items
+                .iter()
+                .take(MAX_VISIBLE_SEARCH_ITEMS)
+                .enumerate()
+            {
                 let selected = idx == self.state.selected_index;
                 let badge = kind_badge(item.kind);
                 let item_clone = item.clone();
+                let title_prefix = if item.pinned { "★ " } else { "" };
                 list = list.child(
                     div()
                         .id(("search-row", idx))
@@ -393,7 +674,7 @@ impl LauncherWindow {
                                     div()
                                         .text_sm()
                                         .text_color(rgb(0xf9fafb))
-                                        .child(item.title.clone()),
+                                        .child(format!("{title_prefix}{}", item.title)),
                                 )
                                 .child(
                                     div()
@@ -427,7 +708,155 @@ impl LauncherWindow {
                 );
             }
         }
+
+        // P1-08: Render real Actions Panel when toggled via Tab / Cmd+K
+        if self.state.actions_panel_open
+            && let Some(selected) = self.state.selected_item().cloned()
+        {
+            let pin_label = if selected.pinned {
+                "取消置顶"
+            } else {
+                "置顶到顶部"
+            };
+            list = list.child(
+                div()
+                    .mt(px(4.0))
+                    .p(px(8.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(rgb(0x3b82f6))
+                    .bg(rgb(0x1b2230))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x93c5fd))
+                            .child(format!("操作面板: {}", selected.title)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("act-pin")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .bg(rgb(0x2563eb))
+                                    .text_xs()
+                                    .text_color(rgb(0xffffff))
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.toggle_pin_selected(cx);
+                                    }))
+                                    .child(pin_label),
+                            )
+                            .child(
+                                div()
+                                    .id("act-rm-hist")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .bg(rgb(0x7f1d1d))
+                                    .text_xs()
+                                    .text_color(rgb(0xfecaca))
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.remove_selected_history(cx);
+                                    }))
+                                    .child("移出历史"),
+                            ),
+                    ),
+            );
+        }
+
         list
+    }
+
+    fn render_quick_shortcut_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let f = &self.state.shortcut_form;
+        let field_row =
+            |id: &'static str, idx: usize, label: &'static str, val: &str, hint: &'static str| {
+                let active = f.active_field == idx;
+                div()
+                    .id(id)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if active { rgb(0x3b82f6) } else { rgb(0x262b36) })
+                    .bg(rgb(0x1c2028))
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.state.shortcut_form.active_field = idx;
+                        let current_val = match idx {
+                            0 => this.state.shortcut_form.name.clone(),
+                            1 => this.state.shortcut_form.keyword.clone(),
+                            _ => this.state.shortcut_form.url.clone(),
+                        };
+                        this.search_input.update(cx, |inp, icx| {
+                            inp.buffer.set_text(current_val);
+                            icx.notify();
+                        });
+                        cx.notify();
+                    }))
+                    .child(div().text_xs().text_color(rgb(0x9ca3af)).child(label))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(if val.is_empty() {
+                                rgb(0x6b7280)
+                            } else {
+                                rgb(0xf9fafb)
+                            })
+                            .child(if val.is_empty() {
+                                hint.to_string()
+                            } else {
+                                val.to_string()
+                            }),
+                    )
+            };
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .p(px(14.0))
+            .gap(px(8.0))
+            .child(div().text_xs().text_color(rgb(0x93c5fd)).child(
+                "快速创建本地 HTTPS 快捷指令（选中字段后在顶部输入框键入，按回车或点击创建）",
+            ))
+            .child(field_row(
+                "sc-name",
+                0,
+                "指令名称",
+                &f.name,
+                "例如：小鸡网页游戏",
+            ))
+            .child(field_row("sc-kw", 1, "触发关键词", &f.keyword, "例如：xj"))
+            .child(field_row("sc-url", 2, "目标网址", &f.url, "https://..."))
+            .child(
+                div()
+                    .id("sc-submit")
+                    .mt(px(6.0))
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .bg(rgb(0x2563eb))
+                    .text_sm()
+                    .text_color(rgb(0xffffff))
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.submit_quick_shortcut(cx);
+                    }))
+                    .child("创建快捷指令"),
+            )
     }
 
     fn render_clipboard_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -446,45 +875,78 @@ impl LauncherWindow {
                         .text_xs()
                         .text_color(rgb(0xd1d5db))
                         .child(if policy.enabled {
-                            "剪贴板历史已启用（本地加密边界，自动忽略密码管理器标记）"
+                            "剪贴板历史已启用（本地 SQLite 存储，自动跳过敏感密码标记）"
                         } else {
                             "剪贴板历史默认关闭（保护隐私），点击右侧按钮显式开启"
                         }),
                 )
                 .child(
                     div()
-                        .id("cb-toggle")
-                        .px(px(10.0))
-                        .py(px(4.0))
-                        .rounded(px(6.0))
-                        .cursor_pointer()
-                        .bg(if policy.enabled {
-                            rgb(0x374151)
-                        } else {
-                            rgb(0x2563eb)
-                        })
-                        .text_xs()
-                        .text_color(rgb(0xffffff))
-                        .on_click(cx.listener(|this, _, _window, cx| {
-                            this.toggle_clipboard_enabled(cx);
-                        }))
-                        .child(if policy.enabled {
-                            "暂停采集"
-                        } else {
-                            "启用剪贴板历史"
-                        }),
+                        .flex()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id("cb-clear")
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .bg(rgb(0x7f1d1d))
+                                .text_xs()
+                                .text_color(rgb(0xfecaca))
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    match this.service.storage.clear_clipboard(false) {
+                                        Ok(n) => {
+                                            this.state.status_message =
+                                                Some(format!("已清空 {n} 条非置顶剪贴板记录"));
+                                            this.refresh_clipboard(None);
+                                        }
+                                        Err(e) => {
+                                            this.state.status_message =
+                                                Some(format!("清空失败: {}", e.message));
+                                        }
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("清空非置顶"),
+                        )
+                        .child(
+                            div()
+                                .id("cb-toggle")
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .bg(if policy.enabled {
+                                    rgb(0x374151)
+                                } else {
+                                    rgb(0x2563eb)
+                                })
+                                .text_xs()
+                                .text_color(rgb(0xffffff))
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.toggle_clipboard_enabled(cx);
+                                }))
+                                .child(if policy.enabled {
+                                    "暂停采集"
+                                } else {
+                                    "启用剪贴板历史"
+                                }),
+                        ),
                 ),
         );
 
-        for (idx, entry) in self.clipboard_items.iter().take(8).enumerate() {
+        for (idx, entry) in self.clipboard_items.iter().take(7).enumerate() {
             let preview = entry
                 .text_content
                 .as_deref()
                 .unwrap_or("[图片条目]")
                 .chars()
-                .take(72)
+                .take(64)
                 .collect::<String>();
             let text_to_copy = entry.text_content.clone();
+            let entry_id = entry.id.clone();
+            let next_pinned = !entry.pinned;
             container = container.child(
                 div()
                     .id(("cb-item", idx))
@@ -495,27 +957,56 @@ impl LauncherWindow {
                     .py(px(7.0))
                     .rounded(px(6.0))
                     .bg(rgb(0x1c2028))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _window, cx| {
-                        if let Some(ref txt) = text_to_copy {
-                            let _ = this.service.clipboard.write_text(txt);
-                            this.state.status_message = Some("已安全复制到剪贴板".into());
-                            cx.notify();
-                        }
-                    }))
-                    .child(div().text_sm().text_color(rgb(0xe5e7eb)).child(preview))
                     .child(
                         div()
+                            .id(("cb-copy", idx))
+                            .flex_1()
+                            .cursor_pointer()
+                            .text_sm()
+                            .text_color(rgb(0xe5e7eb))
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                if let Some(ref txt) = text_to_copy {
+                                    match this.service.clipboard.write_text(txt) {
+                                        Ok(()) => {
+                                            this.state.status_message =
+                                                Some("已安全复制到剪贴板".into());
+                                        }
+                                        Err(e) => {
+                                            this.state.status_message =
+                                                Some(format!("复制失败: {}", e.message));
+                                        }
+                                    }
+                                    cx.notify();
+                                }
+                            }))
+                            .child(preview),
+                    )
+                    .child(
+                        div()
+                            .id(("cb-pin", idx))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .bg(rgb(0x272d38))
                             .text_xs()
                             .text_color(if entry.pinned {
                                 rgb(0xf59e0b)
                             } else {
-                                rgb(0x6b7280)
+                                rgb(0x9ca3af)
                             })
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                let _ = this
+                                    .service
+                                    .storage
+                                    .set_clipboard_pinned(&entry_id, next_pinned);
+                                this.refresh_clipboard(None);
+                                cx.notify();
+                            }))
                             .child(if entry.pinned {
-                                "已置顶"
+                                "★ 已置顶"
                             } else {
-                                "点击复制"
+                                "置顶"
                             }),
                     ),
             );
@@ -607,7 +1098,7 @@ impl LauncherWindow {
                                 .text_color(rgb(0xfecaca))
                                 .on_click(cx.listener(move |this, _, _window, cx| {
                                     let _ = this.service.reminders.delete_reminder(&rid, rev);
-                                    this.refresh_reminders();
+                                    this.refresh_reminders_async(cx);
                                     cx.notify();
                                 }))
                                 .child("取消"),
@@ -626,9 +1117,9 @@ impl LauncherWindow {
                     "暂无待审批的高危插件/删除变更（所有 AI 高危操作必须在此由用户本人确认）。",
                 ));
         } else {
-            for (idx, app) in self.approvals.iter().take(5).enumerate() {
-                let op_approve = app.operation_id.clone();
-                let op_reject = app.operation_id.clone();
+            for (idx, item) in self.approvals.iter().take(4).enumerate() {
+                let op_approve = item.record.operation_id.clone();
+                let op_reject = item.record.operation_id.clone();
                 container = container.child(
                     div()
                         .id(("app-row", idx))
@@ -643,17 +1134,23 @@ impl LauncherWindow {
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.0))
+                                .child(div().text_sm().text_color(rgb(0xfef3c7)).child(format!(
+                                    "{} · {:?} (rev {})",
+                                    item.record.plugin_id,
+                                    item.record.action,
+                                    item.record.target_revision
+                                )))
                                 .child(
                                     div()
-                                        .text_sm()
-                                        .text_color(rgb(0xfef3c7))
-                                        .child(format!("{} · {:?}", app.plugin_id, app.action)),
+                                        .text_xs()
+                                        .text_color(rgb(0xfca5a5))
+                                        .child(format!("申请权限: {}", item.permissions_label)),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(rgb(0x9ca3af))
-                                        .child(app.diff_summary.clone()),
+                                        .child(item.preview_summary.clone()),
                                 ),
                         )
                         .child(
@@ -809,8 +1306,9 @@ impl Render for LauncherWindow {
             )
             .child(self.render_nav_tabs(cx))
             .child(match self.state.view {
-                LauncherView::Search | LauncherView::QuickShortcutForm => {
-                    self.render_search_body(cx).into_any_element()
+                LauncherView::Search => self.render_search_body(cx).into_any_element(),
+                LauncherView::QuickShortcutForm => {
+                    self.render_quick_shortcut_body(cx).into_any_element()
                 }
                 LauncherView::Clipboard => self.render_clipboard_body(cx).into_any_element(),
                 LauncherView::Reminders => self.render_reminders_body(cx).into_any_element(),
@@ -833,7 +1331,7 @@ impl Render for LauncherWindow {
                         div()
                             .text_xs()
                             .text_color(rgb(0x6b7280))
-                            .child("⏎ 执行  ·  ↑↓ 切换  ·  ⌘1-9 快选  ·  Esc 返回/隐藏"),
+                            .child("⏎ 执行 · Tab 操作面板 · ⌘1-9 快选 · Esc 返回/隐藏"),
                     ),
             )
     }

@@ -56,7 +56,7 @@
         "id": "handover-room",
         "action": {
           "type": "prompt_handover",
-          "message": "Steam 与完美平台已准备就绪，请手动完成登录并创建房间（DoTools 严禁模拟键鼠与自动过登录）"
+          "message": "已等待 Steam 窗口并启动完美平台，请手动完成登录并创建房间（DoTools 严禁模拟键鼠与自动过登录）"
         }
       }
     ]

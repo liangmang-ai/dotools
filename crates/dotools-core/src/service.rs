@@ -13,7 +13,7 @@ use dotools_plugin::{
 use dotools_protocol::{
     ActionExecutionResult, ActionSpec, ApprovalRecord, ClientPrivacyGrants, ClipboardEntry,
     ClipboardPolicy, DiagnosticReport, DomainError, DomainResult, ErrorCode, ExecutionOutcome,
-    HistoryEntry, IpcCommand, IpcPayload, ItemKind, OperationRecord, OperationStatus,
+    HistoryEntry, IpcCommand, IpcPayload, ItemKind, ItemTarget, OperationRecord, OperationStatus,
     PLUGIN_JSON_SCHEMA_2020_12, PinnedItem, PlatformTarget, PluginManifest, PluginRecord,
     PluginStatus, RequestMeta, SearchItem, sha256_hex,
 };
@@ -113,19 +113,35 @@ impl AppService {
     }
 
     /// Rebuilds in-memory Tier-1 index from history, pins, and active plugins (skipped in safe mode).
+    /// Also filters out history/pins referencing deleted or disabled plugins (P1-05).
     pub fn refresh_index_from_storage(&self) -> DomainResult<()> {
         let mut history = self.storage.list_recent_history(200)?;
         let mut pins = self.storage.list_pinned_items()?;
-        if self.safe_mode {
-            let is_plugin_item = |k: ItemKind| {
-                matches!(
-                    k,
-                    ItemKind::Plugin | ItemKind::Shortcut | ItemKind::Workflow
-                )
-            };
-            history.retain(|h| !is_plugin_item(h.kind));
-            pins.retain(|p| !is_plugin_item(p.kind));
-        }
+
+        let active_plugins = if self.safe_mode {
+            Vec::new()
+        } else {
+            self.plugins
+                .list_plugins(None, Some(PluginStatus::Active), None)?
+        };
+        let active_ids: std::collections::HashSet<String> =
+            active_plugins.iter().map(|p| p.id.clone()).collect();
+
+        let keep_target = |kind: ItemKind, target: &ItemTarget| -> bool {
+            let is_plugin_item = matches!(
+                kind,
+                ItemKind::Plugin | ItemKind::Shortcut | ItemKind::Workflow
+            );
+            if self.safe_mode && is_plugin_item {
+                return false;
+            }
+            if let ItemTarget::Plugin { plugin_id } = target {
+                return active_ids.contains(plugin_id);
+            }
+            true
+        };
+        history.retain(|h| keep_target(h.kind, &h.target));
+        pins.retain(|p| keep_target(p.kind, &p.target));
 
         let mut idx = self
             .search_index
@@ -135,9 +151,6 @@ impl AppService {
         idx.set_recent(&history, &pins);
 
         if !self.safe_mode {
-            let active_plugins =
-                self.plugins
-                    .list_plugins(None, Some(PluginStatus::Active), None)?;
             for rec in active_plugins {
                 if let Ok(manifest) = self.plugins.current_manifest(&rec) {
                     idx.index_plugin(&manifest);
@@ -193,6 +206,17 @@ impl AppService {
 
     /// Synchronous Tier-1 search combining built-in instant calculators/DevTools with indexed results.
     pub fn search_local(&self, query: &str, limit: usize) -> DomainResult<Vec<SearchItem>> {
+        self.search_local_with_history(query, limit, true)
+    }
+
+    /// Tier-1 search with explicit history isolation (`include_history = false` prevents
+    /// any history frecency, pin weighting, or history-only item leakage — P0-07).
+    pub fn search_local_with_history(
+        &self,
+        query: &str,
+        limit: usize,
+        include_history: bool,
+    ) -> DomainResult<Vec<SearchItem>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -204,7 +228,11 @@ impl AppService {
             .map_err(|_| DomainError::new(ErrorCode::Internal, "search index lock poisoned"))?;
         let remaining = limit.saturating_sub(results.len());
         if remaining > 0 {
-            results.extend(idx.search(query, remaining));
+            if include_history {
+                results.extend(idx.search(query, remaining));
+            } else {
+                results.extend(idx.search_without_history(query, remaining));
+            }
         }
         Ok(results)
     }
@@ -265,8 +293,13 @@ impl AppService {
             }
             ActionSpec::Notify { title, body } => {
                 let receipt = self.notifier.send_now(title, body, None).await?;
+                let outcome = match receipt.status {
+                    dotools_protocol::OccurrenceStatus::Submitted
+                    | dotools_protocol::OccurrenceStatus::Delivered => ExecutionOutcome::Succeeded,
+                    _ => ExecutionOutcome::Failed,
+                };
                 ActionExecutionResult {
-                    outcome: ExecutionOutcome::Succeeded,
+                    outcome,
                     message: format!("Notification status: {:?}", receipt.status),
                     operation_id: None,
                 }
@@ -279,11 +312,15 @@ impl AppService {
             }
         };
 
+        // P0-07: Never persist dynamic built-in command outputs (UUID/timestamp/calculator) into history.
         if result.outcome == ExecutionOutcome::Succeeded
             && !privacy_mode
             && !matches!(
                 item.kind,
-                ItemKind::Clipboard | ItemKind::Reminder | ItemKind::Calculator
+                ItemKind::Clipboard
+                    | ItemKind::Reminder
+                    | ItemKind::Calculator
+                    | ItemKind::BuiltinCommand
             )
         {
             let _ = self.storage.record_history_launch(
@@ -333,8 +370,13 @@ impl AppService {
         let Some(text) = self.clipboard.read_text()? else {
             return Ok(None);
         };
+        // P0-01: Re-check policy right before committing in case user disabled/paused during OS read
+        let fresh_policy = self.clipboard_policy();
+        if !fresh_policy.enabled || fresh_policy.paused {
+            return Ok(None);
+        }
         self.storage
-            .record_text_clipboard(&policy, &text, source_app)
+            .record_text_clipboard(&fresh_policy, &text, source_app)
     }
 
     pub fn paste_clipboard_entry_safely(
@@ -399,9 +441,28 @@ impl AppService {
                 "third-party plugins are disabled in Safe Mode",
             ));
         }
+        // P0-03: Bind ONE immutable manifest snapshot before risk check and execution (eliminates TOCTOU).
         let manifest = self.plugins.execution_manifest(plugin_id)?;
+        if actor_client_id != "host_ui"
+            && manifest
+                .permissions
+                .iter()
+                .any(dotools_protocol::Permission::is_high_risk)
+        {
+            return Err(DomainError::new(
+                ErrorCode::PermissionDenied,
+                "high-risk plugin execution via MCP requires interactive host UI confirmation",
+            ));
+        }
+
         let op_id = Uuid::new_v4().to_string();
         let now = Utc::now();
+        // P1-06: Register cancellation channel BEFORE persisting Running status so immediate cancel works.
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        if let Ok(mut map) = self.active_cancellations.lock() {
+            map.insert(op_id.clone(), cancel_tx);
+        }
+
         let running_op = OperationRecord {
             operation_id: op_id.clone(),
             client_id: actor_client_id.to_string(),
@@ -413,11 +474,54 @@ impl AppService {
             created_at: now,
             updated_at: now,
         };
-        self.storage.upsert_operation(&running_op)?;
+        if let Err(e) = self.storage.upsert_operation(&running_op) {
+            if let Ok(mut map) = self.active_cancellations.lock() {
+                map.remove(&op_id);
+            }
+            return Err(e);
+        }
 
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        if let Ok(mut map) = self.active_cancellations.lock() {
-            map.insert(op_id.clone(), cancel_tx);
+        // P1-07: Support L2 QuickJS plugins via isolated worker execution in addition to L1 declarative workflows.
+        if manifest.runtime == dotools_protocol::PluginRuntime::Js {
+            let js_res = self.execute_js_plugin(&manifest, input).await;
+            if let Ok(mut map) = self.active_cancellations.lock() {
+                map.remove(&op_id);
+            }
+            return match js_res {
+                Ok(view) => {
+                    let msg = match &view {
+                        dotools_protocol::ViewSpec::Detail { title, body, .. } => {
+                            format!("{title}: {body}")
+                        }
+                        dotools_protocol::ViewSpec::List { title, items, .. } => format!(
+                            "{} ({} items)",
+                            title.as_deref().unwrap_or(&manifest.name),
+                            items.len()
+                        ),
+                        _ => format!("rendered view for `{}`", manifest.id),
+                    };
+                    let finished = OperationRecord {
+                        status: OperationStatus::Succeeded,
+                        summary: Some(msg.clone()),
+                        result_json: serde_json::to_string(&view).ok(),
+                        updated_at: Utc::now(),
+                        ..running_op
+                    };
+                    let _ = self.storage.upsert_operation(&finished);
+                    Ok((op_id, ExecutionOutcome::Succeeded, msg))
+                }
+                Err(err) => {
+                    let finished = OperationRecord {
+                        status: OperationStatus::Failed,
+                        summary: Some(err.message.clone()),
+                        error: Some(err.clone()),
+                        updated_at: Utc::now(),
+                        ..running_op
+                    };
+                    let _ = self.storage.upsert_operation(&finished);
+                    Err(err)
+                }
+            };
         }
 
         let exec_res = self
@@ -868,8 +972,12 @@ impl AppService {
                     ));
                 }
                 let req_limit = limit.unwrap_or(20);
-                // P1-07: Over-fetch before privacy filtering so unauthorized items never hide authorized ones
-                let raw = self.search_local(&query, req_limit.saturating_mul(4).max(100))?;
+                // P0-07 & P1-07: Isolate history/pin weights at recall & ranking time AND over-fetch before filtering
+                let raw = self.search_local_with_history(
+                    &query,
+                    req_limit.saturating_mul(4).max(100),
+                    grants.allow_history_read,
+                )?;
                 let filtered = raw
                     .into_iter()
                     .filter(|item| match item.kind {
@@ -978,6 +1086,104 @@ impl AppService {
     pub fn get_active_manifest_ui(&self, plugin_id: &str) -> DomainResult<PluginManifest> {
         let rec = self.plugins.get_plugin(plugin_id)?;
         self.plugins.current_manifest(&rec)
+    }
+
+    async fn execute_js_plugin(
+        &self,
+        manifest: &PluginManifest,
+        input: &str,
+    ) -> DomainResult<dotools_protocol::ViewSpec> {
+        let entry = manifest.entry.as_deref().ok_or_else(|| {
+            DomainError::new(ErrorCode::ValidationFailed, "JS plugin missing `entry`")
+        })?;
+        let rec = self.plugins.get_plugin(&manifest.id)?;
+        let rev_dir = self
+            .storage
+            .paths()
+            .revision_file(&manifest.id, rec.active_revision)
+            .parent()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| DomainError::new(ErrorCode::StorageError, "missing revision dir"))?;
+        let script_path = rev_dir.join(entry);
+        let source = std::fs::read_to_string(&script_path).map_err(|e| {
+            DomainError::new(
+                ErrorCode::NotFound,
+                format!("JS entry `{}` not found in active revision: {e}", entry),
+            )
+        })?;
+        let input_owned = input.to_string();
+        let timeout = std::time::Duration::from_secs(3);
+
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            let worker_name = if cfg!(windows) {
+                "dotools-plugin-worker.exe"
+            } else {
+                "dotools-plugin-worker"
+            };
+            let worker_path = dir.join(worker_name);
+            if worker_path.is_file() {
+                let req = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": "host-js-1",
+                    "method": "render",
+                    "params": { "source": source, "input": input_owned }
+                })
+                .to_string();
+                let mut child = tokio::process::Command::new(worker_path)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .map_err(|e| {
+                        DomainError::new(
+                            ErrorCode::Internal,
+                            format!("failed spawning dotools-plugin-worker: {e}"),
+                        )
+                    })?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    use tokio::io::AsyncWriteExt;
+                    let _ = stdin.write_all(format!("{req}\n").as_bytes()).await;
+                    let _ = stdin.shutdown().await;
+                }
+                let output = tokio::time::timeout(timeout, child.wait_with_output())
+                    .await
+                    .map_err(|_| {
+                        DomainError::new(ErrorCode::Timeout, "JS plugin worker timed out (3s)")
+                    })?
+                    .map_err(|e| {
+                        DomainError::new(ErrorCode::Internal, format!("worker wait failed: {e}"))
+                    })?;
+                let val: serde_json::Value =
+                    serde_json::from_slice(&output.stdout).map_err(|e| {
+                        DomainError::new(
+                            ErrorCode::ValidationFailed,
+                            format!("invalid worker JSON output: {e}"),
+                        )
+                    })?;
+                if let Some(result) = val.get("result") {
+                    let view: dotools_protocol::ViewSpec = serde_json::from_value(result.clone())
+                        .map_err(|e| {
+                        DomainError::new(
+                            ErrorCode::ValidationFailed,
+                            format!("invalid ViewSpec from worker: {e}"),
+                        )
+                    })?;
+                    return Ok(view);
+                }
+                return Err(DomainError::new(
+                    ErrorCode::ValidationFailed,
+                    "JS plugin worker returned an error",
+                ));
+            }
+        }
+
+        tokio::task::spawn_blocking(move || {
+            dotools_plugin::quickjs_worker::execute(&source, &input_owned, timeout)
+        })
+        .await
+        .map_err(|e| DomainError::new(ErrorCode::Internal, format!("JS task join failed: {e}")))?
     }
 }
 

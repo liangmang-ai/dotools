@@ -100,11 +100,11 @@ dotools plugin pack ./my-shortcut --out ./my-shortcut.bundle.json
 
 本机 macOS (`x86_64`) Release (`lto = "thin"`, `opt-level = "s"`, `strip = "symbols"`) 实测基线：
 
-| 指标 | DoTools Release 实测 |
+| 指标 | DoTools Release 实测 (Headless 基线) |
 |---|---:|
-| 二进制总体积 (`dotools` + `dotools-plugin-worker`) | **18.83 MB** (17.39 MB + 1.43 MB) |
-| 后台宿主常驻内存 | **6.88 MB RSS / 2.57 MB Physical Footprint** |
-| MCP Proxy 常驻内存 | **6.28 MB RSS** |
+| 二进制总体积 (`dotools` + `dotools-plugin-worker`) | **18.83 MiB** (17.39 MiB + 1.43 MiB) |
+| 后台宿主常驻内存 (Headless) | **6.88 MiB RSS / 2.57 MiB Physical Footprint** |
+| MCP Proxy 常驻内存 | **6.28 MiB RSS** |
 | MCP `search_items` 端到端延迟 (UDS IPC) | **P50 0.49 ms / P95 1.13 ms** |
 | 10,000 中文/拼音文件名搜索 P95 | **1.02 ms** (中文) / **1.37 ms** (全拼) / **2.10 ms** (声母首字母) |
 

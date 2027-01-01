@@ -330,7 +330,7 @@ mod tests {
         )
         .unwrap();
 
-        // P1-04: Daily schedule respects arbitrary `now` in 2099 and explicit timezone
+        // P1-04 & P1-02: Daily schedule respects arbitrary `now` in 2099 and full IANA TZDB (incl. DST)
         let future_now = chrono::Utc.with_ymd_and_hms(2099, 6, 15, 1, 0, 0).unwrap();
         let next = crate::reminders::compute_next_fire_time(
             &ScheduleSpec::Daily {
@@ -345,6 +345,35 @@ mod tests {
         assert_eq!(
             next,
             chrono::Utc.with_ymd_and_hms(2099, 6, 15, 2, 30, 0).unwrap()
+        );
+        // America/Los_Angeles summer (PDT = UTC-7) vs winter (PST = UTC-8)
+        let la_summer = crate::reminders::compute_next_fire_time(
+            &ScheduleSpec::Daily {
+                hour: 9,
+                minute: 0,
+                timezone: "America/Los_Angeles".into(),
+                follow_current_timezone: false,
+            },
+            chrono::Utc.with_ymd_and_hms(2027, 7, 1, 15, 0, 0).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            la_summer,
+            chrono::Utc.with_ymd_and_hms(2027, 7, 1, 16, 0, 0).unwrap()
+        );
+        let la_winter = crate::reminders::compute_next_fire_time(
+            &ScheduleSpec::Daily {
+                hour: 9,
+                minute: 0,
+                timezone: "America/Los_Angeles".into(),
+                follow_current_timezone: false,
+            },
+            chrono::Utc.with_ymd_and_hms(2027, 1, 15, 15, 0, 0).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            la_winter,
+            chrono::Utc.with_ymd_and_hms(2027, 1, 15, 17, 0, 0).unwrap()
         );
 
         // P0-03 & P1-02 & P1-05: Ownership check + concurrent reconcile delivers only once + completes one-shot
@@ -450,6 +479,24 @@ mod tests {
                 .iter()
                 .any(|i| i.title == "临时小游戏")
         );
+
+        // Pin the plugin before deleting to verify P1-05 (deleted plugin cannot survive via pin/history)
+        let plugin_item = svc.search_local("lsyx", 5).unwrap().remove(0);
+        svc.storage
+            .pin_item(
+                &plugin_item.id,
+                plugin_item.kind,
+                &plugin_item.title,
+                plugin_item.subtitle.as_deref(),
+                &plugin_item.target,
+            )
+            .unwrap();
+        svc.refresh_index_from_storage().unwrap();
+
+        // P0-07: Unauthorized client (`allow_history_read=false`) never sees pinned=true or history weights
+        let unauth_items = svc.search_local_with_history("lsyx", 5, false).unwrap();
+        assert_eq!(unauth_items.len(), 1);
+        assert!(!unauth_items[0].pinned);
 
         // P0-02: Cancelling a pending delete approval prevents subsequent UI approval from activating it
         let del_pending_1 = svc

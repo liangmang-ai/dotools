@@ -160,6 +160,29 @@ impl Storage {
         reminders::claim_due_occurrences(&mut conn, now)
     }
 
+    pub fn claim_next_due_occurrence(
+        &self,
+        now: DateTime<Utc>,
+    ) -> DomainResult<Option<(ReminderDefinition, ReminderOccurrence)>> {
+        let mut conn = self.lock_conn()?;
+        reminders::claim_next_due_occurrence(&mut conn, now)
+    }
+
+    pub fn finalize_occurrence_and_schedule_next(
+        &self,
+        occ: &ReminderOccurrence,
+        next_occ: Option<&ReminderOccurrence>,
+        complete_def_revision: Option<u64>,
+    ) -> DomainResult<()> {
+        let mut conn = self.lock_conn()?;
+        reminders::finalize_occurrence_and_schedule_next(
+            &mut conn,
+            occ,
+            next_occ,
+            complete_def_revision,
+        )
+    }
+
     pub fn complete_reminder_if_revision(
         &self,
         reminder_id: &str,
@@ -828,19 +851,21 @@ mod tests {
         assert_eq!(hits[0].text_content.as_deref(), Some("alpha_needle_old"));
 
         // ST-13: min_free_disk_bytes guard triggers QuotaExceeded when threshold is unreachable
-        let strict_disk = ClipboardPolicy {
-            enabled: true,
-            min_free_disk_bytes: u64::MAX,
-            ..Default::default()
-        };
         #[cfg(unix)]
-        assert_eq!(
-            store
-                .record_text_clipboard(&strict_disk, "blocked", None)
-                .unwrap_err()
-                .code,
-            ErrorCode::QuotaExceeded
-        );
+        {
+            let strict_disk = ClipboardPolicy {
+                enabled: true,
+                min_free_disk_bytes: u64::MAX,
+                ..Default::default()
+            };
+            assert_eq!(
+                store
+                    .record_text_clipboard(&strict_disk, "blocked", None)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::QuotaExceeded
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
