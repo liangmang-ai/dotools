@@ -58,7 +58,7 @@ EOF
 
 ARCHIVE="$OUT_DIR/dotools-${VERSION}-macos-${ARCH}.tar.gz"
 tar -C "$OUT_DIR" -czf "$ARCHIVE" "DoTools.app"
-shasum -a 256 "$ARCHIVE" > "${ARCHIVE}.sha256"
+(cd "$OUT_DIR" && shasum -a 256 "$(basename "$ARCHIVE")") > "${ARCHIVE}.sha256"
 echo "Packaged: $APP_DIR"
-echo "Archive:  $ARCHIVE ($(du -sh "$ARCHIVE" | awk '{print $1}'))"
+echo "Archive:  $ARCHIVE ($(du -sh "$ARCHIVE" | awk '{print $1}'), $(stat -f%z "$ARCHIVE") bytes)"
 echo "Bundle:   $(du -sm "$APP_DIR" | awk '{print $1}') MiB"

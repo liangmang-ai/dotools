@@ -33,5 +33,8 @@ Compress-Archive -Path "$StageDir\*" -DestinationPath $ZipPath -CompressionLevel
 
 $Hash = (Get-FileHash -Algorithm SHA256 $ZipPath).Hash.ToLower()
 "$Hash  $(Split-Path -Leaf $ZipPath)" | Out-File -Encoding ascii "${ZipPath}.sha256"
-Write-Host "Packaged: $ZipPath"
+$ZipBytes = (Get-Item $ZipPath).Length
+$StageBytes = (Get-ChildItem -Recurse -File $StageDir | Measure-Object -Property Length -Sum).Sum
+Write-Host ("Packaged: {0} ({1:N2} MiB / {2} bytes)" -f $ZipPath, ($ZipBytes / 1MB), $ZipBytes)
+Write-Host ("Unpacked: {0:N2} MiB ({1} bytes)" -f ($StageBytes / 1MB), $StageBytes)
 Write-Host "SHA-256:  $Hash"

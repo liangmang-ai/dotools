@@ -14,7 +14,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - os: macos-14
+          - os: macos-latest
             arch: arm64
           - os: macos-15-intel
             arch: x64
@@ -29,7 +29,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: dotools-macos-${{ matrix.arch }}
-          path: dist/*
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
 
   package-windows:
     runs-on: windows-latest
@@ -44,7 +46,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: dotools-windows-x64
-          path: dist/*
+          path: |
+            dist/*.zip
+            dist/*.sha256
 
   publish-release:
     needs: [package-macos, package-windows]
