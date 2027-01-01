@@ -23,8 +23,8 @@ cargo test --release -p dotools-search ten_thousand_filenames_recall_and_latency
 
 | 指标维度 | DoTools (Rust + GPUI 0.3, macOS x86_64 Release 实测) | uTools (Electron) | ZTools (Electron / Web) | 统计口径 |
 |---|---:|---:|---:|---|
-| 发行包 / 二进制总体积 | **18.83 MiB** (`dotools` 17.39 MiB + `worker` 1.43 MiB) | 本机实测 | 本机实测 | 含主程序 + L2 QuickJS Worker |
-| 后台常驻内存 (Headless 宿主基线) | **6.88 MiB RSS / 2.57 MiB Physical Footprint** | 本机实测 | 本机实测 | Headless 宿主空载基线（GUI 24h 长稳态另行按 P01 门禁实测） |
+| 发行包 / 二进制总体积 | **20.05 MiB** (`dotools` 18.62 MiB + `worker` 1.43 MiB) | 本机实测 | 本机实测 | 含主程序 + L2 QuickJS Worker |
+| 后台常驻内存 (Headless 宿主基线) | **8.21 MiB RSS / 3.78 MiB Physical Footprint** | 本机实测 | 本机实测 | Headless 宿主空载基线（GUI 24h 长稳态另行按 P01 门禁实测） |
 | 10,000 中文/拼音文件名搜索 P95 | **1.02 ms** (中文) / **1.37 ms** (全拼) / **2.10 ms** (首字母) | 本机实测 | 本机实测 | Release 实测，含中文全拼 + 声母首字母召回 |
-| MCP Proxy 进程常驻内存 | **6.28 MiB RSS**（`search_items` P50 **0.49 ms** / P95 **1.13 ms**） | N/A | N/A | 独立轻量 stdio 代理，不加载 UI/SQLite |
+| MCP Proxy 进程常驻内存 | **6.47 MiB RSS**（`search_items` P50 **0.81 ms** / P95 **0.95 ms**） | N/A | N/A | 独立轻量 stdio 代理，不加载 UI/SQLite |
 | 零云端依赖 / 离线可用性 | 100% 本地 | 需账号/云同步能力 | 本地优先 | 断网状态下全部 P0 与 MCP 功能正常 |
