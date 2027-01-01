@@ -21,7 +21,7 @@ export type ItemKind =
   | "calculator"
   | "builtin_command";
 
-export type IfRunningPolicy = "focus" | "new_instance" | "skip";
+export type IfRunningPolicy = "focus" | "skip" | "launch_new";
 
 export type ActionSpec =
   | { type: "open_url"; url: string }
@@ -45,14 +45,12 @@ export interface SecondaryAction {
 }
 
 export type ItemTarget =
-  | { target_kind: "application"; app_id: string; executable_path?: string }
+  | { target_kind: "application"; app_id: string; path: string }
   | { target_kind: "file"; path: string }
   | { target_kind: "directory"; path: string }
-  | { target_kind: "url"; url: string }
   | { target_kind: "plugin"; plugin_id: string }
-  | { target_kind: "clipboard_entry"; entry_id: string }
-  | { target_kind: "reminder"; reminder_id: string }
-  | { target_kind: "builtin"; command: string };
+  | { target_kind: "url"; url: string }
+  | { target_kind: "builtin"; command_id: string };
 
 export interface SearchItem {
   id: string;

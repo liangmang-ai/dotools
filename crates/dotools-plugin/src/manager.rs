@@ -213,6 +213,19 @@ impl PluginManager {
         Ok((record, manifest))
     }
 
+    /// Checks whether `m`'s trigger keywords/prefixes conflict with reserved system keywords
+    /// or any existing non-deleted plugin.
+    pub fn check_trigger_conflicts(&self, m: &PluginManifest) -> DomainResult<()> {
+        let conflicts = self.conflicts(m)?;
+        if !conflicts.is_empty() {
+            return Err(DomainError::new(
+                ErrorCode::PermissionDenied,
+                format!("trigger keyword conflict: {}", conflicts.join(", ")),
+            ));
+        }
+        Ok(())
+    }
+
     fn conflicts(&self, m: &PluginManifest) -> DomainResult<Vec<String>> {
         let mut bindings = self.reserved.clone();
         for record in self.list_plugins(None, None, None)? {

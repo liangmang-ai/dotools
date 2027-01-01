@@ -427,7 +427,8 @@ impl AppService {
         self.storage.save_client_grants(grants)
     }
 
-    /// Native host-UI entrypoint for creating a low-risk local User shortcut (bypasses MCP actor restrictions).
+    /// Native host-UI entrypoint for creating a brand-new low-risk local User shortcut
+    /// (refuses overwriting existing plugin IDs and enforces reserved/active keyword conflict checks).
     pub fn create_local_shortcut_ui(&self, manifest_json: &str) -> DomainResult<PluginRecord> {
         let manifest = dotools_protocol::parse_strict_plugin_bytes(manifest_json.as_bytes())?;
         if manifest.kind != dotools_protocol::PluginKind::Shortcut
@@ -448,13 +449,13 @@ impl AppService {
                 "quick shortcut form only permits low-risk permissions",
             ));
         }
-        let existing_rev = self
-            .storage
-            .get_plugin(&manifest.id)?
-            .map(|r| r.active_revision);
+        if let Some(existing) = self.storage.get_plugin(&manifest.id)? {
+            return Err(DomainError::revision_conflict(0, existing.active_revision));
+        }
+        self.plugins.check_trigger_conflicts(&manifest)?;
         let plan = dotools_storage::ActivationPlan {
             manifest: manifest.clone(),
-            expected_revision: existing_rev,
+            expected_revision: None,
             origin: dotools_protocol::PluginOrigin::UserManual,
             status: PluginStatus::Active,
             approved_permissions: manifest.permissions.clone(),
@@ -1203,22 +1204,43 @@ impl AppService {
                     format!("failed spawning dotools-plugin-worker: {e}"),
                 )
             })?;
-        if let Some(mut stdin) = child.stdin.take() {
-            use tokio::io::AsyncWriteExt;
-            let _ = stdin.write_all(format!("{req}\n").as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        }
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| DomainError::new(ErrorCode::Internal, "missing worker stdin pipe"))?;
         let mut stdout = child
             .stdout
             .take()
             .ok_or_else(|| DomainError::new(ErrorCode::Internal, "missing worker stdout pipe"))?;
-        let read_fut = async {
-            use tokio::io::AsyncReadExt;
+        let max_bytes = dotools_protocol::MAX_PLUGIN_JSON_BYTES;
+        let io_fut = async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            stdin
+                .write_all(format!("{req}\n").as_bytes())
+                .await
+                .map_err(|e| {
+                    DomainError::new(
+                        ErrorCode::Internal,
+                        format!("worker stdin write failed: {e}"),
+                    )
+                })?;
+            stdin.shutdown().await.map_err(|e| {
+                DomainError::new(
+                    ErrorCode::Internal,
+                    format!("worker stdin shutdown failed: {e}"),
+                )
+            })?;
             let mut buf = Vec::new();
-            let mut limited = (&mut stdout).take(128 * 1024 + 1);
+            let mut limited = (&mut stdout).take(max_bytes as u64 + 1);
             limited.read_to_end(&mut buf).await.map_err(|e| {
                 DomainError::new(ErrorCode::Internal, format!("worker read failed: {e}"))
             })?;
+            if buf.len() > max_bytes {
+                return Err(DomainError::new(
+                    ErrorCode::PayloadTooLarge,
+                    "JS plugin worker output exceeded 256 KiB limit",
+                ));
+            }
             let status = child.wait().await.map_err(|e| {
                 DomainError::new(ErrorCode::Internal, format!("worker wait failed: {e}"))
             })?;
@@ -1237,7 +1259,7 @@ impl AppService {
                 let _ = child.kill().await;
                 return Err(DomainError::new(ErrorCode::OperationCancelled, "JS plugin execution cancelled"));
             }
-            res = tokio::time::timeout(std::time::Duration::from_secs(3), read_fut) => {
+            res = tokio::time::timeout(std::time::Duration::from_secs(3), io_fut) => {
                 match res {
                     Ok(inner) => inner?,
                     Err(_) => {

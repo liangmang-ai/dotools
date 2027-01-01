@@ -585,28 +585,82 @@ mod tests {
                 .iter()
                 .any(|i| i.title == "本地快捷指令")
         );
+        // Duplicate shortcut ID must NOT silently overwrite
+        assert_eq!(
+            svc.create_local_shortcut_ui(ui_sc_manifest)
+                .unwrap_err()
+                .code,
+            ErrorCode::RevisionConflict
+        );
+        // Reserved system keyword must be rejected
+        let hijack_manifest = ui_sc_manifest
+            .replace("ui-shortcut-demo", "ui-shortcut-hijack")
+            .replace("bdkj", "dotools");
+        assert_eq!(
+            svc.create_local_shortcut_ui(&hijack_manifest)
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
 
-        // Verify SDK `SecondaryAction` (`title`, `clipboard_set`, `destructive`) and `Pagination` match worker protocol 1:1
+        // Verify ALL SDK `ItemTarget`, `IfRunningPolicy`, `SecondaryAction`, and `Pagination` variants match worker protocol 1:1
         let sdk_js = r#"
             function main(input) {
                 return {
                     view: "list",
                     title: "SDK Check",
                     state: { state: "ready" },
-                    items: [{
-                        id: "item-1",
-                        kind: "plugin",
-                        target: { target_kind: "url", url: "https://example.com" },
-                        title: "Copy",
-                        primary_action: { type: "clipboard_set", text: input || "ok" },
-                        secondary_actions: [{
-                            id: "a1",
-                            title: "Copy Value",
-                            action: { type: "clipboard_set", text: "v" },
-                            destructive: false
-                        }]
-                    }],
-                    pagination: { query_id: 1, offset: 0, limit: 10, total: 1, has_more: false }
+                    items: [
+                        {
+                            id: "item-app",
+                            kind: "application",
+                            target: { target_kind: "application", app_id: "com.apple.Safari", path: "/Applications/Safari.app" },
+                            title: "Safari",
+                            primary_action: { type: "launch_app", app_id: "com.apple.Safari", if_running: "launch_new" },
+                            secondary_actions: [{
+                                id: "a1",
+                                title: "Copy Value",
+                                action: { type: "clipboard_set", text: input || "v" },
+                                destructive: false
+                            }]
+                        },
+                        {
+                            id: "item-file",
+                            kind: "file",
+                            target: { target_kind: "file", path: "/tmp/a.txt" },
+                            title: "a.txt",
+                            primary_action: { type: "open_path", path: "/tmp/a.txt" }
+                        },
+                        {
+                            id: "item-dir",
+                            kind: "directory",
+                            target: { target_kind: "directory", path: "/tmp" },
+                            title: "tmp",
+                            primary_action: { type: "open_path", path: "/tmp" }
+                        },
+                        {
+                            id: "item-plugin",
+                            kind: "plugin",
+                            target: { target_kind: "plugin", plugin_id: "xiaoji-game" },
+                            title: "xiaoji",
+                            primary_action: { type: "run_plugin", plugin_id: "xiaoji-game" }
+                        },
+                        {
+                            id: "item-url",
+                            kind: "shortcut",
+                            target: { target_kind: "url", url: "https://example.com" },
+                            title: "url",
+                            primary_action: { type: "open_url", url: "https://example.com" }
+                        },
+                        {
+                            id: "item-builtin",
+                            kind: "builtin_command",
+                            target: { target_kind: "builtin", command_id: "uuid" },
+                            title: "UUID",
+                            primary_action: { type: "clipboard_set", text: "ok" }
+                        }
+                    ],
+                    pagination: { query_id: 1, offset: 0, limit: 10, total: 6, has_more: false }
                 };
             }
         "#;
