@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 export CARGO_TERM_COLOR=never PYTHONUTF8=1
 
 # Capture the tree first so a Cargo failure cannot pass a negated grep check.
-tree="$(cargo tree --offline --locked -p dotools-mcp --target all --edges all --prefix none)"
+tree="$(cargo tree --locked -p dotools-mcp --target all --edges all --prefix none)"
 if grep -E '^dotools-(core|storage)([[:space:]]|$)' <<<"$tree" >&2; then
     echo "dotools-mcp must not depend on core or storage" >&2
     exit 1
@@ -27,7 +27,7 @@ def check(condition, message):
 
 # Cargo reports the actual executable paths, including custom target dirs and .exe.
 build = subprocess.run(
-    ["cargo", "build", "--offline", "--locked", "-p", "dotools", "--bins",
+    ["cargo", "build", "--locked", "-p", "dotools", "--bins",
      "--message-format=json-render-diagnostics"],
     stdout=subprocess.PIPE, check=True, encoding="utf-8",
 )
