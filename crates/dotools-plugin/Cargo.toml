@@ -1,0 +1,20 @@
+[package]
+name = "dotools-plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dotools-protocol = { workspace = true }
+dotools-storage = { workspace = true }
+dotools-platform = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+regex = { workspace = true }
+url = { workspace = true }
+tracing = { workspace = true }
+rquickjs = { workspace = true }

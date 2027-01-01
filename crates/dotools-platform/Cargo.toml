@@ -1,0 +1,20 @@
+[package]
+name = "dotools-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dotools-protocol = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+interprocess = { workspace = true }
+arboard = { workspace = true }
+notify-rust = { workspace = true }
+open = { workspace = true }
+dirs = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }

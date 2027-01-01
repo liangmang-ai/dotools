@@ -1,0 +1,28 @@
+[package]
+name = "dotools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "dotools"
+path = "src/main.rs"
+
+[[bin]]
+name = "dotools-plugin-worker"
+path = "src/worker.rs"
+
+[dependencies]
+dotools-protocol = { workspace = true }
+dotools-storage = { workspace = true }
+dotools-platform = { workspace = true }
+dotools-search = { workspace = true }
+dotools-plugin = { workspace = true }
+dotools-core = { workspace = true }
+dotools-mcp = { workspace = true }
+dotools-ui = { workspace = true }
+dotools-cli = { workspace = true }
+clap = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

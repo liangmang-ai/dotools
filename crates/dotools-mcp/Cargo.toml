@@ -1,0 +1,16 @@
+[package]
+name = "dotools-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# Strictly forbidden from depending on dotools-core or dotools-storage!
+dotools-protocol = { workspace = true }
+dotools-platform = { workspace = true }
+rmcp = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+tracing = { workspace = true }
