@@ -1,4 +1,660 @@
-//! SQLite WAL persistence, immutable plugin revision snapshots, single-transaction
-//! activation, idempotency records, audit logs, clipboard/reminder/history stores.
+pub mod clipboard;
+pub mod history;
+pub mod migrations;
+pub mod operations;
+pub mod paths;
+pub mod plugins;
+pub mod reminders;
 
-pub const CRATE_NAME: &str = "dotools-storage";
+pub use paths::DataPaths;
+pub use plugins::{ActivationPlan, IdempotencyLookup, IdempotencyRecord};
+
+use chrono::{DateTime, Utc};
+use dotools_protocol::{
+    ApprovalRecord, ClientPrivacyGrants, ClipboardEntry, ClipboardPolicy, ClipboardStats,
+    DomainError, DomainResult, DraftRecord, ErrorCode, HistoryEntry, ItemId, ItemKind, ItemTarget,
+    OperationRecord, PinnedItem, PluginRecord, PluginRevisionRecord, PluginRuntime, PluginStatus,
+    ReminderDefinition, ReminderOccurrence, ScheduleSpec,
+};
+use rusqlite::Connection;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+/// Authoritative trait for plugin/draft/approval/idempotency persistence shared with `dotools-plugin`.
+pub trait PluginStore: Send + Sync {
+    fn activate_plugin(
+        &self,
+        plan: &ActivationPlan,
+    ) -> DomainResult<(PluginRecord, Option<String>)>;
+    fn get_plugin(&self, plugin_id: &str) -> DomainResult<Option<PluginRecord>>;
+    fn list_plugins(
+        &self,
+        runtime: Option<PluginRuntime>,
+        status: Option<PluginStatus>,
+        keyword: Option<&str>,
+    ) -> DomainResult<Vec<PluginRecord>>;
+    fn get_plugin_revision(
+        &self,
+        plugin_id: &str,
+        revision: u64,
+    ) -> DomainResult<Option<PluginRevisionRecord>>;
+    fn update_plugin_status_cas(
+        &self,
+        plugin_id: &str,
+        expected_revision: u64,
+        new_status: PluginStatus,
+        actor_client_id: &str,
+        audit_action: &str,
+    ) -> DomainResult<PluginRecord>;
+    fn set_plugin_locked(&self, plugin_id: &str, locked: bool) -> DomainResult<PluginRecord>;
+    fn save_draft(&self, draft: &DraftRecord) -> DomainResult<()>;
+    fn get_draft(&self, draft_id: &str) -> DomainResult<Option<DraftRecord>>;
+    fn save_approval_and_operation(
+        &self,
+        approval: &ApprovalRecord,
+        operation: &OperationRecord,
+    ) -> DomainResult<()>;
+    fn get_approval(&self, operation_id: &str) -> DomainResult<Option<ApprovalRecord>>;
+    fn list_pending_approvals(&self) -> DomainResult<Vec<ApprovalRecord>>;
+    fn upsert_operation(&self, op: &OperationRecord) -> DomainResult<()>;
+    fn get_operation(&self, operation_id: &str) -> DomainResult<Option<OperationRecord>>;
+    fn list_pending_operations(
+        &self,
+        client_id: Option<&str>,
+    ) -> DomainResult<Vec<OperationRecord>>;
+    fn check_idempotency(
+        &self,
+        client_id: &str,
+        idempotency_key: &str,
+        request_hash: &str,
+    ) -> DomainResult<IdempotencyLookup>;
+    fn save_idempotency(
+        &self,
+        client_id: &str,
+        idempotency_key: &str,
+        request_hash: &str,
+        response_json: &str,
+    ) -> DomainResult<()>;
+    fn data_paths(&self) -> &DataPaths;
+}
+
+/// Thread-safe SQLite WAL storage handle owned exclusively by the single authoritative host.
+#[derive(Clone)]
+pub struct Storage {
+    paths: DataPaths,
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Storage {
+    pub fn open(root_dir: impl AsRef<Path>) -> DomainResult<Self> {
+        let paths = DataPaths::from_root(root_dir);
+        paths.ensure_dirs()?;
+        let mut conn = Connection::open(&paths.db_path).map_err(|e| {
+            DomainError::new(
+                ErrorCode::StorageError,
+                format!("failed to open SQLite `{}`: {e}", paths.db_path.display()),
+            )
+        })?;
+        migrations::configure_connection(&conn)?;
+        migrations::run_migrations(&mut conn, &paths)?;
+        let _ = plugins::cleanup_orphan_snapshots(&conn, &paths)?;
+        Ok(Self {
+            paths,
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub fn paths(&self) -> &DataPaths {
+        &self.paths
+    }
+
+    fn lock_conn(&self) -> DomainResult<std::sync::MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::StorageError, "storage mutex poisoned"))
+    }
+
+    pub fn cleanup_orphan_snapshots(&self) -> DomainResult<usize> {
+        let conn = self.lock_conn()?;
+        plugins::cleanup_orphan_snapshots(&conn, &self.paths)
+    }
+
+    // --- Reminders ---
+
+    pub fn insert_reminder_with_occurrence(
+        &self,
+        def: &ReminderDefinition,
+        occ: Option<&ReminderOccurrence>,
+    ) -> DomainResult<()> {
+        let mut conn = self.lock_conn()?;
+        reminders::insert_reminder_with_occurrence(&mut conn, def, occ)
+    }
+
+    pub fn upsert_occurrence(&self, occ: &ReminderOccurrence) -> DomainResult<()> {
+        let conn = self.lock_conn()?;
+        reminders::upsert_occurrence_in_conn(&conn, occ)
+    }
+
+    pub fn get_reminder(&self, id: &str) -> DomainResult<Option<ReminderDefinition>> {
+        let conn = self.lock_conn()?;
+        reminders::get_reminder(&conn, id)
+    }
+
+    pub fn list_reminders(&self, include_inactive: bool) -> DomainResult<Vec<ReminderDefinition>> {
+        let conn = self.lock_conn()?;
+        reminders::list_reminders(&conn, include_inactive)
+    }
+
+    pub fn list_occurrences(
+        &self,
+        reminder_id: Option<&str>,
+    ) -> DomainResult<Vec<ReminderOccurrence>> {
+        let conn = self.lock_conn()?;
+        reminders::list_occurrences(&conn, reminder_id)
+    }
+
+    pub fn list_due_occurrences(
+        &self,
+        now: DateTime<Utc>,
+    ) -> DomainResult<Vec<ReminderOccurrence>> {
+        let conn = self.lock_conn()?;
+        reminders::list_due_occurrences(&conn, now)
+    }
+
+    pub fn update_reminder_cas(
+        &self,
+        reminder_id: &str,
+        expected_revision: u64,
+        title: Option<String>,
+        body: Option<String>,
+        schedule: Option<ScheduleSpec>,
+    ) -> DomainResult<ReminderDefinition> {
+        let mut conn = self.lock_conn()?;
+        reminders::update_reminder_cas(
+            &mut conn,
+            reminder_id,
+            expected_revision,
+            title,
+            body,
+            schedule,
+        )
+    }
+
+    pub fn cancel_reminder_cas(
+        &self,
+        reminder_id: &str,
+        expected_revision: u64,
+    ) -> DomainResult<()> {
+        let mut conn = self.lock_conn()?;
+        reminders::cancel_reminder_cas(&mut conn, reminder_id, expected_revision)
+    }
+
+    // --- Clipboard ---
+
+    pub fn record_text_clipboard(
+        &self,
+        policy: &ClipboardPolicy,
+        text: &str,
+        source_app: Option<String>,
+    ) -> DomainResult<Option<ClipboardEntry>> {
+        let mut conn = self.lock_conn()?;
+        clipboard::record_text_clipboard(&mut conn, &self.paths, policy, text, source_app)
+    }
+
+    pub fn list_clipboard(
+        &self,
+        query: Option<&str>,
+        limit: usize,
+    ) -> DomainResult<Vec<ClipboardEntry>> {
+        let conn = self.lock_conn()?;
+        clipboard::list_clipboard(&conn, query, limit)
+    }
+
+    pub fn set_clipboard_pinned(&self, id: &str, pinned: bool) -> DomainResult<()> {
+        let conn = self.lock_conn()?;
+        clipboard::set_clipboard_pinned(&conn, id, pinned)
+    }
+
+    pub fn clear_clipboard(&self, include_pinned: bool) -> DomainResult<usize> {
+        let conn = self.lock_conn()?;
+        clipboard::clear_clipboard(&conn, &self.paths, include_pinned)
+    }
+
+    pub fn clipboard_stats(&self, policy: &ClipboardPolicy) -> DomainResult<ClipboardStats> {
+        let conn = self.lock_conn()?;
+        clipboard::clipboard_stats(&conn, policy)
+    }
+
+    // --- History & Pinned ---
+
+    pub fn record_history_launch(
+        &self,
+        item_id: &ItemId,
+        kind: ItemKind,
+        title: &str,
+        subtitle: Option<&str>,
+        target: &ItemTarget,
+    ) -> DomainResult<()> {
+        let conn = self.lock_conn()?;
+        history::record_history_launch(&conn, item_id, kind, title, subtitle, target)
+    }
+
+    pub fn list_recent_history(&self, limit: usize) -> DomainResult<Vec<HistoryEntry>> {
+        let conn = self.lock_conn()?;
+        history::list_recent_history(&conn, limit)
+    }
+
+    pub fn remove_history_entry(&self, item_id: &str) -> DomainResult<bool> {
+        let conn = self.lock_conn()?;
+        history::remove_history_entry(&conn, item_id)
+    }
+
+    pub fn clear_history(&self) -> DomainResult<usize> {
+        let conn = self.lock_conn()?;
+        history::clear_history(&conn)
+    }
+
+    pub fn mark_history_stale(&self, item_id: &str, stale: bool) -> DomainResult<()> {
+        let conn = self.lock_conn()?;
+        history::mark_history_stale(&conn, item_id, stale)
+    }
+
+    pub fn pin_item(
+        &self,
+        item_id: &ItemId,
+        kind: ItemKind,
+        title: &str,
+        subtitle: Option<&str>,
+        target: &ItemTarget,
+    ) -> DomainResult<PinnedItem> {
+        let conn = self.lock_conn()?;
+        history::pin_item(&conn, item_id, kind, title, subtitle, target)
+    }
+
+    pub fn unpin_item(&self, item_id: &str) -> DomainResult<()> {
+        let conn = self.lock_conn()?;
+        history::unpin_item(&conn, item_id)
+    }
+
+    pub fn list_pinned_items(&self) -> DomainResult<Vec<PinnedItem>> {
+        let conn = self.lock_conn()?;
+        history::list_pinned_items(&conn)
+    }
+
+    // --- Privacy Grants & Audit ---
+
+    pub fn get_or_create_client_grants(
+        &self,
+        client_id: &str,
+    ) -> DomainResult<ClientPrivacyGrants> {
+        let conn = self.lock_conn()?;
+        operations::get_or_create_client_grants(&conn, client_id)
+    }
+
+    pub fn save_client_grants(&self, grants: &ClientPrivacyGrants) -> DomainResult<()> {
+        let conn = self.lock_conn()?;
+        operations::save_client_grants(&conn, grants)
+    }
+
+    pub fn list_mcp_clients(&self) -> DomainResult<Vec<String>> {
+        let conn = self.lock_conn()?;
+        operations::list_mcp_clients(&conn)
+    }
+
+    pub fn append_audit_log(
+        &self,
+        actor_client_id: &str,
+        action: &str,
+        target_id: Option<&str>,
+        detail: &serde_json::Value,
+    ) -> DomainResult<()> {
+        let conn = self.lock_conn()?;
+        operations::append_audit_log(&conn, actor_client_id, action, target_id, detail)
+    }
+}
+
+impl PluginStore for Storage {
+    fn activate_plugin(
+        &self,
+        plan: &ActivationPlan,
+    ) -> DomainResult<(PluginRecord, Option<String>)> {
+        let mut conn = self.lock_conn()?;
+        plugins::activate_plugin(&mut conn, &self.paths, plan)
+    }
+
+    fn get_plugin(&self, plugin_id: &str) -> DomainResult<Option<PluginRecord>> {
+        let conn = self.lock_conn()?;
+        plugins::get_plugin(&conn, plugin_id)
+    }
+
+    fn list_plugins(
+        &self,
+        runtime: Option<PluginRuntime>,
+        status: Option<PluginStatus>,
+        keyword: Option<&str>,
+    ) -> DomainResult<Vec<PluginRecord>> {
+        let conn = self.lock_conn()?;
+        plugins::list_plugins(&conn, runtime, status, keyword)
+    }
+
+    fn get_plugin_revision(
+        &self,
+        plugin_id: &str,
+        revision: u64,
+    ) -> DomainResult<Option<PluginRevisionRecord>> {
+        let conn = self.lock_conn()?;
+        plugins::get_plugin_revision(&conn, plugin_id, revision)
+    }
+
+    fn update_plugin_status_cas(
+        &self,
+        plugin_id: &str,
+        expected_revision: u64,
+        new_status: PluginStatus,
+        actor_client_id: &str,
+        audit_action: &str,
+    ) -> DomainResult<PluginRecord> {
+        let mut conn = self.lock_conn()?;
+        plugins::update_plugin_status_cas(
+            &mut conn,
+            plugin_id,
+            expected_revision,
+            new_status,
+            actor_client_id,
+            audit_action,
+        )
+    }
+
+    fn set_plugin_locked(&self, plugin_id: &str, locked: bool) -> DomainResult<PluginRecord> {
+        let mut conn = self.lock_conn()?;
+        plugins::set_plugin_locked(&mut conn, plugin_id, locked)
+    }
+
+    fn save_draft(&self, draft: &DraftRecord) -> DomainResult<()> {
+        let conn = self.lock_conn()?;
+        plugins::save_draft(&conn, draft)
+    }
+
+    fn get_draft(&self, draft_id: &str) -> DomainResult<Option<DraftRecord>> {
+        let conn = self.lock_conn()?;
+        plugins::get_draft(&conn, draft_id)
+    }
+
+    fn save_approval_and_operation(
+        &self,
+        approval: &ApprovalRecord,
+        operation: &OperationRecord,
+    ) -> DomainResult<()> {
+        let mut conn = self.lock_conn()?;
+        plugins::save_approval_and_operation(&mut conn, approval, operation)
+    }
+
+    fn get_approval(&self, operation_id: &str) -> DomainResult<Option<ApprovalRecord>> {
+        let conn = self.lock_conn()?;
+        plugins::get_approval(&conn, operation_id)
+    }
+
+    fn list_pending_approvals(&self) -> DomainResult<Vec<ApprovalRecord>> {
+        let conn = self.lock_conn()?;
+        plugins::list_pending_approvals(&conn)
+    }
+
+    fn upsert_operation(&self, op: &OperationRecord) -> DomainResult<()> {
+        let conn = self.lock_conn()?;
+        operations::upsert_operation(&conn, op)
+    }
+
+    fn get_operation(&self, operation_id: &str) -> DomainResult<Option<OperationRecord>> {
+        let conn = self.lock_conn()?;
+        operations::get_operation(&conn, operation_id)
+    }
+
+    fn list_pending_operations(
+        &self,
+        client_id: Option<&str>,
+    ) -> DomainResult<Vec<OperationRecord>> {
+        let conn = self.lock_conn()?;
+        operations::list_pending_operations_for_client(&conn, client_id)
+    }
+
+    fn check_idempotency(
+        &self,
+        client_id: &str,
+        idempotency_key: &str,
+        request_hash: &str,
+    ) -> DomainResult<IdempotencyLookup> {
+        let conn = self.lock_conn()?;
+        plugins::check_idempotency_tx(&conn, client_id, idempotency_key, request_hash)
+    }
+
+    fn save_idempotency(
+        &self,
+        client_id: &str,
+        idempotency_key: &str,
+        request_hash: &str,
+        response_json: &str,
+    ) -> DomainResult<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO idempotency_records (client_id, idempotency_key, request_hash, response_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                client_id,
+                idempotency_key,
+                request_hash,
+                response_json,
+                Utc::now().to_rfc3339()
+            ],
+        )
+        .map_err(plugins::storage_err)?;
+        Ok(())
+    }
+
+    fn data_paths(&self) -> &DataPaths {
+        &self.paths
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dotools_protocol::{
+        NotificationPermissionStatus, OccurrenceStatus, Permission, PluginOrigin,
+        ReminderDefinitionStatus, parse_strict_plugin_bytes,
+    };
+    use uuid::Uuid;
+
+    fn temp_storage() -> Storage {
+        let dir = std::env::temp_dir().join(format!("dotools-storage-test-{}", Uuid::new_v4()));
+        Storage::open(dir).expect("open temp storage")
+    }
+
+    fn xiaoji_manifest(url: &str) -> dotools_protocol::PluginManifest {
+        let json = format!(
+            r#"{{
+              "schema_version": 1,
+              "api_version": 1,
+              "id": "xiaoji-game",
+              "name": "小鸡网页游戏",
+              "version": "1.0.0",
+              "kind": "shortcut",
+              "runtime": "declarative",
+              "triggers": [{{ "type": "keyword", "keywords": ["小鸡", "xj"] }}],
+              "permissions": [{{ "kind": "open_url", "schemes": ["https"] }}],
+              "action": {{ "type": "open_url", "url": "{url}" }}
+            }}"#
+        );
+        parse_strict_plugin_bytes(json.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn atomic_activation_cas_idempotency_and_orphan_cleanup() {
+        let store = temp_storage();
+        let m1 = xiaoji_manifest("https://example.com/v1");
+        let (rec1, cached) = store
+            .activate_plugin(&ActivationPlan {
+                manifest: m1.clone(),
+                origin: PluginOrigin::AiCreated,
+                status: PluginStatus::Active,
+                approved_permissions: m1.permissions.clone(),
+                expected_revision: Some(0),
+                actor_client_id: "client-a".into(),
+                idempotency_key: Some("k1".into()),
+                request_hash: Some("hash-v1".into()),
+                operation_id: Some("op-1".into()),
+                audit_action: "create_plugin".into(),
+                commit_draft_id: None,
+            })
+            .unwrap();
+        assert!(cached.is_none());
+        assert_eq!(rec1.active_revision, 1);
+
+        // Same idempotency_key + same request_hash returns cached response
+        let (rec_replay, cached_hit) = store
+            .activate_plugin(&ActivationPlan {
+                manifest: m1.clone(),
+                origin: PluginOrigin::AiCreated,
+                status: PluginStatus::Active,
+                approved_permissions: m1.permissions.clone(),
+                expected_revision: Some(0),
+                actor_client_id: "client-a".into(),
+                idempotency_key: Some("k1".into()),
+                request_hash: Some("hash-v1".into()),
+                operation_id: None,
+                audit_action: "create_plugin".into(),
+                commit_draft_id: None,
+            })
+            .unwrap();
+        assert!(cached_hit.is_some());
+        assert_eq!(rec_replay.active_revision, 1);
+
+        // Same idempotency_key + different request_hash -> IdempotencyConflict
+        let err = store
+            .activate_plugin(&ActivationPlan {
+                manifest: xiaoji_manifest("https://example.com/v2"),
+                origin: PluginOrigin::AiCreated,
+                status: PluginStatus::Active,
+                approved_permissions: vec![Permission::OpenUrl {
+                    schemes: vec!["https".into()],
+                }],
+                expected_revision: Some(1),
+                actor_client_id: "client-a".into(),
+                idempotency_key: Some("k1".into()),
+                request_hash: Some("hash-v2".into()),
+                operation_id: None,
+                audit_action: "update_plugin".into(),
+                commit_draft_id: None,
+            })
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::IdempotencyConflict);
+
+        // Stale expected_revision -> RevisionConflict
+        let rev_err = store
+            .activate_plugin(&ActivationPlan {
+                manifest: xiaoji_manifest("https://example.com/v2"),
+                origin: PluginOrigin::AiCreated,
+                status: PluginStatus::Active,
+                approved_permissions: m1.permissions.clone(),
+                expected_revision: Some(0),
+                actor_client_id: "client-a".into(),
+                idempotency_key: None,
+                request_hash: None,
+                operation_id: None,
+                audit_action: "update_plugin".into(),
+                commit_draft_id: None,
+            })
+            .unwrap_err();
+        assert_eq!(rev_err.code, ErrorCode::RevisionConflict);
+
+        // Orphan snapshot cleanup removes unreferenced snapshots only
+        let orphan_path = store.paths().revision_file("xiaoji-game", 99);
+        std::fs::create_dir_all(orphan_path.parent().unwrap()).unwrap();
+        std::fs::write(&orphan_path, "{}").unwrap();
+        let cleaned = store.cleanup_orphan_snapshots().unwrap();
+        assert_eq!(cleaned, 1);
+        assert!(!orphan_path.exists());
+        assert!(store.paths().revision_file("xiaoji-game", 1).exists());
+    }
+
+    #[test]
+    fn clipboard_pinned_items_respect_quota_without_auto_deletion() {
+        let store = temp_storage();
+        let policy = ClipboardPolicy {
+            enabled: true,
+            max_storage_bytes: 20,
+            ..Default::default()
+        };
+
+        let e1 = store
+            .record_text_clipboard(&policy, "1234567890", None)
+            .unwrap()
+            .unwrap();
+        store.set_clipboard_pinned(&e1.id, true).unwrap();
+
+        let e2 = store
+            .record_text_clipboard(&policy, "abcdefghij", None)
+            .unwrap()
+            .unwrap();
+        store.set_clipboard_pinned(&e2.id, true).unwrap();
+
+        // Both pinned entries occupy 20/20 bytes -> next entry must fail QuotaExceeded & keep pinned
+        let err = store.record_text_clipboard(&policy, "x", None).unwrap_err();
+        assert_eq!(err.code, ErrorCode::QuotaExceeded);
+        let stats = store.clipboard_stats(&policy).unwrap();
+        assert_eq!(stats.pinned_entries, 2);
+        assert!(stats.quota_paused);
+    }
+
+    #[test]
+    fn reminder_three_dim_persistence_and_history_recording() {
+        let store = temp_storage();
+        let now = Utc::now();
+        let def = ReminderDefinition {
+            id: "rem-1".into(),
+            title: "关火".into(),
+            body: Some("20分钟到了".into()),
+            schedule: ScheduleSpec::RelativeSeconds {
+                delay_seconds: 1200,
+            },
+            status: ReminderDefinitionStatus::Enabled,
+            missed_policy: dotools_protocol::MissedPolicy::DeliverOnWake,
+            on_click_action: None,
+            revision: 1,
+            created_by_client: Some("client-a".into()),
+            created_at: now,
+            updated_at: now,
+        };
+        let occ = ReminderOccurrence {
+            occurrence_id: "occ-1".into(),
+            reminder_id: "rem-1".into(),
+            definition_revision: 1,
+            scheduled_for: now,
+            status: OccurrenceStatus::Scheduled,
+            permission_status: NotificationPermissionStatus::Granted,
+            os_notification_id: None,
+            error_message: None,
+            updated_at: now,
+        };
+        store
+            .insert_reminder_with_occurrence(&def, Some(&occ))
+            .unwrap();
+        assert_eq!(store.list_reminders(false).unwrap().len(), 1);
+        assert_eq!(store.list_due_occurrences(now).unwrap().len(), 1);
+
+        // History & pinned stay independent
+        let id = ItemId::new("app:wechat");
+        let target = ItemTarget::Application {
+            app_id: "com.tencent.xinWeChat".into(),
+            path: "/Applications/WeChat.app".into(),
+        };
+        store
+            .record_history_launch(&id, ItemKind::Application, "WeChat", None, &target)
+            .unwrap();
+        store
+            .pin_item(&id, ItemKind::Application, "WeChat", None, &target)
+            .unwrap();
+        store.clear_history().unwrap();
+        assert!(store.list_recent_history(10).unwrap().is_empty());
+        assert_eq!(store.list_pinned_items().unwrap().len(), 1);
+    }
+}

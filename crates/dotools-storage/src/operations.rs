@@ -1,0 +1,174 @@
+use crate::plugins::{parse_ts, ser_err, storage_err};
+use chrono::Utc;
+use dotools_protocol::{ClientPrivacyGrants, DomainResult, OperationRecord, OperationStatus};
+use rusqlite::{Connection, OptionalExtension, params};
+
+pub fn upsert_operation(conn: &Connection, op: &OperationRecord) -> DomainResult<()> {
+    let status_s = serde_json::to_string(&op.status).map_err(ser_err)?;
+    let err_s = op
+        .error
+        .as_ref()
+        .map(|e| serde_json::to_string(e).map_err(ser_err))
+        .transpose()?;
+    conn.execute(
+        "INSERT INTO operations (operation_id, client_id, kind, status, summary, result_json, error_json, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(operation_id) DO UPDATE SET
+            status = excluded.status,
+            summary = excluded.summary,
+            result_json = excluded.result_json,
+            error_json = excluded.error_json,
+            updated_at = excluded.updated_at",
+        params![
+            op.operation_id,
+            op.client_id,
+            op.kind,
+            status_s,
+            op.summary,
+            op.result_json,
+            err_s,
+            op.created_at.to_rfc3339(),
+            op.updated_at.to_rfc3339(),
+        ],
+    )
+    .map_err(storage_err)?;
+    Ok(())
+}
+
+pub fn get_operation(
+    conn: &Connection,
+    operation_id: &str,
+) -> DomainResult<Option<OperationRecord>> {
+    conn.query_row(
+        "SELECT operation_id, client_id, kind, status, summary, result_json, error_json, created_at, updated_at
+         FROM operations WHERE operation_id = ?1",
+        params![operation_id],
+        row_to_operation,
+    )
+    .optional()
+    .map_err(storage_err)
+}
+
+pub fn list_pending_operations_for_client(
+    conn: &Connection,
+    client_id: Option<&str>,
+) -> DomainResult<Vec<OperationRecord>> {
+    let pending_s = serde_json::to_string(&OperationStatus::PendingApproval).map_err(ser_err)?;
+    let running_s = serde_json::to_string(&OperationStatus::Running).map_err(ser_err)?;
+    let mut out = Vec::new();
+    if let Some(cid) = client_id {
+        let mut stmt = conn
+            .prepare(
+                "SELECT operation_id, client_id, kind, status, summary, result_json, error_json, created_at, updated_at
+                 FROM operations WHERE client_id = ?1 AND status IN (?2, ?3) ORDER BY updated_at DESC",
+            )
+            .map_err(storage_err)?;
+        for r in stmt
+            .query_map(params![cid, pending_s, running_s], row_to_operation)
+            .map_err(storage_err)?
+        {
+            out.push(r.map_err(storage_err)?);
+        }
+    } else {
+        let mut stmt = conn
+            .prepare(
+                "SELECT operation_id, client_id, kind, status, summary, result_json, error_json, created_at, updated_at
+                 FROM operations WHERE status IN (?1, ?2) ORDER BY updated_at DESC",
+            )
+            .map_err(storage_err)?;
+        for r in stmt
+            .query_map(params![pending_s, running_s], row_to_operation)
+            .map_err(storage_err)?
+        {
+            out.push(r.map_err(storage_err)?);
+        }
+    }
+    Ok(out)
+}
+
+pub fn get_or_create_client_grants(
+    conn: &Connection,
+    client_id: &str,
+) -> DomainResult<ClientPrivacyGrants> {
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT grants_json FROM mcp_clients WHERE client_id = ?1",
+            params![client_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(storage_err)?;
+
+    if let Some(raw) = existing {
+        return serde_json::from_str(&raw).map_err(ser_err);
+    }
+
+    let grants = ClientPrivacyGrants::conservative_default(client_id);
+    save_client_grants(conn, &grants)?;
+    Ok(grants)
+}
+
+pub fn save_client_grants(conn: &Connection, grants: &ClientPrivacyGrants) -> DomainResult<()> {
+    let now_str = Utc::now().to_rfc3339();
+    let json = serde_json::to_string(grants).map_err(ser_err)?;
+    conn.execute(
+        "INSERT INTO mcp_clients (client_id, grants_json, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?3)
+         ON CONFLICT(client_id) DO UPDATE SET
+            grants_json = excluded.grants_json,
+            updated_at = excluded.updated_at",
+        params![grants.client_id, json, now_str],
+    )
+    .map_err(storage_err)?;
+    Ok(())
+}
+
+pub fn list_mcp_clients(conn: &Connection) -> DomainResult<Vec<String>> {
+    let mut stmt = conn
+        .prepare("SELECT client_id FROM mcp_clients ORDER BY updated_at DESC")
+        .map_err(storage_err)?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(storage_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)
+}
+
+pub fn append_audit_log(
+    conn: &Connection,
+    actor_client_id: &str,
+    action: &str,
+    target_id: Option<&str>,
+    detail: &serde_json::Value,
+) -> DomainResult<()> {
+    conn.execute(
+        "INSERT INTO audit_logs (actor_client_id, action, target_id, detail_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            actor_client_id,
+            action,
+            target_id,
+            detail.to_string(),
+            Utc::now().to_rfc3339(),
+        ],
+    )
+    .map_err(storage_err)?;
+    Ok(())
+}
+
+fn row_to_operation(r: &rusqlite::Row<'_>) -> rusqlite::Result<OperationRecord> {
+    let status_s: String = r.get(3)?;
+    let err_s: Option<String> = r.get(6)?;
+    let created_s: String = r.get(7)?;
+    let updated_s: String = r.get(8)?;
+    Ok(OperationRecord {
+        operation_id: r.get(0)?,
+        client_id: r.get(1)?,
+        kind: r.get(2)?,
+        status: serde_json::from_str(&status_s).unwrap_or(OperationStatus::OutcomeUnknown),
+        summary: r.get(4)?,
+        result_json: r.get(5)?,
+        error: err_s.and_then(|s| serde_json::from_str(&s).ok()),
+        created_at: parse_ts(&created_s),
+        updated_at: parse_ts(&updated_s),
+    })
+}
