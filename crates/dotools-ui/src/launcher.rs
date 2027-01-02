@@ -813,6 +813,15 @@ impl LauncherWindow {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
 
+        // The editor is single-line. Don't also insert a newline or tab after
+        // dispatching one of these keys to the launcher.
+        if matches!(
+            key,
+            "enter" | "tab" | "backspace" | "escape" | "up" | "down"
+        ) {
+            cx.stop_propagation();
+        }
+
         if key == "escape" {
             if self.state.actions_panel_open {
                 self.state.actions_panel_open = false;
@@ -2037,3 +2046,6 @@ fn kind_badge(kind: ItemKind) -> &'static str {
         ItemKind::Reminder => "提醒",
     }
 }
+
+#[cfg(test)]
+mod window_tests;
