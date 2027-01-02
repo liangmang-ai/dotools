@@ -72,3 +72,65 @@ async fn failed_initial_index_query_does_not_prevent_diagnostics_or_hide_sql_err
     let report = serde_json::to_value(service.diagnostics_report().await.unwrap()).unwrap();
     assert_eq!(report["storage_degraded"], true);
 }
+
+#[test]
+fn unreadable_plugins_reserve_one_slot_but_do_not_block_creation() {
+    use dotools_plugin::MutationContext;
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::open(dir.path()).unwrap();
+    let db = rusqlite::Connection::open(&storage.paths().db_path).unwrap();
+    let service = start(storage);
+    let manifest = |id: &str| {
+        serde_json::json!({
+        "schema_version":1,"api_version":1,"version":"1.0.0","id":id,"name":id,
+        "kind":"shortcut","runtime":"declarative","triggers":[{"type":"keyword","keywords":[id]}],
+        "permissions":[{"kind":"open_url","schemes":["https"]}],
+        "action":{"type":"open_url","url":"https://example.org"}
+    }).to_string()
+    };
+    service
+        .create_local_shortcut_ui(&manifest("broken"))
+        .unwrap();
+    db.execute("UPDATE plugins SET status='bad' WHERE id='broken'", [])
+        .unwrap();
+    service
+        .create_local_shortcut_ui(&manifest("other"))
+        .unwrap();
+    let create = |id: &str| {
+        service.plugins.create_plugin(
+            MutationContext {
+                client_id: "agent",
+                idempotency_key: None,
+            },
+            &manifest(id),
+            false,
+        )
+    };
+    for i in 0..31 {
+        create(&format!("checked{i}")).unwrap();
+    }
+    assert_eq!(
+        create("extra").unwrap_err().code,
+        dotools_protocol::ErrorCode::QuotaExceeded
+    );
+    assert!(service.plugin_record_ui("broken").is_err());
+    assert_eq!(service.unreadable_shortcuts_ui().unwrap(), ["broken"]);
+    assert!(service.discard_shortcut_ui("other").is_err());
+    db.execute("UPDATE plugins SET locked=1 WHERE id='broken'", [])
+        .unwrap();
+    assert!(service.discard_shortcut_ui("broken").is_err());
+    db.execute("UPDATE plugins SET locked=0 WHERE id='broken'", [])
+        .unwrap();
+    service.discard_shortcut_ui("broken").unwrap();
+    assert!(service.unreadable_shortcuts_ui().unwrap().is_empty());
+    create("extra").unwrap();
+    assert!(
+        service
+            .create_local_shortcut_ui(&manifest("broken"))
+            .is_err()
+    );
+    drop(service);
+    let reopened = start(Storage::open(dir.path()).unwrap());
+    assert!(reopened.unreadable_shortcuts_ui().unwrap().is_empty());
+    assert!(reopened.plugin_record_ui("other").is_ok());
+}

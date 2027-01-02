@@ -35,7 +35,7 @@ impl SearchInputView {
     pub fn new(placeholder: impl Into<String>, cx: &mut Context<Self>) -> Self {
         Self {
             buffer: ImeBuffer::default(),
-            focus_handle: cx.focus_handle(),
+            focus_handle: cx.focus_handle().tab_stop(true),
             accessible_label: crate::messages::search(),
             accessible_role: gpui::Role::SearchInput,
             placeholder: placeholder.into(),

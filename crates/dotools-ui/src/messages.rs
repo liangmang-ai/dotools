@@ -129,6 +129,7 @@ labels! {
     save_changes => "保存指令修改", "Save shortcut changes";
     lock_hint => "锁定后需先解锁才能更改或删除", "Unlock before editing or deleting this shortcut";
     unlock_hint => "解锁后允许再次修改指令", "Unlock to allow changes";
+    discard_hint => "删除后无法从回收站恢复。将隔离损坏记录并保留原 ID 和历史副本。", "Cannot be restored from Trash. The damaged record will be isolated and its ID and history retained.";
     delete_hint => "删除后指令停止生效，可从回收站恢复", "Deleting disables this shortcut. You can restore it from Trash.";
     enable_hint => "启用后可运行该指令", "Enable to run this shortcut";
     disable_hint => "停用后指令将退出搜索", "Disabling removes this shortcut from search";
@@ -456,6 +457,7 @@ messages! {
     incompatible(arg1, arg2) => "不兼容，需要修复或重建 · {arg1} · {arg2}", "Incompatible. Repair or rebuild · {arg1} · {arg2}";
     invalid_version(arg1) => "无法核验版本 · {arg1}", "Cannot verify version · {arg1}";
     load_error(arg1) => "加载指令失败 ({arg1})", "Cannot load shortcuts ({arg1})";
+    unreadable_shortcut(id) => "损坏的指令 · {id}", "Damaged item · {id}";
     history_error(rev, error) => "版本 {rev} 不兼容或不可用，无法恢复（{error}）", "Revision {rev} is incompatible or unavailable and cannot be restored ({error})";
     verify_error(arg1) => "无法核验变更 ({arg1})", "Cannot verify changes ({arg1})";
     restore_hint(revision, status) => "恢复修订 {revision} 为新版本，恢复后{status}", "Restore revision {revision} as a new version · {status}";

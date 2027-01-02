@@ -274,6 +274,18 @@ impl AppService {
             .list_display_plugins(None, deleted.then_some(PluginStatus::Deleted), None)
     }
 
+    /// Lists damaged IDs for the local management screen only.
+    pub fn unreadable_shortcuts_ui(&self) -> DomainResult<Vec<String>> {
+        use dotools_storage::PluginStore;
+        Ok(self.storage.plugin_inventory()?.unreadable)
+    }
+
+    /// Explicit local confirmation is required. No MCP command exposes this operation.
+    pub fn discard_shortcut_ui(&self, id: &str) -> DomainResult<()> {
+        self.storage.discard_unreadable_plugin(id)?;
+        self.refresh_index_from_storage()
+    }
+
     /// Looks up the latest plugin record for local inspection.
     pub fn plugin_record_ui(&self, id: &str) -> DomainResult<PluginRecord> {
         self.plugins.get_plugin(id)

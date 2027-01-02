@@ -76,7 +76,8 @@ impl LauncherWindow {
         }
     }
 
-    fn focus_field(&mut self, idx: usize, cx: &mut Context<Self>) {
+    pub(super) fn focus_field(&mut self, idx: usize, cx: &mut Context<Self>) {
+        self.button_focus = None;
         match self.state.view {
             LauncherView::QuickShortcutForm => self.state.shortcut_form.active_field = idx,
             LauncherView::Shortcuts => {
@@ -133,6 +134,8 @@ impl LauncherWindow {
 
     // Rebuild only on a page/editor transition, never when tabbing between fields.
     pub(super) fn restore_tab_input(&mut self, cx: &mut Context<Self>) {
+        self.button_focus = None;
+        self.shortcut_focus = keyboard::ButtonRows::default();
         self.inline_fields.clear();
         let draft = self
             .tab_inputs
@@ -234,11 +237,13 @@ impl LauncherWindow {
             .py(px(2.))
             .rounded(px(6.))
             .border_1()
-            .border_color(rgb(if self.field_index() == idx {
-                crate::theme::FOCUS_BORDER
-            } else {
-                self.theme.border
-            }))
+            .border_color(rgb(
+                if self.button_focus.is_none() && self.field_index() == idx {
+                    crate::theme::FOCUS_BORDER
+                } else {
+                    self.theme.border
+                },
+            ))
             .bg(rgb(self.theme.field))
             .on_mouse_down(
                 gpui::MouseButton::Left,
