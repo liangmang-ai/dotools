@@ -55,6 +55,9 @@ dotools plugin dev ./my-plugin
 ## 创建限制与运行状态
 
 - 同一资料目录的所有 AI 客户端合计最多拥有 32 条未删除的指令、插件和工作流。重启、更名或更换客户端不会重置计数。停用仍占名额，草稿提交时才占名额。达到上限会返回 `quota_exceeded`。删除不再需要的项目后可重试，恢复已删除的项目同样检查配额。试运行候选或草稿会报告配额问题，更新现有项目无需新名额。
+- 创建或编辑时，名称、关键词、前缀和别名不能冒用已安装应用。宿主检查全半角、拉丁字母重音、拼音全拼和首字母。遇到 `keyword_conflict`，按提示修改对应字段。名称冲突时应改 `name`，单改关键词无效。
+- 创建后新安装的同名应用在搜索中优先显示。原有 AI 指令仍可执行、停用或重新启用，管理页会标注冲突并提供编辑入口。
+- 停用、删除、安全模式和当前平台不兼容都会影响可用性。路径所在平台不同、文件移动或应用被卸载时，试运行也不能保证系统动作成功。用 `get_activity` 核对修订和最近的失败原因，再更新指令或恢复以前的版本。
 
 ## 动作、权限与风险
 
@@ -94,7 +97,7 @@ SDK 中的 `{"type":"run_plugin","plugin_id":"example.docs"}` 仅供宿主界面
 
 ## 工作流
 
-`workflow.steps` 按顺序执行 1–32 个有唯一 `id` 和 `action` 的步骤。全程 `max_duration_ms` 默认和最大为 300000，单步 `timeout_ms` 默认和最大为 120000。所有重试共享同一步骤预算。`concurrency` 默认为 `reject`，也可选 `queue`。
+`workflow.steps` 按顺序执行 1–32 个有唯一 `id` 和 `action` 的步骤。全程 `max_duration_ms` 默认和最大为 300000，单步 `timeout_ms` 默认和最大为 120000。`delay.duration_ms` 和 `wait_window.timeout_ms` 均为 1 至 120000 毫秒。工作流内的延时必须短于步骤超时，必经延时总和也必须短于全程预算。所有重试共享同一步骤预算。`concurrency` 默认为 `reject`，也可选 `queue`。
 
 `when.kind` 可取 `platform` 加 `platform` 字段，或 `step_succeeded`、`step_failed`、`step_skipped` 加前序 `step_id`。`on_error` 默认为 `stop`，也可选 `skip`、`handover`。只有允许重试的等待或延迟步骤可配置 `{"retry":{"max_attempts":2}}`，总尝试次数最多 3。设置 `irreversible` 后禁用重试。试运行不模拟 `step_failed`。
 
@@ -118,4 +121,4 @@ SDK 中的 `{"type":"run_plugin","plugin_id":"example.docs"}` 仅供宿主界面
 
 仓库提供 [API v1 类型声明](../sdk/dotools.d.ts)，没有单独发布的 npm 包或安装命令。把同版本的文件复制到项目 `types/dotools.d.ts`，用 `import type { ViewSpec } from "./types/dotools"` 引用。编译后提供同步 `function main(input)`，返回可序列化的 `ViewSpec`，不要依赖模块加载器或系统 API。参见[温度转换器](../examples/plugins/temperature-converter/)。
 
-`dotools plugin init ./demo --kind js` 可生成离线项目。`dotools-plugin-worker` 每次处理一行 JSON-RPC `render` 请求，参数为 `source` 和 `input`。QuickJS 堆上限 32 MiB，进程看门狗覆盖输入到输出共 3 秒，超时退出码为 124，可能没有响应帧。调用方也应设置进程超时并回收子进程。宿主当前不激活 JS 或 stdio 插件。
+`dotools plugin init ./demo --kind js` 可生成离线项目。`dotools-plugin-worker` 每次处理一行 JSON-RPC `render` 请求，参数为 `source` 和 `input`。QuickJS 堆上限 32 MiB，脚本执行上限 3 秒，超时返回 `-32051`。进程看门狗从启动起计时 3.5 秒，覆盖输入、执行和输出。原生调用或管道阻塞触发看门狗时退出码为 124，可能没有响应帧。调用方也应设置进程超时并回收子进程。宿主当前不激活 JS 或 stdio 插件。
