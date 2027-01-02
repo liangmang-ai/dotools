@@ -6,6 +6,7 @@ pub mod paths;
 pub mod plugins;
 pub mod reminders;
 
+pub use operations::McpClientAccess;
 pub use paths::DataPaths;
 pub use plugins::{ActivationPlan, IdempotencyLookup, IdempotencyRecord};
 
@@ -425,6 +426,16 @@ impl Storage {
     ) -> DomainResult<ClientPrivacyGrants> {
         let conn = self.lock_conn()?;
         operations::get_or_create_client_grants(&conn, client_id)
+    }
+
+    pub fn record_mcp_connection(&self, client_id: &str, label: &str) -> DomainResult<()> {
+        let mut conn = self.lock_conn()?;
+        operations::record_mcp_connection(&mut conn, client_id, label)
+    }
+
+    pub fn list_mcp_client_access(&self) -> DomainResult<Vec<McpClientAccess>> {
+        let conn = self.lock_conn()?;
+        operations::list_mcp_client_access(&conn)
     }
 
     pub fn save_client_grants(&self, grants: &ClientPrivacyGrants) -> DomainResult<()> {

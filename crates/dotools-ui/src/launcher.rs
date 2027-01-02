@@ -1,13 +1,12 @@
 use crate::input::{InputChanged, SearchInputView};
 use crate::state::{EscOutcome, LauncherState, LauncherView, LifecycleTier};
 use dotools_core::{
-    AppService, ClientGrantField, McpClientInstallState, McpClientStatus, McpClientTarget,
-    McpWriteGuardStatus,
+    AppService, ClientGrantField, McpClientAccess, McpClientInstallState, McpClientStatus,
+    McpClientTarget, McpWriteGuardStatus,
 };
 use dotools_protocol::{
-    ApprovalRecord, ClientPrivacyGrants, ClipboardEntry, DiagnosticReport, ItemKind,
-    NotificationPermissionStatus, OperationStatus, ReminderDefinition, ReminderDefinitionStatus,
-    ScheduleSpec, SearchItem,
+    ApprovalRecord, ClipboardEntry, DiagnosticReport, ItemKind, NotificationPermissionStatus,
+    OperationStatus, ReminderDefinition, ReminderDefinitionStatus, ScheduleSpec, SearchItem,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -42,6 +41,33 @@ mod approval_details;
 mod management;
 use approval_details::ApprovalDisplayItem;
 
+// The self-reported label can be arbitrarily long. Keep the host-issued ID
+// and time in a separate element so truncation never hides either one.
+fn mcp_client_heading(client: &McpClientAccess) -> (String, String) {
+    let label = match client.display_label.as_deref() {
+        Some(name) => {
+            let display = McpClientTarget::ALL
+                .into_iter()
+                .find(|target| target.client_name() == name)
+                .map_or(name, |target| target.display_name());
+            format!("客户端自报名称 {}", approval_details::quote(display))
+        }
+        None => "客户端名称未知（等待重新连接）".into(),
+    };
+    let last_seen = client
+        .last_seen_at
+        .map(|at| {
+            at.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_else(|| "未知".into());
+    (
+        label,
+        format!("{} · 最近连接 {last_seen}", client.grants.client_id),
+    )
+}
+
 pub struct LauncherWindow {
     service: Arc<AppService>,
     tokio: TokioHandle,
@@ -68,7 +94,7 @@ pub struct LauncherWindow {
     approval_cooldown: bool,
     _approval_watcher: gpui::Task<()>,
     mcp_clients: Vec<McpClientStatus>,
-    mcp_grants: Vec<ClientPrivacyGrants>,
+    mcp_grants: Vec<McpClientAccess>,
     mcp_guard: McpWriteGuardStatus,
     mcp_refresh_epoch: u64,
     mcp_guard_epoch: u64,
@@ -422,7 +448,7 @@ impl LauncherWindow {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio.spawn_blocking(move || {
             let clients = svc.detect_mcp_clients_ui();
-            let grants = svc.list_mcp_client_grants_ui();
+            let grants = svc.list_mcp_client_access_ui();
             let guard = svc.mcp_write_guard();
             let _ = tx.send((clients, grants, guard));
         });
@@ -672,9 +698,9 @@ impl LauncherWindow {
                             if let Some(slot) = this
                                 .mcp_grants
                                 .iter_mut()
-                                .find(|g| g.client_id == client_id)
+                                .find(|row| row.grants.client_id == client_id)
                             {
-                                field.set(slot, next_enabled);
+                                field.set(&mut slot.grants, next_enabled);
                             }
                             this.state.status_message = Some(format!(
                                 "已{} `{client_id}` 的{}权限",
@@ -2230,7 +2256,9 @@ impl LauncherWindow {
                     .child("尚无已连接的 MCP 客户端记录。点击上方「一键接入」并在 AI 助手发起一次请求后，点击右侧「刷新」即可查看与授权。"),
             );
         } else {
-            for (idx, grant) in self.mcp_grants.iter().enumerate() {
+            for (idx, client) in self.mcp_grants.iter().enumerate() {
+                let grant = &client.grants;
+                let (label, connection) = mcp_client_heading(client);
                 let pills: [(ClientGrantField, &'static str, bool); 6] = [
                     (
                         ClientGrantField::HistoryRead,
@@ -2296,9 +2324,18 @@ impl LauncherWindow {
                         .bg(rgb(0x1c2028))
                         .child(
                             div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
                                 .text_xs()
                                 .text_color(rgb(0xf3f4f6))
-                                .child(format!("客户端：{}", grant.client_id)),
+                                .child(div().flex_1().min_w_0().truncate().child(label))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_color(rgb(0xa5afbd))
+                                        .child(connection),
+                                ),
                         )
                         .child(pill_row),
                 );
