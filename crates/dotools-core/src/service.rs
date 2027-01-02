@@ -221,11 +221,11 @@ impl AppService {
                 {
                     continue;
                 }
-                manifests.push(manifest);
+                manifests.push((manifest, rec.origin));
             }
         }
         let active_ids: std::collections::HashSet<_> =
-            manifests.iter().map(|p| p.id.as_str()).collect();
+            manifests.iter().map(|(p, _)| p.id.as_str()).collect();
 
         let keep_target = |kind: ItemKind, target: &ItemTarget| -> bool {
             let is_plugin_item = matches!(
@@ -250,8 +250,8 @@ impl AppService {
         idx.clear_plugins();
         idx.set_recent(&history, &pins);
 
-        for manifest in manifests {
-            idx.index_plugin(&manifest);
+        for (manifest, origin) in manifests {
+            idx.index_plugin_with_origin(&manifest, origin);
         }
         Ok(())
     }

@@ -167,13 +167,7 @@ impl PluginManager {
 
         let _guard = writer()?;
         let base = self.creation_base(&manifest.id)?;
-        let conflicts = self.plugin_conflicts(&manifest)?;
-        if !conflicts.is_empty() {
-            return Err(DomainError::new(
-                ErrorCode::PermissionDenied,
-                format!("trigger keyword conflict: {}", conflicts.join(", ")),
-            ));
-        }
+        self.check_native_bindings(&manifest, PluginOrigin::UserManual)?;
         let (record, _) = self.store.activate_plugin(&ActivationPlan {
             approved_permissions: manifest.permissions.clone(),
             manifest,
@@ -282,7 +276,15 @@ impl PluginManager {
     /// Checks whether `m`'s trigger keywords/prefixes conflict with reserved system keywords
     /// or any existing non-deleted plugin.
     pub fn check_trigger_conflicts(&self, m: &PluginManifest) -> DomainResult<()> {
-        let conflicts = self.conflicts(m)?;
+        self.check_native_bindings(m, PluginOrigin::AiCreated)
+    }
+
+    fn check_native_bindings(&self, m: &PluginManifest, origin: PluginOrigin) -> DomainResult<()> {
+        let conflicts = if origin == PluginOrigin::UserManual {
+            self.plugin_conflicts(m)?
+        } else {
+            self.conflicts(m)?
+        };
         if !conflicts.is_empty() {
             return Err(DomainError::new(
                 ErrorCode::PermissionDenied,
