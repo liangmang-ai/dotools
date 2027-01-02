@@ -272,6 +272,7 @@ labels! {
     submitted => "已提交系统，未确认送达", "Submitted to OS. Delivery unconfirmed.";
     delivered => "已送达", "Delivered";
     delivery_failed => "发送失败", "Delivery failed";
+    missed_denied => "未送达（通知权限已拒绝）", "Not delivered (notifications denied)";
     missed => "已错过", "Missed";
     outcome_unknown => "结果未知", "Unknown result";
     retry_due => "发送失败，等待重试", "Delivery failed. Retrying.";

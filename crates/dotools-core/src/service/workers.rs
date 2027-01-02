@@ -99,6 +99,7 @@ impl AppService {
         // Subscribe before the first query. Changes during reconciliation or
         // between the deadline lookup and sleep remain visible to changed().
         let mut changes = self.reminders.subscribe_changes();
+        let mut permission_delay = Duration::from_secs(5);
         while !*shutdown.borrow() {
             let now = chrono::Utc::now();
             let delay = match self
@@ -109,8 +110,15 @@ impl AppService {
                 Ok((overdue, next)) => {
                     // While waiting for permission, retry overdue notifications
                     // without spinning or delaying an earlier new deadline.
+                    if !overdue {
+                        permission_delay = Duration::from_secs(5);
+                    }
                     let fallback = match (overdue, next) {
-                        (true, _) => Duration::from_secs(5),
+                        (true, _) => {
+                            let delay = permission_delay;
+                            permission_delay = (permission_delay * 2).min(Duration::from_secs(300));
+                            delay
+                        }
                         // Some monotonic clocks pause during sleep. Bound the
                         // delay after wake or a wall-clock jump only while
                         // there is a scheduled notification to deliver.
@@ -132,7 +140,7 @@ impl AppService {
             tokio::select! {
                 biased;
                 _ = shutdown.changed() => break,
-                _ = changes.changed() => {}
+                _ = changes.changed() => { permission_delay = Duration::from_secs(5); }
                 // Periodic wall-clock reconciliation covers sleep and time-zone changes.
                 _ = tokio::time::sleep(delay) => {}
             }

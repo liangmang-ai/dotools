@@ -421,11 +421,12 @@ impl ReminderService {
         self.refresh_local_schedules(now, system_timezone())?;
         // Do not mark a send in-flight or advance a daily recurrence while
         // waiting for the first authorization. Skip OS calls on idle ticks.
-        if self.storage.list_due_occurrences(now)?.is_empty()
-            || !self
-                .notifier
-                .prepare_reminder(self.notifier.permission_status().await)
-        {
+        if self.storage.list_due_occurrences(now)?.is_empty() {
+            return Ok(0);
+        }
+        let permission = self.notifier.permission_status().await;
+        let denied = permission == NotificationPermissionStatus::Denied;
+        if !denied && !self.notifier.prepare_reminder(permission) {
             return Ok(0);
         }
         let mut processed = 0usize;
@@ -433,9 +434,18 @@ impl ReminderService {
 
         while let Some((def, mut occ)) = self.storage.claim_and_reschedule(now, |def, occ| {
             (occ.daily_retry == 0 && matches!(def.schedule, ScheduleSpec::Daily { .. }))
-                .then(|| daily_successor(def, now, occ.permission_status))
+                .then(|| daily_successor(def, now, permission))
                 .transpose()
         })? {
+            if denied {
+                occ.status = OccurrenceStatus::Missed;
+                occ.permission_status = permission;
+                occ.error_message = Some("notification permission denied".into());
+                occ.updated_at = now;
+                self.store_receipts([PendingReceipt::new(&def, occ, now)])?;
+                processed += 1;
+                continue;
+            }
             let overdue_secs = (now - occ.scheduled_for).num_seconds();
             if overdue_secs > 300 {
                 match def.missed_policy {
@@ -445,6 +455,16 @@ impl ReminderService {
                         occ.updated_at = now;
                         self.store_receipts([PendingReceipt::new(&def, occ, now)])?;
                         processed += 1;
+                        continue;
+                    }
+                    MissedPolicy::DeliverOnWake
+                        if overdue_secs >= 86_400
+                            && permission == NotificationPermissionStatus::Granted
+                            && occ.permission_status != NotificationPermissionStatus::Granted =>
+                    {
+                        // Preserve ordinary wake-up delivery. Batch day-old items
+                        // first scheduled without permission after authorization.
+                        summary_items.push((def, occ));
                         continue;
                     }
                     MissedPolicy::SummarizeOnWake => {

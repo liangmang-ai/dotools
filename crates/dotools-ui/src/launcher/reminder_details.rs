@@ -52,6 +52,7 @@ struct Events {
     last: Option<(DateTime<Utc>, OccurrenceStatus)>,
     pending_retry: bool,
     failed_daily_at: Option<DateTime<Utc>>,
+    denied: bool,
 }
 
 fn is_today(when: DateTime<Utc>, zone_name: &str) -> bool {
@@ -89,6 +90,8 @@ pub(super) fn descriptions(
             OccurrenceStatus::Missed if occ.definition_revision != *revision => {}
             _ if events.last.is_none_or(|(prev, _)| occ.updated_at > prev) => {
                 events.last = Some((occ.updated_at, occ.status));
+                events.denied =
+                    occ.permission_status == dotools_protocol::NotificationPermissionStatus::Denied;
                 events.failed_daily_at = (occ.definition_revision == *revision
                     && occ.status == OccurrenceStatus::Failed)
                     .then_some(occ.scheduled_for);
@@ -124,6 +127,7 @@ pub(super) fn descriptions(
                 Some(OccurrenceStatus::Submitted) => crate::messages::submitted(),
                 Some(OccurrenceStatus::Delivered) => crate::messages::delivered(),
                 Some(OccurrenceStatus::Failed) => crate::messages::delivery_failed(),
+                Some(OccurrenceStatus::Missed) if events.denied => crate::messages::missed_denied(),
                 Some(OccurrenceStatus::Missed) => crate::messages::missed(),
                 Some(OccurrenceStatus::OutcomeUnknown)
                     if def.status == ReminderDefinitionStatus::Completed =>

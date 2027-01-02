@@ -132,7 +132,7 @@ async fn pending_permission_does_not_hide_future_deadlines_and_cancellation_wake
 
 #[tokio::test]
 async fn permission_prompt_precedes_due_time_and_never_consumes_a_delivery_attempt() {
-    use NotificationPermissionStatus::{Denied, Granted, NotDetermined};
+    use NotificationPermissionStatus::{Granted, NotDetermined};
     let notifier = Arc::new(Notifier {
         authorization: Some(Mutex::new(NotDetermined)),
         ..Default::default()
@@ -158,7 +158,11 @@ async fn permission_prompt_precedes_due_time_and_never_consumes_a_delivery_attem
     assert_eq!(service.reconcile_due(due).await.unwrap(), 0);
     drop(service);
     let service = ReminderService::new(Storage::open(path).unwrap(), notifier.clone());
-    for (delay, status) in [(10, NotDetermined), (75, NotDetermined), (90, Denied)] {
+    for (delay, status) in [
+        (10, NotDetermined),
+        (75, NotDetermined),
+        (90, NotDetermined),
+    ] {
         *notifier.authorization.as_ref().unwrap().lock().unwrap() = status;
         assert_eq!(
             service
@@ -803,6 +807,67 @@ async fn receipt_write_failure_recovers_in_process_without_duplicate_delivery() 
                 .unwrap()
                 .status,
             ReminderDefinitionStatus::Completed
+        );
+    }
+}
+
+#[tokio::test]
+async fn rejected_notifications_do_not_burst_after_permission_changes() {
+    use NotificationPermissionStatus::{Denied, Granted, NotDetermined};
+    for status in [Denied, NotDetermined] {
+        let notifier = Arc::new(Notifier {
+            authorization: Some(Mutex::new(status)),
+            ..Default::default()
+        });
+        let service = ReminderService::new(database(), notifier.clone());
+        let (id, first) = daily(&service).await;
+        let mut once_ids = Vec::new();
+        for i in 0..3 {
+            let (def, _, _) = service
+                .create_reminder(
+                    None,
+                    format!("once-{i}"),
+                    None,
+                    ScheduleSpec::RelativeSeconds { delay_seconds: 1 },
+                    None,
+                )
+                .await
+                .unwrap();
+            once_ids.push(def.id);
+        }
+        let due = first + Duration::minutes(1);
+        service.reconcile_due(due).await.unwrap();
+        assert!(notifier.sent.lock().unwrap().is_empty());
+        if status == Denied {
+            for key in once_ids.iter().chain([&id]) {
+                let items = service.storage.list_occurrences(Some(key)).unwrap();
+                assert_eq!(items[0].status, OccurrenceStatus::Missed);
+                assert_eq!(items[0].permission_status, Denied);
+            }
+            assert!(!service.storage.reminder_deadline(due).unwrap().0);
+            service
+                .reconcile_due(due + Duration::days(14))
+                .await
+                .unwrap();
+        }
+        *notifier.authorization.as_ref().unwrap().lock().unwrap() = Granted;
+        let resumed = due + Duration::days(14) + Duration::seconds(1);
+        service.reconcile_due(resumed).await.unwrap();
+        service.reconcile_due(resumed).await.unwrap();
+        let sent = notifier.sent.lock().unwrap();
+        if status == Denied {
+            assert!(sent.is_empty());
+        } else {
+            assert_eq!(sent.len(), 1);
+            assert!(sent[0].0.contains("4 missed reminders"));
+        }
+        assert!(
+            service
+                .storage
+                .reminder_deadline(resumed)
+                .unwrap()
+                .1
+                .is_some()
         );
     }
 }
