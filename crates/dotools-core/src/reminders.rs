@@ -6,7 +6,8 @@ use dotools_protocol::{
     ReminderOccurrence, ScheduleSpec,
 };
 use dotools_storage::{IdempotencyLookup, PluginStore, Storage};
-use std::sync::Arc;
+use jiff::tz::TimeZone;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 #[cfg(test)]
@@ -16,6 +17,7 @@ mod tests;
 pub struct ReminderService {
     storage: Storage,
     notifier: Arc<dyn NotificationBackend>,
+    last_zone: Mutex<Option<TimeZone>>,
 }
 
 impl ReminderService {
@@ -25,7 +27,11 @@ impl ReminderService {
         }) {
             tracing::warn!("daily reminder recovery failed: {error}");
         }
-        Self { storage, notifier }
+        Self {
+            storage,
+            notifier,
+            last_zone: Mutex::new(None),
+        }
     }
 
     pub async fn permission_status(&self) -> NotificationPermissionStatus {
@@ -256,9 +262,42 @@ impl ReminderService {
         Ok((defs, occs, perm))
     }
 
+    fn refresh_local_schedules(&self, now: DateTime<Utc>, zone: TimeZone) -> DomainResult<()> {
+        let mut previous = self.last_zone.lock().map_err(|_| {
+            DomainError::new(ErrorCode::Internal, "reminder time zone lock poisoned")
+        })?;
+        if previous.as_ref() == Some(&zone) {
+            return Ok(());
+        }
+        self.storage.retime_pending_reminders(|schedule, old| {
+            let ScheduleSpec::Daily {
+                hour,
+                minute,
+                timezone,
+                follow_current_timezone,
+            } = schedule
+            else {
+                return Ok(None);
+            };
+            if !follow_current_timezone && !timezone.trim().eq_ignore_ascii_case("local") {
+                return Ok(None);
+            }
+            // On restart a legitimate missed occurrence still belongs to the
+            // configured wall time. Keep it for the normal missed policy.
+            let before = old - Duration::nanoseconds(1);
+            if next_daily_fire_time(*hour, *minute, &zone, before)? == old {
+                return Ok(None);
+            }
+            next_daily_fire_time(*hour, *minute, &zone, now - Duration::nanoseconds(1)).map(Some)
+        })?;
+        *previous = Some(zone);
+        Ok(())
+    }
+
     /// Claim one occurrence and persist its daily successor before dispatch.
     /// An interrupted send stays unknown and is never replayed.
     pub async fn reconcile_due(&self, now: DateTime<Utc>) -> DomainResult<usize> {
+        self.refresh_local_schedules(now, system_timezone())?;
         let mut processed = 0usize;
         let mut summary_items: Vec<(ReminderDefinition, ReminderOccurrence)> = Vec::new();
 
@@ -379,45 +418,57 @@ pub fn compute_next_fire_time(
             timezone,
             follow_current_timezone,
         } => {
-            if *hour > 23 || *minute > 59 {
-                return Err(DomainError::new(
-                    ErrorCode::ValidationFailed,
-                    "invalid daily hour/minute",
-                ));
-            }
             let tz = resolve_jiff_timezone(timezone, *follow_current_timezone)?;
-            let now_ts = jiff::Timestamp::new(now.timestamp(), now.timestamp_subsec_nanos() as i32)
-                .map_err(|e| {
-                    DomainError::new(
-                        ErrorCode::ValidationFailed,
-                        format!("invalid timestamp: {e}"),
-                    )
-                })?;
-            let zoned_now = tz.to_datetime(now_ts);
-            let target_time = jiff::civil::time(*hour as i8, *minute as i8, 0, 0);
-
-            let today_dt = zoned_now.date().to_datetime(target_time);
-            let today_zoned = tz.to_zoned_datetime(today_dt).map_err(|e| {
-                DomainError::new(ErrorCode::ValidationFailed, format!("tz error: {e}"))
-            })?;
-            let chosen = if today_zoned.timestamp() > now_ts {
-                today_zoned
-            } else {
-                let tomorrow = zoned_now.date().tomorrow().map_err(|e| {
-                    DomainError::new(ErrorCode::ValidationFailed, format!("date overflow: {e}"))
-                })?;
-                tz.to_zoned_datetime(tomorrow.to_datetime(target_time))
-                    .map_err(|e| {
-                        DomainError::new(ErrorCode::ValidationFailed, format!("tz error: {e}"))
-                    })?
-            };
-            let ts = chosen.timestamp();
-            DateTime::<Utc>::from_timestamp(ts.as_second(), ts.subsec_nanosecond() as u32)
-                .ok_or_else(|| {
-                    DomainError::new(ErrorCode::ValidationFailed, "timestamp conversion failed")
-                })
+            next_daily_fire_time(*hour, *minute, &tz, now)
         }
     }
+}
+
+fn next_daily_fire_time(
+    hour: u8,
+    minute: u8,
+    tz: &TimeZone,
+    now: DateTime<Utc>,
+) -> DomainResult<DateTime<Utc>> {
+    if hour > 23 || minute > 59 {
+        return Err(DomainError::new(
+            ErrorCode::ValidationFailed,
+            "invalid daily hour/minute",
+        ));
+    }
+    let now_ts = jiff::Timestamp::new(now.timestamp(), now.timestamp_subsec_nanos() as i32)
+        .map_err(|e| {
+            DomainError::new(
+                ErrorCode::ValidationFailed,
+                format!("invalid timestamp: {e}"),
+            )
+        })?;
+    let zoned_now = tz.to_datetime(now_ts);
+    let target_time = jiff::civil::time(hour as i8, minute as i8, 0, 0);
+
+    let today_dt = zoned_now.date().to_datetime(target_time);
+    let today_zoned = tz
+        .to_zoned_datetime(today_dt)
+        .map_err(|e| DomainError::new(ErrorCode::ValidationFailed, format!("tz error: {e}")))?;
+    let chosen = if today_zoned.timestamp() > now_ts {
+        today_zoned
+    } else {
+        let tomorrow = zoned_now.date().tomorrow().map_err(|e| {
+            DomainError::new(ErrorCode::ValidationFailed, format!("date overflow: {e}"))
+        })?;
+        tz.to_zoned_datetime(tomorrow.to_datetime(target_time))
+            .map_err(|e| DomainError::new(ErrorCode::ValidationFailed, format!("tz error: {e}")))?
+    };
+    let ts = chosen.timestamp();
+    DateTime::<Utc>::from_timestamp(ts.as_second(), ts.subsec_nanosecond() as u32)
+        .ok_or_else(|| DomainError::new(ErrorCode::ValidationFailed, "timestamp conversion failed"))
+}
+
+fn system_timezone() -> TimeZone {
+    // Jiff's standard system zone cache can retain a stale zone for five minutes.
+    let tz = std::env::var_os("TZ");
+    TimeZone::try_system_with_tz_env(tz.as_ref().map(|v| v.as_encoded_bytes()))
+        .unwrap_or_else(|_| TimeZone::system())
 }
 
 fn resolve_jiff_timezone(
@@ -426,7 +477,7 @@ fn resolve_jiff_timezone(
 ) -> DomainResult<jiff::tz::TimeZone> {
     let trimmed = timezone.trim();
     if follow_current_timezone || trimmed.eq_ignore_ascii_case("local") {
-        return Ok(jiff::tz::TimeZone::system());
+        return Ok(system_timezone());
     }
     if trimmed.eq_ignore_ascii_case("UTC")
         || trimmed.eq_ignore_ascii_case("Etc/UTC")

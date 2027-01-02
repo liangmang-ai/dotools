@@ -66,13 +66,10 @@ pub enum ScheduleSpec {
         hour: u8,
         minute: u8,
         timezone: String,
-        #[serde(default = "default_true")]
+        /// Use the system time zone instead of the named zone only when requested.
+        #[serde(default)]
         follow_current_timezone: bool,
     },
-}
-
-fn default_true() -> bool {
-    true
 }
 
 impl ScheduleSpec {

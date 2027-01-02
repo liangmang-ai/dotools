@@ -619,6 +619,64 @@ pub(crate) fn restore_daily_schedules(
     tx.commit().map_err(storage_err)
 }
 
+pub(crate) fn retime_pending_reminders(
+    conn: &mut Connection,
+    next: impl Fn(&ScheduleSpec, DateTime<Utc>) -> DomainResult<Option<DateTime<Utc>>>,
+) -> DomainResult<()> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage_err)?;
+    let mut changes = Vec::new();
+    {
+        let mut statement = tx
+            .prepare(
+                r#"SELECT o.occurrence_id, o.scheduled_for, r.schedule_json
+               FROM reminder_occurrences o JOIN reminders r
+                 ON o.reminder_id = r.id AND o.definition_revision = r.revision
+               WHERE r.status = '"enabled"' AND o.status IN ('"scheduled"', '"pending_schedule"')"#,
+            )
+            .map_err(storage_err)?;
+        let rows = statement
+            .query_map([], |row| {
+                let time: String = row.get(1)?;
+                let schedule: String = row.get(2)?;
+                Ok((
+                    row.get::<_, String>(0)?,
+                    parse_ts_strict(&time).map_err(|e| decode_sql_err(1, e))?,
+                    serde_json::from_str(&schedule).map_err(|e| decode_sql_err(2, e))?,
+                ))
+            })
+            .map_err(storage_err)?;
+        for row in rows {
+            let Some((id, old, schedule)) = readable(row)? else {
+                continue;
+            };
+            match next(&schedule, old) {
+                Ok(Some(time)) => changes.push((id, time)),
+                Ok(None) => {}
+                Err(e) if e.code == ErrorCode::ValidationFailed => {
+                    tracing::warn!("skipping invalid daily reminder during time zone update");
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    for (id, time) in changes {
+        tx.execute(
+            "UPDATE reminder_occurrences SET scheduled_for = ?1, scheduled_for_ms = ?2,
+                    updated_at = ?3 WHERE occurrence_id = ?4",
+            params![
+                time.to_rfc3339(),
+                time.timestamp_millis(),
+                Utc::now().to_rfc3339(),
+                id
+            ],
+        )
+        .map_err(storage_err)?;
+    }
+    tx.commit().map_err(storage_err)
+}
+
 /// Atomically records an occurrence's final delivery outcome AND either marks a one-shot
 /// definition Completed or inserts the next recurring occurrence in ONE IMMEDIATE transaction (P1-01).
 pub fn finalize_occurrence_and_schedule_next(

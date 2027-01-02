@@ -191,6 +191,15 @@ impl Storage {
         reminders::restore_daily_schedules(&mut conn, next)
     }
 
+    /// Re-evaluate active, unclaimed reminders after a system time zone change.
+    pub fn retime_pending_reminders(
+        &self,
+        next: impl Fn(&ScheduleSpec, DateTime<Utc>) -> DomainResult<Option<DateTime<Utc>>>,
+    ) -> DomainResult<()> {
+        let mut conn = self.lock_conn()?;
+        reminders::retime_pending_reminders(&mut conn, next)
+    }
+
     pub fn finalize_occurrence_and_schedule_next(
         &self,
         occ: &ReminderOccurrence,

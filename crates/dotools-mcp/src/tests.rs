@@ -18,6 +18,39 @@ use tokio::{
 };
 use uuid::Uuid;
 
+#[test]
+fn daily_tools_advertise_and_honor_named_timezone_by_default() {
+    for tool in crate::tools::TOOLS
+        .iter()
+        .filter(|tool| matches!(tool.name.as_ref(), "create_reminder" | "update_reminder"))
+    {
+        let choices = tool.input_schema["properties"]["schedule"]["oneOf"]
+            .as_array()
+            .unwrap();
+        let daily = choices
+            .iter()
+            .find(|s| s["properties"]["kind"]["const"] == "daily")
+            .unwrap();
+        assert_eq!(
+            daily["properties"]["follow_current_timezone"]["default"],
+            false
+        );
+    }
+    let args = json!({"title":"report","schedule":{"kind":"daily","hour":18,"minute":0,"timezone":"Asia/Shanghai"}});
+    let (_, command) =
+        crate::tools::route("create_reminder", args.as_object().unwrap().clone()).unwrap();
+    assert!(matches!(
+        command,
+        IpcCommand::CreateReminder {
+            schedule: ScheduleSpec::Daily {
+                follow_current_timezone: false,
+                ..
+            },
+            ..
+        }
+    ));
+}
+
 // Prefer the real filesystem listener and the platform connector. Sandboxed
 // macOS builds can deny bind(2) even for private writable directories. There
 // use real, anonymous AF_UNIX streams and keep all framing and I/O identical.

@@ -39,6 +39,25 @@ fn database() -> Storage {
         .unwrap()
 }
 
+#[test]
+fn daily_defaults_to_the_named_timezone() {
+    let schedule: ScheduleSpec =
+        serde_json::from_str(r#"{"kind":"daily","hour":18,"minute":0,"timezone":"Asia/Shanghai"}"#)
+            .unwrap();
+    assert!(matches!(
+        schedule,
+        ScheduleSpec::Daily {
+            follow_current_timezone: false,
+            ..
+        }
+    ));
+    let now = "2027-01-02T09:00:00Z".parse().unwrap();
+    assert_eq!(
+        compute_next_fire_time(&schedule, now).unwrap(),
+        now + Duration::hours(1)
+    );
+}
+
 async fn daily(service: &ReminderService) -> (String, DateTime<Utc>) {
     let (def, occ, _) = service
         .create_reminder(
@@ -56,6 +75,57 @@ async fn daily(service: &ReminderService) -> (String, DateTime<Utc>) {
         .await
         .unwrap();
     (def.id, occ.scheduled_for)
+}
+
+#[tokio::test]
+async fn timezone_changes_retime_followers_only_and_preserve_overdue_on_restart() {
+    let service = ReminderService::new(database(), Arc::new(Notifier::default()));
+    let (fixed, first) = daily(&service).await;
+    let mut def = service.storage.get_reminder(&fixed).unwrap().unwrap();
+    let mut occ = service
+        .storage
+        .list_occurrences(Some(&fixed))
+        .unwrap()
+        .remove(0);
+    for (id, tz, follow) in [("follow", "Asia/Shanghai", true), ("local", "Local", false)] {
+        def.id = id.into();
+        def.schedule = ScheduleSpec::Daily {
+            hour: 8,
+            minute: 15,
+            timezone: tz.into(),
+            follow_current_timezone: follow,
+        };
+        occ.occurrence_id = id.into();
+        occ.reminder_id = id.into();
+        service
+            .storage
+            .insert_reminder_with_occurrence(&def, Some(&occ))
+            .unwrap();
+    }
+    let path = service.storage.paths().root.clone();
+    service
+        .refresh_local_schedules(first - Duration::hours(1), TimeZone::UTC)
+        .unwrap();
+    let ny = TimeZone::get("America/New_York").unwrap();
+    let expected = next_daily_fire_time(8, 15, &ny, first).unwrap();
+    service.refresh_local_schedules(first, ny.clone()).unwrap();
+    let due = service.storage.list_due_occurrences(first).unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].reminder_id, fixed);
+    for id in ["follow", "local"] {
+        assert_eq!(
+            service.storage.list_occurrences(Some(id)).unwrap()[0].scheduled_for,
+            expected
+        );
+    }
+    drop(service);
+    let service = ReminderService::new(Storage::open(path).unwrap(), Arc::new(Notifier::default()));
+    let later = expected + Duration::hours(1);
+    service.refresh_local_schedules(later, ny).unwrap();
+    assert_eq!(
+        service.storage.list_due_occurrences(later).unwrap().len(),
+        3
+    );
 }
 
 #[tokio::test]
