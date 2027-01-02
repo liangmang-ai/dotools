@@ -604,16 +604,17 @@ impl LauncherWindow {
         }
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
-        if key != "enter" {
-            self.hovered_home = None;
-            self.queries.cancel_enter();
-        }
         if event.is_held
             && (key == "enter"
                 || ((mods.control || mods.platform) && matches!(key.as_bytes(), [b'1'..=b'9'])))
         {
             cx.stop_propagation();
             return;
+        }
+        // A held digit must neither repeat nor cancel its initial press.
+        if key != "enter" {
+            self.hovered_home = None;
+            self.queries.cancel_activation();
         }
 
         // The editor is single-line. Don't also insert a newline or tab after
@@ -801,7 +802,14 @@ impl LauncherWindow {
                 // The digit explicitly identifies the target even if an open
                 // drawer or action panel has reduced the available viewport.
                 self.reveal_selected_item(cx);
-                self.activate_item(item, cx);
+                if self.queries.pending {
+                    // The previous-query guard above excludes stale rows.
+                    // Keep the visible ID across a same-query index refresh.
+                    self.enter_search(cx);
+                    cx.notify();
+                } else {
+                    self.activate_item(item, cx);
+                }
             }
             return;
         }
