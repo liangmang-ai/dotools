@@ -9,6 +9,9 @@ use dotools_storage::{IdempotencyLookup, PluginStore, Storage};
 use std::sync::Arc;
 use uuid::Uuid;
 
+#[cfg(test)]
+mod tests;
+
 /// Three-dimensional reminder scheduler & wake/restart reconciler (PRD §8).
 pub struct ReminderService {
     storage: Storage,
@@ -17,6 +20,11 @@ pub struct ReminderService {
 
 impl ReminderService {
     pub fn new(storage: Storage, notifier: Arc<dyn NotificationBackend>) -> Self {
+        if let Err(error) = storage.restore_daily_schedules(|def, anchor| {
+            daily_successor(def, anchor, NotificationPermissionStatus::NotDetermined)
+        }) {
+            tracing::warn!("daily reminder recovery failed: {error}");
+        }
         Self { storage, notifier }
     }
 
@@ -248,16 +256,17 @@ impl ReminderService {
         Ok((defs, occs, perm))
     }
 
-    /// Reconciles and delivers due occurrences ONE AT A TIME (P1-01):
-    /// 1. Atomically claims a single due occurrence into `OutcomeUnknown` so crashes mid-loop
-    ///    never poison unrelated due occurrences.
-    /// 2. Atomically records final delivery receipt AND completes one-shot / inserts next Daily
-    ///    occurrence in ONE `IMMEDIATE` transaction.
+    /// Claim one occurrence and persist its daily successor before dispatch.
+    /// An interrupted send stays unknown and is never replayed.
     pub async fn reconcile_due(&self, now: DateTime<Utc>) -> DomainResult<usize> {
         let mut processed = 0usize;
         let mut summary_items: Vec<(ReminderDefinition, ReminderOccurrence)> = Vec::new();
 
-        while let Some((def, mut occ)) = self.storage.claim_next_due_occurrence(now)? {
+        while let Some((def, mut occ)) = self.storage.claim_and_reschedule(now, |def, occ| {
+            matches!(def.schedule, ScheduleSpec::Daily { .. })
+                .then(|| daily_successor(def, now, occ.permission_status))
+                .transpose()
+        })? {
             let overdue_secs = (now - occ.scheduled_for).num_seconds();
             if overdue_secs > 300 {
                 match def.missed_policy {
@@ -265,13 +274,7 @@ impl ReminderService {
                         occ.status = OccurrenceStatus::Missed;
                         occ.error_message = Some("missed during sleep or shutdown".into());
                         occ.updated_at = now;
-                        let (next_occ, complete_rev) =
-                            build_followup(&def, now, occ.permission_status)?;
-                        self.storage.finalize_occurrence_and_schedule_next(
-                            &occ,
-                            next_occ.as_ref(),
-                            complete_rev,
-                        )?;
+                        self.finalize(&def, &occ)?;
                         processed += 1;
                         continue;
                     }
@@ -294,12 +297,7 @@ impl ReminderService {
             occ.os_notification_id = receipt.os_notification_id;
             occ.error_message = receipt.detail;
             occ.updated_at = Utc::now();
-            let (next_occ, complete_rev) = build_followup(&def, now, receipt.permission_status)?;
-            self.storage.finalize_occurrence_and_schedule_next(
-                &occ,
-                next_occ.as_ref(),
-                complete_rev,
-            )?;
+            self.finalize(&def, &occ)?;
             processed += 1;
         }
 
@@ -320,48 +318,38 @@ impl ReminderService {
                 occ.os_notification_id = receipt.os_notification_id.clone();
                 occ.error_message = receipt.detail.clone();
                 occ.updated_at = Utc::now();
-                let (next_occ, complete_rev) =
-                    build_followup(&def, now, receipt.permission_status)?;
-                self.storage.finalize_occurrence_and_schedule_next(
-                    &occ,
-                    next_occ.as_ref(),
-                    complete_rev,
-                )?;
+                self.finalize(&def, &occ)?;
                 processed += 1;
             }
         }
 
         Ok(processed)
     }
+
+    fn finalize(&self, def: &ReminderDefinition, occ: &ReminderOccurrence) -> DomainResult<()> {
+        let complete =
+            (!matches!(def.schedule, ScheduleSpec::Daily { .. })).then_some(def.revision);
+        self.storage
+            .finalize_occurrence_and_schedule_next(occ, None, complete)
+    }
 }
 
-fn build_followup(
+fn daily_successor(
     def: &ReminderDefinition,
     now: DateTime<Utc>,
     perm: NotificationPermissionStatus,
-) -> DomainResult<(Option<ReminderOccurrence>, Option<u64>)> {
-    match &def.schedule {
-        ScheduleSpec::Daily { .. } => {
-            // P1-02: Step strictly after `now` (1s) rather than 61s so reconciling a yesterday
-            // missed reminder at 09:59:30 never skips today's 10:00 occurrence.
-            let next_fire = compute_next_fire_time(&def.schedule, now + Duration::seconds(1))?;
-            let next_occ = ReminderOccurrence {
-                occurrence_id: Uuid::new_v4().to_string(),
-                reminder_id: def.id.clone(),
-                definition_revision: def.revision,
-                scheduled_for: next_fire,
-                status: occurrence_status_for_permission(perm),
-                permission_status: perm,
-                os_notification_id: None,
-                error_message: None,
-                updated_at: Utc::now(),
-            };
-            Ok((Some(next_occ), None))
-        }
-        ScheduleSpec::RelativeSeconds { .. } | ScheduleSpec::Absolute { .. } => {
-            Ok((None, Some(def.revision)))
-        }
-    }
+) -> DomainResult<ReminderOccurrence> {
+    Ok(ReminderOccurrence {
+        occurrence_id: Uuid::new_v4().to_string(),
+        reminder_id: def.id.clone(),
+        definition_revision: def.revision,
+        scheduled_for: compute_next_fire_time(&def.schedule, now)?,
+        status: occurrence_status_for_permission(perm),
+        permission_status: perm,
+        os_notification_id: None,
+        error_message: None,
+        updated_at: now,
+    })
 }
 
 fn occurrence_status_for_permission(perm: NotificationPermissionStatus) -> OccurrenceStatus {

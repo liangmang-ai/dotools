@@ -518,6 +518,14 @@ pub fn claim_next_due_occurrence(
     conn: &mut Connection,
     now: DateTime<Utc>,
 ) -> DomainResult<Option<(ReminderDefinition, ReminderOccurrence)>> {
+    claim_and_reschedule(conn, now, |_, _| Ok(None))
+}
+
+pub(crate) fn claim_and_reschedule(
+    conn: &mut Connection,
+    now: DateTime<Utc>,
+    next: impl Fn(&ReminderDefinition, &ReminderOccurrence) -> DomainResult<Option<ReminderOccurrence>>,
+) -> DomainResult<Option<(ReminderDefinition, ReminderOccurrence)>> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage_err)?;
@@ -530,6 +538,13 @@ pub fn claim_next_due_occurrence(
     for mut occ in due {
         let Some(def) = readable(query_reminder(&tx, &occ.reminder_id))?.flatten() else {
             continue;
+        };
+        let successor = match next(&def, &occ) {
+            Err(e) if e.code == ErrorCode::ValidationFailed => {
+                tracing::warn!("skipping invalid daily reminder schedule");
+                continue;
+            }
+            result => result?,
         };
         let affected = tx
             .execute(
@@ -545,12 +560,63 @@ pub fn claim_next_due_occurrence(
         {
             occ.status = OccurrenceStatus::OutcomeUnknown;
             occ.updated_at = now;
+            if let Some(successor) = successor {
+                upsert_occurrence_in_conn(&tx, &successor)?;
+            }
             tx.commit().map_err(storage_err)?;
             return Ok(Some((def, occ)));
         }
     }
     tx.commit().map_err(storage_err)?;
     Ok(None)
+}
+
+pub(crate) fn restore_daily_schedules(
+    conn: &mut Connection,
+    next: impl Fn(&ReminderDefinition, DateTime<Utc>) -> DomainResult<ReminderOccurrence>,
+) -> DomainResult<()> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage_err)?;
+    let missing = {
+        let mut statement = tx.prepare(
+            r#"SELECT r.id, r.title, r.body, r.schedule_json, r.status, r.missed_policy,
+                      r.on_click_action_json, r.revision, r.created_by_client, r.created_at,
+                      r.updated_at, MAX(o.scheduled_for_ms)
+               FROM reminders r LEFT JOIN reminder_occurrences o
+                 ON o.reminder_id = r.id AND o.definition_revision = r.revision
+               WHERE r.status = '"enabled"' GROUP BY r.id
+               HAVING COUNT(*) FILTER (WHERE o.status IN ('"scheduled"', '"pending_schedule"')) = 0"#,
+        ).map_err(storage_err)?;
+        let mut missing = Vec::new();
+        for row in statement
+            .query_map([], |row| {
+                Ok((row_to_reminder(row)?, row.get::<_, Option<i64>>(11)?))
+            })
+            .map_err(storage_err)?
+        {
+            missing.extend(readable(row)?);
+        }
+        missing
+    };
+    for (def, last) in missing {
+        if !matches!(def.schedule, ScheduleSpec::Daily { .. }) {
+            continue;
+        }
+        // Never re-send an ambiguous claim. An overdue successor is still
+        // eligible for the definition's normal missed-delivery policy.
+        let anchor = last
+            .and_then(DateTime::from_timestamp_millis)
+            .unwrap_or(def.updated_at);
+        match next(&def, anchor) {
+            Ok(occ) => upsert_occurrence_in_conn(&tx, &occ)?,
+            Err(e) if e.code == ErrorCode::ValidationFailed => {
+                tracing::warn!("skipping invalid daily reminder during recovery");
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    tx.commit().map_err(storage_err)
 }
 
 /// Atomically records an occurrence's final delivery outcome AND either marks a one-shot

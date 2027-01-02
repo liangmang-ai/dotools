@@ -169,6 +169,28 @@ impl Storage {
         reminders::claim_next_due_occurrence(&mut conn, now)
     }
 
+    /// Claim a delivery and persist its next recurrence before notifying the OS.
+    pub fn claim_and_reschedule(
+        &self,
+        now: DateTime<Utc>,
+        next: impl Fn(
+            &ReminderDefinition,
+            &ReminderOccurrence,
+        ) -> DomainResult<Option<ReminderOccurrence>>,
+    ) -> DomainResult<Option<(ReminderDefinition, ReminderOccurrence)>> {
+        let mut conn = self.lock_conn()?;
+        reminders::claim_and_reschedule(&mut conn, now, next)
+    }
+
+    /// Restore daily schedules interrupted by a previous host version.
+    pub fn restore_daily_schedules(
+        &self,
+        next: impl Fn(&ReminderDefinition, DateTime<Utc>) -> DomainResult<ReminderOccurrence>,
+    ) -> DomainResult<()> {
+        let mut conn = self.lock_conn()?;
+        reminders::restore_daily_schedules(&mut conn, next)
+    }
+
     pub fn finalize_occurrence_and_schedule_next(
         &self,
         occ: &ReminderOccurrence,
