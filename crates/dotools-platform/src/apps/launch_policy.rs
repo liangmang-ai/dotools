@@ -134,6 +134,12 @@ pub fn validate_document_path(path: &str) -> DomainResult<()> {
 /// Resolve a host-discovered target, rejecting implicit shortcut arguments
 /// and command interpreters before preview, approval and dispatch.
 pub fn plugin_launch_path(path: &str) -> DomainResult<String> {
+    // Package IDs may point to an interpreter and cannot be checked as
+    // executable paths. Only the native launcher can activate these targets.
+    #[cfg(windows)]
+    if path.starts_with(super::store_apps::PREFIX) {
+        return Err(denied());
+    }
     #[cfg(windows)]
     let path = if path.to_ascii_lowercase().ends_with(".lnk") {
         shortcut_executable(path).ok_or_else(denied)?

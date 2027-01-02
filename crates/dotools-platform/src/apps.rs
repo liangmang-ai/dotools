@@ -7,6 +7,8 @@ pub use launch_policy::{plugin_launch_path, validate_document_path};
 #[cfg(any(target_os = "macos", test))]
 mod mac_apps;
 #[cfg(windows)]
+mod store_apps;
+#[cfg(windows)]
 mod win_apps;
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -243,7 +245,13 @@ fn discover_windows_apps() -> Vec<DiscoveredApp> {
                 .join("Programs"),
         );
     }
-    discover_apps_in(&dirs_to_scan)
+    let mut apps = discover_apps_in(&dirs_to_scan);
+    // AppsFolder can be unavailable on a headless host. Preserve the
+    // traditional Start menu results if the Shell namespace cannot be read.
+    if let Ok(packaged) = store_apps::discover() {
+        apps.extend(packaged);
+    }
+    apps
 }
 
 #[cfg(target_os = "windows")]
@@ -277,11 +285,17 @@ fn scan_windows_start_menu(
                 .and_then(|s| s.to_str())
                 .unwrap_or("App")
                 .to_string();
+            let localized_name = localized_name(&path);
+            if store_apps::auxiliary(&name)
+                || localized_name.as_deref().is_some_and(store_apps::auxiliary)
+            {
+                continue;
+            }
             let app_id = discovery_id(&path_str);
             out.push(DiscoveredApp {
                 app_id,
                 name,
-                localized_name: localized_name(&path),
+                localized_name,
                 path: path_str,
                 icon: None,
             });
@@ -343,6 +357,9 @@ pub fn launch_app_native(app_id_or_path: &str, args: &[String]) -> DomainResult<
 
     #[cfg(target_os = "windows")]
     {
+        if let Some(id) = app_id_or_path.strip_prefix(store_apps::PREFIX) {
+            return store_apps::activate(id, args);
+        }
         if args.is_empty() {
             open::that_detached(app_id_or_path).map_err(|e| {
                 DomainError::new(
