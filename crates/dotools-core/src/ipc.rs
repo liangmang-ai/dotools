@@ -1996,7 +1996,9 @@ mod tests {
                 .recent_plugin_runs_ui()
                 .unwrap()
                 .iter()
-                .any(|line| line.contains("notify · 2 次 · PermissionDenied"))
+                .any(|op| op.steps.iter().any(|step| step.step_id == "notify"
+                    && step.attempts == 2
+                    && step.error_code == Some(ErrorCode::PermissionDenied)))
         );
         assert!(
             f.0.service

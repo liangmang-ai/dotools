@@ -188,3 +188,85 @@ fn settings_can_enable_and_disable_mcp_read_only(cx: &mut TestAppContext) {
         });
     }
 }
+
+#[gpui::test]
+fn language_changes_live_across_views_and_survives_reload(cx: &mut TestAppContext) {
+    use crate::i18n::{self, Language};
+    let (launcher, cx) = setup(cx);
+    cx.executor().allow_parking();
+    cx.simulate_accessibility_activation();
+    let service = launcher.read_with(cx, |view, _| view.service.clone());
+    assert_eq!(i18n::saved(&service), Language::System);
+    click(cx, "tab-shortcut");
+    cx.simulate_input("Sample");
+    click(cx, "tab-settings");
+    click(cx, "language-en");
+    assert!(i18n::english());
+    assert_eq!(
+        service.launcher_language_ui().unwrap().as_deref(),
+        Some("en-US")
+    );
+    assert!(service.set_launcher_language_ui("bad").is_err());
+    i18n::apply(Language::Chinese);
+    i18n::load(&service);
+    assert!(i18n::english());
+    let viewport = cx.debug_bounds("settings-scroll").unwrap();
+    for selector in [
+        "theme-toggle",
+        "language-system",
+        "language-zh",
+        "language-en",
+        "hotkey-input",
+    ] {
+        let button = cx.debug_bounds(selector).unwrap();
+        assert!(
+            button.is_contained_within(&viewport),
+            "{selector}: {button:?} in {viewport:?}"
+        );
+    }
+    let nodes = accessibility_nodes(cx);
+    for label in ["Launcher hotkey", "English", "Navigation and settings"] {
+        assert!(nodes.iter().any(|n| n["label"] == label), "{label}");
+    }
+    for tab in [
+        "tab-reminders",
+        "tab-clipboard",
+        "tab-shortcut",
+        "tab-search",
+    ] {
+        click(cx, tab);
+        let nodes = accessibility_nodes(cx);
+        for node in &nodes {
+            if let Some(label) = node["label"].as_str() {
+                assert!(
+                    !label
+                        .chars()
+                        .any(|c| ('\u{3400}'..='\u{9fff}').contains(&c)),
+                    "untranslated accessibility label on {tab}: {label}"
+                );
+            }
+        }
+        if tab == "tab-shortcut" {
+            launcher.read_with(cx, |view, _| {
+                assert_eq!(view.state.shortcut_form.name, "Sample")
+            });
+            assert!(nodes.iter().any(|n| n["label"] == "Shortcut name"));
+        }
+    }
+    assert!(
+        accessibility_nodes(cx)
+            .iter()
+            .any(|n| n["role"] == "SearchInput" && n["label"] == "Search")
+    );
+    click(cx, "tab-settings");
+    click(cx, "language-system");
+    assert_eq!(i18n::saved(&service), Language::System);
+    click(cx, "language-zh");
+    assert!(!i18n::english());
+    assert_eq!(i18n::saved(&service), Language::Chinese);
+    assert!(
+        accessibility_nodes(cx)
+            .iter()
+            .any(|n| n["label"] == "启动热键")
+    );
+}

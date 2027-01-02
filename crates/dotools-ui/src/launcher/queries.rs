@@ -199,12 +199,14 @@ impl LauncherWindow {
                             view.state.set_results(Vec::new());
                         }
                         let action = if clipboard {
-                            "读取剪贴板"
+                            crate::messages::read_clipboard()
                         } else {
-                            "搜索"
+                            crate::messages::search()
                         };
-                        view.state.status_message =
-                            Some(format!("{action}失败 · {}", labels::error(&error)));
+                        view.state.status_message = Some(crate::messages::action_failed(
+                            action,
+                            labels::error(&error),
+                        ));
                     }
                 }
                 if view.state.actions_panel_open
@@ -256,11 +258,11 @@ impl LauncherWindow {
                 }
                 view.state.status_message = Some(match result {
                     Ok(Some(text)) => match view.service.copy_text_to_clipboard_ui(&text) {
-                        Ok(()) => "已复制，请在目标应用手动粘贴".into(),
-                        Err(e) => format!("复制失败 · {}", labels::error(&e)),
+                        Ok(()) => crate::messages::paste_hint().into(),
+                        Err(e) => crate::messages::copy_error(labels::error(&e)),
                     },
-                    Ok(None) => "暂不支持复制图片".into(),
-                    Err(e) => format!("复制失败 · {}", labels::error(&e)),
+                    Ok(None) => crate::messages::image_error().into(),
+                    Err(e) => crate::messages::copy_error(labels::error(&e)),
                 });
                 cx.notify();
             });

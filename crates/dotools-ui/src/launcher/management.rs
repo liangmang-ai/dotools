@@ -40,26 +40,28 @@ pub(super) struct Editor {
 
 impl Editor {
     fn new(row: PluginRecord, original: PluginManifest) -> Self {
-        let mut fields = vec![("名称", original.name.clone())];
+        let mut fields = vec![(crate::messages::name(), original.name.clone())];
         match original.triggers.as_slice() {
             [TriggerSpec::Keyword { keywords } | TriggerSpec::Prefix { keywords, .. }]
                 if keywords.len() == 1 =>
             {
-                fields.push(("关键词", keywords[0].clone()));
+                fields.push((crate::messages::keyword(), keywords[0].clone()));
             }
             _ => fields.push((
-                "触发条件 JSON",
+                crate::messages::trigger_json(),
                 serde_json::to_string(&original.triggers).unwrap_or_default(),
             )),
         }
         match &original.action {
-            Some(ActionSpec::OpenUrl { url }) => fields.push(("网址", url.clone())),
+            Some(ActionSpec::OpenUrl { url }) => fields.push((crate::messages::url(), url.clone())),
             Some(ActionSpec::SearchTemplate { url_template, .. }) => {
-                fields.push(("网址模板", url_template.clone()))
+                fields.push((crate::messages::url_template(), url_template.clone()))
             }
-            Some(ActionSpec::OpenPath { path }) => fields.push(("路径", path.clone())),
+            Some(ActionSpec::OpenPath { path }) => {
+                fields.push((crate::messages::path(), path.clone()))
+            }
             Some(action) => fields.push((
-                "动作 JSON",
+                crate::messages::action_json(),
                 serde_json::to_string(action).unwrap_or_default(),
             )),
             None => {}
@@ -115,6 +117,16 @@ struct Review {
 }
 
 impl ShortcutManager {
+    pub(super) fn relabel(&mut self) {
+        if let Some(editor) = &mut self.editor {
+            let original = Editor::new(editor.row.clone(), editor.original.clone());
+            for (field, (label, _)) in editor.fields.iter_mut().zip(original.fields) {
+                field.0 = label;
+            }
+        }
+        self.review = None;
+    }
+
     pub(super) fn showing_list(&self) -> bool {
         self.editor.is_none() && self.review.is_none() && self.history.is_none()
     }
@@ -166,12 +178,11 @@ impl LauncherWindow {
                     }
                     if let Err(error) = checked {
                         let reason = match error.issues.first() {
-                            Some(issue) => format!(
-                                "不兼容，需要修复或重建 · {} · {}",
+                            Some(issue) => crate::messages::incompatible(
                                 quote(&issue.path),
-                                quote(&issue.message)
+                                quote(&issue.message),
                             ),
-                            None => format!("无法核验版本 · {}", super::labels::error(&error)),
+                            None => crate::messages::invalid_version(super::labels::error(&error)),
                         };
                         self.shortcuts.issues.insert(record.id.clone(), reason);
                     }
@@ -180,7 +191,8 @@ impl LauncherWindow {
             }
             Err(e) => {
                 self.shortcuts.rows.clear();
-                self.state.status_message = Some(format!("加载指令失败 ({})", e.message));
+                self.state.status_message =
+                    Some(crate::messages::load_error(crate::labels::error(&e)));
             }
         }
     }
@@ -219,7 +231,10 @@ impl LauncherWindow {
                     newest,
                 })
             }
-            Err(e) => self.state.status_message = Some(format!("无法核验历史版本 ({})", e.message)),
+            Err(e) => {
+                self.state.status_message =
+                    Some(crate::messages::history_error(crate::labels::error(&e)))
+            }
         }
         self.update_manager(cx);
     }
@@ -227,7 +242,10 @@ impl LauncherWindow {
     fn review_change(&mut self, row: PluginRecord, change: ShortcutChange, cx: &mut Context<Self>) {
         match self.prepare_review(row, change) {
             Ok(review) => self.shortcuts.review = Some(review),
-            Err(e) => self.state.status_message = Some(format!("无法核验变更 ({})", e.message)),
+            Err(e) => {
+                self.state.status_message =
+                    Some(crate::messages::verify_error(crate::labels::error(&e)))
+            }
         }
         self.update_manager(cx);
     }
@@ -238,13 +256,13 @@ impl LauncherWindow {
         let title = match &change {
             ShortcutChange::Edit(m) => {
                 after = Some(m.as_ref().clone());
-                "保存指令修改".into()
+                crate::messages::save_changes().into()
             }
-            ShortcutChange::Lock(true) => "锁定后需先解锁才能更改或删除".into(),
-            ShortcutChange::Lock(false) => "解锁后允许再次修改指令".into(),
-            ShortcutChange::Delete => "删除后指令停止生效，可从回收站恢复".into(),
-            ShortcutChange::Toggle(true) => "启用后可运行该指令".into(),
-            ShortcutChange::Toggle(false) => "停用后指令将退出搜索".into(),
+            ShortcutChange::Lock(true) => crate::messages::lock_hint().into(),
+            ShortcutChange::Lock(false) => crate::messages::unlock_hint().into(),
+            ShortcutChange::Delete => crate::messages::delete_hint().into(),
+            ShortcutChange::Toggle(true) => crate::messages::enable_hint().into(),
+            ShortcutChange::Toggle(false) => crate::messages::disable_hint().into(),
             ShortcutChange::Restore { revision, .. } => {
                 after = Some(
                     self.service
@@ -252,21 +270,25 @@ impl LauncherWindow {
                         .manifest,
                 );
                 let status = if row.status == PluginStatus::Active {
-                    "启用"
+                    crate::messages::enable()
                 } else {
-                    "停用"
+                    crate::messages::disable()
                 };
-                format!("恢复修订 {revision} 为新版本，恢复后{status}")
+                crate::messages::restore_hint(revision, status)
             }
         };
         let candidate = after.as_ref().unwrap_or(&before);
-        let details = format!(
-            "{} · {} · 修订 {}\n{}\n{}",
+        let details = crate::messages::review_details(
             quote(&row.name),
             quote(&row.id),
             row.active_revision,
-            field("权限", Some(&before), candidate, permissions),
-            describe(Some(&before), candidate)
+            field(
+                crate::messages::permissions(),
+                Some(&before),
+                candidate,
+                permissions,
+            ),
+            describe(Some(&before), candidate),
         );
         Ok(Review {
             row,
@@ -301,19 +323,21 @@ impl LauncherWindow {
                     Ok(Ok(record)) => {
                         this.shortcuts.editor = None;
                         this.shortcuts.history = None;
-                        this.state.status_message = Some(format!(
-                            "已更新 {} · 修订 {}",
+                        this.state.status_message = Some(crate::messages::updated(
                             quote(&record.name),
-                            record.active_revision
+                            record.active_revision,
                         ));
                         if this.state.view == LauncherView::Search {
                             this.reload_tab_data(cx);
                         }
                     }
                     Ok(Err(e)) => {
-                        this.state.status_message = Some(format!("变更失败 ({})", e.message))
+                        this.state.status_message =
+                            Some(crate::messages::change_error(crate::labels::error(&e)))
                     }
-                    Err(_) => this.state.status_message = Some("指令变更已中断".into()),
+                    Err(_) => {
+                        this.state.status_message = Some(crate::messages::interrupted().into())
+                    }
                 }
                 this.refresh_shortcuts();
                 this.update_manager(cx);
@@ -334,7 +358,8 @@ impl LauncherWindow {
                     cx,
                 ),
                 Err(e) => {
-                    self.state.status_message = Some(format!("检查输入 ({})", e.message));
+                    self.state.status_message =
+                        Some(crate::messages::check_input(crate::labels::error(&e)));
                     cx.notify();
                 }
             }
@@ -351,17 +376,17 @@ impl LauncherWindow {
             .gap(px(10.))
             .p(px(12.));
         let back = |cx: &mut Context<Self>| {
-            button("manage-back", "返回", cx, |this, cx| {
+            button("manage-back", crate::messages::back(), cx, |this, cx| {
                 this.exit_shortcut_detail(cx);
             })
         };
         if let Some(review) = &self.shortcuts.review {
             let action = match review.change {
-                ShortcutChange::Delete => "确认删除",
-                _ => "确认变更",
+                ShortcutChange::Delete => crate::messages::confirm_delete(),
+                _ => crate::messages::confirm(),
             };
             let controls = if self.shortcuts.busy {
-                bar().child(label("正在更新…"))
+                bar().child(label(crate::messages::updating()))
             } else {
                 bar().child(back(cx)).child(button(
                     "confirm-change",
@@ -386,27 +411,34 @@ impl LauncherWindow {
         if let Some(editor) = &self.shortcuts.editor {
             let mut form = view.child(
                 bar()
-                    .child(label(format!(
-                        "编辑 {} · 回车检查修改",
-                        quote(&editor.row.id)
-                    )))
+                    .child(label(crate::messages::edit_shortcut(quote(&editor.row.id))))
                     .child(back(cx)),
             );
             for idx in 0..editor.fields.len() {
                 form = form.child(self.render_field(format!("manage-field-{idx}"), idx, cx));
             }
-            return form.child(button("preview-edit", "检查修改", cx, Self::preview_edit));
+            return form.child(button(
+                "preview-edit",
+                crate::messages::preview_changes(),
+                cx,
+                Self::preview_edit,
+            ));
         }
         if let Some(history) = &self.shortcuts.history {
             let mut controls = bar()
-                .child(label(format!("历史版本 · {}", quote(&history.row.name))))
+                .child(label(crate::messages::history_title(quote(
+                    &history.row.name,
+                ))))
                 .child(back(cx));
             for (label, newest) in [
                 (
-                    "较新",
+                    crate::messages::newer(),
                     (history.newest + PAGE_SIZE).min(history.row.active_revision),
                 ),
-                ("较早", history.newest.saturating_sub(PAGE_SIZE)),
+                (
+                    crate::messages::older(),
+                    history.newest.saturating_sub(PAGE_SIZE),
+                ),
             ] {
                 if newest > 0 && newest != history.newest {
                     let record = history.row.clone();
@@ -418,13 +450,13 @@ impl LauncherWindow {
             let mut list = scroll("shortcut-history");
             for entry in &history.entries {
                 let rev = entry.revision;
-                let mut row = bar().child(label(format!(
-                    "修订 {rev} · {} · {}",
+                let mut row = bar().child(label(crate::messages::revision(
+                    rev,
                     entry
                         .created_at
                         .with_timezone(&chrono::Local)
                         .format("%Y-%m-%d %H:%M"),
-                    quote(&entry.manifest.name)
+                    quote(&entry.manifest.name),
                 )));
                 if !history.row.locked
                     && history.row.origin != PluginOrigin::Builtin
@@ -435,7 +467,7 @@ impl LauncherWindow {
                     let hash = entry.content_hash.clone();
                     row = row.child(button(
                         format!("restore-{rev}"),
-                        "预览恢复",
+                        crate::messages::preview_restore(),
                         cx,
                         move |this, cx| {
                             this.review_change(
@@ -449,10 +481,9 @@ impl LauncherWindow {
                         },
                     ));
                 }
-                let details = format!(
-                    "权限 {}\n{}",
+                let details = crate::messages::permission_preview(
                     permissions(&entry.manifest),
-                    describe(None, &entry.manifest)
+                    describe(None, &entry.manifest),
                 );
                 list = list.child(
                     div()
@@ -488,54 +519,61 @@ impl LauncherWindow {
             count += 1;
         }
         let title = if self.shortcuts.trash {
-            "回收站"
+            crate::messages::trash()
         } else {
-            "管理指令"
+            crate::messages::manage()
         };
         let toggle = if self.shortcuts.trash {
-            "全部指令"
+            crate::messages::all_shortcuts()
         } else {
-            "回收站"
+            crate::messages::trash()
         };
         view.child(
             bar()
-                .child(label(format!("{title} · {count} 项 · 顶部可搜索名称或 ID")))
+                .child(label(crate::messages::manage_filter(title, count)))
                 .child(button("manage-trash", toggle, cx, |this, cx| {
                     this.shortcuts.trash = !this.shortcuts.trash;
                     this.refresh_shortcuts();
                     cx.notify();
                 }))
-                .child(button("manage-new", "新建指令", cx, |this, cx| {
-                    this.switch_view(LauncherView::QuickShortcutForm, cx);
-                })),
+                .child(button(
+                    "manage-new",
+                    crate::messages::new_shortcut(),
+                    cx,
+                    |this, cx| {
+                        this.switch_view(LauncherView::QuickShortcutForm, cx);
+                    },
+                )),
         )
         .child(list)
     }
 
     fn shortcut_row(&self, record: &PluginRecord, idx: usize, cx: &mut Context<Self>) -> gpui::Div {
         let kind = match record.kind {
-            PluginKind::Shortcut => "快捷指令",
-            PluginKind::Workflow => "工作流",
-            PluginKind::Plugin => "插件",
+            PluginKind::Shortcut => crate::messages::shortcuts(),
+            PluginKind::Workflow => crate::messages::workflow(),
+            PluginKind::Plugin => crate::messages::plugin(),
         };
         let source = match record.origin {
-            PluginOrigin::Builtin => "内置",
-            PluginOrigin::AiCreated => "AI 创建",
-            PluginOrigin::UserManual => "手动创建",
-            PluginOrigin::Community => "社区",
+            PluginOrigin::Builtin => crate::messages::built_in(),
+            PluginOrigin::AiCreated => crate::messages::ai_created(),
+            PluginOrigin::UserManual => crate::messages::manual_creation(),
+            PluginOrigin::Community => crate::messages::community(),
         };
         let issue = self.shortcuts.issues.get(&record.id);
         let status = match record.status {
-            PluginStatus::Active if issue.is_some() => "不可运行",
-            PluginStatus::Active => "启用",
-            PluginStatus::Disabled => "停用",
-            PluginStatus::Deleted => "已删除",
-            PluginStatus::PendingApproval => "旧版未启用",
-            PluginStatus::Quarantined => "已隔离",
+            PluginStatus::Active if issue.is_some() => crate::messages::cannot_run(),
+            PluginStatus::Active => crate::messages::enable(),
+            PluginStatus::Disabled => crate::messages::disable(),
+            PluginStatus::Deleted => crate::messages::deleted(),
+            PluginStatus::PendingApproval => crate::messages::inactive_legacy(),
+            PluginStatus::Quarantined => crate::messages::quarantined(),
         };
-        let mut controls = bar().child(label(format!(
-            "{kind} · {source} · {status} · 修订 {}",
-            record.active_revision
+        let mut controls = bar().child(label(crate::messages::plugin_summary(
+            kind,
+            source,
+            status,
+            record.active_revision,
         )));
         let change = |id: &str, label, change: ShortcutChange, cx: &mut Context<Self>| {
             let record = record.clone();
@@ -546,7 +584,11 @@ impl LauncherWindow {
         if record.origin != PluginOrigin::Builtin {
             controls = controls.child(change(
                 "lock",
-                if record.locked { "解锁" } else { "锁定" },
+                if record.locked {
+                    crate::messages::unlock()
+                } else {
+                    crate::messages::lock()
+                },
                 ShortcutChange::Lock(!record.locked),
                 cx,
             ));
@@ -556,7 +598,7 @@ impl LauncherWindow {
                 let r = record.clone();
                 controls = controls.child(button(
                     format!("edit-{idx}"),
-                    "编辑",
+                    crate::messages::edit(),
                     cx,
                     move |this, cx| {
                         match this.service.inspect_manifest_ui(&r) {
@@ -565,7 +607,7 @@ impl LauncherWindow {
                             }
                             Err(e) => {
                                 this.state.status_message =
-                                    Some(format!("读取指令失败 ({})", e.message))
+                                    Some(crate::messages::shortcut_error(crate::labels::error(&e)))
                             }
                         }
                         this.update_manager(cx);
@@ -575,20 +617,29 @@ impl LauncherWindow {
                 if enabled || issue.is_none() {
                     controls = controls.child(change(
                         "toggle",
-                        if enabled { "停用" } else { "启用" },
+                        if enabled {
+                            crate::messages::disable()
+                        } else {
+                            crate::messages::enable()
+                        },
                         ShortcutChange::Toggle(!enabled),
                         cx,
                     ));
                 }
             }
             if !record.locked && record.status != PluginStatus::Deleted {
-                controls = controls.child(change("delete", "删除", ShortcutChange::Delete, cx));
+                controls = controls.child(change(
+                    "delete",
+                    crate::messages::delete(),
+                    ShortcutChange::Delete,
+                    cx,
+                ));
             }
         }
         let r = record.clone();
         controls = controls.child(button(
             format!("history-{idx}"),
-            "历史版本",
+            crate::messages::history(),
             cx,
             move |this, cx| {
                 this.show_history(r.clone(), r.active_revision, cx);
@@ -616,7 +667,7 @@ impl LauncherWindow {
                         div()
                             .text_xs()
                             .text_color(rgb(self.theme.secondary))
-                            .child(format!("来源客户端 {}", quote(client)))
+                            .child(crate::messages::source_client(quote(client)))
                     }),
             )
             .children(self.shortcuts.app_conflicts.get(&record.id).map(|app| {
@@ -624,10 +675,7 @@ impl LauncherWindow {
                     .debug_selector(|| format!("app-conflict-{idx}"))
                     .text_xs()
                     .text_color(rgb(self.theme.warning))
-                    .child(format!(
-                        "与已安装应用 {} 重名，搜索时应用优先。可编辑名称或关键词。",
-                        quote(app)
-                    ))
+                    .child(crate::messages::app_first(quote(app)))
             }))
             .children(issue.map(|reason| {
                 div()

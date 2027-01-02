@@ -13,7 +13,7 @@ fn zone(name: &str) -> Result<TimeZone, &'static str> {
     match name {
         "Local" => Ok(TimeZone::system()),
         "UTC" => Ok(TimeZone::UTC),
-        _ => TimeZone::get(name).map_err(|_| "请输入有效的 IANA 时区名称、UTC 或 Local"),
+        _ => TimeZone::get(name).map_err(|_| crate::messages::invalid_zone()),
     }
 }
 
@@ -22,7 +22,11 @@ fn at(when: DateTime<Utc>, name: &str) -> String {
         return format!(
             "{} {} (UTC{})",
             zone.to_datetime(ts).strftime("%Y-%m-%d %H:%M:%S"),
-            if name == "Local" { "本地" } else { name },
+            if name == "Local" {
+                crate::messages::local()
+            } else {
+                name
+            },
             zone.to_offset(ts)
         );
     }
@@ -96,8 +100,8 @@ pub(super) fn descriptions(
         .map(|def| {
             let events = &events[def.id.as_str()].1;
             let cycle = match &def.schedule {
-                ScheduleSpec::Daily { hour, minute, .. } => format!("每天 {hour:02}:{minute:02}"),
-                _ => "一次".into(),
+                ScheduleSpec::Daily { hour, minute, .. } => crate::messages::daily(hour, minute),
+                _ => crate::messages::once().into(),
             };
             let last_time = || {
                 events
@@ -106,38 +110,44 @@ pub(super) fn descriptions(
                     .unwrap_or_default()
             };
             let next = match def.status {
-                ReminderDefinitionStatus::Failed => format!("发送失败，已停止重试{}", last_time()),
-                ReminderDefinitionStatus::Completed => format!("已结束{}", last_time()),
+                ReminderDefinitionStatus::Failed => crate::messages::retries_stopped(last_time()),
+                ReminderDefinitionStatus::Completed => crate::messages::ended(last_time()),
                 _ => events.next.map_or_else(
-                    || "尚无下次触发时间".to_owned(),
-                    |next| format!("下次 {}", at(next, timezone(&def.schedule))),
+                    || crate::messages::no_next().to_owned(),
+                    |next| crate::messages::next_run(at(next, timezone(&def.schedule))),
                 ),
             };
             let last = match events.last.map(|(_, status)| status) {
-                Some(OccurrenceStatus::Submitted) => "已提交系统，未确认送达",
-                Some(OccurrenceStatus::Delivered) => "已送达",
-                Some(OccurrenceStatus::Failed) => "发送失败",
-                Some(OccurrenceStatus::Missed) => "已错过",
-                Some(OccurrenceStatus::OutcomeUnknown) => "结果未知",
-                _ => "暂无记录",
+                Some(OccurrenceStatus::Submitted) => crate::messages::submitted(),
+                Some(OccurrenceStatus::Delivered) => crate::messages::delivered(),
+                Some(OccurrenceStatus::Failed) => crate::messages::delivery_failed(),
+                Some(OccurrenceStatus::Missed) => crate::messages::missed(),
+                Some(OccurrenceStatus::OutcomeUnknown) => crate::messages::outcome_unknown(),
+                _ => crate::messages::no_entries(),
             };
             let outcome = if events.pending_retry {
-                "发送失败，等待重试".to_string()
+                crate::messages::retry_due().to_string()
             } else if matches!(def.schedule, ScheduleSpec::Daily { .. })
                 && events
                     .failed_daily_at
                     .is_some_and(|when| is_today(when, timezone(&def.schedule)))
             {
-                "今天未送达".to_string()
+                crate::messages::missed_day().to_string()
             } else {
-                format!("上次{last}")
+                crate::messages::last_attempt(last)
             };
             (def.id.clone(), format!("{cycle} · {next} · {outcome}"))
         })
         .collect()
 }
 
-pub(super) const FIELDS: [&str; 3] = ["提醒标题", "触发时间", "时区"];
+pub(super) fn fields() -> [&'static str; 3] {
+    [
+        crate::messages::reminder_title(),
+        crate::messages::reminder_time(),
+        crate::messages::timezone(),
+    ]
+}
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Editor {
@@ -166,7 +176,7 @@ impl Editor {
                     .parse::<u64>()
                     .ok()
                     .and_then(|n| n.checked_mul(60))
-                    .ok_or("相对时间请填写分钟数，例如 30m")?,
+                    .ok_or(crate::messages::relative_error())?,
             }
         } else if let Ok(time) = chrono::NaiveTime::parse_from_str(time, "%H:%M") {
             ScheduleSpec::Daily {
@@ -178,13 +188,13 @@ impl Editor {
         } else {
             let wall = jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M", time)
                 .or_else(|_| jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M:%S", time))
-                .map_err(|_| "请填写 YYYY-MM-DD HH:MM、每天的 HH:MM 或相对分钟数")?;
+                .map_err(|_| crate::messages::schedule_error())?;
             let timestamp = zone
                 .to_ambiguous_timestamp(wall)
                 .unambiguous()
-                .map_err(|_| "此时刻因夏令时不存在或重复，请选择其他时间")?;
-            let fire_at =
-                DateTime::from_timestamp(timestamp.as_second(), 0).ok_or("时间超出范围")?;
+                .map_err(|_| crate::messages::dst_error())?;
+            let fire_at = DateTime::from_timestamp(timestamp.as_second(), 0)
+                .ok_or(crate::messages::range_error())?;
             ScheduleSpec::Absolute {
                 fire_at,
                 timezone: name.into(),
@@ -192,7 +202,7 @@ impl Editor {
         };
         schedule
             .validate(Utc::now())
-            .map_err(|_| "请检查时区、时间范围，并选择未来的时刻")?;
+            .map_err(|_| crate::messages::future_error())?;
         Ok(Some(schedule))
     }
 }
@@ -230,7 +240,7 @@ impl LauncherWindow {
                     format!("{}m", delay_seconds / 60)
                 }
                 ScheduleSpec::RelativeSeconds { delay_seconds } => {
-                    format!("原定 {delay_seconds} 秒后")
+                    crate::messages::original_delay(delay_seconds)
                 }
                 ScheduleSpec::Absolute { fire_at, .. } => {
                     at(*fire_at, name).chars().take(19).collect()
@@ -262,7 +272,7 @@ impl LauncherWindow {
         }
         let title = editor.fields[0].trim().to_owned();
         let schedule = if title.is_empty() {
-            Err("请填写提醒标题")
+            Err(crate::messages::title_required())
         } else {
             editor.schedule()
         };
@@ -306,18 +316,20 @@ impl LauncherWindow {
                             this.cancel_reminder_editor(cx);
                         }
                         if show_status {
-                            this.state.status_message = Some(format!("已保存提醒 · {}", def.title));
+                            this.state.status_message =
+                                Some(crate::messages::saved_reminder(def.title));
                         }
                     }
                     Ok(Err(error)) => {
                         if show_status {
                             this.state.status_message =
-                                Some(format!("保存失败 · {}", labels::error(&error)));
+                                Some(crate::messages::save_error(labels::error(&error)));
                         }
                     }
                     Err(_) => {
                         if show_status {
-                            this.state.status_message = Some("保存任务已中断".into());
+                            this.state.status_message =
+                                Some(crate::messages::save_interrupted().into());
                         }
                     }
                 }
@@ -338,21 +350,24 @@ impl LauncherWindow {
             .text_sm()
             .text_color(rgb(self.theme.primary))
             .child(if editor.existing.is_some() {
-                "编辑提醒 · 时间不变时保留原计划"
+                crate::messages::edit_reminder()
             } else {
-                "新建提醒 · Tab 切换字段，回车保存"
+                crate::messages::new_reminder()
             })
-            .child(div().text_xs().text_color(rgb(self.theme.secondary)).child(
-                "一次 YYYY-MM-DD HH:MM　每天 HH:MM　相对分钟 30m　时区 Local、UTC 或 Asia/Shanghai",
-            ));
-        for idx in 0..FIELDS.len() {
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(self.theme.secondary))
+                    .child(crate::messages::time_help()),
+            );
+        for idx in 0..fields().len() {
             body = body.child(self.render_field(format!("rem-field-{idx}"), idx, cx));
         }
         let mut row = div().flex().gap(px(7.));
         for (label, time) in [
-            ("30 分钟后", "30m"),
-            ("1 小时后", "60m"),
-            ("每天 9 点", "09:00"),
+            (crate::messages::in_thirty(), "30m"),
+            (crate::messages::in_hour(), "60m"),
+            (crate::messages::at_nine(), "09:00"),
         ] {
             row = row.child(button(
                 format!("rem-preset-{time}"),
@@ -375,16 +390,16 @@ impl LauncherWindow {
         body.child(
             row.child(button(
                 "rem-cancel",
-                "放弃修改",
+                crate::messages::discard(),
                 cx,
                 Self::cancel_reminder_editor,
             ))
             .child(button(
                 "rem-save",
                 if self.reminder_page.busy {
-                    "保存中…"
+                    crate::messages::saving()
                 } else {
-                    "保存提醒"
+                    crate::messages::save_reminder()
                 },
                 cx,
                 Self::save_reminder,

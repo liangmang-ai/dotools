@@ -1,7 +1,50 @@
+mod i18n;
+
+/// Desktop startup may fail before the profile preference can be read.
+pub mod startup {
+    use super::{i18n, messages};
+    use dotools_core::AppService;
+
+    pub fn initialize(service: Option<&AppService>) {
+        if let Some(service) = service {
+            i18n::load(service);
+        } else {
+            i18n::apply(i18n::Language::System);
+        }
+    }
+
+    pub fn title() -> &'static str {
+        messages::startup_title()
+    }
+
+    pub fn runtime(error: impl std::fmt::Display) -> String {
+        messages::runtime_error(error)
+    }
+    pub fn reopen(error: dotools_protocol::DomainError) -> String {
+        if error.code == dotools_protocol::ErrorCode::PlatformUnsupported {
+            messages::headless_host().into()
+        } else {
+            messages::reopen_error(error)
+        }
+    }
+    pub fn lock(path: &std::path::Path, error: impl std::fmt::Display) -> String {
+        messages::lock_error(path.display(), error)
+    }
+    pub fn profile(path: &std::path::Path, error: impl std::fmt::Display) -> String {
+        messages::profile_setup_error(path.display(), error)
+    }
+    pub fn ipc(error: impl std::fmt::Display) -> String {
+        messages::ipc_error(error)
+    }
+    pub fn window(error: impl std::fmt::Display) -> String {
+        messages::window_error(error)
+    }
+}
 pub mod input;
 mod labels;
 pub mod launcher;
 mod login;
+mod messages;
 mod position;
 pub mod state;
 mod theme;
@@ -168,6 +211,7 @@ pub fn run_gui(
     app.run(move |cx| {
         register_shutdown(cx, on_quit);
         // Initialize tray & global hotkey AFTER GPUI event loop starts and store in App global
+        i18n::load(&service);
         let configured = service.launcher_hotkey_ui().unwrap_or_default();
         let shell =
             HostShellHandles::initialize(configured.as_deref().unwrap_or(tray::DEFAULT_HOTKEY));
@@ -180,10 +224,8 @@ pub fn run_gui(
         ) {
             Ok(events) => events,
             Err(error) => {
-                let error = DomainError::new(
-                    ErrorCode::Internal,
-                    format!("无法启动托盘事件线程：{error}"),
-                );
+                let error =
+                    DomainError::new(ErrorCode::Internal, crate::messages::tray_error(error));
                 // Show native modal UI outside the GPUI app borrow.
                 cx.spawn(async move |cx| {
                     abort_startup(error, &startup_error, report_startup_error, || {
@@ -224,10 +266,8 @@ pub fn run_gui(
             let window_handle = match open_task.await {
                 Ok(handle) => handle,
                 Err(error) => {
-                    let error = DomainError::new(
-                        ErrorCode::Internal,
-                        format!("无法创建启动器窗口：{error}"),
-                    );
+                    let error =
+                        DomainError::new(ErrorCode::Internal, crate::messages::window_error(error));
                     abort_startup(error, &startup_error, report_startup_error, || {
                         cx.update(|cx| cx.quit())
                     });

@@ -1,4 +1,29 @@
 use super::*;
+use crate::i18n::{self, Language};
+
+fn run_summary(op: &dotools_protocol::OperationRecord) -> String {
+    let mut line = format!(
+        "{}  {}  {:?}",
+        op.updated_at
+            .with_timezone(&chrono::Local)
+            .format("%m-%d %H:%M:%S"),
+        op.kind.trim_start_matches("run_plugin:"),
+        op.status
+    );
+    for step in &op.steps {
+        let status = match (step.error_code, step.outcome) {
+            (Some(code), _) => format!("{code:?}"),
+            (_, Some(outcome)) => format!("{outcome:?}"),
+            _ => crate::messages::step_skipped().into(),
+        };
+        line.push_str(&crate::messages::step_attempts(
+            status,
+            &step.step_id,
+            step.attempts,
+        ));
+    }
+    line
+}
 
 impl LauncherWindow {
     /// Non-blocking diagnostics collection.
@@ -33,7 +58,7 @@ impl LauncherWindow {
                         Err(e) => {
                             if this.state.view == LauncherView::Settings {
                                 this.state.status_message =
-                                    Some(format!("读取诊断失败: {}", labels::error(&e)));
+                                    Some(crate::messages::diagnostics_error(labels::error(&e)));
                             }
                         }
                     }
@@ -47,7 +72,7 @@ impl LauncherWindow {
     pub(super) fn dismiss_login_prompt(&mut self, cx: &mut Context<Self>) {
         self.login_prompt = false;
         if self.service.dismiss_login_prompt_ui().is_err() {
-            self.state.status_message = Some("无法保存提示偏好".into());
+            self.state.status_message = Some(crate::messages::prompt_error().into());
         }
         cx.notify();
     }
@@ -62,12 +87,12 @@ impl LauncherWindow {
             Ok(()) => {
                 self.dismiss_login_prompt(cx);
                 match self.login_state {
-                    LoginState::Registered => "已登记登录启动".into(),
+                    LoginState::Registered => crate::messages::login_registered().into(),
                     #[cfg(windows)]
-                    LoginState::Previous(_) => "登录项已变化，请确认后重试".into(),
-                    LoginState::Disabled => "登录启动已关闭".into(),
+                    LoginState::Previous(_) => crate::messages::login_changed().into(),
+                    LoginState::Disabled => crate::messages::login_disabled().into(),
                     #[cfg(target_os = "macos")]
-                    LoginState::RequiresApproval => "请在系统设置的登录项中允许 DoTools".into(),
+                    LoginState::RequiresApproval => crate::messages::login_allow().into(),
                     LoginState::Unavailable(reason) => reason.into(),
                 }
             }
@@ -78,14 +103,23 @@ impl LauncherWindow {
 
     fn login_controls(&self, cx: &mut Context<Self>) -> gpui::Div {
         let (state, action) = match self.login_state {
-            LoginState::Registered => ("已登记", Some(("关闭", false))),
-            LoginState::Disabled => ("未开启", Some(("开启", true))),
+            LoginState::Registered => (
+                crate::messages::registered(),
+                Some((crate::messages::off(), false)),
+            ),
+            LoginState::Disabled => (
+                crate::messages::inactive(),
+                Some((crate::messages::on(), true)),
+            ),
             #[cfg(windows)]
-            LoginState::Previous(_) => ("其他路径或数据目录", Some(("改为当前程序", true))),
+            LoginState::Previous(_) => (
+                crate::messages::other_login(),
+                Some((crate::messages::use_current(), true)),
+            ),
             #[cfg(target_os = "macos")]
             LoginState::RequiresApproval => (
-                "等待系统批准，请在系统设置的登录项中允许 DoTools",
-                Some(("取消登记", false)),
+                crate::messages::login_pending(),
+                Some((crate::messages::unregister(), false)),
             ),
             LoginState::Unavailable(reason) => (reason, None),
         };
@@ -103,7 +137,7 @@ impl LauncherWindow {
                     .flex_1()
                     .text_xs()
                     .text_color(rgb(self.theme.secondary))
-                    .child(format!("登录时启动 DoTools · {state}")),
+                    .child(crate::messages::start_login(state)),
             );
         if let Some((label, next)) = action {
             row = row.child(controls::button(
@@ -117,7 +151,7 @@ impl LauncherWindow {
         if let LoginState::Previous(command) = &self.login_state {
             row = row.child(controls::button(
                 "remove-login",
-                "移除",
+                crate::messages::remove(),
                 cx,
                 |this, cx| this.set_login_item(false, cx),
             ));
@@ -132,7 +166,7 @@ impl LauncherWindow {
                         .whitespace_normal()
                         .text_xs()
                         .text_color(rgb(self.theme.secondary))
-                        .child(format!("原登录项 · {command}")),
+                        .child(crate::messages::old_login(command)),
                 );
         }
         row
@@ -152,7 +186,7 @@ impl LauncherWindow {
             return;
         }
         if cx.try_global::<crate::ShellGlobal>().is_none() {
-            self.state.status_message = Some("系统热键服务不可用".into());
+            self.state.status_message = Some(crate::messages::hotkey_service().into());
         } else {
             let shell = &mut cx.global_mut::<crate::ShellGlobal>().0;
             let result = shell.change_hotkey(key, |name| {
@@ -166,7 +200,7 @@ impl LauncherWindow {
                         .detach();
                     self.tab_inputs.remove(&LauncherView::Settings);
                     self.restore_tab_input(cx);
-                    format!("已保存启动热键 {name}")
+                    crate::messages::hotkey_saved(name)
                 }
                 Err(message) => message.into(),
             });
@@ -181,8 +215,8 @@ impl LauncherWindow {
             .and_then(|shell| shell.0.active_name());
         let status = key
             .as_ref()
-            .map(|name| format!("启动热键 {name}"))
-            .unwrap_or_else(|| "启动热键未注册 · 请换键".into());
+            .map(crate::messages::launcher_hotkey)
+            .unwrap_or_else(|| crate::messages::no_hotkey().into());
         let mut container = controls::scroll("settings-scroll")
             .p(px(12.0))
             .gap(px(8.))
@@ -209,13 +243,13 @@ impl LauncherWindow {
                     .child(self.render_field("hotkey-input", 0, cx).flex_1().min_w_0())
                     .child(controls::button(
                         "hotkey-save",
-                        "保存热键",
+                        crate::messages::save_key(),
                         cx,
                         Self::submit_hotkey,
                     ))
                     .child(controls::button(
                         "hotkey-reset",
-                        "恢复默认",
+                        crate::messages::reset_key(),
                         cx,
                         |this, cx| this.save_hotkey(crate::tray::DEFAULT_HOTKEY, cx),
                     )),
@@ -228,9 +262,9 @@ impl LauncherWindow {
                 controls::button(
                     "toggle-status",
                     if self.status_expanded {
-                        "收起高级状态"
+                        crate::messages::collapse()
                     } else {
-                        "高级 / 状态"
+                        crate::messages::advanced()
                     },
                     cx,
                     |this, cx| {
@@ -249,6 +283,26 @@ impl LauncherWindow {
         container
     }
 
+    fn change_language(&mut self, mode: Language, cx: &mut Context<Self>) {
+        if self.service.set_launcher_language_ui(mode.code()).is_err() {
+            self.state.status_message = Some(crate::messages::language_failure().into());
+        } else {
+            self.language = mode;
+            i18n::apply(mode);
+            if let Some(shell) = cx.try_global::<crate::ShellGlobal>() {
+                shell.0.refresh_labels();
+            }
+            self.shortcuts.relabel();
+            self.state.status_message = None;
+            self.restore_tab_input(cx);
+            self.refresh_mcp_state_async(cx);
+            if self.status_expanded {
+                self.refresh_diagnostics_async(cx);
+            }
+        }
+        cx.notify();
+    }
+
     fn appearance_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
@@ -263,7 +317,7 @@ impl LauncherWindow {
                 div()
                     .text_xs()
                     .text_color(rgb(self.theme.secondary))
-                    .child("外观主题"),
+                    .child(crate::messages::appearance()),
             )
             .child(
                 controls::button(
@@ -272,7 +326,35 @@ impl LauncherWindow {
                     cx,
                     Self::cycle_theme_mode,
                 )
-                .aria_label(format!("切换外观主题 · {}", self.theme_mode.label())),
+                .aria_label(crate::messages::change_theme(self.theme_mode.label())),
+            )
+            .child(
+                div()
+                    .ml_3()
+                    .text_xs()
+                    .text_color(rgb(self.theme.secondary))
+                    .child(crate::messages::language()),
+            )
+            .children(
+                [
+                    (
+                        "language-system",
+                        Language::System,
+                        crate::messages::system(),
+                    ),
+                    ("language-zh", Language::Chinese, crate::messages::chinese()),
+                    ("language-en", Language::English, "English"),
+                ]
+                .into_iter()
+                .map(|(id, mode, label)| {
+                    controls::button(id, label, cx, move |this, cx| {
+                        this.change_language(mode, cx)
+                    })
+                    .aria_selected(self.language == mode)
+                    .when(self.language == mode, |button| {
+                        button.bg(rgb(crate::theme::BLUE))
+                    })
+                }),
             )
     }
 
@@ -290,58 +372,54 @@ impl LauncherWindow {
                     div()
                         .text_xs()
                         .text_color(rgb(self.theme.warning))
-                        .child("部分本地数据无法读取，显示结果可能不完整。请检查存储日志。"),
+                        .child(crate::messages::storage_warning()),
                 );
             }
             let rows = [
                 (
-                    "版本 / 平台",
+                    crate::messages::version_platform(),
                     format!("v{} ({}/{})", d.version, d.os, d.arch),
                 ),
                 (
-                    "MCP 本地连接",
+                    crate::messages::local_connection(),
                     if d.ipc_online {
-                        "监听正常"
+                        crate::messages::listening()
                     } else {
-                        "连接异常，正在重试"
+                        crate::messages::retrying()
                     }
                     .into(),
                 ),
                 (
-                    "安全模式",
+                    crate::messages::safe_mode(),
                     if d.safe_mode {
-                        "已开启"
+                        crate::messages::enabled()
                     } else {
-                        "已关闭"
+                        crate::messages::disabled()
                     }
                     .into(),
                 ),
                 (
-                    "通知权限",
+                    crate::messages::notifications(),
                     labels::notification_permission(d.notification_permission).into(),
                 ),
                 (
-                    "索引规模",
-                    format!(
-                        "{} 个应用 · {} 个文件及目录{}",
+                    crate::messages::index(),
+                    crate::messages::index_counts(
                         d.indexed_apps,
                         d.indexed_files,
                         if d.file_index_truncated {
-                            " · 索引已截断"
+                            crate::messages::truncated()
                         } else {
                             ""
-                        }
+                        },
                     ),
                 ),
                 (
-                    "插件 / 提醒",
-                    format!(
-                        "{} 活跃插件 · {} 活跃提醒",
-                        d.active_plugins, d.active_reminders
-                    ),
+                    crate::messages::plugins_reminders(),
+                    crate::messages::active_counts(d.active_plugins, d.active_reminders),
                 ),
                 (
-                    "本地数据目录体积",
+                    crate::messages::disk_usage(),
                     format!("{:.1} KiB", d.data_dir_bytes as f64 / 1024.0),
                 ),
             ];
@@ -366,7 +444,7 @@ impl LauncherWindow {
             }
             for (root, count, truncated) in &self.file_index_roots {
                 let suffix = if *truncated {
-                    " · 索引已截断"
+                    crate::messages::truncated()
                 } else {
                     ""
                 };
@@ -382,20 +460,29 @@ impl LauncherWindow {
                         .text_xs()
                         .text_color(rgb(self.theme.secondary))
                         .child(div().flex_1().min_w_0().truncate().child(path))
-                        .child(div().flex_shrink_0().child(format!("{count} 项{suffix}"))),
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .child(crate::messages::root_count(count, suffix)),
+                        ),
                 );
             }
-            container = container.child(div().text_sm().child("最近 20 次指令运行"));
+            container = container.child(div().text_sm().child(crate::messages::latest_runs()));
             if self.recent_runs.is_empty() {
-                container = container.child(div().text_xs().child("暂无运行记录"));
+                container = container.child(div().text_xs().child(crate::messages::no_runs()));
             }
             for run in &self.recent_runs {
-                container =
-                    container.child(div().flex_shrink_0().p_2().text_xs().child(run.clone()));
+                container = container.child(
+                    div()
+                        .flex_shrink_0()
+                        .p_2()
+                        .text_xs()
+                        .child(run_summary(run)),
+                );
             }
-            container = container.child(div().text_sm().child("最近 50 条审计记录"));
+            container = container.child(div().text_sm().child(crate::messages::audit()));
             if self.audit_entries.is_empty() {
-                container = container.child(div().text_xs().child("暂无审计记录"));
+                container = container.child(div().text_xs().child(crate::messages::no_audit()));
             }
             for entry in &self.audit_entries {
                 container =
@@ -406,7 +493,7 @@ impl LauncherWindow {
                 div()
                     .text_sm()
                     .text_color(rgb(self.theme.secondary))
-                    .child("正在采集本地宿主诊断信息…"),
+                    .child(crate::messages::collecting()),
             );
         }
         container
