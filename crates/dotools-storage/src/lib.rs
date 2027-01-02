@@ -8,6 +8,8 @@ pub mod reminders;
 mod storage_error;
 
 #[cfg(test)]
+mod retention_tests;
+#[cfg(test)]
 mod storage_error_tests;
 
 pub use clipboard::ClipboardPreview;
@@ -45,6 +47,7 @@ pub trait PluginStore: Send + Sync {
         plugin_id: &str,
         revision: u64,
     ) -> DomainResult<Option<PluginRevisionRecord>>;
+    fn previous_content_revision(&self, plugin: &PluginRecord) -> DomainResult<Option<u64>>;
     fn update_plugin_status_cas(
         &self,
         plugin_id: &str,
@@ -105,6 +108,26 @@ fn checkpoint_after_delete(conn: &Connection) {
     }
 }
 
+fn prune_history(conn: &mut Connection) -> DomainResult<()> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(plugins::storage_err)?;
+    let terminal = serde_json::to_string(dotools_protocol::OperationStatus::TERMINAL)
+        .map_err(plugins::ser_err)?;
+    tx.execute(
+        r#"DELETE FROM operations
+           WHERE julianday(updated_at) < julianday('now', '-30 days')
+           AND status IN (SELECT json_quote(value) FROM json_each(?1))
+           AND NOT EXISTS (SELECT 1 FROM approvals a
+                 WHERE a.operation_id = operations.operation_id AND a.status = '"pending"')"#,
+        [terminal],
+    )
+    .map_err(plugins::storage_err)?;
+    tx.execute_batch(include_str!("retention.sql"))
+        .map_err(plugins::storage_err)?;
+    tx.commit().map_err(plugins::storage_err)
+}
+
 impl Storage {
     pub fn open(root_dir: impl AsRef<Path>) -> DomainResult<Self> {
         let paths = DataPaths::from_root(root_dir);
@@ -114,6 +137,11 @@ impl Storage {
         migrations::configure_connection(&conn)?;
         migrations::run_migrations(&mut conn, &paths)?;
         reminders::quarantine_invalid_times(&mut conn)?;
+        // Never unlink a snapshot until its deletion transaction has committed.
+        // Maintenance failure must not keep an otherwise healthy host offline.
+        if let Err(error) = prune_history(&mut conn) {
+            tracing::warn!("history retention deferred until next startup: {error}");
+        }
         let _ = plugins::cleanup_orphan_snapshots(&conn, &paths)?;
         Ok(Self {
             paths,
@@ -631,6 +659,24 @@ impl PluginStore for Storage {
     ) -> DomainResult<Option<PluginRevisionRecord>> {
         let conn = self.lock_conn()?;
         plugins::get_plugin_revision(&conn, plugin_id, revision)
+    }
+
+    fn previous_content_revision(&self, plugin: &PluginRecord) -> DomainResult<Option<u64>> {
+        // Retention can leave gaps between a run of status-only revisions and
+        // the previous content snapshot. Look up the latest different content.
+        self.lock_conn()?
+            .query_row(
+                "SELECT MAX(revision) FROM plugin_revisions
+             WHERE plugin_id=?1 AND revision < ?2 AND content_hash <> ?3",
+                rusqlite::params![
+                    plugin.id,
+                    plugin.active_revision as i64,
+                    plugin.content_hash
+                ],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .map(|value| value.map(|rev| rev as u64))
+            .map_err(plugins::storage_err)
     }
 
     fn update_plugin_status_cas(

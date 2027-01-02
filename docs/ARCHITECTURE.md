@@ -70,6 +70,7 @@ Increment `IPC_PROTOCOL_VERSION` for a new required field, incompatible wire sha
 - Host-managed metadata (`origin`, `locked`, `active_revision`, `approved_permissions`, `content_hash`) is stored solely in SQLite and never trusted from manifest payloads.
 
 ### 2.3 Atomic Storage & Immutable Revisions (`dotools-storage`)
+- Startup expires terminal operations and retry keys after 30 days and audit entries after 180 days. Expired drafts protected by a lock, takeover or pending review are retained. Each plugin keeps the latest 20 revision rows and 20 distinct snapshot files, plus active, review and draft references. Rollback can cross gaps left by retention. Clipboard size and age limits apply at startup, on policy changes and every five minutes. Pinned entries remain even if they exceed the limit.
 - SQLite runs in WAL mode with `IMMEDIATE` write transactions, mandatory optimistic concurrency (`expected_revision`) on updates, and paired `(client_id, idempotency_key)` deduplication with `IdempotencyConflict` detection.
 - Immutable revision snapshots are written exclusively (`create_new(true)`) and `fsync`'d under `store/revisions/<plugin_id>/rev_<n>/plugin.json` before SQLite activation; rollback guards clean up partial files if persistence fails.
 - Cancelled/expired/rejected approval candidate files are removed immediately and orphan candidates are swept at startup.

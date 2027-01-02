@@ -626,22 +626,10 @@ impl PluginManager {
             let number = match target {
                 Some(number) => number,
                 None if r.status == PluginStatus::Deleted => expected,
-                None => {
-                    let mut previous = expected;
-                    loop {
-                        previous = previous
-                            .checked_sub(1)
-                            .filter(|n| *n > 0)
-                            .ok_or_else(missing)?;
-                        let revision = self
-                            .store
-                            .get_plugin_revision(id, previous)?
-                            .ok_or_else(missing)?;
-                        if revision.content_hash != r.content_hash {
-                            break previous;
-                        }
-                    }
-                }
+                None => self
+                    .store
+                    .previous_content_revision(&r)?
+                    .ok_or_else(missing)?,
             };
             if number == 0 || number > expected {
                 return Err(missing());

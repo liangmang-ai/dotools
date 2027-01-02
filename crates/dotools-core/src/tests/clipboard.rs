@@ -370,3 +370,33 @@ fn either_name_or_bundle_id_blocks_capture_even_after_switching_apps() {
     drop(svc);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn reducing_quota_trims_unpinned_data_without_waiting_for_capture() {
+    let (svc, _, _) = make_service(false);
+    let root = svc.storage.paths().root.clone();
+    let mut policy = svc.clipboard_policy();
+    policy.enabled = true;
+    policy.retention_days = None;
+    svc.set_clipboard_policy(policy.clone()).unwrap();
+    let pinned = svc
+        .storage
+        .record_text_clipboard(&policy, "pinned", None)
+        .unwrap()
+        .unwrap();
+    svc.storage.set_clipboard_pinned(&pinned.id, true).unwrap();
+    svc.storage
+        .record_text_clipboard(&policy, "evict", None)
+        .unwrap();
+    policy.max_storage_bytes = 2;
+    svc.set_clipboard_policy(policy.clone()).unwrap();
+    let stats = svc.storage.clipboard_stats(&policy).unwrap();
+    assert_eq!(stats.total_entries, 1);
+    assert_eq!(stats.pinned_entries, 1);
+    assert!(stats.quota_paused);
+    svc.storage.set_clipboard_pinned(&pinned.id, false).unwrap();
+    assert_eq!(svc.prune_expired_clipboard_now().unwrap(), 1);
+    assert!(svc.storage.list_clipboard(None, 5).unwrap().is_empty());
+    drop(svc);
+    std::fs::remove_dir_all(root).unwrap();
+}

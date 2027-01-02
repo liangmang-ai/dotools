@@ -156,7 +156,7 @@ pub fn record_text_clipboard(
         return Ok(Some(entry));
     }
 
-    let mut quota_imgs = enforce_size_quota_tx(&tx, policy, size_bytes)?;
+    let (_, mut quota_imgs) = enforce_size_quota_tx(&tx, policy, size_bytes)?;
     images_to_delete.append(&mut quota_imgs);
 
     let id = Uuid::new_v4().to_string();
@@ -195,10 +195,12 @@ pub fn prune_expired_clipboard(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage_err)?;
-    let (removed, imgs) = evict_expired_tx(&tx, policy)?;
+    let (expired, mut imgs) = evict_expired_tx(&tx, policy)?;
+    let (over_quota, excess) = enforce_size_quota_tx(&tx, policy, 0)?;
+    imgs.extend(excess);
     tx.commit().map_err(storage_err)?;
     delete_pending_images(paths, imgs);
-    Ok(removed)
+    Ok(expired + over_quota)
 }
 
 fn evict_expired_tx(
@@ -237,7 +239,7 @@ fn enforce_size_quota_tx(
     conn: &Connection,
     policy: &ClipboardPolicy,
     incoming_bytes: u64,
-) -> DomainResult<Vec<String>> {
+) -> DomainResult<(usize, Vec<String>)> {
     let (total_bytes, pinned_bytes): (i64, i64) = conn
         .query_row(
             "SELECT COALESCE(SUM(size_bytes), 0), COALESCE(SUM(CASE WHEN pinned = 1 THEN size_bytes ELSE 0 END), 0)
@@ -247,7 +249,10 @@ fn enforce_size_quota_tx(
         )
         .map_err(storage_err)?;
 
-    if (pinned_bytes as u64).saturating_add(incoming_bytes) > policy.max_storage_bytes {
+    // A reduced quota can be smaller than pinned content. A sweep still
+    // removes all eligible entries while incoming content remains blocked.
+    let limit = policy.max_storage_bytes.max(pinned_bytes as u64);
+    if (pinned_bytes as u64).saturating_add(incoming_bytes) > limit {
         return Err(DomainError::new(
             ErrorCode::QuotaExceeded,
             "pinned clipboard items have reached configured storage quota; unpin or increase quota",
@@ -255,14 +260,14 @@ fn enforce_size_quota_tx(
     }
 
     let mut current_total = total_bytes as u64;
-    if current_total.saturating_add(incoming_bytes) <= policy.max_storage_bytes {
-        return Ok(Vec::new());
+    if current_total.saturating_add(incoming_bytes) <= limit {
+        return Ok((0, Vec::new()));
     }
 
     let mut stmt = conn
         .prepare(
             "SELECT id, size_bytes, image_rel_path FROM clipboard_items
-             WHERE pinned = 0 ORDER BY last_used_at ASC",
+             WHERE pinned = 0 ORDER BY last_used_at ASC, rowid ASC",
         )
         .map_err(storage_err)?;
     let candidates: Vec<(String, u64, Option<String>)> = stmt
@@ -273,12 +278,14 @@ fn enforce_size_quota_tx(
         .collect::<Result<Vec<_>, _>>()
         .map_err(storage_err)?;
 
+    let mut removed = 0;
     let mut imgs = Vec::new();
     for (id, sz, img) in candidates {
-        if current_total.saturating_add(incoming_bytes) <= policy.max_storage_bytes {
+        if current_total.saturating_add(incoming_bytes) <= limit {
             break;
         }
-        conn.execute("DELETE FROM clipboard_items WHERE id = ?1", params![id])
+        removed += conn
+            .execute("DELETE FROM clipboard_items WHERE id = ?1", params![id])
             .map_err(storage_err)?;
         if let Some(rel) = img {
             imgs.push(rel);
@@ -286,13 +293,13 @@ fn enforce_size_quota_tx(
         current_total = current_total.saturating_sub(sz);
     }
 
-    if current_total.saturating_add(incoming_bytes) > policy.max_storage_bytes {
+    if current_total.saturating_add(incoming_bytes) > limit {
         return Err(DomainError::new(
             ErrorCode::QuotaExceeded,
             "clipboard storage quota exceeded",
         ));
     }
-    Ok(imgs)
+    Ok((removed, imgs))
 }
 
 /// Filters matching records before limiting results to bound memory use.

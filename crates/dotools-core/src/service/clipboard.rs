@@ -53,6 +53,7 @@ impl Capture {
                 tracing::warn!("invalid clipboard policy, suspending capture and retention");
                 ClipboardPolicy {
                     retention_days: None,
+                    max_storage_bytes: u64::MAX,
                     ..ClipboardPolicy::default()
                 }
             }),
