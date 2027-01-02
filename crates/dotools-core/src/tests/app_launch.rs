@@ -212,7 +212,13 @@ fn interpreter_and_script_targets_are_rejected_before_installation() {
             .plugins
             .create_plugin(MutationContext::new("client"), json, false)
     };
-    assert!(create(&interpreter).is_err());
+    let mut with_args: serde_json::Value = serde_json::from_str(&interpreter).unwrap();
+    with_args["action"]["args"] = serde_json::json!(["arg"]);
+    with_args["permissions"][0]["allowed_args"] = serde_json::json!(["arg"]);
+    assert_eq!(
+        create(&with_args.to_string()).unwrap_err().code,
+        ErrorCode::PermissionDenied
+    );
     for ext in ["command", "bat", "Ps1", "lnk", "vbs", "exe", "app", "sh"] {
         let path = std::env::temp_dir().join(format!("test.{ext}"));
         let mut value: serde_json::Value = serde_json::from_str(&interpreter).unwrap();
@@ -299,4 +305,48 @@ async fn running_app_policies_continue_to_the_next_workflow_step() {
         assert_eq!(*desktop.controls.lock().unwrap(), calls);
         assert_eq!(notifier.sent.lock().unwrap().len(), 1);
     }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn ai_search_excludes_unverifiable_shortcuts_but_keeps_packaged_apps() {
+    let (service, _, _) = make_service(false);
+    let app = |name: &str, path: &str| DiscoveredApp {
+        app_id: format!("app:{name}"),
+        name: name.into(),
+        localized_name: None,
+        path: path.to_owned(),
+        icon: None,
+    };
+    let missing = service.storage.paths().root.join("Test Link.lnk");
+    service
+        .index_discovered_apps(&[
+            app("Test Link", missing.to_str().unwrap()),
+            app(
+                "Test Store",
+                r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+            ),
+        ])
+        .unwrap();
+    assert_eq!(service.search_local("Test", 10).unwrap().len(), 2);
+    let payload = service
+        .dispatch_ipc_command(
+            "client",
+            &RequestMeta {
+                request_id: "test-links".into(),
+                idempotency_key: None,
+                timeout_ms: None,
+            },
+            IpcCommand::SearchItems {
+                query: "Test".into(),
+                limit: Some(10),
+            },
+        )
+        .await
+        .unwrap();
+    let IpcPayload::SearchResults { items } = payload else {
+        panic!()
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].title, "Test Store");
 }

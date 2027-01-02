@@ -446,10 +446,11 @@ async fn s07_stale_and_cancelled_batches_cannot_replace_selection() {
     let mut index = SearchIndex::default();
     index.index_app(&app("/a"));
     index.index_app(&app("/b"));
-    let mut session = SearchSession::new(Arc::new(Platform(vec!["/wx".into()])));
+    // Use an app prefix, since exact initials now count as an app binding.
+    let mut session = SearchSession::new(Arc::new(Platform(vec!["/wec".into()])));
     let old = session.begin(&index, "we", 3);
     let previous = session.take_extension().unwrap();
-    let initial = session.begin(&index, "wx", 3);
+    let initial = session.begin(&index, "wec", 3);
     assert!(initial.query_id > old.query_id);
     assert!(session.merge(previous.await).is_none());
     let selected = initial.items[1].clone();
@@ -462,13 +463,13 @@ async fn s07_stale_and_cancelled_batches_cannot_replace_selection() {
     let merged = session.merge(late.clone()).unwrap();
     assert_eq!(merged.items[1], selected);
     assert_eq!(session.selected_item_id(), Some(&selected.id));
-    assert_eq!(merged.items[2].title, "wx");
+    assert_eq!(merged.items[2].title, "wec");
     assert!(session.merge(late).is_none());
-    session.begin(&index, "wx", 3);
+    session.begin(&index, "wec", 3);
     let next = session.take_extension().unwrap().await;
     assert!(session.selected_item_id().is_none());
-    assert_eq!(session.merge(next).unwrap().items[0].title, "wx");
-    session.begin(&index, "wx", 1);
+    assert_eq!(session.merge(next).unwrap().items[0].title, "wec");
+    session.begin(&index, "wec", 1);
     let future = session.take_extension().unwrap();
     session.cancel();
     assert!(session.merge(future.await).is_none());
@@ -711,4 +712,107 @@ fn s04_scan_to_search_uses_display_name_and_original_stem() {
         assert!(!index.search(q, 1).is_empty(), "{q}");
     }
     assert!(apps.iter().all(|app| app.localized_name.is_some()));
+}
+
+#[test]
+fn roots_share_one_budget_and_reuse_spare_slots_after_rescans() {
+    let dir = Temp::new();
+    for i in 0..12 {
+        dir.file(&format!("Code/code{i}.rs"));
+        dir.file(&format!("Desktop/report{i}.md"));
+    }
+    dir.file("Desktop/node_modules/ignored");
+    dir.file("Code/target/ignored");
+    let code = dir.0.join("Code");
+    let desktop = dir.0.join("Desktop");
+    let mut index = SearchIndex::new(IndexConfig {
+        max_indexed_files: 5,
+        ..Default::default()
+    });
+    index.scan_directory(&desktop).unwrap();
+    index.scan_directory(&code).unwrap();
+    assert_eq!(index.indexed_files(), 5);
+    assert_eq!(index.search("report", 10).len(), 3);
+    assert_eq!(index.search("code", 10).len(), 2);
+    assert!(index.search("ignored", 10).is_empty());
+    for i in 1..12 {
+        fs::remove_file(code.join(format!("code{i}.rs"))).unwrap();
+    }
+    index.rescan_subtree(&code).unwrap();
+    assert_eq!(index.search("report", 10).len(), 4);
+    assert_eq!(index.search("code", 10).len(), 1);
+    let added = dir.file("Code/code-new.rs");
+    index
+        .compensate(
+            &code,
+            &notify::Event::new(notify::EventKind::Any).add_path(added),
+        )
+        .unwrap();
+    assert_eq!(index.search("report", 10).len(), 3);
+    assert_eq!(index.search("code", 10).len(), 2);
+}
+
+#[test]
+fn monitored_roots_report_coverage_and_do_not_reserve_slots_for_small_folders() {
+    let dir = Temp::new();
+    for i in 0..12 {
+        dir.file(&format!("Code/code{i}.rs"));
+        dir.file(&format!("Desktop/report{i}.md"));
+    }
+    dir.file("Desktop/node_modules/ignored");
+    dir.file("Code/target/ignored");
+    dir.file("Tiny/only.txt");
+    let paths = ["Desktop", "Code", "Tiny", "Missing"].map(|name| dir.0.join(name));
+    let mut index = SearchIndex::new(IndexConfig {
+        max_indexed_files: 8,
+        ..Default::default()
+    });
+    index.scan_directories(&paths).unwrap();
+    assert_eq!(
+        index.file_index_roots(),
+        [
+            (paths[0].clone(), 4, true),
+            (paths[1].clone(), 3, true),
+            (paths[2].clone(), 1, false),
+            (paths[3].clone(), 0, false)
+        ]
+    );
+    assert!(index.search("ignored", 10).is_empty());
+    index.scan_directories(&paths[2..]).unwrap();
+    assert_eq!(index.indexed_files(), 1);
+    assert!(!index.file_index_truncated());
+    assert!(index.search("code", 10).is_empty());
+}
+
+#[test]
+fn continuous_phrases_rank_above_ordered_and_reversed_terms() {
+    for (query, phrase, ordered, reversed) in [
+        (
+            "meeting notes",
+            "meeting notes 2024-01.md",
+            "meeting draft notes.md",
+            "notes for meeting.md",
+        ),
+        (
+            "iphone照片",
+            "iphone照片合集.zip",
+            "iphone 本地照片.zip",
+            "照片 iphone.zip",
+        ),
+        ("c盘", "C盘清理.txt", "C 本地磁盘.txt", "盘点c.txt"),
+        (
+            "new project",
+            "my new project notes.md",
+            "new big project.md",
+            "project new.md",
+        ),
+    ] {
+        let mut index = SearchIndex::default();
+        for title in [reversed, ordered, phrase] {
+            index.upsert(file_item(Path::new(title), false), &[]);
+        }
+        let hits = index.search(query, 3);
+        let names: Vec<_> = hits.iter().map(|item| item.title.as_str()).collect();
+        assert_eq!(names, [phrase, ordered, reversed], "{query}");
+    }
 }

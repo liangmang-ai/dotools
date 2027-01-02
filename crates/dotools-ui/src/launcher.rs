@@ -45,6 +45,7 @@ mod settings_tests;
 mod blur;
 mod clipboard;
 mod controls;
+mod home_card;
 mod home_grid;
 mod icons;
 mod inline_fields;
@@ -85,7 +86,9 @@ pub struct LauncherWindow {
     home_recent: Vec<SearchItem>,
     home_pinned: Vec<SearchItem>,
     home_scroll: gpui::ScrollHandle,
+    hovered_home: Option<usize>,
     nav_menu_open: bool,
+    item_action: home_grid::ItemAction,
     item_menu: Option<(gpui::Point<gpui::Pixels>, SearchItem)>,
     search_feedback: Option<(String, gpui::Task<()>)>,
     icon_cache: icons::IconMemoryCache,
@@ -112,6 +115,7 @@ pub struct LauncherWindow {
     login_state: LoginState,
     login_prompt: bool,
     diagnostics: Option<DiagnosticReport>,
+    file_index_roots: Vec<(std::path::PathBuf, usize, bool)>,
     recent_runs: Vec<String>,
     audit_entries: Vec<String>,
 }
@@ -215,7 +219,9 @@ impl LauncherWindow {
             home_recent: Vec::new(),
             home_pinned: Vec::new(),
             home_scroll: gpui::ScrollHandle::new(),
+            hovered_home: None,
             nav_menu_open: false,
+            item_action: Default::default(),
             item_menu: None,
             search_feedback: None,
             icon_cache: icons::IconMemoryCache::default(),
@@ -241,6 +247,7 @@ impl LauncherWindow {
             login_state: LoginState::Unavailable("登录项不可用"),
             login_prompt: false,
             diagnostics: None,
+            file_index_roots: Vec::new(),
             recent_runs: Vec::new(),
             audit_entries: Vec::new(),
         };
@@ -343,6 +350,7 @@ impl LauncherWindow {
         self.pending_removal = None;
         self.nav_menu_open = false;
         self.item_menu = None;
+        self.hovered_home = None;
         self.search_feedback = None;
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
         self.view_generation = self.view_generation.wrapping_add(1);
@@ -373,6 +381,7 @@ impl LauncherWindow {
             self.mcp.clients.clear();
             self.mcp.grants.clear();
             self.diagnostics = None;
+            self.file_index_roots.clear();
             self.recent_runs.clear();
             self.audit_entries.clear();
             cx.notify();
@@ -407,6 +416,7 @@ impl LauncherWindow {
         self.pending_removal = None;
         self.nav_menu_open = false;
         self.item_menu = None;
+        self.hovered_home = None;
         self.search_feedback = None;
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
         self.view_generation = self.view_generation.wrapping_add(1);
@@ -464,6 +474,7 @@ impl LauncherWindow {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
         if key != "enter" {
+            self.hovered_home = None;
             self.queries.cancel_enter();
         }
         if event.is_held
@@ -611,6 +622,8 @@ impl LauncherWindow {
                 self.state.actions_panel_open = false;
                 self.state.status_message = Some("即时结果可按回车复制，无法置顶".into());
             } else {
+                self.item_action = Default::default();
+                self.state.locked_item_id = self.state.selected_item().map(|item| item.id.clone());
                 self.state.toggle_actions_panel();
             }
             self.reveal_selected_item(cx);
@@ -687,6 +700,10 @@ impl Render for LauncherWindow {
             .when(self.active_input().is_none(), |root| {
                 root.track_focus(&self.page_focus)
             })
+            .when(
+                self.state.actions_panel_open || self.item_menu.is_some(),
+                |root| root.capture_key_down(cx.listener(Self::on_item_action_key)),
+            )
             .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
             .flex()

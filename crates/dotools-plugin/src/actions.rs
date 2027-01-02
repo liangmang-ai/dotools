@@ -165,7 +165,7 @@ impl ActionSink for PlatformActionSink {
                 args,
                 if_running,
             } => {
-                let app = self.apps.lookup(app_id)?;
+                let app = self.apps.lookup_for_launch(app_id, args)?;
                 let (id, args, policy) = (app.path.clone(), args.clone(), *if_running);
                 let probe = platform.clone();
                 if !blocking(move || probe.is_app_running(&app)).await? {

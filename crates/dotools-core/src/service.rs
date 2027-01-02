@@ -267,8 +267,7 @@ impl AppService {
         Ok(svc)
     }
 
-    /// Returns active plugin manifests passing Safe Mode, platform compatibility, and AI-shortcut
-    /// app-conflict checks. Shared by Tier-1 search indexing and Home Grid snapshot construction.
+    /// Returns active plugin manifests passing Safe Mode and platform checks. Shared by Tier-1 search indexing and Home Grid snapshot construction.
     pub(crate) fn eligible_active_plugin_manifests(
         &self,
     ) -> DomainResult<Vec<(PluginManifest, dotools_protocol::PluginOrigin)>> {
@@ -282,13 +281,6 @@ impl AppService {
         for rec in active_plugins {
             if let Ok(manifest) = self.plugins.current_manifest(&rec) {
                 if manifest.require_current_platform().is_err() {
-                    continue;
-                }
-                // An application may have appeared after activation, including
-                // when OS discovery completes after the initial database load.
-                if rec.origin == dotools_protocol::PluginOrigin::AiCreated
-                    && self.plugins.app_catalog().conflicts(&manifest)?
-                {
                     continue;
                 }
                 manifests.push((manifest, rec.origin));
@@ -758,16 +750,8 @@ impl AppService {
                 "third-party plugins are disabled in Safe Mode",
             ));
         }
-        // Bind one immutable `(record, manifest)` snapshot before risk check and execution.
-        let (record, manifest) = self.plugins.execution_snapshot(plugin_id)?;
-        if record.origin == dotools_protocol::PluginOrigin::AiCreated
-            && self.plugins.app_catalog().conflicts(&manifest)?
-        {
-            return Err(DomainError::new(
-                ErrorCode::KeywordConflict,
-                "AI-created shortcut conflicts with an installed application",
-            ));
-        }
+        // Bind one immutable manifest before risk check and execution.
+        let manifest = self.plugins.execution_manifest(plugin_id)?;
         if actor_client_id != "host_ui"
             && manifest
                 .permissions

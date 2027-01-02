@@ -9,6 +9,7 @@ mod session;
 
 pub use files::{IndexConfig, ScanReport, VolumeKind};
 pub use index::SearchIndex;
+pub use matching::{app_bindings, binding_key};
 pub use session::{SearchMerger, SearchSession};
 
 pub const CRATE_NAME: &str = "dotools-search";

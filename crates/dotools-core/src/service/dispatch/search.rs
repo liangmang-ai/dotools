@@ -1,5 +1,5 @@
 use super::Request;
-use dotools_protocol::{DomainError, DomainResult, ErrorCode, IpcPayload, ItemKind};
+use dotools_protocol::{DomainError, DomainResult, ErrorCode, IpcPayload, ItemKind, ItemTarget};
 
 impl Request<'_> {
     pub(super) fn search_items(
@@ -14,7 +14,7 @@ impl Request<'_> {
                 "empty search returns recent history which requires `allow_history_read` grant",
             ));
         }
-        let items = self.service.search_filtered(
+        let mut items = self.service.search_filtered(
             &query,
             limit.unwrap_or(20),
             self.grants.allow_history_read,
@@ -26,6 +26,16 @@ impl Request<'_> {
                 _ => true,
             },
         )?;
+        // Local users can still activate native shortcuts with embedded arguments.
+        // Do not advertise those links as usable catalog IDs to AI clients.
+        items.retain(|item| match &item.target {
+            ItemTarget::Application { app_id, path }
+                if cfg!(windows) && path.to_ascii_lowercase().ends_with(".lnk") =>
+            {
+                self.service.plugins.app_catalog().lookup(app_id).is_ok()
+            }
+            _ => true,
+        });
         Ok(IpcPayload::SearchResults { items })
     }
 

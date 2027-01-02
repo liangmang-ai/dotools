@@ -16,13 +16,26 @@ fn roots(paths: Vec<PathBuf>) -> Vec<PathBuf> {
         .into_iter()
         .filter(|path| !path.as_os_str().is_empty())
         .filter_map(|path| std::path::absolute(path).ok())
+        .filter(|path| {
+            !path
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+        })
         .collect();
+    let preferred = paths.first().cloned();
     paths.sort();
     let mut roots = Vec::new();
     for path in paths {
         if !roots.last().is_some_and(|p: &PathBuf| path.starts_with(p)) {
             roots.push(path);
         }
+    }
+    // Sorting is only for pruning duplicate/descendant watches. Give
+    // the default desktop the first slot even when Code sorts before it.
+    if let Some(preferred) = preferred
+        && let Some(index) = roots.iter().position(|root| preferred.starts_with(root))
+    {
+        roots[..=index].rotate_right(1);
     }
     roots
 }
@@ -99,6 +112,14 @@ impl AppService {
         Ok(report.indexed)
     }
 
+    /// Local-only directory counts. Keep absolute paths out of remote diagnostics.
+    pub fn file_index_roots_ui(&self) -> Vec<(PathBuf, usize, bool)> {
+        self.search_index
+            .read()
+            .map(|index| index.file_index_roots())
+            .unwrap_or_default()
+    }
+
     /// Run on the host's blocking pool. Re-register periodically to recover
     /// roots that were unavailable, deleted or replaced during a prior scan.
     pub fn monitor_indexes(&self, paths: Vec<PathBuf>, shutdown: watch::Receiver<bool>) {
@@ -129,10 +150,8 @@ impl AppService {
                         tracing::warn!("file watcher unavailable, using periodic scan: {err}");
                     })
                     .ok();
-                for root in &roots {
-                    if let Err(err) = self.scan_user_directory(root) {
-                        tracing::warn!("directory scan failed: {err}");
-                    }
+                if let Err(err) = self.update_files(|index| index.scan_directories(&roots)) {
+                    tracing::warn!("directory scan failed: {err}");
                 }
                 next_files = Instant::now() + FILE_REFRESH;
             }
@@ -164,10 +183,14 @@ impl AppService {
                 .paths
                 .iter()
                 .any(|path| !roots.iter().any(|root| path.starts_with(root)));
+            if rescan {
+                if let Err(err) = self.update_files(|index| index.scan_directories(&roots)) {
+                    tracing::warn!("file index refresh failed: {err}");
+                }
+                continue;
+            }
             for root in &roots {
-                let result = if rescan {
-                    self.scan_user_directory(root).map(|_| ())
-                } else if batch.paths.iter().any(|path| path.starts_with(root)) {
+                let result = if batch.paths.iter().any(|path| path.starts_with(root)) {
                     self.update_files(|index| index.compensate(root, &batch).map(|_| ()))
                 } else {
                     continue;
@@ -184,6 +207,22 @@ impl AppService {
 mod tests {
     use super::*;
     use std::{fs, thread};
+
+    #[test]
+    fn desktop_keeps_first_share_after_root_deduplication() {
+        let base = std::env::temp_dir();
+        let desktop = base.join("Desktop");
+        let code = base.join("Code");
+        assert_eq!(
+            roots(vec![
+                desktop.clone(),
+                code.clone(),
+                code.join("src"),
+                desktop.clone()
+            ]),
+            [desktop, code]
+        );
+    }
 
     #[test]
     fn skipped_scan_root_is_reported_separately_from_an_empty_directory() {

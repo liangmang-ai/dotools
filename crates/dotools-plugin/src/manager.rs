@@ -63,10 +63,10 @@ fn missing() -> DomainError {
 fn corrupt() -> DomainError {
     dotools_storage::corrupt_record("inconsistent plugin record or snapshot")
 }
-fn conflict() -> DomainError {
+fn conflict(fields: &[String]) -> DomainError {
     DomainError::new(
         ErrorCode::KeywordConflict,
-        "keyword, alias or hotkey is already reserved; choose a different binding",
+        format!("binding conflict: {}", fields.join(", ")),
     )
 }
 fn verify_id(m: &PluginManifest, id: &str) -> DomainResult<()> {
@@ -284,8 +284,11 @@ impl PluginManager {
     }
 
     fn conflicts(&self, m: &PluginManifest) -> DomainResult<Vec<String>> {
-        if self.apps.conflicts(m)? {
-            return Ok(vec!["installed application".into()]);
+        if let Some(collision) = self.apps.conflict(m)? {
+            return Ok(vec![format!(
+                "{} conflicts with installed application {}",
+                collision.field, collision.application
+            )]);
         }
         self.plugin_conflicts(m)
     }
@@ -497,8 +500,9 @@ impl PluginManager {
                 if let Some(draft_id) = draft_id {
                     let (draft, _) = self.draft(draft_id, ctx.client_id, Some(expected))?;
                     verify_id(&m, &draft.plugin_id)?;
-                    if !self.conflicts(&m)?.is_empty() {
-                        return Err(conflict());
+                    let conflicts = self.conflicts(&m)?;
+                    if !conflicts.is_empty() {
+                        return Err(conflict(&conflicts));
                     }
                     return self.edit_draft(draft, &m);
                 }
@@ -695,8 +699,15 @@ impl PluginManager {
             m.require_current_platform()?;
             self.apps.validate(&m)?;
         }
-        if !self.conflicts(&m)?.is_empty() {
-            return Err(conflict());
+        // A later app installation only affects ranking. Toggling a verified
+        // revision cannot introduce a new trigger or claim an app's priority.
+        let conflicts = if action == "toggle_plugin" {
+            self.plugin_conflicts(&m)?
+        } else {
+            self.conflicts(&m)?
+        };
+        if !conflicts.is_empty() {
+            return Err(conflict(&conflicts));
         }
         let client = intent.ctx.client_id;
         let warnings = m.runtime_warnings();

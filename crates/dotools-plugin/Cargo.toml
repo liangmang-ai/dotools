@@ -15,6 +15,7 @@ workspace = true
 dotools-protocol = { workspace = true }
 dotools-storage = { workspace = true }
 dotools-platform = { workspace = true }
+dotools-search = { workspace = true }
 async-trait = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }

@@ -1619,6 +1619,7 @@ dependencies = [
  "chrono",
  "dotools-platform",
  "dotools-protocol",
+ "dotools-search",
  "dotools-storage",
  "rquickjs",
  "serde",

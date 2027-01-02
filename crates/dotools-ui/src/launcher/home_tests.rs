@@ -642,7 +642,9 @@ fn rapid_preference_toggles_coalesce_to_final_persisted_state(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-async fn home_grid_excludes_ai_shortcut_conflicting_with_discovered_app(cx: &mut TestAppContext) {
+async fn home_grid_keeps_pinned_ai_shortcut_but_search_prioritizes_the_discovered_app(
+    cx: &mut TestAppContext,
+) {
     let (launcher, cx) = setup(cx);
     let service = launcher.read_with(cx, |v, _| v.service.clone());
     let storage = fixture_storage(cx);
@@ -705,7 +707,7 @@ async fn home_grid_excludes_ai_shortcut_conflicting_with_discovered_app(cx: &mut
     // Load Home while the AI shortcut is still eligible so it is rendered on Home.
     launcher.update(cx, |v, cx| v.refresh_search(cx));
     cx.run_until_parked();
-    let stale_item = launcher.read_with(cx, |v, _| {
+    let shortcut_item = launcher.read_with(cx, |v, _| {
         v.home_pinned
             .iter()
             .find(|i| i.id == item_id)
@@ -724,29 +726,21 @@ async fn home_grid_excludes_ai_shortcut_conflicting_with_discovered_app(cx: &mut
         }])
         .unwrap();
 
-    // 1. Live Home Grid automatically invalidates the newly-conflicting shortcut.
-    wait_for(&launcher, cx, |v| {
-        !v.home_pinned.iter().any(|i| i.id == item_id)
-            && !v.home_recent.iter().any(|i| i.id == item_id)
+    cx.run_until_parked();
+    launcher.read_with(cx, |v, _| {
+        assert!(v.home_pinned.iter().any(|i| i.id == item_id))
     });
-
-    // 2. Fresh snapshot excludes the conflicting shortcut from both recent and pinned.
-    let (recent, pinned) = service.home_grid_snapshot_ui(48).unwrap();
+    let (_, pinned) = service.home_grid_snapshot_ui(48).unwrap();
+    let pinned = pinned.iter().find(|item| item.id == item_id).unwrap();
     assert!(
-        !recent.iter().any(|i| i.id == item_id),
-        "conflicting AI shortcut must not appear in Home recent"
+        pinned
+            .subtitle
+            .as_deref()
+            .is_some_and(|s| s.starts_with("AI"))
     );
-    assert!(
-        !pinned.iter().any(|i| i.id == item_id),
-        "conflicting AI shortcut must not appear in Home pinned"
-    );
-
-    // 3. Even activating a stale copy directly is rejected by service-level conflict revalidation.
-    let err = service
-        .activate_ui_item(&stale_item, "", false)
-        .await
-        .unwrap_err();
-    assert_eq!(err.code, dotools_protocol::ErrorCode::KeywordConflict);
+    let results = service.search_local("safari", 2).unwrap();
+    assert_eq!(results[0].kind, ItemKind::Application);
+    assert_eq!(results[1].id, shortcut_item.id);
 }
 
 #[gpui::test]
@@ -807,7 +801,7 @@ async fn index_refresh_during_ime_composition_preserves_home_grid_alignment(
         assert_eq!(v.home_recent[0].id, shortcut_id);
     });
 
-    // Enter uncommitted IME preedit on Home, then discover Safari.app so Home membership
+    // Enter uncommitted IME preedit on Home, then disable the shortcut and refresh the index so membership
     // shifts from [AI Safari, App02, App01] -> [App02, App01] during active composition.
     cx.update(|window, cx| {
         launcher.update(cx, |view, cx| {
@@ -816,6 +810,12 @@ async fn index_refresh_during_ime_composition_preserves_home_grid_alignment(
             });
         });
     });
+    service
+        .manage_shortcut_ui(
+            &service.plugin_record_ui(&plugin_id).unwrap(),
+            dotools_core::ShortcutChange::Toggle(false),
+        )
+        .unwrap();
     service
         .index_discovered_apps(&[
             DiscoveredApp {
@@ -938,7 +938,13 @@ async fn mouse_down_across_index_refresh_never_launches_replacement_card(cx: &mu
         ..Default::default()
     });
 
-    // Discover Safari.app while mouse button is held: AI shortcut vanishes, shifting App01 into slot 1.
+    // Disable the shortcut and refresh the index while mouse button is held: AI shortcut vanishes, shifting App01 into slot 1.
+    service
+        .manage_shortcut_ui(
+            &service.plugin_record_ui(&plugin_id).unwrap(),
+            dotools_core::ShortcutChange::Toggle(false),
+        )
+        .unwrap();
     service
         .index_discovered_apps(&[
             DiscoveredApp {
@@ -1043,7 +1049,13 @@ async fn actions_panel_press_across_index_refresh_never_mutates_replacement_item
         ..Default::default()
     });
 
-    // Discover Safari.app while mouse is held: AI shortcut vanishes and slot 0 shifts to App02.
+    // Disable the shortcut and refresh the index while mouse is held: AI shortcut vanishes and slot 0 shifts to App02.
+    service
+        .manage_shortcut_ui(
+            &service.plugin_record_ui(&plugin_id).unwrap(),
+            dotools_core::ShortcutChange::Toggle(false),
+        )
+        .unwrap();
     service
         .index_discovered_apps(&[
             DiscoveredApp {
@@ -1250,4 +1262,96 @@ fn enter_during_index_refresh_keeps_the_selected_target(cx: &mut TestAppContext)
                 .contains(&expected)
         );
     });
+}
+
+#[gpui::test]
+fn duplicate_home_files_show_folders_and_paths_on_hover_and_keyboard(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    let storage = fixture_storage(cx);
+    cx.simulate_accessibility_activation();
+    for (i, path) in [r"C:\客户一\合同.docx", "/Users/test/客户二/合同.docx"]
+        .into_iter()
+        .enumerate()
+    {
+        let id = ItemId::new(format!("file:{i}"));
+        storage
+            .record_history_launch(
+                &id,
+                ItemKind::File,
+                "合同.docx",
+                None,
+                &ItemTarget::File { path: path.into() },
+            )
+            .unwrap();
+        if i == 0 {
+            storage.mark_history_stale(&id.0, true).unwrap();
+        }
+    }
+    launcher.update(cx, |view, cx| view.refresh_search(cx));
+    cx.run_until_parked();
+    let nodes = super::window_tests::accessibility_nodes(cx);
+    for expected in [
+        r"已失效 · C:\客户一\合同.docx",
+        "/Users/test/客户二/合同.docx",
+    ] {
+        assert!(
+            nodes.iter().any(|node| node["label"] == "合同.docx"
+                && node["role"] == "ListBoxOption"
+                && node["description"] == expected),
+            "{nodes:?}"
+        );
+    }
+    assert!(cx.debug_bounds("home-folder-0").is_some());
+    assert!(cx.debug_bounds("home-folder-1").is_some());
+    let pos = cx.debug_bounds("home-recent-card-1").unwrap().center();
+    cx.simulate_mouse_move(pos, None, Modifiers::none());
+    assert!(cx.debug_bounds("home-path-1").is_some());
+    cx.simulate_keystrokes("right left");
+    assert!(cx.debug_bounds("home-path-0").is_some());
+    assert!(cx.debug_bounds("home-path-1").is_none());
+}
+
+#[gpui::test]
+fn action_panel_keyboard_controls_never_launch_the_app(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    seed_recent_apps(&launcher, cx, 5);
+    let storage = fixture_storage(cx);
+    let first = launcher.read_with(cx, |view, _| view.state.items[0].clone());
+    cx.simulate_keystrokes("tab enter");
+    assert_no_launches(cx);
+    assert_eq!(storage.list_pinned_items().unwrap()[0].item_id, first.id);
+    assert!(cx.debug_bounds("search-actions").is_none());
+    cx.simulate_keystrokes("tab tab escape");
+    assert_no_launches(cx);
+    assert_eq!(storage.list_recent_history(10).unwrap().len(), 5);
+    cx.simulate_keystrokes("tab down enter");
+    assert_no_launches(cx);
+    assert!(
+        !storage
+            .list_recent_history(10)
+            .unwrap()
+            .iter()
+            .any(|item| item.item_id == first.id)
+    );
+    assert_eq!(storage.list_pinned_items().unwrap()[0].item_id, first.id);
+    cx.simulate_input(&first.title);
+    settle_query(cx);
+    cx.simulate_keystrokes("tab right shift-tab enter");
+    assert_no_launches(cx);
+    assert!(storage.list_pinned_items().unwrap().is_empty());
+    cx.simulate_keystrokes("escape");
+    settle_query(cx);
+    cx.simulate_keystrokes("tab tab enter");
+    assert_no_launches(cx);
+    assert_eq!(storage.list_recent_history(10).unwrap().len(), 3);
+
+    let next = storage.list_recent_history(10).unwrap().remove(0);
+    cx.simulate_input(&next.title);
+    settle_query(cx);
+    right_click(cx, "search-row-0");
+    assert!(cx.debug_bounds("item-context-menu").is_some());
+    cx.simulate_keystrokes("tab enter");
+    assert_no_launches(cx);
+    assert!(cx.debug_bounds("item-context-menu").is_none());
+    assert_eq!(storage.list_recent_history(10).unwrap().len(), 2);
 }

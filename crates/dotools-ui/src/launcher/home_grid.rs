@@ -17,6 +17,13 @@ const RESULT_HEIGHT: f32 = 40.0;
 const RESULT_GAP: f32 = 2.0;
 const RESULT_PADDING: f32 = 6.0;
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ItemAction {
+    #[default]
+    TogglePin,
+    RemoveRecent,
+}
+
 impl LauncherWindow {
     /// Returns true when the launcher is displaying the empty-state home grid.
     /// Uses `committed_text()` so uncommitted IME preedit never splits Home cards from `state.items`.
@@ -347,7 +354,12 @@ impl LauncherWindow {
     }
 
     /// Renders an already-validated in-memory `Arc<Image>` (with GPUI decode fallback) or tile.
-    fn render_item_icon(&self, item: &SearchItem, size_px: f32, radius_px: f32) -> AnyElement {
+    pub(super) fn render_item_icon(
+        &self,
+        item: &SearchItem,
+        size_px: f32,
+        radius_px: f32,
+    ) -> AnyElement {
         let (glyph, color_hex) = fallback_icon_tile(item);
         if let ItemTarget::Application { path, .. } = &item.target
             && let Some(image) = self.icon_cache.peek_image(path)
@@ -564,6 +576,7 @@ impl LauncherWindow {
                 .gap(px(6.0));
 
             let recent_count = self.visible_recent_count();
+            let duplicates = super::home_card::duplicate_titles(&self.state.items);
             let has_recent = recent_count > 0;
             let has_pinned = !self.home_pinned.is_empty();
 
@@ -586,6 +599,7 @@ impl LauncherWindow {
                         row_el = row_el.child(self.render_grid_card(
                             item,
                             global_idx,
+                            duplicates.contains(item.title.as_str()),
                             "home-recent-card",
                             cx,
                         ));
@@ -625,6 +639,7 @@ impl LauncherWindow {
                         row_el = row_el.child(self.render_grid_card(
                             item,
                             global_idx,
+                            duplicates.contains(item.title.as_str()),
                             "home-pinned-card",
                             cx,
                         ));
@@ -882,7 +897,7 @@ impl LauncherWindow {
             }))
     }
 
-    fn open_item_menu(
+    pub(super) fn open_item_menu(
         &mut self,
         index: usize,
         position: Point<gpui::Pixels>,
@@ -900,7 +915,57 @@ impl LauncherWindow {
         self.state.locked_home_pinned = self
             .is_home_grid_active(cx)
             .then(|| index >= self.visible_recent_count());
+        self.item_action = ItemAction::default();
         self.item_menu = Some((position, item.clone()));
+        cx.notify();
+    }
+
+    /// Capture arrow keys before the search editor can move its caret.
+    pub(super) fn on_item_action_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        _: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.search_input.read(cx).is_composing()
+            || (event.keystroke.key == "tab" && event.keystroke.modifiers.control)
+        {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "tab" | "left" | "right" | "up" | "down" => {
+                self.item_action = match self.item_action {
+                    ItemAction::TogglePin => ItemAction::RemoveRecent,
+                    ItemAction::RemoveRecent => ItemAction::TogglePin,
+                };
+            }
+            "enter" => {
+                if !event.is_held
+                    && !self.queries.pending
+                    && let Some(item) = self.state.selected_item().cloned()
+                    && self.state.locked_item_id.as_ref() == Some(&item.id)
+                {
+                    self.perform_item_action(self.item_action, item, cx);
+                }
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn perform_item_action(
+        &mut self,
+        action: ItemAction,
+        item: SearchItem,
+        cx: &mut Context<Self>,
+    ) {
+        self.item_menu = None;
+        self.state.actions_panel_open = false;
+        match action {
+            ItemAction::TogglePin => self.toggle_pin_item(item, cx),
+            ItemAction::RemoveRecent => self.remove_history_item(item, cx),
+        }
         cx.notify();
     }
 
@@ -916,14 +981,24 @@ impl LauncherWindow {
         } else {
             "固定到「已固定」"
         };
-        let pin_item = item.clone();
-        let remove_item = item.clone();
-        let action = |name: &'static str, label: &'static str| {
+        let action = |name: &'static str, label: &'static str, kind: ItemAction| {
+            let item = item.clone();
+            let selected = kind == self.item_action;
             div()
                 .id(gpui::SharedString::from(format!("{name}:{}", item.id.0)))
                 .role(gpui::Role::Button)
                 .aria_label(label)
+                .aria_selected(selected)
                 .debug_selector(move || name.into())
+                .border_2()
+                .border_color(rgb(if selected {
+                    self.theme.primary
+                } else {
+                    self.theme.panel
+                }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.perform_item_action(kind, item.clone(), cx);
+                }))
                 .px(px(8.0))
                 .py(px(3.0))
                 .rounded(px(5.0))
@@ -937,24 +1012,14 @@ impl LauncherWindow {
             .flex_shrink_0()
             .gap(px(6.0))
             .child(
-                action("act-pin", pin_label)
+                action("act-pin", pin_label, ItemAction::TogglePin)
                     .bg(rgb(crate::theme::BLUE))
-                    .text_color(rgb(crate::theme::ON_BUTTON))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.item_menu = None;
-                        this.toggle_pin_item(pin_item.clone(), cx);
-                        cx.notify();
-                    })),
+                    .text_color(rgb(crate::theme::ON_BUTTON)),
             )
             .child(
-                action("act-rm-hist", "移出最近使用")
+                action("act-rm-hist", "移出最近使用", ItemAction::RemoveRecent)
                     .bg(rgb(crate::theme::DANGER_BUTTON))
-                    .text_color(rgb(crate::theme::DANGER_TEXT))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.item_menu = None;
-                        this.remove_history_item(remove_item.clone(), cx);
-                        cx.notify();
-                    })),
+                    .text_color(rgb(crate::theme::DANGER_TEXT)),
             )
     }
 
@@ -990,71 +1055,5 @@ impl LauncherWindow {
             });
         });
         self.search_feedback = Some((message.clone(), timer));
-    }
-
-    fn render_grid_card(
-        &self,
-        item: &SearchItem,
-        global_idx: usize,
-        card_prefix: &'static str,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let selected = global_idx == self.state.selected_index;
-        let item_activate = item.clone();
-        let card_selector = format!("{card_prefix}-{global_idx}");
-
-        let hover_bg = rgb(self.theme.card);
-        div()
-            .id(gpui::SharedString::from(format!(
-                "{card_prefix}:{}",
-                item.id.0
-            )))
-            .role(gpui::Role::ListBoxOption)
-            .aria_label(single_line(&item.title))
-            .aria_selected(selected)
-            .debug_selector(move || card_selector.clone())
-            .w(px(80.0))
-            .h(px(86.0))
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(6.0))
-            .p(px(5.0))
-            .rounded(px(10.0))
-            .cursor_pointer()
-            .bg(rgb(if selected {
-                self.theme.selected
-            } else {
-                self.theme.canvas
-            }))
-            .hover(move |s| s.bg(hover_bg))
-            .on_mouse_down(
-                gpui::MouseButton::Right,
-                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
-                    this.open_item_menu(global_idx, event.position, cx);
-                }),
-            )
-            .on_click(
-                cx.listener(move |this, event: &gpui::ClickEvent, _window, cx| {
-                    if event.click_count() == 1 {
-                        this.activate_item(item_activate.clone(), cx);
-                    }
-                }),
-            )
-            .child(self.render_item_icon(item, 40.0, 10.0))
-            .child(
-                div()
-                    .max_w(px(72.0))
-                    .truncate()
-                    .text_size(px(11.0))
-                    .text_color(rgb(if item.stale {
-                        self.theme.secondary
-                    } else {
-                        self.theme.primary
-                    }))
-                    .child(single_line(&item.title)),
-            )
     }
 }

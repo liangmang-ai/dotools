@@ -23,6 +23,7 @@ struct Entry {
     title: Terms,
     aliases: Vec<(String, Terms)>,
     user_keywords: Vec<String>,
+    app_bindings: Vec<String>,
     prefixes: Vec<String>,
     registered: bool,
     pin_order: Option<i64>,
@@ -36,6 +37,7 @@ impl Entry {
             item,
             aliases: Vec::new(),
             user_keywords: Vec::new(),
+            app_bindings: Vec::new(),
             prefixes: Vec::new(),
             registered: false,
             pin_order: None,
@@ -76,6 +78,9 @@ impl Entry {
     fn match_rank(&self, query: &mut Query) -> Option<Rank> {
         if self.user_keywords.contains(&query.text) {
             return Some((5, 0));
+        }
+        if self.app_bindings.contains(&query.binding) {
+            return Some((4, 0));
         }
         if self.aliases.iter().any(|(key, _)| *key == query.text) {
             return Some((
@@ -182,6 +187,7 @@ impl SearchIndex {
                 entry.registered = false;
                 entry.item.stale = true;
                 entry.aliases.clear();
+                entry.app_bindings.clear();
             }
         }
         for entry in snapshot.catalog.into_values() {
@@ -206,7 +212,12 @@ impl SearchIndex {
             target,
         );
         item.icon = app.icon.clone();
-        self.upsert(item, &app.search_names());
+        let names = app.search_names();
+        self.upsert(item, &names);
+        self.catalog.get_mut(&id).expect("indexed app").app_bindings = names
+            .iter()
+            .flat_map(|name| crate::app_bindings(name))
+            .collect();
         id
     }
 
@@ -233,6 +244,15 @@ impl SearchIndex {
             },
         );
         item.icon = m.icon.clone();
+        if origin == PluginOrigin::AiCreated {
+            // Authenticated provenance must precede any author-supplied text.
+            let detail = m
+                .description
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&m.id);
+            item.subtitle = Some(format!("AI · {detail}"));
+        }
         let mut aliases = Vec::new();
         let mut prefixes = Vec::new();
         let mut user_keywords = Vec::new();

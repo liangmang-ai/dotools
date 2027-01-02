@@ -266,6 +266,15 @@ impl AppService {
         self.plugins.current_manifest(record)
     }
 
+    /// Names an application that now takes precedence over this shortcut in search.
+    pub fn conflicting_app_ui(&self, manifest: &PluginManifest) -> DomainResult<Option<String>> {
+        Ok(self
+            .plugins
+            .app_catalog()
+            .conflict(manifest)?
+            .map(|conflict| conflict.application))
+    }
+
     /// Loads a hash-bound prior definition for the local editor only. Never execute it.
     pub fn inspect_manifest_ui(&self, record: &PluginRecord) -> DomainResult<PluginManifest> {
         self.plugins.inspect_manifest_internal(record)

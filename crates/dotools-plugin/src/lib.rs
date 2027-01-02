@@ -11,7 +11,7 @@ pub mod quickjs_worker;
 mod workflow;
 
 pub use actions::{ActionSink, MockActionSink, PlatformActionSink, RunningAppControl};
-pub use catalog::AppCatalog;
+pub use catalog::{AppCatalog, AppConflict};
 pub use manager::{MutationContext, PluginManager, ShortcutChange};
 pub use policy::TriggerBindings;
 pub use workflow::{ExecutionReport, StepResult, StepTrace, WorkflowExecutor};

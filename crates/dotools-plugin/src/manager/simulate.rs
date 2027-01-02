@@ -21,6 +21,7 @@ impl PluginManager {
             preview_view: None,
             warnings: Vec::new(),
         };
+        let stored = matches!(target, TestPluginTarget::ActivePlugin { .. });
         let mut needs_slot = false;
         let m = match target {
             TestPluginTarget::ActivePlugin { plugin_id } => {
@@ -78,9 +79,22 @@ impl PluginManager {
         {
             issue(&mut result, error);
         }
-        result.keyword_conflicts = self.conflicts(&m)?;
+        result.keyword_conflicts = if stored {
+            // Discovery may add a higher-ranked app after this revision was saved.
+            // Running an existing command does not claim a new binding.
+            if let Some(collision) = self.apps.conflict(&m)? {
+                result.warnings.push(format!(
+                    "{} overlaps with installed application {}. The application ranks first.",
+                    collision.field, collision.application
+                ));
+            }
+            self.plugin_conflicts(&m)?
+        } else {
+            self.conflicts(&m)?
+        };
         if !result.keyword_conflicts.is_empty() {
-            issue(&mut result, conflict());
+            let error = conflict(&result.keyword_conflicts);
+            issue(&mut result, error);
         }
         if m.runtime != PluginRuntime::Declarative {
             result.warnings.push(
