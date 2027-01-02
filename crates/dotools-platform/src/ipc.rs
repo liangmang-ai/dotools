@@ -14,6 +14,15 @@ pub struct SingleInstanceLock {
     _file: File,
 }
 
+#[cfg(unix)]
+impl Drop for SingleInstanceLock {
+    fn drop(&mut self) {
+        // Clear the startup hint while still holding the exclusive lock.
+        // Never unlink the file: concurrent opens must observe the same inode.
+        let _ = self._file.set_len(0);
+    }
+}
+
 impl SingleInstanceLock {
     pub fn try_acquire(data_root: &Path) -> DomainResult<Self> {
         let run_dir = data_root.join("run");

@@ -907,3 +907,21 @@ async fn auto_wake_host_survives_proxy_shutdown() {
     wait_for(root.0.join("survived")).await;
     assert_eq!(fs::read_to_string(root.0.join("ready")).unwrap(), "true");
 }
+
+#[tokio::test]
+async fn auto_wake_reports_early_host_failure_before_the_poll_deadline() {
+    let root = Root::new();
+    let host = root.with_policy(AutoWakeConfig::Enabled {
+        binary: std::env::current_exe().unwrap(),
+        args: vec!["--invalid-host-startup-argument".into()],
+        timeout: Duration::from_secs(10),
+        poll_interval: Duration::from_secs(5),
+    });
+    let failed = timeout(Duration::from_secs(3), host.command(IpcCommand::Ping))
+        .await
+        .expect("early failure should wake the client immediately")
+        .unwrap_err();
+    assert_eq!(failed.code, ErrorCode::HostNotRunning);
+    assert!(failed.message.contains("exited"), "{failed:?}");
+    assert!(!root.0.exists());
+}
