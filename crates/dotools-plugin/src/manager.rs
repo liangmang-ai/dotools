@@ -1026,7 +1026,20 @@ impl PluginManager {
         Ok(op)
     }
 
-    /// Run during host startup and periodically to reconcile interrupted decisions and expiry.
+    /// Called under the same writer as a decision. Skip the startup-only
+    /// candidate directory scan during regular queries.
+    pub fn expire_approvals_internal(&self) -> DomainResult<()> {
+        let _guard = writer()?;
+        let now = Utc::now();
+        for approval in self.store.list_pending_approvals()? {
+            if approval.expires_at <= now {
+                self.decide(&approval.operation_id, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reconcile interrupted decisions and sweep orphan candidates at startup.
     pub fn reconcile_approvals_internal(&self) -> DomainResult<usize> {
         let _guard = writer()?;
         let mut count = 0;

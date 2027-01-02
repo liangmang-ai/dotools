@@ -442,6 +442,9 @@ fn run_host(
                 tokio::select! {
                     _ = shutdown_rx.changed() => break,
                     _ = rem_tick.tick() => {
+                        if let Err(e) = svc.expire_approvals() {
+                            tracing::warn!("approval expiry failed: {e}");
+                        }
                         if let Err(e) = svc.reminders.reconcile_due(chrono::Utc::now()).await {
                             tracing::warn!("reminder reconcile error: {e}");
                         }

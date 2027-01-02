@@ -488,7 +488,12 @@ impl AppService {
     }
 
     pub fn list_pending_approvals_ui(&self) -> DomainResult<Vec<ApprovalRecord>> {
+        self.expire_approvals()?;
         self.storage.list_pending_approvals()
+    }
+
+    pub fn expire_approvals(&self) -> DomainResult<()> {
+        self.plugins.expire_approvals_internal()
     }
 
     pub fn preview_approval_ui(&self, operation_id: &str) -> DomainResult<ApprovalPreview> {
@@ -994,6 +999,7 @@ impl AppService {
                 Ok(IpcPayload::Logs { lines })
             }
             IpcCommand::GetOperation { operation_id } => {
+                self.expire_approvals()?;
                 let op = self.storage.get_operation(&operation_id)?.ok_or_else(|| {
                     DomainError::new(
                         ErrorCode::NotFound,
@@ -1009,6 +1015,7 @@ impl AppService {
                 Ok(IpcPayload::Operation { operation: op })
             }
             IpcCommand::ListPendingOperations => {
+                self.expire_approvals()?;
                 let operations = self
                     .storage
                     .list_pending_operations(Some(authenticated_client_id))?;
@@ -1350,7 +1357,7 @@ impl AppService {
             .plugins
             .list_plugins(None, Some(PluginStatus::Active), None)?
             .len();
-        let pending_approvals = self.storage.list_pending_approvals()?.len();
+        let pending_approvals = self.list_pending_approvals_ui()?.len();
         let active_reminders = self.storage.list_reminders(false)?.len();
         let connected_mcp_clients = self.storage.list_mcp_clients()?;
         let notification_permission = self.notifier.permission_status().await;
