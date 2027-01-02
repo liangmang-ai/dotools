@@ -196,6 +196,21 @@ async fn later_app_discovery_keeps_ai_shortcuts_visible_below_the_app_and_manage
         .unwrap();
     let ctx = MutationContext::new("agent");
     let m = &service.plugins;
+    let preview = |target| m.test_plugin("agent", target, None);
+    let stored = preview(dotools_protocol::TestPluginTarget::ActivePlugin {
+        plugin_id: "tools-url".to_owned(),
+    })
+    .await
+    .unwrap();
+    assert!(stored.valid, "{:?}", stored.issues);
+    assert!(stored.warnings.iter().any(|w| w.contains("Open website")));
+    let proposal = preview(dotools_protocol::TestPluginTarget::CandidateJson {
+        manifest_json: shortcut().to_string(),
+    })
+    .await
+    .unwrap();
+    assert!(!proposal.valid);
+    assert!(!proposal.keyword_conflicts.is_empty());
     m.toggle_plugin(ctx, "tools-url", false, 1).unwrap();
     m.toggle_plugin(ctx, "tools-url", true, 2).unwrap();
     let rec = m.get_plugin("tools-url").unwrap();
