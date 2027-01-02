@@ -53,9 +53,9 @@ impl Session {
     }
 }
 
-const RETRY_DELAY: Duration = Duration::from_millis(100);
+pub(crate) const RETRY_DELAY: Duration = Duration::from_millis(100);
 
-async fn back_off(delay: &mut Duration) {
+pub(crate) async fn back_off(delay: &mut Duration) {
     tokio::time::sleep(*delay).await;
     *delay = (*delay * 2).min(Duration::from_secs(3));
 }

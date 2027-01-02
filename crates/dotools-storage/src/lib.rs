@@ -198,7 +198,7 @@ impl Storage {
         // Never unlink a snapshot until its deletion transaction has committed.
         // Maintenance failure must not keep an otherwise healthy host offline.
         if let Err(error) = prune_history(&mut conn) {
-            tracing::warn!("history retention deferred until next startup: {error}");
+            tracing::warn!("history retention deferred until next maintenance: {error}");
         }
         let _ = plugins::cleanup_orphan_snapshots(&conn, &paths)?;
         Ok(Self {
@@ -248,6 +248,19 @@ impl Storage {
     pub fn cleanup_orphan_snapshots(&self) -> DomainResult<usize> {
         let conn = self.lock_conn()?;
         plugins::cleanup_orphan_snapshots(&conn, &self.paths)
+    }
+
+    /// Run the daily retention pass. Keep the writer lock until orphan cleanup
+    /// finishes and unlink superseded snapshots only after the SQL commit.
+    pub fn maintain_history(&self) -> DomainResult<()> {
+        let mut conn = self.lock_conn()?;
+        prune_history(&mut conn)?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(plugins::storage_err)?;
+        plugins::cleanup_orphan_snapshots(&tx, &self.paths)?;
+        migrations::snapshots::cleanup(&tx, &self.paths)?;
+        tx.commit().map_err(plugins::storage_err)
     }
 
     // --- Reminders ---
@@ -319,13 +332,13 @@ impl Storage {
         reminders::claim_and_reschedule(&mut conn, now, next)
     }
 
-    /// Restore daily schedules interrupted by a previous host version.
-    pub fn restore_daily_schedules(
+    /// Restore daily schedules and close interrupted one-shots at startup.
+    pub fn recover_schedules(
         &self,
         next: impl Fn(&ReminderDefinition, DateTime<Utc>) -> DomainResult<ReminderOccurrence>,
     ) -> DomainResult<()> {
         let mut conn = self.lock_conn()?;
-        reminders::restore_daily_schedules(&mut conn, next)
+        reminders::recover_schedules(&mut conn, next)
     }
 
     /// Re-evaluate active, unclaimed reminders after a system time zone change.
@@ -359,8 +372,8 @@ impl Storage {
         reminder_id: &str,
         expected_revision: u64,
     ) -> DomainResult<()> {
-        let mut conn = self.lock_conn()?;
-        reminders::complete_reminder_if_revision(&mut conn, reminder_id, expected_revision)
+        let conn = self.lock_conn()?;
+        reminders::complete_reminder_if_revision(&conn, reminder_id, expected_revision)
     }
 
     /// Changes the current definition and replaces its pending occurrence atomically.

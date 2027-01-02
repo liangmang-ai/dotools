@@ -402,10 +402,15 @@ pub fn update_reminder_cas_with_occurrence(
     current.updated_at = now;
 
     let new_occ = new_occurrence_builder(&current, preserved_fire_at)?;
+    // A quarantined time must be replaced explicitly. Never re-enable on a
+    // title-only edit, or before a new occurrence can be committed atomically.
+    if current.status == ReminderDefinitionStatus::Paused && schedule_changed && new_occ.is_some() {
+        current.status = ReminderDefinitionStatus::Enabled;
+    }
 
     let sched_s = serde_json::to_string(&current.schedule).map_err(ser_err)?;
     tx.execute(
-        "UPDATE reminders SET title = ?1, body = ?2, schedule_json = ?3, revision = ?4, updated_at = ?5 WHERE id = ?6",
+        "UPDATE reminders SET title = ?1, body = ?2, schedule_json = ?3, revision = ?4, updated_at = ?5, status = ?7 WHERE id = ?6",
         params![
             current.title,
             current.body,
@@ -413,6 +418,7 @@ pub fn update_reminder_cas_with_occurrence(
             current.revision as i64,
             now_str,
             reminder_id,
+            serde_json::to_string(&current.status).map_err(ser_err)?,
         ],
     )
     .map_err(storage_err)?;
@@ -474,7 +480,7 @@ pub fn update_reminder_cas(
 
 /// Marks a one-shot reminder definition as Completed after its occurrence finishes.
 pub fn complete_reminder_if_revision(
-    conn: &mut Connection,
+    conn: &Connection,
     reminder_id: &str,
     expected_revision: u64,
 ) -> DomainResult<()> {
@@ -646,7 +652,7 @@ pub(crate) fn claim_and_reschedule(
     Ok(None)
 }
 
-pub(crate) fn restore_daily_schedules(
+pub(crate) fn recover_schedules(
     conn: &mut Connection,
     next: impl Fn(&ReminderDefinition, DateTime<Utc>) -> DomainResult<ReminderOccurrence>,
 ) -> DomainResult<()> {
@@ -657,7 +663,8 @@ pub(crate) fn restore_daily_schedules(
         let mut statement = tx.prepare(
             r#"SELECT r.id, r.title, r.body, r.schedule_json, r.status, r.missed_policy,
                       r.on_click_action_json, r.revision, r.created_by_client, r.created_at,
-                      r.updated_at, MAX(o.scheduled_for_ms)
+                      r.updated_at, MAX(o.scheduled_for_ms),
+                      COUNT(*) FILTER (WHERE o.status = '"outcome_unknown"') > 0
                FROM reminders r LEFT JOIN reminder_occurrences o
                  ON o.reminder_id = r.id AND o.definition_revision = r.revision
                WHERE r.status = '"enabled"' GROUP BY r.id
@@ -666,7 +673,11 @@ pub(crate) fn restore_daily_schedules(
         let mut missing = Vec::new();
         for row in statement
             .query_map([], |row| {
-                Ok((row_to_reminder(row)?, row.get::<_, Option<i64>>(11)?))
+                Ok((
+                    row_to_reminder(row)?,
+                    row.get::<_, Option<i64>>(11)?,
+                    row.get::<_, bool>(12)?,
+                ))
             })
             .map_err(storage_err)?
         {
@@ -674,8 +685,13 @@ pub(crate) fn restore_daily_schedules(
         }
         missing
     };
-    for (def, last) in missing {
+    for (def, last, interrupted) in missing {
         if !matches!(def.schedule, ScheduleSpec::Daily { .. }) {
+            // A previous host could have exited after sending but before
+            // recording a receipt. Retain the ambiguous claim, never resend.
+            if interrupted {
+                complete_reminder_if_revision(&tx, &def.id, def.revision)?;
+            }
             continue;
         }
         // Never re-send an ambiguous claim. An overdue successor is still

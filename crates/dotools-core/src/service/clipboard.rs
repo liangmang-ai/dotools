@@ -161,7 +161,7 @@ impl AppService {
 
     /// Run OS reads and SQLite work sequentially on the blocking pool, away
     /// from the reminder scheduler. A delayed poll must not create a backlog.
-    pub async fn monitor_clipboard(
+    pub(super) async fn run_clipboard(
         self: Arc<Self>,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) {
@@ -199,7 +199,8 @@ impl AppService {
             match result {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => tracing::warn!("clipboard monitor failed: {err}"),
-                Err(err) => tracing::error!("clipboard worker failed: {err}"),
+                // Let the supervisor report the interruption and apply backoff.
+                Err(_) => return,
             }
         }
     }

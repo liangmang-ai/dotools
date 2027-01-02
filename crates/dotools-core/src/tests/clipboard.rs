@@ -174,6 +174,7 @@ struct CountingClipboard {
     inner: TestClipboard,
     frontmost: std::sync::Mutex<Option<ForegroundWindowIdentity>>,
     report_reader: Option<tokio::sync::mpsc::UnboundedSender<std::thread::ThreadId>>,
+    panic_once: AtomicBool,
     generation: AtomicU64,
     sensitive: AtomicBool,
     change_during_read: AtomicBool,
@@ -187,6 +188,10 @@ impl ClipboardBackend for CountingClipboard {
         Ok(Some(self.generation.load(Ordering::SeqCst)))
     }
     fn read_text(&self) -> DomainResult<Option<String>> {
+        assert!(
+            !self.panic_once.swap(false, Ordering::SeqCst),
+            "injected clipboard failure"
+        );
         if let Some(sender) = &self.report_reader {
             let _ = sender.send(std::thread::current().id());
         }
@@ -275,6 +280,42 @@ fn unchanged_generations_are_not_read_and_unstable_snapshots_are_discarded() {
     assert_eq!(svc.storage.list_clipboard(None, 10).unwrap().len(), 1);
     drop(svc);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn clipboard_monitor_recovers_after_a_blocking_backend_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sender, mut reads) = tokio::sync::mpsc::unbounded_channel();
+    let clipboard = Arc::new(CountingClipboard {
+        report_reader: Some(sender),
+        ..Default::default()
+    });
+    let svc = reopen(dir.path(), clipboard.clone());
+    let mut policy = svc.clipboard_policy();
+    policy.enabled = true;
+    svc.set_clipboard_policy(policy).unwrap();
+    clipboard.write_text("example").unwrap();
+    clipboard.panic_once.store(true, Ordering::SeqCst);
+    let (shutdown, rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(svc.clone().monitor_clipboard(rx));
+    tokio::time::timeout(std::time::Duration::from_secs(5), reads.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let report = svc.diagnostics_report().await.unwrap();
+    assert_eq!(report.clipboard_worker.interruptions, 1);
+    assert!(report.clipboard_worker.running);
+    assert_eq!(report.reminder_worker.interruptions, 0);
+    shutdown.send(true).unwrap();
+    task.await.unwrap();
+    assert_eq!(svc.storage.list_clipboard(None, 10).unwrap().len(), 1);
+    assert!(
+        !svc.diagnostics_report()
+            .await
+            .unwrap()
+            .clipboard_worker
+            .running
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

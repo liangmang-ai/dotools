@@ -294,6 +294,39 @@ async fn reminder_text_limits_apply_on_create_and_update() {
 }
 
 #[tokio::test]
+async fn startup_ends_interrupted_one_shot_without_replaying_it() {
+    let (service, id, due) = once([]).await;
+    service
+        .storage
+        .claim_and_reschedule(due, |_, _| Ok(None))
+        .unwrap()
+        .unwrap();
+    let path = service.storage.paths().root.clone();
+    drop(service);
+    let notifier = Arc::new(Notifier::default());
+    for _ in 0..2 {
+        let restarted = ReminderService::new(Storage::open(&path).unwrap(), notifier.clone());
+        assert_eq!(
+            restarted
+                .reconcile_due(due + Duration::days(10))
+                .await
+                .unwrap(),
+            0
+        );
+        let storage = &restarted.storage;
+        assert_eq!(
+            storage.get_reminder(&id).unwrap().unwrap().status,
+            ReminderDefinitionStatus::Completed
+        );
+        assert!(storage.list_reminders(false).unwrap().is_empty());
+        let events = storage.list_occurrences(Some(&id)).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].status, OccurrenceStatus::OutcomeUnknown);
+        assert!(notifier.sent.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn metadata_edits_never_rearm_a_claimed_one_shot() {
     let (service, id, due) = once([]).await;
     let (edited, pending, _) = service

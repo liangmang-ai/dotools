@@ -109,7 +109,8 @@ mod tests {
     #[async_trait]
     impl NotificationBackend for TestNotifier {
         async fn permission_status(&self) -> NotificationPermissionStatus {
-            if let Some(check) = self.on_permission_check.lock().unwrap().take() {
+            let check = self.on_permission_check.lock().unwrap().take();
+            if let Some(check) = check {
                 check();
             }
             self.permission

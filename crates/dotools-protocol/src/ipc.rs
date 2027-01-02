@@ -499,8 +499,19 @@ pub struct TestPluginResult {
     pub warnings: Vec<String>,
 }
 
+/// Host task health, independent of whether the feature is enabled by policy.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundTaskStatus {
+    pub running: bool,
+    pub interruptions: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnosticReport {
+    #[serde(default)]
+    pub reminder_worker: BackgroundTaskStatus,
+    #[serde(default)]
+    pub clipboard_worker: BackgroundTaskStatus,
     /// A local query failed or corrupt rows were skipped since startup.
     #[serde(default)]
     pub storage_degraded: bool,

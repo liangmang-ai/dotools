@@ -39,6 +39,7 @@ impl LauncherWindow {
                         matches!(
                             def.status,
                             ReminderDefinitionStatus::Enabled
+                                | ReminderDefinitionStatus::Paused
                                 | ReminderDefinitionStatus::Failed
                                 | ReminderDefinitionStatus::Completed
                         )
@@ -334,14 +335,21 @@ impl LauncherWindow {
                                         .child(info),
                                 ),
                         )
-                        .when(rem.status == ReminderDefinitionStatus::Enabled, |row| {
-                            row.child(controls::button(
-                                format!("reminder-edit-{idx}"),
-                                crate::messages::edit(),
-                                cx,
-                                move |this, cx| this.open_reminder_editor(Some(&edit), cx),
-                            ))
-                        })
+                        .when(
+                            matches!(
+                                rem.status,
+                                ReminderDefinitionStatus::Enabled
+                                    | ReminderDefinitionStatus::Paused
+                            ),
+                            |row| {
+                                row.child(controls::button(
+                                    format!("reminder-edit-{idx}"),
+                                    crate::messages::edit(),
+                                    cx,
+                                    move |this, cx| this.open_reminder_editor(Some(&edit), cx),
+                                ))
+                            },
+                        )
                         .when(rem.status != ReminderDefinitionStatus::Completed, |row| {
                             row.child(
                                 div()

@@ -336,7 +336,7 @@ pub fn set_mcp_pairing(
 pub(crate) fn prune_unused_clients(conn: &Connection) -> DomainResult<()> {
     let mut stmt = conn.prepare(
         "SELECT client_id, grants_json FROM mcp_clients AS c
-         WHERE client_id GLOB 'mcp-*' AND julianday(last_seen_at) < julianday('now','-90 days')
+         WHERE client_id GLOB 'mcp-*' AND julianday(COALESCE(last_seen_at, updated_at)) < julianday('now','-90 days')
          AND NOT EXISTS (SELECT 1 FROM host_settings
              WHERE key = 'mcp.pair.' || c.client_id OR (key GLOB 'mcp.pair.*' AND value=c.client_id))
          AND NOT EXISTS (SELECT 1 FROM reminders WHERE created_by_client=c.client_id)

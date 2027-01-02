@@ -1,5 +1,26 @@
 DELETE FROM idempotency_records WHERE julianday(created_at) < julianday('now', '-30 days');
 DELETE FROM audit_logs WHERE julianday(created_at) < julianday('now', '-180 days');
+-- Legacy expiry records sometimes have no decision timestamp.
+DELETE FROM approvals
+WHERE status IN ('"approved"', '"rejected"', '"expired"', '"cancelled"')
+  AND julianday(COALESCE(decided_at, expires_at)) < julianday('now', '-180 days');
+
+-- Retain the last attempt and the two retries even after a long suspension.
+-- A resumed scheduler uses those receipts to avoid resetting the retry budget.
+WITH attempts AS (
+    SELECT occurrence_id, updated_at,
+           row_number() OVER (
+               PARTITION BY reminder_id
+               ORDER BY definition_revision DESC, julianday(updated_at) DESC, rowid DESC
+           ) AS position
+    FROM reminder_occurrences
+    WHERE status IN ('"submitted"', '"delivered"', '"failed"', '"missed"', '"outcome_unknown"')
+)
+DELETE FROM reminder_occurrences WHERE occurrence_id IN (
+    SELECT occurrence_id FROM attempts
+    WHERE position > 3 AND julianday(updated_at) < julianday('now', '-180 days')
+);
+
 DELETE FROM plugin_drafts
 WHERE julianday(expires_at) < julianday('now')
   AND locked = 0 AND user_taken_over = 0

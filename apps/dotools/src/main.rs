@@ -477,7 +477,7 @@ fn run_host(
         Err(e) => return failure(dotools_ui::startup::ipc(e)),
     };
 
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     // Supervised IPC server
     let ipc_task = {
@@ -503,22 +503,8 @@ fn run_host(
 
     // Clipboard access can block on another app. Never delay reminder delivery.
     let clipboard_task = rt.spawn(service.clone().monitor_clipboard(shutdown_rx.clone()));
-    let bg_task = {
-        let svc = service.clone();
-        rt.spawn(async move {
-            let mut rem_tick = tokio::time::interval(Duration::from_secs(5));
-            loop {
-                tokio::select! {
-                    _ = shutdown_rx.changed() => break,
-                    _ = rem_tick.tick() => {
-                        if let Err(e) = svc.reconcile_reminders(chrono::Utc::now()).await {
-                            tracing::warn!("reminder reconcile error: {e}");
-                        }
-                    }
-                }
-            }
-        })
-    };
+    let retention_task = rt.spawn(service.clone().maintain_history(shutdown_rx.clone()));
+    let bg_task = rt.spawn(service.clone().monitor_reminders(shutdown_rx));
 
     let handle = rt.handle().clone();
     let finish = move || {
@@ -530,7 +516,7 @@ fn run_host(
                     let _ = task.await;
                 }
             };
-            let _ = tokio::join!(ipc_task, bg_task, clipboard_task, index);
+            let _ = tokio::join!(ipc_task, bg_task, clipboard_task, retention_task, index);
         });
         drop(instance_lock);
     };

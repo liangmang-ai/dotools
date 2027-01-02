@@ -250,6 +250,70 @@ fn stale_clipboard_pin_reports_the_error(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn paused_reminders_can_be_removed_or_rescheduled_with_a_new_time(cx: &mut TestAppContext) {
+    use dotools_protocol::{ReminderDefinition, ReminderDefinitionStatus};
+    let (view, cx) = setup(cx);
+    let storage = super::window_tests::fixture_storage(cx);
+    let now = chrono::Utc::now();
+    for id in ["remove", "resume"] {
+        storage
+            .insert_reminder_with_occurrence(
+                &ReminderDefinition {
+                    id: id.into(),
+                    title: id.into(),
+                    status: ReminderDefinitionStatus::Paused,
+                    schedule: ScheduleSpec::RelativeSeconds { delay_seconds: 60 },
+                    revision: 1,
+                    body: None,
+                    missed_policy: Default::default(),
+                    on_click_action: None,
+                    created_by_client: None,
+                    created_at: now,
+                    updated_at: now,
+                },
+                None,
+            )
+            .unwrap();
+    }
+    view.update(cx, |v, cx| v.switch_view(LauncherView::Reminders, cx));
+    wait_for(&view, cx, |v| v.reminder_page.items.len() == 2);
+    view.read_with(cx, |v, _| {
+        let info = &v.reminder_page.info["resume"];
+        assert!(
+            info.contains("已暂停") && info.contains("时间无效"),
+            "{info}"
+        );
+    });
+    click(cx, "reminder-delete-0");
+    click(cx, "removal-confirm");
+    wait_for(&view, cx, |v| v.reminder_page.items.len() == 1);
+    assert_eq!(
+        storage.get_reminder("remove").unwrap().unwrap().status,
+        ReminderDefinitionStatus::Cancelled
+    );
+    click(cx, "reminder-edit-0");
+    click(cx, "rem-save");
+    assert!(cx.debug_bounds("rem-save").is_some());
+    assert!(storage.list_reminders(false).unwrap().is_empty());
+    click(cx, "rem-field-1");
+    cx.simulate_input("5m");
+    click(cx, "rem-save");
+    wait_for(&view, cx, |v| {
+        v.reminder_page.items[0].status == ReminderDefinitionStatus::Enabled
+    });
+    let active = storage.list_reminders(false).unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].revision, 2);
+    assert_eq!(
+        active[0].schedule,
+        ScheduleSpec::RelativeSeconds { delay_seconds: 300 }
+    );
+    let events = storage.list_occurrences(Some("resume")).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].definition_revision, 2);
+}
+
+#[gpui::test]
 async fn stale_reminder_cancellation_leaves_new_revision_intact(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx);
     let service = view.read_with(cx, |v, _| v.service.clone());
@@ -337,6 +401,34 @@ fn schedule_and_edit_a_daily_reminder_from_the_window(cx: &mut TestAppContext) {
             }
         );
     });
+}
+
+#[gpui::test]
+async fn interrupted_reminder_shows_terminal_uncertainty_and_user_check(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let svc = view.read_with(cx, |v, _| v.service.clone());
+    let mut def = svc
+        .create_reminder_ui(
+            "Meeting".into(),
+            ScheduleSpec::RelativeSeconds { delay_seconds: 1 },
+        )
+        .await
+        .unwrap();
+    let storage = super::window_tests::fixture_storage(cx);
+    let mut event = storage
+        .list_occurrences(Some(&def.id))
+        .unwrap()
+        .pop()
+        .unwrap();
+    event.status = dotools_protocol::OccurrenceStatus::OutcomeUnknown;
+    def.status = dotools_protocol::ReminderDefinitionStatus::Completed;
+    let info = super::reminder_details::descriptions(std::slice::from_ref(&def), &[event]);
+    let line = &info[&def.id];
+    assert!(
+        line.contains("结果未知") && line.contains("已结束") && line.contains("请确认"),
+        "{line}"
+    );
+    assert!(!line.contains("下次"));
 }
 
 #[gpui::test]
