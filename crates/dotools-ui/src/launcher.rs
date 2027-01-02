@@ -30,6 +30,7 @@ mod mcp_tests;
 
 const MAX_VISIBLE_SEARCH_ITEMS: usize = 9;
 const CLIPBOARD_PAGE_SIZE: usize = 30;
+const HOTKEY_NOTIFICATION_TAG: &str = "hotkey-conflict";
 const APPROVAL_NOTIFICATION_TAG: &str = "approvals";
 
 #[cfg(all(test, debug_assertions))]
@@ -146,13 +147,18 @@ impl LauncherWindow {
         cx.set_app_identity("ai.liangmang.dotools", "DoTools");
         if let Some(handle) = window.window_handle().downcast::<Self>() {
             cx.on_system_notification_response(move |response, cx| {
-                if response.tag == APPROVAL_NOTIFICATION_TAG {
-                    let _ = handle.update(cx, |view, window, cx| {
-                        crate::show_native_window(window, cx);
-                        view.on_window_shown(window, cx);
-                        view.switch_view(LauncherView::Approvals, cx);
-                    });
-                }
+                let target = if response.tag == APPROVAL_NOTIFICATION_TAG {
+                    LauncherView::Approvals
+                } else if response.tag == HOTKEY_NOTIFICATION_TAG {
+                    LauncherView::Diagnostics
+                } else {
+                    return;
+                };
+                let _ = handle.update(cx, |view, window, cx| {
+                    crate::show_native_window(window, cx);
+                    view.on_window_shown(window, cx);
+                    view.switch_view(target, cx);
+                });
             });
         }
         let mcp_guard = service.mcp_write_guard();
@@ -197,6 +203,19 @@ impl LauncherWindow {
         this.refresh_search("");
         this.refresh_approvals();
         this.update_approval_badge(cx);
+        if cx
+            .try_global::<crate::ShellGlobal>()
+            .is_some_and(|shell| shell.0.active_name().is_none())
+        {
+            this.switch_view(LauncherView::Diagnostics, cx);
+            this.state.status_message = Some("热键不可用，请在诊断页更换组合键".into());
+            cx.show_system_notification(gpui::SystemNotification {
+                tag: HOTKEY_NOTIFICATION_TAG.into(),
+                title: "DoTools · 启动热键未注册".into(),
+                body: "组合键可能被占用。点击通知或通过托盘打开诊断页更换。".into(),
+                actions: Vec::new(),
+            });
+        }
         this
     }
 
@@ -2384,8 +2403,94 @@ impl LauncherWindow {
         container
     }
 
-    fn render_diagnostics_body(&self) -> impl IntoElement {
-        let mut container = div().flex().flex_col().flex_1().p(px(14.0)).gap(px(6.0));
+    fn save_hotkey(&mut self, key: &str, cx: &mut Context<Self>) {
+        if cx.try_global::<crate::ShellGlobal>().is_none() {
+            self.state.status_message = Some("系统热键服务不可用".into());
+        } else {
+            let shell = &mut cx.global_mut::<crate::ShellGlobal>().0;
+            let result = shell.change_hotkey(key, |name| {
+                self.service
+                    .storage
+                    .set_host_setting(crate::tray::HOTKEY_SETTING, name)
+                    .is_ok()
+            });
+            self.service
+                .set_hotkey_registered(shell.active_name().is_some());
+            self.state.status_message = Some(match result {
+                Ok(name) => {
+                    cx.dismiss_system_notification(HOTKEY_NOTIFICATION_TAG)
+                        .detach();
+                    self.tab_inputs.remove(&LauncherView::Diagnostics);
+                    self.restore_tab_input(cx);
+                    format!("已保存启动热键 {name}")
+                }
+                Err(message) => message.into(),
+            });
+            self.refresh_diagnostics_async(cx);
+        }
+        cx.notify();
+    }
+
+    fn render_diagnostics_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let key = cx
+            .try_global::<crate::ShellGlobal>()
+            .and_then(|shell| shell.0.active_name());
+        let status = key
+            .as_ref()
+            .map(|name| format!("启动热键 {name}"))
+            .unwrap_or_else(|| "启动热键未注册 · 请换键".into());
+        let mut container = div()
+            .id("diagnostics-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(px(14.0))
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .bg(rgb(0x1c2028))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if key.is_some() {
+                                rgb(0x93c5fd)
+                            } else {
+                                rgb(0xfbbf24)
+                            })
+                            .child(status),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(rgb(0xd1d5db))
+                            .child("在顶部输入组合键，如 Ctrl+Shift+K"),
+                    )
+                    .child(management::button(
+                        "hotkey-save",
+                        "保存热键",
+                        cx,
+                        |this, cx| {
+                            let key = this.search_input.read(cx).text().to_owned();
+                            this.save_hotkey(&key, cx);
+                        },
+                    ))
+                    .child(management::button(
+                        "hotkey-reset",
+                        "恢复默认",
+                        cx,
+                        |this, cx| this.save_hotkey(crate::tray::DEFAULT_HOTKEY, cx),
+                    )),
+            );
         if let Some(ref d) = self.diagnostics {
             let rows = [
                 (
@@ -2393,7 +2498,6 @@ impl LauncherWindow {
                     format!("v{} ({}/{})", d.version, d.os, d.arch),
                 ),
                 ("安全模式", format!("{}", d.safe_mode)),
-                ("全局快捷键", format!("{}", d.hotkey_registered)),
                 ("通知权限", format!("{:?}", d.notification_permission)),
                 (
                     "索引规模",
@@ -2415,6 +2519,7 @@ impl LauncherWindow {
                 container = container.child(
                     div()
                         .flex()
+                        .flex_shrink_0()
                         .justify_between()
                         .px(px(10.0))
                         .py(px(6.0))
@@ -2589,7 +2694,7 @@ impl Render for LauncherWindow {
                 LauncherView::Reminders => self.render_reminders_body(cx).into_any_element(),
                 LauncherView::Approvals => self.render_approvals_body(cx).into_any_element(),
                 LauncherView::Mcp => self.render_mcp_body(cx).into_any_element(),
-                LauncherView::Diagnostics => self.render_diagnostics_body().into_any_element(),
+                LauncherView::Diagnostics => self.render_diagnostics_body(cx).into_any_element(),
             })
             .child(
                 // Footer status bar

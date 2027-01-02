@@ -1,6 +1,10 @@
 use global_hotkey::{
     GlobalHotKeyManager,
-    hotkey::{Code, HotKey, Modifiers},
+    hotkey::{HotKey, Modifiers},
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
 };
 use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder,
@@ -17,51 +21,167 @@ pub struct TrayMenuIds {
     pub quit_id: String,
 }
 
-/// Holds live OS global hotkey manager and tray icon handles for the lifetime of the GUI host.
+pub(crate) const HOTKEY_SETTING: &str = "launcher.hotkey";
+pub(crate) const DEFAULT_HOTKEY: &str = "Alt+Space";
+
+pub(crate) trait HotkeyRegistrar {
+    fn register(&self, key: HotKey) -> bool;
+    fn unregister(&self, key: HotKey) -> bool;
+}
+
+impl HotkeyRegistrar for GlobalHotKeyManager {
+    fn register(&self, key: HotKey) -> bool {
+        GlobalHotKeyManager::register(self, key).is_ok()
+    }
+
+    fn unregister(&self, key: HotKey) -> bool {
+        GlobalHotKeyManager::unregister(self, key).is_ok()
+    }
+}
+
+fn parse_key(input: &str) -> Result<HotKey, &'static str> {
+    let key = input
+        .trim()
+        .parse::<HotKey>()
+        .map_err(|_| "格式无效，请输入如 Ctrl+Shift+K 的组合键")?;
+    if !key
+        .mods
+        .intersects(Modifiers::ALT | Modifiers::CONTROL | Modifiers::META)
+    {
+        return Err("请包含 Ctrl、Alt 或 Cmd 等修饰键");
+    }
+    Ok(key)
+}
+
+fn key_name(key: HotKey) -> String {
+    let mut parts = Vec::new();
+    for (modifier, name) in [
+        (Modifiers::CONTROL, "Ctrl"),
+        (Modifiers::ALT, "Alt"),
+        (Modifiers::SHIFT, "Shift"),
+        (
+            Modifiers::META,
+            if cfg!(target_os = "macos") {
+                "Cmd"
+            } else {
+                "Super"
+            },
+        ),
+    ] {
+        if key.mods.contains(modifier) {
+            parts.push(name);
+        }
+    }
+    let code = key.key.to_string();
+    parts.push(
+        code.strip_prefix("Key")
+            .filter(|letter| letter.len() == 1)
+            .unwrap_or(&code),
+    );
+    parts.join("+")
+}
+
+/// Only the registered ID is shared with the event thread. Native handles remain on the UI thread.
 pub struct HostShellHandles {
-    pub _hotkey_manager: Option<GlobalHotKeyManager>,
-    pub toggle_hotkey_id: Option<u32>,
-    pub hotkey_registered: bool,
+    registrar: Option<Box<dyn HotkeyRegistrar>>,
+    active: Option<HotKey>,
+    pub(crate) toggle_hotkey_id: Arc<AtomicU32>,
     pub _tray_icon: Option<TrayIcon>,
     pub menu_ids: Option<TrayMenuIds>,
     approval_item: Option<MenuItem>,
+    open_item: Option<MenuItem>,
 }
 
 impl HostShellHandles {
-    /// Registers default global hotkey (`Alt+Space`) and creates the system tray menu.
-    /// Conflicts or unavailable display environments degrade gracefully rather than crashing (PRD §4.3).
-    pub fn initialize() -> Self {
-        let (hotkey_manager, toggle_hotkey_id, hotkey_registered) = match GlobalHotKeyManager::new()
-        {
-            Ok(mgr) => {
-                let hotkey = HotKey::new(Some(Modifiers::ALT), Code::Space);
-                let id = hotkey.id();
-                match mgr.register(hotkey) {
-                    Ok(()) => (Some(mgr), Some(id), true),
-                    Err(e) => {
-                        tracing::warn!("global hotkey Alt+Space registration conflict: {e}");
-                        (Some(mgr), None, false)
-                    }
-                }
-            }
-            Err(e) => {
-                tracing::warn!("global hotkey manager unavailable: {e}");
-                (None, None, false)
-            }
-        };
-
-        let (tray_icon, menu_ids, approval_item) = match build_tray_icon() {
-            Some((icon, ids, item)) => (Some(icon), Some(ids), Some(item)),
-            None => (None, None, None),
-        };
-        Self {
-            _hotkey_manager: hotkey_manager,
-            toggle_hotkey_id,
-            hotkey_registered,
-            _tray_icon: tray_icon,
-            menu_ids,
-            approval_item,
+    pub fn initialize(configured: &str) -> Self {
+        let mgr = GlobalHotKeyManager::new()
+            .map_err(|e| tracing::warn!("hotkey manager unavailable: {e}"))
+            .ok();
+        let mut shell = Self::with_registrar(
+            mgr.map(|m| Box::new(m) as Box<dyn HotkeyRegistrar>),
+            configured,
+        );
+        if let Some((icon, ids, approvals, open)) = build_tray_icon(&shell.open_label()) {
+            shell._tray_icon = Some(icon);
+            shell.menu_ids = Some(ids);
+            shell.approval_item = Some(approvals);
+            shell.open_item = Some(open);
         }
+        shell
+    }
+
+    pub(crate) fn with_registrar(
+        registrar: Option<Box<dyn HotkeyRegistrar>>,
+        configured: &str,
+    ) -> Self {
+        let active = parse_key(configured)
+            .ok()
+            .filter(|key| registrar.as_ref().is_some_and(|mgr| mgr.register(*key)));
+        if active.is_none() {
+            tracing::warn!("launcher hotkey unavailable; choose a replacement in Diagnostics");
+        }
+        Self {
+            registrar,
+            active,
+            toggle_hotkey_id: Arc::new(AtomicU32::new(active.map_or(0, |k| k.id()))),
+            _tray_icon: None,
+            menu_ids: None,
+            approval_item: None,
+            open_item: None,
+        }
+    }
+
+    pub(crate) fn active_name(&self) -> Option<String> {
+        self.active.map(key_name)
+    }
+
+    pub(crate) fn open_label(&self) -> String {
+        match self.active_name() {
+            Some(name) => format!("打开 DoTools ({name})"),
+            None => "打开 DoTools（热键未注册）".into(),
+        }
+    }
+
+    fn publish(&mut self, active: Option<HotKey>) {
+        self.active = active;
+        self.toggle_hotkey_id
+            .store(active.map_or(0, |k| k.id()), Ordering::Release);
+        if let Some(item) = &self.open_item {
+            item.set_text(self.open_label());
+        }
+    }
+
+    /// Reserve the replacement first so a conflict cannot remove the current shortcut.
+    pub(crate) fn change_hotkey(
+        &mut self,
+        input: &str,
+        save: impl FnOnce(&str) -> bool,
+    ) -> Result<String, &'static str> {
+        let key = parse_key(input)?;
+        let mgr = self
+            .registrar
+            .as_ref()
+            .ok_or("系统热键服务不可用，请通过托盘打开")?;
+        if self.active == Some(key) {
+            return Ok(key_name(key));
+        }
+        if !mgr.register(key) {
+            return Err("热键被占用或不可用，请换一个组合键");
+        }
+        if let Some(old) = self.active
+            && !mgr.unregister(old)
+        {
+            mgr.unregister(key);
+            return Err("原热键释放失败，请重试");
+        }
+        if !save(&key.to_string()) {
+            mgr.unregister(key);
+            let restored = self.active.filter(|old| mgr.register(*old));
+            self.publish(restored);
+            return Err("热键设置保存失败，请重试");
+        }
+        self.publish(Some(key));
+        Ok(key_name(key))
     }
 
     pub(crate) fn update_approval_count(&self, count: usize) {
@@ -86,9 +206,9 @@ impl HostShellHandles {
     }
 }
 
-fn build_tray_icon() -> Option<(TrayIcon, TrayMenuIds, MenuItem)> {
+fn build_tray_icon(open_label: &str) -> Option<(TrayIcon, TrayMenuIds, MenuItem, MenuItem)> {
     let menu = Menu::new();
-    let open = MenuItem::new("打开 DoTools (Alt+Space)", true, None);
+    let open = MenuItem::new(open_label, true, None);
     let approvals = MenuItem::new("待审批列表", true, None);
     let mcp = MenuItem::new("MCP 配置与权限", true, None);
     let diagnostics = MenuItem::new("诊断与状态", true, None);
@@ -120,7 +240,7 @@ fn build_tray_icon() -> Option<(TrayIcon, TrayMenuIds, MenuItem)> {
         .with_menu(Box::new(menu))
         .build()
     {
-        Ok(tray) => Some((tray, ids, approvals)),
+        Ok(tray) => Some((tray, ids, approvals, open)),
         Err(e) => {
             tracing::warn!("system tray icon unavailable: {e}");
             None
