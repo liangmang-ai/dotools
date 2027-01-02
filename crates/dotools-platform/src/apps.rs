@@ -418,7 +418,7 @@ fn windows_app_command(path: &str, args: &[String]) -> DomainResult<std::process
     // Workflow targets have already passed the catalog and argument grant
     // checks. Direct native calls can still supply a raw shortcut. Reuse the
     // same resolver so arguments cannot be sent to a terminal via either path.
-    let mut command = std::process::Command::new(plugin_launch_path(path, args)?);
+    let mut command = std::process::Command::new(launch_policy::native_launch_path(path, args)?);
     command.args(args);
     Ok(command)
 }
@@ -427,7 +427,7 @@ pub fn launch_app_native(app_id_or_path: &str, args: &[String]) -> DomainResult<
     #[cfg(target_os = "macos")]
     {
         if !args.is_empty() {
-            plugin_launch_path(app_id_or_path, args)?;
+            launch_policy::native_launch_path(app_id_or_path, args)?;
         }
         let mut cmd = std::process::Command::new("open");
         if Path::new(app_id_or_path).exists() {

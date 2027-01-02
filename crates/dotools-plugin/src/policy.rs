@@ -97,6 +97,16 @@ pub(crate) fn runnable_runtime(m: &PluginManifest) -> DomainResult<()> {
 }
 
 pub(crate) fn allowed(m: &PluginManifest) -> DomainResult<()> {
+    // Also recheck stored revisions before any workflow step can run.
+    if m.permissions.iter().any(
+        |p| matches!(p, Permission::LaunchApp { allowed_args, .. } if !allowed_args.is_empty()),
+    ) || actions(m).any(|a| matches!(a, ActionSpec::LaunchApp { args, .. } if !args.is_empty()))
+    {
+        return Err(DomainError::new(
+            ErrorCode::PermissionDenied,
+            "plugins cannot supply application launch arguments",
+        ));
+    }
     for action in actions(m) {
         if let ActionSpec::OpenPath { path } = action {
             dotools_platform::apps::validate_document_path(path)?;

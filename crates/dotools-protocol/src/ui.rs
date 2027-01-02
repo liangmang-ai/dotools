@@ -63,6 +63,10 @@ pub struct SearchItem {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<String>,
+    /// Local-only target shown before launching an AI shortcut. Never send
+    /// paths, arguments or protocol payloads to clients in a search response.
+    #[serde(skip)]
+    pub launch_preview: Option<String>,
     /// Disambiguation hint for same-name apps/files (e.g., parent path).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_hint: Option<String>,

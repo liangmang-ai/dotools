@@ -93,64 +93,24 @@ pub fn validate_document_path(path: &str) -> DomainResult<()> {
             "documents cannot target a Windows alternate data stream",
         ));
     }
-    if matches!(
-        ext,
-        "app"
-            | "exe"
-            | "com"
-            | "cmd"
-            | "bat"
-            | "ps1"
-            | "psm1"
-            | "psd1"
-            | "vbs"
-            | "vbe"
-            | "js"
-            | "jse"
-            | "wsf"
-            | "wsh"
-            | "hta"
-            | "scr"
-            | "pif"
-            | "lnk"
-            | "url"
-            | "msi"
-            | "msix"
-            | "cpl"
-            | "reg"
-            | "inf"
-            | "jar"
-            | "command"
-            | "sh"
-            | "bash"
-            | "zsh"
-            | "fish"
-            | "scpt"
-            | "applescript"
-            | "workflow"
-            | "py"
-            | "pyw"
-            | "pl"
-            | "rb"
-            | "pkg"
-            | "desktop"
-            | "terminal"
-            | "msc"
-            | "chm"
-            | "appref-ms"
-            | "inetloc"
-    ) {
+    if !dotools_protocol::supported_document_type(path) {
         return Err(DomainError::new(
             ErrorCode::PermissionDenied,
             format!("files of type .{ext} cannot be opened as documents"),
         ));
     }
-    #[cfg(unix)]
-    if let Ok(meta) = std::fs::metadata(path)
-        && meta.is_file()
-    {
-        use std::os::unix::fs::PermissionsExt;
-        validate_unix_file(Path::new(path), meta.permissions().mode())?;
+    if let Ok(meta) = std::fs::metadata(path) {
+        if !meta.is_file() {
+            return Err(DomainError::new(
+                ErrorCode::PermissionDenied,
+                "documents must be regular files",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            validate_unix_file(Path::new(path), meta.permissions().mode())?;
+        }
     }
     Ok(())
 }
@@ -201,10 +161,21 @@ fn validate_unix_file(path: &Path, mode: u32) -> DomainResult<()> {
     Ok(())
 }
 
-/// Resolve host-discovered targets for validation and dispatch. A plain
-/// launch is distinct from supplying parameters to an interpreter. Embedded
-/// shortcut arguments are never accepted, including for a plain launch.
+/// Catalog-backed plugin launches are always parameterless. An executable
+/// name is not sufficient evidence that forwarding arguments is safe.
 pub fn plugin_launch_path(path: &str, args: &[String]) -> DomainResult<String> {
+    if !args.is_empty() {
+        return Err(DomainError::new(
+            ErrorCode::PermissionDenied,
+            "plugins cannot supply application launch arguments",
+        ));
+    }
+    native_launch_path(path, args)
+}
+
+/// Native calls keep their existing argument and shortcut restrictions.
+/// Embedded shortcut arguments are never accepted, even on a plain launch.
+pub(super) fn native_launch_path(path: &str, args: &[String]) -> DomainResult<String> {
     #[cfg(windows)]
     if let Some(id) = path.strip_prefix(super::store_apps::PREFIX) {
         return if args.is_empty() && super::store_apps::package_name(id).is_some() {
@@ -297,7 +268,7 @@ mod tests {
         ] {
             assert!(is_interpreter(target), "{target}");
             assert!(
-                plugin_launch_path(target, &["arg".into()]).is_err(),
+                native_launch_path(target, &["arg".into()]).is_err(),
                 "{target}"
             );
         }
@@ -322,7 +293,7 @@ mod tests {
             "Python 3.12.exe",
         ] {
             assert!(is_interpreter(path), "{path}");
-            assert!(plugin_launch_path(path, &["arg".into()]).is_err(), "{path}");
+            assert!(native_launch_path(path, &["arg".into()]).is_err(), "{path}");
         }
     }
 
@@ -343,7 +314,7 @@ mod tests {
         }
         for path in ["Notes.app", "notepad.exe"] {
             assert_eq!(
-                plugin_launch_path(path, &["two words".into()]).unwrap(),
+                native_launch_path(path, &["two words".into()]).unwrap(),
                 path
             );
         }
@@ -354,6 +325,59 @@ mod tests {
         for ext in ["terminal", "MsC", "chm", "appref-ms", "inetloc"] {
             let name = format!("example.{ext}");
             assert!(validate_document_path(&name).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn launch_policy_only_accepts_supported_document_types_and_plain_apps() {
+        for ext in [
+            "tool",
+            "csh",
+            "ksh",
+            "pyz",
+            "wsc",
+            "ahk",
+            "jnlp",
+            "msp",
+            "appinstaller",
+            "mpkg",
+            "dmg",
+            "iso",
+            "docm",
+            "XLSM",
+            "xll",
+            "settingcontent-ms",
+            "diagcab",
+            "webloc",
+            "mobileconfig",
+            "shortcut",
+            "prefPane",
+            "unknown",
+            "",
+        ] {
+            assert!(
+                validate_document_path(&format!("report.{ext}")).is_err(),
+                "{ext}"
+            );
+        }
+        for path in [
+            "report.PDF",
+            "text.md",
+            "plan.docx",
+            "photo.jpg",
+            "sound.mp3",
+            "movie.mp4",
+        ] {
+            validate_document_path(path).unwrap();
+        }
+        for path in [
+            "Emacs.app",
+            "Code.exe",
+            "Cursor.app",
+            "Chrome.app",
+            "unknown.exe",
+        ] {
+            assert!(plugin_launch_path(path, &["arg".into()]).is_err(), "{path}");
         }
     }
 

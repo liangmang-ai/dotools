@@ -15,6 +15,8 @@ use tokio::{
 // not reliably produce Start menu events, so periodically reconcile those too.
 const APP_REFRESH: Duration = Duration::from_secs(10 * 60);
 const FILE_REFRESH: Duration = Duration::from_secs(300);
+const APP_QUIET: Duration = Duration::from_secs(1);
+const APP_MIN_INTERVAL: Duration = Duration::from_secs(5);
 const DEBOUNCE: Duration = Duration::from_millis(200);
 
 // Watch registration and discovery use synchronous OS calls. Do not start
@@ -83,26 +85,74 @@ fn watch_files(
     Ok(watcher)
 }
 
-// One wakeup covers an installation burst, but keep the affected paths for
-// localized display names. If events are lost, discard only the name cache.
+// Application discovery stops at the outer .app. Package binaries, frameworks
+// and nested helper apps cannot change its name. Keep bundle replacement and
+// the metadata that supplies the display name, including atomic directory swaps.
+fn changed_application(path: &Path) -> Option<&Path> {
+    let Some(bundle) = path
+        .ancestors()
+        .filter(|p| {
+            p.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        })
+        .last()
+    else {
+        // Also preserves Windows shortcut and sibling desktop.ini changes.
+        return Some(path);
+    };
+    let inner = path.strip_prefix(bundle).ok()?;
+    if inner.as_os_str().is_empty()
+        || inner == Path::new("Contents")
+        || inner == Path::new("Contents/Info.plist")
+    {
+        return Some(bundle);
+    }
+    let resource = inner.strip_prefix("Contents/Resources").ok()?;
+    (resource.as_os_str().is_empty()
+        || resource.extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("lproj")
+                || ext.eq_ignore_ascii_case("strings")
+                || ext.eq_ignore_ascii_case("stringsdict")
+        }))
+    .then_some(bundle)
+}
+
 #[derive(Default)]
 struct ApplicationChanges {
     paths: Vec<PathBuf>,
     incomplete: bool,
+    last_event: Option<Deadline>,
 }
 
 impl ApplicationChanges {
-    fn record(&mut self, change: notify::Result<Event>) {
+    // Wake the monitor only once per batch. Further relevant events move the
+    // quiet deadline, which is rechecked under the same lock before scanning.
+    fn record(&mut self, change: notify::Result<Event>) -> bool {
         match change {
-            Ok(event)
-                if !event.need_rescan()
-                    && !event.paths.is_empty()
-                    && self.paths.len() + event.paths.len() <= 128 =>
-            {
-                self.paths.extend(event.paths)
+            Ok(event) if !event.need_rescan() && !event.paths.is_empty() => {
+                let mut relevant = false;
+                for path in event.paths.iter().filter_map(|p| changed_application(p)) {
+                    relevant = true;
+                    if self.incomplete || self.paths.iter().any(|known| known == path) {
+                        continue;
+                    }
+                    if self.paths.len() == 128 {
+                        self.incomplete = true;
+                        break;
+                    }
+                    self.paths.push(path.to_owned());
+                }
+                if !relevant {
+                    return false;
+                }
             }
             _ => self.incomplete = true,
         }
+        self.last_event.replace(Deadline::now()).is_none()
+    }
+
+    fn deadline(&self, earliest: Deadline) -> Option<Deadline> {
+        self.last_event.map(|last| (last + APP_QUIET).max(earliest))
     }
 
     fn take(&mut self) -> Vec<PathBuf> {
@@ -116,7 +166,7 @@ impl ApplicationChanges {
 }
 
 fn watch_applications(
-    paths: &[PathBuf],
+    missing: &mut Vec<PathBuf>,
     tx: mpsc::Sender<()>,
     changes: Arc<Mutex<ApplicationChanges>>,
 ) -> notify::Result<RecommendedWatcher> {
@@ -131,17 +181,35 @@ fn watch_applications(
             // Publish the wakeup and its paths together. The monitor drains
             // both under the same lock and releases it before discovery.
             let mut batch = changes.lock().unwrap_or_else(|err| err.into_inner());
-            batch.record(event);
-            let _ = tx.try_send(());
+            if batch.record(event) {
+                let _ = tx.try_send(());
+            }
         },
         Config::default().with_follow_symlinks(false),
     )?;
-    for root in paths {
-        if root.is_dir() && watcher.watch(root, RecursiveMode::Recursive).is_err() {
-            tracing::warn!("application watcher unavailable, using periodic discovery");
-        }
-    }
+    watch_available_app_roots(&mut watcher, missing);
     Ok(watcher)
+}
+
+// Only retry roots that were absent or failed registration. Register before
+// scanning so a concurrent installation cannot fall between discovery and watch.
+fn watch_available_app_roots(
+    watcher: &mut RecommendedWatcher,
+    missing: &mut Vec<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut added = Vec::new();
+    missing.retain(|root| {
+        if !root.is_dir() {
+            return true;
+        }
+        if watcher.watch(root, RecursiveMode::Recursive).is_err() {
+            tracing::warn!("application watcher unavailable, using periodic discovery");
+            return true;
+        }
+        added.push(root.clone());
+        false
+    });
+    added
 }
 
 impl AppService {
@@ -208,6 +276,11 @@ impl AppService {
             .unwrap_or_default()
     }
 
+    /// Schedule a check on the index monitor, never on the launcher UI thread.
+    pub fn recheck_missing_app_roots_ui(&self) {
+        self.app_roots_check.notify_one();
+    }
+
     /// Run on the host's blocking pool. Re-register periodically to recover
     /// roots that were unavailable, deleted or replaced during a prior scan.
     pub fn monitor_indexes(&self, paths: Vec<PathBuf>, shutdown: watch::Receiver<bool>) {
@@ -245,16 +318,19 @@ impl AppService {
         let app_changes = Arc::new(Mutex::new(ApplicationChanges::default()));
         let overflow = Arc::new(AtomicBool::new(false));
         let mut _watcher = None;
-        let mut _app_watcher = None;
+        let mut app_watcher = None;
+        let mut missing_apps = Vec::new();
         let mut next_apps = Deadline::now();
         let mut next_files = next_apps;
         let mut app_change = None;
+        let mut earliest_apps = next_apps;
         while !stopping(&shutdown) {
             let full = Deadline::now() >= next_apps;
             if full || app_change.is_some_and(|deadline| Deadline::now() >= deadline) {
                 if full && !app_roots.is_empty() {
-                    _app_watcher =
-                        watch_applications(&app_roots, app_tx.clone(), app_changes.clone())
+                    missing_apps.clone_from(&app_roots);
+                    app_watcher =
+                        watch_applications(&mut missing_apps, app_tx.clone(), app_changes.clone())
                             .map_err(|_| {
                                 tracing::warn!(
                                     "application watcher unavailable, using periodic discovery"
@@ -265,17 +341,28 @@ impl AppService {
                 if stopping(&shutdown) {
                     return;
                 }
-                app_change = None;
                 let changed = {
                     let mut batch = app_changes.lock().unwrap_or_else(|err| err.into_inner());
+                    if !full
+                        && let Some(later) = batch.deadline(earliest_apps)
+                        && later > Deadline::now()
+                    {
+                        app_change = Some(later);
+                        continue;
+                    }
+                    app_change = None;
                     let _ = app_rx.try_recv();
                     batch.take()
                 };
                 if let Err(err) = scan_apps(full, &changed) {
                     tracing::warn!("OS app scan failed: {err}");
                 }
+                earliest_apps = Deadline::now() + APP_MIN_INTERVAL;
                 if full {
                     next_apps = Deadline::now() + APP_REFRESH;
+                } else {
+                    // Keep the periodic reconciliation independent of bursts.
+                    next_apps = next_apps.max(earliest_apps);
                 }
             }
             if Deadline::now() >= next_files {
@@ -302,9 +389,20 @@ impl AppService {
                 biased;
                 _ = shutdown.changed() => return,
                 _ = sleep_until(next) => continue,
+                _ = self.app_roots_check.notified(), if !missing_apps.is_empty() => {
+                    if let Some(watcher) = &mut app_watcher {
+                        let added = watch_available_app_roots(watcher, &mut missing_apps);
+                        if !added.is_empty() {
+                            let mut batch = app_changes.lock().unwrap_or_else(|err| err.into_inner());
+                            batch.record(Ok(Event { paths: added, ..Event::new(EventKind::Any) }));
+                            app_change = batch.deadline(earliest_apps);
+                        }
+                    }
+                    continue;
+                }
                 Some(()) = app_rx.recv(), if app_change.is_none() => {
-                    // Bound installation bursts without extending the fallback deadline.
-                    app_change = Some(Deadline::now() + DEBOUNCE);
+                    app_change = app_changes.lock().unwrap_or_else(|err| err.into_inner())
+                        .deadline(earliest_apps);
                     continue;
                 }
                 Some(change) = rx.recv() => change,
@@ -523,6 +621,42 @@ mod tests {
     }
 
     #[test]
+    fn native_watcher_ignores_package_payload_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = AppService::open_default(dir.path().join("profile"), true).unwrap();
+        let apps = dir.path().join("applications");
+        let binary_dir = apps.join("Big.app/Contents/MacOS");
+        fs::create_dir_all(&binary_dir).unwrap();
+        let data = binary_dir.join("payload.bin");
+        fs::write(&data, b"initial").unwrap();
+        let (stop, rx) = watch::channel(false);
+        let (tx, scans) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            rt.block_on(service.monitor(Vec::new(), vec![apps], rx, |full, paths| {
+                tx.send((full, paths.len())).unwrap();
+                Ok(0)
+            }));
+        });
+        assert_eq!(
+            scans.recv_timeout(Duration::from_secs(8)).unwrap(),
+            (true, 0)
+        );
+        // Cover a burst spanning the minimum interval and the quiet period.
+        for n in 0..60 {
+            fs::write(&data, format!("payload {n}")).unwrap();
+            thread::sleep(Duration::from_millis(100));
+        }
+        thread::sleep(APP_QUIET + Duration::from_millis(400));
+        stop.send(true).unwrap();
+        worker.join().unwrap();
+        assert_eq!(scans.try_iter().count(), 0);
+    }
+
+    #[test]
     fn application_event_batches_preserve_paths_or_request_a_name_reset() {
         let mut changes = ApplicationChanges::default();
         let event = |path: &str| Ok(Event::new(EventKind::Any).add_path(path.into()));
@@ -530,13 +664,10 @@ mod tests {
         changes.record(event("desktop.ini"));
         assert_eq!(
             changes.take(),
-            [
-                PathBuf::from("Editor.app/Contents/Info.plist"),
-                PathBuf::from("desktop.ini")
-            ]
+            [PathBuf::from("Editor.app"), PathBuf::from("desktop.ini")]
         );
-        for _ in 0..129 {
-            changes.record(event("Editor.app"));
+        for i in 0..129 {
+            changes.record(event(&format!("Editor{i}.app")));
         }
         assert!(changes.take().is_empty());
         changes.record(event("New.app"));
@@ -544,6 +675,44 @@ mod tests {
         changes.record(event("Other.app"));
         changes.record(Ok(Event::new(EventKind::Any)));
         assert!(changes.take().is_empty());
+    }
+
+    #[test]
+    fn package_updates_are_coalesced_by_bundle_before_counting_paths() {
+        let mut changes = ApplicationChanges::default();
+        for n in 0..512 {
+            changes.record(Ok(Event::new(EventKind::Any)
+                .add_path(format!("Big.app/Contents/Frameworks/{n}").into())));
+            changes.record(Ok(Event::new(EventKind::Any).add_path(
+                format!("Big.app/Contents/Resources/{n}.lproj/InfoPlist.strings").into(),
+            )));
+        }
+        assert_eq!(changes.take(), [PathBuf::from("Big.app")]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn application_batches_wait_for_both_quiet_and_minimum_interval() {
+        let mut changes = ApplicationChanges::default();
+        let event = |path: &str| Ok(Event::new(EventKind::Any).add_path(path.into()));
+        let earliest = Deadline::now() + APP_MIN_INTERVAL;
+        assert!(!changes.record(event("Big.app/Contents/MacOS/payload.bin")));
+        assert!(changes.deadline(earliest).is_none());
+        assert!(changes.record(event("Big.app/Contents/Info.plist")));
+        assert_eq!(changes.deadline(earliest), Some(earliest));
+        for _ in 0..12 {
+            tokio::time::advance(Duration::from_millis(500)).await;
+            assert!(!changes.record(event("Big.app/Contents/Info.plist")));
+            assert!(changes.deadline(earliest).unwrap() > Deadline::now());
+        }
+        let due = Deadline::now() + APP_QUIET;
+        tokio::time::advance(Duration::from_millis(500)).await;
+        assert!(!changes.record(event(
+            "Big.app/Contents/Frameworks/Helper.app/Contents/Info.plist"
+        )));
+        assert_eq!(changes.deadline(earliest), Some(due));
+        assert_eq!(changes.take(), [PathBuf::from("Big.app")]);
+        assert!(changes.deadline(earliest).is_none());
+        assert!(changes.record(event("Installer.lnk")));
     }
 
     #[tokio::test]
@@ -596,12 +765,56 @@ mod tests {
         assert_eq!(sent.elapsed(), Duration::ZERO);
     }
 
-    #[test]
-    fn application_directory_events_refresh_search_without_polling_or_store_enumeration() {
+    #[tokio::test(start_paused = true)]
+    async fn showing_the_launcher_picks_up_late_app_roots_without_periodic_polling() {
+        use std::cell::Cell;
         let dir = tempfile::tempdir().unwrap();
         let service = AppService::open_default(dir.path().join("profile"), true).unwrap();
         let apps = dir.path().join("applications");
-        fs::create_dir(&apps).unwrap();
+        let (stop, rx) = watch::channel(false);
+        let scans = Cell::new(0);
+        let monitor = service.monitor(Vec::new(), vec![apps.clone()], rx, |full, paths| {
+            if scans.get() > 0 {
+                assert!(!full);
+                assert!(paths.contains(&apps));
+            }
+            scans.set(scans.get() + 1);
+            Ok(0)
+        });
+        let check = async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            service.recheck_missing_app_roots_ui();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            assert_eq!(scans.get(), 1);
+            fs::create_dir_all(apps.join("First.app")).unwrap();
+            service.recheck_missing_app_roots_ui();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert_eq!(scans.get(), 2);
+            service.recheck_missing_app_roots_ui();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            assert_eq!(scans.get(), 2);
+            stop.send(true).unwrap();
+        };
+        tokio::join!(monitor, check);
+    }
+
+    #[test]
+    fn application_directory_events_refresh_search_without_polling_or_store_enumeration() {
+        verify_app_watcher(false);
+    }
+
+    #[test]
+    fn late_app_roots_keep_receiving_events_after_launcher_check() {
+        verify_app_watcher(true);
+    }
+
+    fn verify_app_watcher(late: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let service = AppService::open_default(dir.path().join("profile"), true).unwrap();
+        let apps = dir.path().join("applications");
+        if !late {
+            fs::create_dir(&apps).unwrap();
+        }
         let item = apps.join("WatchSample.app");
         let (stop, rx) = watch::channel(false);
         let (reported, events) = std::sync::mpsc::channel();
@@ -633,11 +846,14 @@ mod tests {
             events.recv_timeout(Duration::from_secs(8)).unwrap(),
             (true, 0)
         );
-        fs::create_dir(&item).unwrap();
+        fs::create_dir_all(&item).unwrap();
+        if late {
+            service.recheck_missing_app_roots_ui();
+        }
         let wait_for = |expected| {
             let start = Instant::now();
             loop {
-                let remaining = Duration::from_secs(8).saturating_sub(start.elapsed());
+                let remaining = Duration::from_secs(12).saturating_sub(start.elapsed());
                 let (full, count) = events.recv_timeout(remaining).unwrap();
                 assert!(!full, "directory events should not enumerate Store apps");
                 if count == expected {

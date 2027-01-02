@@ -51,6 +51,7 @@ fn synthesize_home_item(
         target,
         primary_action,
         secondary_actions: Vec::new(),
+        launch_preview: None,
         source_hint: None,
         badge: None,
         pinned,

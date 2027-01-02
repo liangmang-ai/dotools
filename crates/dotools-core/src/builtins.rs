@@ -33,6 +33,7 @@ pub fn evaluate_instant_builtins(query: &str) -> Vec<SearchItem> {
             } else {
                 format!("= {expr} (Enter to copy)")
             }),
+            launch_preview: None,
             source_hint: Some("Calculator".into()),
             icon: Some("🧮".into()),
             badge: Some(if approximate { "≈" } else { "Calc" }.into()),
@@ -54,6 +55,7 @@ pub fn evaluate_instant_builtins(query: &str) -> Vec<SearchItem> {
             },
             title: id_str.clone(),
             subtitle: Some("Generate UUID v4 (Enter to copy)".into()),
+            launch_preview: None,
             source_hint: Some("DevTools".into()),
             icon: Some("🔑".into()),
             badge: Some("UUID".into()),
@@ -80,6 +82,7 @@ pub fn evaluate_instant_builtins(query: &str) -> Vec<SearchItem> {
                 now.format("%Y-%m-%d %H:%M:%S"),
                 now.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S")
             )),
+            launch_preview: None,
             source_hint: Some("Timestamp".into()),
             icon: Some("🕒".into()),
             badge: Some("Time".into()),
@@ -110,6 +113,7 @@ pub fn evaluate_instant_builtins(query: &str) -> Vec<SearchItem> {
             },
             title: local_str.clone(),
             subtitle: Some(format!("Unix {raw} → UTC {}", dt.to_rfc3339())),
+            launch_preview: None,
             source_hint: Some("Timestamp".into()),
             icon: Some("🕒".into()),
             badge: Some("Time".into()),

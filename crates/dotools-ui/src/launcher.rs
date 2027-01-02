@@ -414,6 +414,7 @@ impl LauncherWindow {
         cx: &mut Context<Self>,
         clear_native_blur: bool,
     ) {
+        self.service.recheck_missing_app_roots_ui();
         if clear_native_blur {
             self.native_blur.reset();
         }
