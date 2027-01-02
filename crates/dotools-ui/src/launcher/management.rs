@@ -115,6 +115,17 @@ struct Review {
 }
 
 impl ShortcutManager {
+    pub(super) fn step_field(&mut self, backward: bool) -> bool {
+        if self.review.is_some() {
+            return false;
+        }
+        let Some(editor) = &mut self.editor else {
+            return false;
+        };
+        editor.active = super::navigation::next_index(editor.active, editor.fields.len(), backward);
+        true
+    }
+
     pub(super) fn input_value(&self) -> Option<String> {
         if self.review.is_some() || self.history.is_some() {
             return Some(String::new());

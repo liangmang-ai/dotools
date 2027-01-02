@@ -738,3 +738,67 @@ fn invalid_form_and_long_status_keep_localized_keys_visible(cx: &mut TestAppCont
     assert_eq!(crate::labels::quick_key("1"), expected);
     assert!(crate::labels::footer(LauncherView::Search).contains(expected));
 }
+
+#[gpui::test]
+fn tab_shortcuts_walk_fields_and_restore_queries(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    cx.simulate_input("query");
+    cx.simulate_keystrokes("ctrl-shift-tab ctrl-shift-tab");
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.view),
+        LauncherView::QuickShortcutForm
+    );
+    cx.simulate_input("Name");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("keyword");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("https://example.org");
+    cx.simulate_keystrokes("shift-tab");
+    view.read_with(cx, |v, app| {
+        assert_eq!(v.search_input.read(app).text(), "keyword");
+        assert_eq!(v.state.shortcut_form.name, "Name");
+        assert_eq!(v.state.shortcut_form.url, "https://example.org");
+    });
+    cx.simulate_keystrokes("ctrl-tab ctrl-tab");
+    view.read_with(cx, |v, app| {
+        assert_eq!(v.state.view, LauncherView::Search);
+        assert_eq!(v.search_input.read(app).text(), "query");
+    });
+}
+
+#[gpui::test]
+fn keyboard_copy_and_reminder_confirmation_do_not_launch_search_results(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let policy = dotools_protocol::ClipboardPolicy {
+        enabled: true,
+        min_free_disk_bytes: 0,
+        ..Default::default()
+    };
+    for text in ["alpha", "beta"] {
+        fixture_storage(cx)
+            .record_text_clipboard(&policy, text, None)
+            .unwrap();
+    }
+    cx.simulate_keystrokes("ctrl-tab up enter");
+    let expected = view.read_with(cx, |v, _| {
+        v.clipboard_items.last().unwrap().text_content.clone()
+    });
+    cx.read(|app| {
+        assert_eq!(
+            app.global::<Fixture>().clipboard.read_text().unwrap(),
+            expected
+        )
+    });
+    cx.simulate_keystrokes("ctrl-tab");
+    cx.simulate_input("Dinner");
+    cx.simulate_keystrokes("enter");
+    wait_for(&view, cx, |v| v.reminders.len() == 1);
+    cx.simulate_keystrokes("down enter enter");
+    view.read_with(cx, |v, _| {
+        assert!(v.pending_removal.is_some());
+        assert_eq!(v.reminders.len(), 1);
+    });
+    cx.simulate_keystrokes("ctrl-enter");
+    wait_for(&view, cx, |v| v.reminders.is_empty());
+    cx.read(|app| assert!(app.global::<Fixture>().launches.try_recv().is_err()));
+}

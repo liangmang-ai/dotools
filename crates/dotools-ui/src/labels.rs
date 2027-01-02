@@ -18,10 +18,16 @@ pub(crate) fn quick_key(number: &str) -> String {
 pub(crate) fn footer(view: LauncherView) -> String {
     match view {
         LauncherView::Search => {
-            format!("回车执行 · Tab 操作 · {} 快选 · Esc 返回", quick_key("1–9"))
+            format!(
+                "回车执行 · Tab 操作 · {} 快选 · Ctrl+Tab 切页",
+                quick_key("1–9")
+            )
         }
-        LauncherView::QuickShortcutForm => "回车创建 · Esc 返回".into(),
-        _ => "Esc 返回".into(),
+        LauncherView::QuickShortcutForm => "Tab 切换字段 · 回车创建 · Ctrl+Tab 切页".into(),
+        LauncherView::Clipboard => "↑↓ 选择 · 回车复制 · PgUp/PgDn 翻页 · Ctrl+Tab 切页".into(),
+        LauncherView::Reminders => "↑↓ 选择 · 回车操作 · Ctrl+Tab 切页".into(),
+        LauncherView::Approvals => "↑↓ 选择 · 回车查看 · Ctrl+Tab 切页".into(),
+        _ => "Ctrl+Tab 切页 · Esc 返回".into(),
     }
 }
 

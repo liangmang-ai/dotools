@@ -42,6 +42,7 @@ mod list_tests;
 
 mod approval_details;
 mod management;
+mod navigation;
 mod removals;
 use approval_details::ApprovalDisplayItem;
 use removals::Removal;
@@ -90,6 +91,7 @@ pub struct LauncherWindow {
     search_scroll: gpui::ScrollHandle,
     clipboard_scroll: gpui::ScrollHandle,
     trim_task: Option<gpui::Task<()>>,
+    navigation: navigation::ListNavigation,
     pending_removal: Option<Removal>,
     clipboard_items: Vec<ClipboardEntry>,
     clipboard_offset: usize,
@@ -190,6 +192,7 @@ impl LauncherWindow {
             search_scroll: gpui::ScrollHandle::new(),
             clipboard_scroll: gpui::ScrollHandle::new(),
             trim_task: None,
+            navigation: Default::default(),
             pending_removal: None,
             clipboard_items: Vec::new(),
             clipboard_offset: 0,
@@ -261,6 +264,7 @@ impl LauncherWindow {
     }
 
     pub fn on_window_hidden(&mut self, cx: &mut Context<Self>) {
+        self.navigation.clear();
         self.pending_removal = None;
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
         self.state.on_hide(Instant::now());
@@ -290,6 +294,7 @@ impl LauncherWindow {
     }
 
     fn on_query_updated(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.navigation.clear();
         self.pending_removal = None;
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
         self.state.on_query_changed();
@@ -451,6 +456,14 @@ impl LauncherWindow {
                 self.state.status_message =
                     Some(format!("读取审批列表失败: {}", labels::error(&e)));
             }
+        }
+        if self.navigation.review.as_ref().is_some_and(|id| {
+            !self
+                .approvals
+                .iter()
+                .any(|item| &item.record.operation_id == id)
+        }) {
+            self.navigation.clear();
         }
     }
 
@@ -802,6 +815,7 @@ impl LauncherWindow {
     }
 
     pub fn switch_view(&mut self, view: LauncherView, cx: &mut Context<Self>) {
+        self.navigation.clear();
         self.pending_removal = None;
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
         if self.state.view != view {
@@ -1157,14 +1171,24 @@ impl LauncherWindow {
         }
 
         if self.pending_removal.is_some() {
-            if key == "escape" {
+            if key == "enter" && mods.control {
+                self.confirm_removal(cx);
+            } else if key == "escape" {
                 self.pending_removal = None;
                 cx.notify();
             }
             return;
         }
 
+        if key == "tab" && mods.control {
+            self.move_tab(mods.shift, cx);
+            return;
+        }
         if key == "escape" {
+            if self.navigation.review.take().is_some() {
+                cx.notify();
+                return;
+            }
             if self.state.actions_panel_open {
                 self.state.actions_panel_open = false;
                 cx.notify();
@@ -1203,9 +1227,7 @@ impl LauncherWindow {
         // P0-05: Scope Search navigation & quick-select strictly to Search view so other tabs never
         // accidentally execute invisible search results.
         if self.state.view != LauncherView::Search {
-            if key == "enter" && self.state.view == LauncherView::QuickShortcutForm {
-                self.submit_quick_shortcut(cx);
-            }
+            self.on_tab_key(event, cx);
             return;
         }
 
@@ -1813,7 +1835,7 @@ impl LauncherWindow {
                     .px(px(10.0))
                     .py(px(7.0))
                     .rounded(px(6.0))
-                    .bg(rgb(0x1c2028))
+                    .bg(rgb(self.navigation.color(&entry.id, 0x1c2028)))
                     .child(
                         div()
                             .id(("cb-copy", idx))
@@ -1825,24 +1847,7 @@ impl LauncherWindow {
                             .text_sm()
                             .text_color(rgb(0xe5e7eb))
                             .on_click(cx.listener(move |this, _, _window, cx| {
-                                if let Some(txt) = this
-                                    .clipboard_items
-                                    .iter()
-                                    .find(|item| item.id == copy_id)
-                                    .and_then(|item| item.text_content.as_deref())
-                                {
-                                    match this.service.copy_text_to_clipboard_ui(txt) {
-                                        Ok(()) => {
-                                            this.state.status_message =
-                                                Some("已复制，请在目标应用手动粘贴".into());
-                                        }
-                                        Err(e) => {
-                                            this.state.status_message =
-                                                Some(format!("复制失败: {}", labels::error(&e)));
-                                        }
-                                    }
-                                    cx.notify();
-                                }
+                                this.copy_history_item(&copy_id, cx);
                             }))
                             .child(preview),
                     )
@@ -1983,6 +1988,7 @@ impl LauncherWindow {
         } else {
             let mut list = div()
                 .id("reminder-scroll")
+                .track_scroll(&self.navigation.reminders)
                 .debug_selector(|| "reminder-scroll".into())
                 .flex()
                 .flex_col()
@@ -2004,7 +2010,7 @@ impl LauncherWindow {
                         .px(px(10.0))
                         .py(px(7.0))
                         .rounded(px(6.0))
-                        .bg(rgb(0x1c2028))
+                        .bg(rgb(self.navigation.color(&rem.id, 0x1c2028)))
                         .child(
                             div()
                                 .flex()
@@ -2095,6 +2101,7 @@ impl LauncherWindow {
     fn render_approvals_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut container = div()
             .id("approval-scroll")
+            .track_scroll(&self.navigation.approvals)
             .debug_selector(|| "approval-scroll".into())
             .flex()
             .flex_col()
@@ -2110,6 +2117,14 @@ impl LauncherWindow {
                 ));
         } else {
             for (idx, item) in self.approvals.iter().enumerate() {
+                if self
+                    .navigation
+                    .review
+                    .as_ref()
+                    .is_some_and(|id| id != &item.record.operation_id)
+                {
+                    continue;
+                }
                 container = container.child(
                     div()
                         .id(format!("approval-{}", item.record.operation_id))
@@ -2119,7 +2134,9 @@ impl LauncherWindow {
                         .gap(px(10.0))
                         .p(px(10.0))
                         .rounded(px(8.0))
-                        .bg(rgb(0x1f2430))
+                        .bg(rgb(self
+                            .navigation
+                            .color(&item.record.operation_id, 0x1f2430)))
                         .child(
                             div()
                                 .flex()
@@ -2984,7 +3001,13 @@ impl Render for LauncherWindow {
                             .truncate()
                             .text_xs()
                             .text_color(rgb(0xa8b0bd))
-                            .child(labels::footer(self.state.view)),
+                            .child(if self.pending_removal.is_some() {
+                                "Ctrl+回车 确认 · Esc 返回".into()
+                            } else if self.navigation.review.is_some() {
+                                "Ctrl+回车 批准 · Ctrl+Shift+回车 拒绝 · Esc 返回".into()
+                            } else {
+                                labels::footer(self.state.view)
+                            }),
                     ),
             )
     }

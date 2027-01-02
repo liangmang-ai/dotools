@@ -30,7 +30,7 @@ impl LauncherWindow {
         cx.notify();
     }
 
-    fn confirm_removal(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn confirm_removal(&mut self, cx: &mut Context<Self>) {
         let Some(target) = self.pending_removal.take() else {
             return;
         };
