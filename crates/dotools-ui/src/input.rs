@@ -3,8 +3,8 @@ use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, Entity,
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    Point, Render, ShapedLine, Styled, TextAlign, TextRun, UTF16Selection, Window, canvas, div,
-    fill, point, px, rgb, size,
+    Point, Render, ShapedLine, StatefulInteractiveElement, Styled, TextAlign, TextRun,
+    UTF16Selection, Window, canvas, div, fill, point, px, rgb, size,
 };
 use std::ops::Range;
 
@@ -17,6 +17,8 @@ pub struct InputChanged(pub String);
 pub struct SearchInputView {
     pub buffer: ImeBuffer,
     focus_handle: FocusHandle,
+    pub(crate) accessible_label: &'static str,
+    pub(crate) accessible_role: gpui::Role,
     placeholder: String,
     last_bounds: Bounds<Pixels>,
     last_layout: Option<ShapedLine>,
@@ -32,6 +34,8 @@ impl SearchInputView {
         Self {
             buffer: ImeBuffer::default(),
             focus_handle: cx.focus_handle(),
+            accessible_label: "搜索",
+            accessible_role: gpui::Role::SearchInput,
             placeholder: placeholder.into(),
             last_bounds: Bounds::default(),
             last_layout: None,
@@ -324,7 +328,12 @@ impl SearchInputView {
         let run = TextRun {
             len: text.len(),
             font: window.text_style().font(),
-            color: if empty { rgb(0x6b7280) } else { rgb(0xf9fafb) }.into(),
+            color: if empty {
+                rgb(crate::labels::SECONDARY)
+            } else {
+                rgb(0xf9fafb)
+            }
+            .into(),
             background_color: None,
             underline: None,
             strikethrough: None,
@@ -390,6 +399,11 @@ impl Render for SearchInputView {
         let entity: Entity<Self> = cx.entity().clone();
         let focus = self.focus_handle.clone();
         div()
+            .id("launcher-input")
+            .role(self.accessible_role)
+            .aria_label(self.accessible_label)
+            .aria_value(self.text().to_owned())
+            .aria_placeholder(self.placeholder.clone())
             .track_focus(&self.focus_handle)
             .debug_selector(|| "launcher-input".into())
             .flex_1()

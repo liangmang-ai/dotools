@@ -454,3 +454,61 @@ async fn approval_enter_opens_details_and_requires_a_separate_chord(cx: &mut Tes
     cx.simulate_keystrokes("down enter ctrl-enter");
     assert!(service.list_pending_approvals_ui().unwrap().is_empty());
 }
+
+fn accessibility_nodes(cx: &mut gpui::VisualTestContext) -> Vec<serde_json::Value> {
+    let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
+    let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
+    tree["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|node| node["aria"].clone())
+        .collect()
+}
+
+#[gpui::test]
+async fn screen_reader_sees_the_selected_result_and_individual_decisions(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    cx.simulate_accessibility_activation();
+    cx.simulate_input("=1+2");
+    let nodes = accessibility_nodes(cx);
+    assert!(
+        nodes
+            .iter()
+            .any(|n| n["role"] == "TabList" && n["label"] == "功能页签")
+    );
+    assert!(
+        nodes
+            .iter()
+            .any(|n| n["role"] == "Tab" && n["label"] == "搜索" && n["selected"] == true)
+    );
+    assert!(
+        nodes
+            .iter()
+            .any(|n| n["role"] == "SearchInput" && n["label"] == "搜索" && n["value"] == "=1+2")
+    );
+    assert!(
+        nodes
+            .iter()
+            .any(|n| n["role"] == "ListBox" && n["label"] == "搜索结果")
+    );
+    assert!(nodes.iter().any(|n| n["role"] == "ListBoxOption"
+        && n["selected"] == true
+        && n["label"].as_str().unwrap().contains('3')));
+    let service = view.read_with(cx, |view, _| view.service.clone());
+    request_path_approval(&service, "access-review").await;
+    view.update(cx, |view, cx| view.switch_view(LauncherView::Approvals, cx));
+    cx.run_until_parked();
+    let nodes = accessibility_nodes(cx);
+    for decision in ["批准", "拒绝"] {
+        assert!(nodes.iter().any(|n| {
+            n["role"] == "Button"
+                && n["label"].as_str().is_some_and(|label| {
+                    label.contains(decision) && label.contains("access-review")
+                })
+                && n["on_action"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|action| action == "Click"))
+        }));
+    }
+}

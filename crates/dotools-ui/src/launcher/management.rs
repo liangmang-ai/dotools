@@ -156,6 +156,8 @@ pub(super) fn button(
     let id = id.into();
     div()
         .id(id.clone())
+        .role(gpui::Role::Button)
+        .aria_label(label)
         .debug_selector(|| id)
         .flex_shrink_0()
         .rounded(px(5.))
@@ -405,6 +407,8 @@ impl LauncherWindow {
                 form = form.child(
                     bar()
                         .id(("manage-field", idx))
+                        .role(gpui::Role::Button)
+                        .aria_label(format!("编辑{name}"))
                         .debug_selector(|| format!("manage-field-{idx}"))
                         .px(px(10.))
                         .py(px(8.))

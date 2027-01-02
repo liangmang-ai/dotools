@@ -810,6 +810,25 @@ impl LauncherWindow {
                 .unwrap_or_default()
         };
         self.search_input.update(cx, |input, cx| {
+            input.accessible_role = if matches!(
+                self.state.view,
+                LauncherView::Search | LauncherView::Clipboard
+            ) {
+                gpui::Role::SearchInput
+            } else {
+                gpui::Role::TextInput
+            };
+            input.accessible_label = match self.state.view {
+                LauncherView::Search => "搜索",
+                LauncherView::Clipboard => "筛选剪贴板",
+                LauncherView::Reminders => "提醒标题",
+                LauncherView::QuickShortcutForm => {
+                    ["指令名称", "触发关键词", "目标网址"][form.active_field.min(2)]
+                }
+                LauncherView::Shortcuts => "快捷指令",
+                LauncherView::Diagnostics => "快捷键",
+                _ => "输入",
+            };
             input.restore_draft(value.replace(['\r', '\n'], " "), cx);
         });
     }
@@ -1300,6 +1319,9 @@ impl LauncherWindow {
         let tab = |id: &'static str, label: String, view: LauncherView, active: bool| {
             div()
                 .id(id)
+                .role(gpui::Role::Tab)
+                .aria_label(label.clone())
+                .aria_selected(active)
                 .debug_selector(|| id.into())
                 .px(px(10.0))
                 .py(px(4.0))
@@ -1307,7 +1329,11 @@ impl LauncherWindow {
                 .text_xs()
                 .cursor_pointer()
                 .bg(if active { rgb(0x2d3748) } else { rgb(0x16181d) })
-                .text_color(if active { rgb(0x93c5fd) } else { rgb(0x9ca3af) })
+                .text_color(if active {
+                    rgb(0x93c5fd)
+                } else {
+                    rgb(labels::SECONDARY)
+                })
                 .on_click(cx.listener(move |this, _, _window, cx| {
                     this.switch_view(view, cx);
                 }))
@@ -1315,6 +1341,9 @@ impl LauncherWindow {
         };
 
         div()
+            .id("launcher-tabs")
+            .role(gpui::Role::TabList)
+            .aria_label("功能页签")
             .flex()
             .items_center()
             .gap(px(6.0))
@@ -1380,6 +1409,8 @@ impl LauncherWindow {
     fn render_search_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut list = div()
             .id("search-scroll")
+            .role(gpui::Role::ListBox)
+            .aria_label("搜索结果")
             .debug_selector(|| "search-scroll".into())
             .track_scroll(&self.search_scroll)
             .min_h_0()
@@ -1395,7 +1426,7 @@ impl LauncherWindow {
                 div()
                     .p(px(24.0))
                     .text_sm()
-                    .text_color(rgb(0x6b7280))
+                    .text_color(rgb(labels::SECONDARY))
                     .child("暂无匹配结果 — 试试输入应用名/拼音首字母、=1+2*3、uuid 或让 AI 通过 MCP 创建快捷指令。"),
             );
         } else {
@@ -1413,6 +1444,16 @@ impl LauncherWindow {
                 list = list.child(
                     div()
                         .id(("search-row", idx))
+                        .role(gpui::Role::ListBoxOption)
+                        .aria_label(format!(
+                            "{}{} · {badge}",
+                            if item.pinned { "已置顶 " } else { "" },
+                            single_line(&item.title)
+                        ))
+                        .aria_description(single_line(&search_subtitle(item)))
+                        .aria_selected(selected)
+                        .aria_position_in_set(idx + 1)
+                        .aria_size_of_set(self.state.items.len().min(MAX_VISIBLE_SEARCH_ITEMS))
                         .debug_selector(|| format!("search-row-{idx}"))
                         .flex_shrink_0()
                         .flex()
@@ -1447,7 +1488,7 @@ impl LauncherWindow {
                                         .text_sm()
                                         .truncate()
                                         .text_color(rgb(if item.stale {
-                                            0x9ca3af
+                                            labels::SECONDARY
                                         } else {
                                             0xf9fafb
                                         }))
@@ -1460,7 +1501,7 @@ impl LauncherWindow {
                                     div()
                                         .text_xs()
                                         .truncate()
-                                        .text_color(rgb(0x9ca3af))
+                                        .text_color(rgb(labels::SECONDARY))
                                         .child(single_line(&search_subtitle(item))),
                                 ),
                         )
@@ -1479,7 +1520,7 @@ impl LauncherWindow {
                                         .bg(rgb(0x1f2937))
                                         .text_xs()
                                         .text_color(rgb(if item.stale {
-                                            0x9ca3af
+                                            labels::SECONDARY
                                         } else {
                                             0x93c5fd
                                         }))
@@ -1488,7 +1529,7 @@ impl LauncherWindow {
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(rgb(0x6b7280))
+                                        .text_color(rgb(labels::SECONDARY))
                                         .child(labels::quick_key(&(idx + 1).to_string())),
                                 ),
                         ),
@@ -1538,6 +1579,8 @@ impl LauncherWindow {
                             .child(
                                 div()
                                     .id("act-pin")
+                                    .role(gpui::Role::Button)
+                                    .aria_label(pin_label)
                                     .debug_selector(|| "act-pin".into())
                                     .px(px(8.0))
                                     .py(px(3.0))
@@ -1554,6 +1597,8 @@ impl LauncherWindow {
                             .child(
                                 div()
                                     .id("act-rm-hist")
+                                    .role(gpui::Role::Button)
+                                    .aria_label("移出历史")
                                     .px(px(8.0))
                                     .py(px(3.0))
                                     .rounded(px(4.0))
@@ -1580,6 +1625,8 @@ impl LauncherWindow {
                 let active = f.active_field == idx;
                 div()
                     .id(id)
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("编辑{label}"))
                     .debug_selector(|| id.into())
                     .flex()
                     .items_center()
@@ -1596,12 +1643,17 @@ impl LauncherWindow {
                         this.restore_tab_input(cx);
                         cx.notify();
                     }))
-                    .child(div().text_xs().text_color(rgb(0x9ca3af)).child(label))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(labels::SECONDARY))
+                            .child(label),
+                    )
                     .child(
                         div()
                             .text_sm()
                             .text_color(if val.is_empty() {
-                                rgb(0x6b7280)
+                                rgb(labels::SECONDARY)
                             } else {
                                 rgb(0xf9fafb)
                             })
@@ -1657,6 +1709,8 @@ impl LauncherWindow {
             .child(
                 div()
                     .id("sc-submit")
+                    .role(gpui::Role::Button)
+                    .aria_label("创建快捷指令")
                     .debug_selector(|| "sc-submit".into())
                     .mt(px(6.0))
                     .px(px(12.0))
@@ -1715,6 +1769,8 @@ impl LauncherWindow {
                         .child(
                             div()
                                 .id("cb-clear")
+                                .role(gpui::Role::Button)
+                                .aria_label("清空非置顶")
                                 .debug_selector(|| "cb-clear".into())
                                 .px(px(8.0))
                                 .py(px(4.0))
@@ -1731,6 +1787,12 @@ impl LauncherWindow {
                         .child(
                             div()
                                 .id("cb-toggle")
+                                .role(gpui::Role::Button)
+                                .aria_label(if policy.enabled {
+                                    "暂停采集"
+                                } else {
+                                    "启用剪贴板历史"
+                                })
                                 .debug_selector(|| "cb-toggle".into())
                                 .px(px(10.0))
                                 .py(px(4.0))
@@ -1763,7 +1825,7 @@ impl LauncherWindow {
             .flex_shrink_0()
             .gap(px(12.0))
             .text_xs()
-            .text_color(rgb(0x9ca3af))
+            .text_color(rgb(labels::SECONDARY))
             .child(if self.clipboard_total == 0 {
                 "暂无记录".to_owned()
             } else {
@@ -1787,6 +1849,8 @@ impl LauncherWindow {
                 pager = pager.child(
                     div()
                         .id(id)
+                        .role(gpui::Role::Button)
+                        .aria_label(label)
                         .debug_selector(|| id.into())
                         .cursor_pointer()
                         .text_color(rgb(0x93c5fd))
@@ -1839,6 +1903,8 @@ impl LauncherWindow {
                     .child(
                         div()
                             .id(("cb-copy", idx))
+                            .role(gpui::Role::Button)
+                            .aria_label(format!("复制第 {} 条 {preview}", idx + 1))
                             .min_w_0()
                             .truncate()
                             .debug_selector(|| format!("cb-copy-{idx}"))
@@ -1854,6 +1920,16 @@ impl LauncherWindow {
                     .child(
                         div()
                             .id(("cb-pin", idx))
+                            .role(gpui::Role::Button)
+                            .aria_label(format!(
+                                "{}第 {} 条",
+                                if entry.pinned {
+                                    "取消置顶"
+                                } else {
+                                    "置顶"
+                                },
+                                idx + 1
+                            ))
                             .debug_selector(|| format!("cb-pin-{idx}"))
                             .flex_shrink_0()
                             .px(px(6.0))
@@ -1865,7 +1941,7 @@ impl LauncherWindow {
                             .text_color(if entry.pinned {
                                 rgb(0xf59e0b)
                             } else {
-                                rgb(0x9ca3af)
+                                rgb(labels::SECONDARY)
                             })
                             .on_click(cx.listener(move |this, _, _window, cx| {
                                 if let Err(error) =
@@ -1927,6 +2003,8 @@ impl LauncherWindow {
                 .child(
                     div()
                         .id("rem-quick-add")
+                        .role(gpui::Role::Button)
+                        .aria_label("创建 10 分钟后的提醒")
                         .debug_selector(|| "rem-quick-add".into())
                         .px(px(10.0))
                         .py(px(4.0))
@@ -1982,7 +2060,7 @@ impl LauncherWindow {
                 div()
                     .p(px(16.0))
                     .text_sm()
-                    .text_color(rgb(0x6b7280))
+                    .text_color(rgb(labels::SECONDARY))
                     .child("暂无活跃提醒 — 可在顶部输入标题点「+ 10分钟后提醒」，或直接对话 AI 通过 MCP 创建。"),
             );
         } else {
@@ -2024,7 +2102,7 @@ impl LauncherWindow {
                                         .text_color(rgb(0xf3f4f6))
                                         .child(single_line(&rem.title)),
                                 )
-                                .child(div().text_xs().text_color(rgb(0x9ca3af)).child(
+                                .child(div().text_xs().text_color(rgb(labels::SECONDARY)).child(
                                     if rem.status == ReminderDefinitionStatus::Failed {
                                         "通知发送失败，已停止重试".to_string()
                                     } else {
@@ -2035,6 +2113,8 @@ impl LauncherWindow {
                         .child(
                             div()
                                 .id(("rem-del", idx))
+                                .role(gpui::Role::Button)
+                                .aria_label(format!("取消提醒 {}", rem.title))
                                 .flex_shrink_0()
                                 .debug_selector(|| format!("reminder-delete-{idx}"))
                                 .px(px(8.0))
@@ -2071,13 +2151,23 @@ impl LauncherWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (kind, label, color) = if approve {
-            ("accept", "批准", 0x15803d)
+            ("accept", "批准", labels::APPROVE)
         } else {
-            ("reject", "拒绝", 0x991b1b)
+            ("reject", "拒绝", labels::REJECT)
         };
         let operation_id = item.record.operation_id.clone();
         let button = div()
             .id(kind)
+            .role(gpui::Role::Button)
+            .aria_label(format!(
+                "{label}第 {} 项 {}",
+                idx + 1,
+                single_line(&item.headline)
+            ))
+            .when(
+                self.approval_cooldown || (approve && !item.verified),
+                |btn| btn.aria_description("暂不可用"),
+            )
             .debug_selector(|| format!("approval-{kind}-{idx}"))
             .px(px(10.0))
             .py(px(4.0))
@@ -2101,6 +2191,8 @@ impl LauncherWindow {
     fn render_approvals_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut container = div()
             .id("approval-scroll")
+            .role(gpui::Role::List)
+            .aria_label("待审批请求")
             .track_scroll(&self.navigation.approvals)
             .debug_selector(|| "approval-scroll".into())
             .flex()
@@ -2111,10 +2203,15 @@ impl LauncherWindow {
             .p(px(12.0))
             .gap(px(8.0));
         if self.approvals.is_empty() {
-            container =
-                container.child(div().p(px(20.0)).text_sm().text_color(rgb(0x6b7280)).child(
-                    "暂无待审批的高危插件/删除变更（所有 AI 高危操作必须在此由用户本人确认）。",
-                ));
+            container = container.child(
+                div()
+                    .p(px(20.0))
+                    .text_sm()
+                    .text_color(rgb(labels::SECONDARY))
+                    .child(
+                        "暂无待审批的高危插件/删除变更（所有 AI 高危操作必须在此由用户本人确认）。",
+                    ),
+            );
         } else {
             for (idx, item) in self.approvals.iter().enumerate() {
                 if self
@@ -2128,6 +2225,12 @@ impl LauncherWindow {
                 container = container.child(
                     div()
                         .id(format!("approval-{}", item.record.operation_id))
+                        .role(gpui::Role::ListItem)
+                        .aria_label(item.headline.clone())
+                        .aria_description(format!(
+                            "{} {}",
+                            item.permissions_label, item.preview_summary
+                        ))
                         .flex()
                         .flex_shrink_0()
                         .items_start()
@@ -2161,7 +2264,7 @@ impl LauncherWindow {
                                     div()
                                         .debug_selector(|| format!("approval-preview-{idx}"))
                                         .text_xs()
-                                        .text_color(rgb(0x9ca3af))
+                                        .text_color(rgb(labels::SECONDARY))
                                         .child(item.preview_summary.clone()),
                                 ),
                         )
@@ -2238,11 +2341,24 @@ impl LauncherWindow {
                                     "全局 MCP 写保护总开关"
                                 }),
                         )
-                        .child(div().text_xs().text_color(rgb(0x9ca3af)).child(guard_desc)),
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(labels::SECONDARY))
+                                .child(guard_desc),
+                        ),
                 )
                 .child(
                     div()
                         .id("mcp-ro-toggle")
+                        .role(gpui::Role::Button)
+                        .aria_label(if guard.enforced_by_env {
+                            "环境锁定"
+                        } else if guard.read_only {
+                            "恢复写入"
+                        } else {
+                            "开启只读"
+                        })
                         .flex_shrink_0()
                         .debug_selector(|| "mcp-ro-toggle".into())
                         .px(px(10.0))
@@ -2252,7 +2368,7 @@ impl LauncherWindow {
                         .bg(if guard.enforced_by_env {
                             rgb(0x374151)
                         } else if guard.read_only {
-                            rgb(0x15803d)
+                            rgb(labels::APPROVE)
                         } else {
                             rgb(0xb45309)
                         })
@@ -2285,7 +2401,7 @@ impl LauncherWindow {
                     .px(px(10.0))
                     .py(px(6.0))
                     .text_xs()
-                    .text_color(rgb(0x6b7280))
+                    .text_color(rgb(labels::SECONDARY))
                     .child("正在检测本机 AI 客户端配置…"),
             );
         } else {
@@ -2294,7 +2410,7 @@ impl LauncherWindow {
                 let (badge_text, badge_color) = match client.state {
                     McpClientInstallState::Configured => ("已配置", rgb(0x4ade80)),
                     McpClientInstallState::InstalledNotConfigured => ("已检测到", rgb(0xfbbf24)),
-                    McpClientInstallState::NotDetected => ("未检测到", rgb(0x6b7280)),
+                    McpClientInstallState::NotDetected => ("未检测到", rgb(labels::SECONDARY)),
                 };
                 let install_label = match client.state {
                     McpClientInstallState::Configured => "更新配置",
@@ -2312,6 +2428,8 @@ impl LauncherWindow {
                     .child(
                         div()
                             .id(("mcp-install", idx))
+                            .role(gpui::Role::Button)
+                            .aria_label(format!("{install_label} {}", client.display_name))
                             .debug_selector(|| format!("mcp-install-{idx}"))
                             .px(px(8.0))
                             .py(px(3.0))
@@ -2328,6 +2446,8 @@ impl LauncherWindow {
                     .child(
                         div()
                             .id(("mcp-copy", idx))
+                            .role(gpui::Role::Button)
+                            .aria_label(format!("复制 {} 配置片段", client.display_name))
                             .debug_selector(|| format!("mcp-copy-{idx}"))
                             .px(px(8.0))
                             .py(px(3.0))
@@ -2346,6 +2466,8 @@ impl LauncherWindow {
                     actions_row = actions_row.child(
                         div()
                             .id(("mcp-remove", idx))
+                            .role(gpui::Role::Button)
+                            .aria_label(format!("移除 {} 配置", client.display_name))
                             .debug_selector(|| format!("mcp-remove-{idx}"))
                             .px(px(7.0))
                             .py(px(3.0))
@@ -2404,7 +2526,7 @@ impl LauncherWindow {
                                         .debug_selector(|| format!("mcp-path-{idx}"))
                                         .truncate()
                                         .text_ellipsis_middle()
-                                        .text_color(rgb(0x6b7280))
+                                        .text_color(rgb(labels::SECONDARY))
                                         .child(client.config_path.clone()),
                                 ),
                         )
@@ -2433,6 +2555,8 @@ impl LauncherWindow {
                 .child(
                     div()
                         .id("mcp-refresh")
+                        .role(gpui::Role::Button)
+                        .aria_label("刷新 MCP 状态")
                         .flex_shrink_0()
                         .debug_selector(|| "mcp-refresh".into())
                         .px(px(7.0))
@@ -2457,7 +2581,7 @@ impl LauncherWindow {
                     .rounded(px(6.0))
                     .bg(rgb(0x1c2028))
                     .text_xs()
-                    .text_color(rgb(0x6b7280))
+                    .text_color(rgb(labels::SECONDARY))
                     .child("尚无已连接的 MCP 客户端记录。点击上方「一键接入」并在 AI 助手发起一次请求后，点击右侧「刷新」即可查看与授权。"),
             );
         } else {
@@ -2503,6 +2627,9 @@ impl LauncherWindow {
                     pill_row = pill_row.child(
                         div()
                             .id(("mcp-grant", idx * 10 + p_idx))
+                            .role(gpui::Role::CheckBox)
+                            .aria_label(format!("{} {label}", grant.client_id))
+                            .aria_toggled(gpui::Toggled::from(on))
                             .debug_selector(|| format!("mcp-grant-{}-{field:?}", grant.client_id))
                             .px(px(7.0))
                             .py(px(2.0))
@@ -2510,7 +2637,11 @@ impl LauncherWindow {
                             .cursor_pointer()
                             .bg(if on { rgb(0x14532d) } else { rgb(0x272d38) })
                             .text_xs()
-                            .text_color(if on { rgb(0x86efac) } else { rgb(0x9ca3af) })
+                            .text_color(if on {
+                                rgb(0x86efac)
+                            } else {
+                                rgb(labels::SECONDARY)
+                            })
                             .on_click(cx.listener(move |this, _, _window, cx| {
                                 this.update_client_grant(cid.clone(), field, next_on, cx);
                             }))
@@ -2767,7 +2898,7 @@ impl LauncherWindow {
                         .py(px(6.0))
                         .rounded(px(6.0))
                         .bg(rgb(0x1c2028))
-                        .child(div().text_xs().text_color(rgb(0x9ca3af)).child(k))
+                        .child(div().text_xs().text_color(rgb(labels::SECONDARY)).child(k))
                         .child(div().text_xs().text_color(rgb(0xf3f4f6)).child(v)),
                 );
             }
@@ -2791,7 +2922,7 @@ impl LauncherWindow {
             container = container.child(
                 div()
                     .text_sm()
-                    .text_color(rgb(0x9ca3af))
+                    .text_color(rgb(labels::SECONDARY))
                     .child("正在采集本地宿主诊断信息…"),
             );
         }
@@ -2865,6 +2996,12 @@ impl Render for LauncherWindow {
                     .child(
                         div()
                             .id("pin-window")
+                            .role(gpui::Role::Button)
+                            .aria_label(if self.window_pinned {
+                                "取消固定"
+                            } else {
+                                "固定窗口"
+                            })
                             .debug_selector(|| "pin-window".into())
                             .flex_shrink_0()
                             .px(px(8.0))
@@ -2875,7 +3012,7 @@ impl Render for LauncherWindow {
                             .text_color(if self.window_pinned {
                                 rgb(0x93c5fd)
                             } else {
-                                rgb(0x9ca3af)
+                                rgb(labels::SECONDARY)
                             })
                             .bg(if self.window_pinned {
                                 rgb(0x263145)
@@ -2917,6 +3054,8 @@ impl Render for LauncherWindow {
                     .child(
                         div()
                             .id("undo-shortcut")
+                            .role(gpui::Role::Button)
+                            .aria_label("撤销并停用快捷指令")
                             .debug_selector(|| "undo-shortcut".into())
                             .cursor_pointer()
                             .child("撤销（停用）")
@@ -2939,6 +3078,8 @@ impl Render for LauncherWindow {
                     .child(
                         div()
                             .id("dismiss-shortcut")
+                            .role(gpui::Role::Button)
+                            .aria_label("知道了")
                             .cursor_pointer()
                             .child("知道了")
                             .on_click(cx.listener(|view, _, _, cx| {
@@ -2994,7 +3135,7 @@ impl Render for LauncherWindow {
                             .min_w_0()
                             .truncate()
                             .text_xs()
-                            .text_color(rgb(0x9ca3af))
+                            .text_color(rgb(labels::SECONDARY))
                             .debug_selector(|| "footer-message".into())
                             .child(single_line(&status_text)),
                     )
