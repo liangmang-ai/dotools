@@ -474,7 +474,13 @@ impl SearchIndex {
 }
 
 pub(crate) fn sort_rows(rows: &mut [Ranked]) {
-    rows.sort_unstable_by(|(ar, a), (br, b)| br.cmp(ar).then_with(|| a.id.0.cmp(&b.id.0)));
+    let is_path = |row: &SearchItem| matches!(row.kind, ItemKind::File | ItemKind::Directory);
+    rows.sort_unstable_by(|(ar, a), (br, b)| {
+        br.cmp(ar)
+            .then_with(|| is_path(a).cmp(&is_path(b)))
+            .then_with(|| a.title.chars().count().cmp(&b.title.chars().count()))
+            .then_with(|| a.id.0.cmp(&b.id.0))
+    });
 }
 
 pub(crate) fn dedup(rows: &mut Vec<Ranked>) {

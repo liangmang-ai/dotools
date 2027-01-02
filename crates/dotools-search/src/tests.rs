@@ -156,6 +156,43 @@ fn only_manual_keyword_triggers_can_outrank_exact_application_names() {
 }
 
 #[test]
+fn tied_files_cannot_displace_application_and_command_titles() {
+    let root = Temp::new();
+    for i in 0..12 {
+        root.file(&format!("Report {i}.pdf"));
+    }
+    let mut index = SearchIndex::default();
+    index.scan_directory(&root.0).unwrap();
+    index.index_app(&DiscoveredApp {
+        name: "Report Manager".into(),
+        localized_name: None,
+        ..app("/apps/report")
+    });
+    let mut shortcut = parse_strict_plugin_str(r#"{
+        "schema_version":1,"api_version":1,"version":"1","id":"a-report","name":"Report Analytics",
+        "runtime":"declarative","kind":"shortcut","triggers":[{"type":"keyword","keywords":["analytics"]}],
+        "action":{"type":"open_url","url":"https://example.com"},
+        "permissions":[{"kind":"open_url","schemes":["https"]}]}"#).unwrap();
+    index.index_plugin(&shortcut);
+    shortcut.id = "z-report".into();
+    shortcut.name = "Report Log".into();
+    index.index_plugin(&shortcut);
+    for hits in [
+        index.search("report", 9),
+        index.search_without_history("report", 9),
+    ] {
+        assert_eq!(hits[0].title, "Report Log");
+        assert_eq!(hits[1].title, "Report Manager");
+        assert_eq!(hits[2].title, "Report Analytics");
+        assert!(hits[3..].iter().all(|item| item.kind == ItemKind::File));
+    }
+    // Stronger file matches must still win.
+    root.file("Report");
+    index.scan_directory(&root.0).unwrap();
+    assert_eq!(index.search("report", 1)[0].kind, ItemKind::File);
+}
+
+#[test]
 fn shortcuts_aliases_prefixes_win_over_pins_and_frecency() {
     let mut index = SearchIndex::default();
     let mut m = parse_strict_plugin_str(r#"{
