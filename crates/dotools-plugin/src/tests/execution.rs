@@ -315,6 +315,9 @@ async fn concurrent_invocation_reject_or_queue_respects_cancellation() {
 struct Desktop {
     actions: Mutex<Vec<String>>,
     probes: AtomicUsize,
+    notification_permission: Option<NotificationPermissionStatus>,
+    notification_status: Option<OccurrenceStatus>,
+    receipt_permission: Option<NotificationPermissionStatus>,
 }
 impl Desktop {
     fn log(&self, s: &str) -> DomainResult<()> {
@@ -350,7 +353,8 @@ impl RunningAppControl for Desktop {
 #[async_trait]
 impl NotificationBackend for Desktop {
     async fn permission_status(&self) -> NotificationPermissionStatus {
-        NotificationPermissionStatus::Granted
+        self.notification_permission
+            .unwrap_or(NotificationPermissionStatus::NotDetermined)
     }
     async fn send_now(
         &self,
@@ -360,8 +364,12 @@ impl NotificationBackend for Desktop {
     ) -> DomainResult<NotificationReceipt> {
         self.log("notify")?;
         Ok(NotificationReceipt {
-            status: OccurrenceStatus::Submitted,
-            permission_status: self.permission_status().await,
+            status: self
+                .notification_status
+                .unwrap_or(OccurrenceStatus::Submitted),
+            permission_status: self
+                .receipt_permission
+                .unwrap_or(self.permission_status().await),
             os_notification_id: None,
             detail: None,
         })
@@ -387,6 +395,88 @@ impl ClipboardBackend for Desktop {
     ) -> DomainResult<PasteOutcome> {
         panic!()
     }
+}
+
+#[tokio::test]
+async fn notify_respects_os_permissions_and_reports_submission_outcomes() {
+    use NotificationPermissionStatus::{Denied, Granted, NotDetermined, Unavailable};
+    use OccurrenceStatus::{Delivered, Failed, OutcomeUnknown, Submitted};
+    let manifest = workflow(vec![step("notice", notify())]);
+    for (permission, status, receipt, expected) in [
+        (
+            NotDetermined,
+            Submitted,
+            NotDetermined,
+            ExecutionOutcome::Succeeded,
+        ),
+        (Granted, Delivered, Granted, ExecutionOutcome::Succeeded),
+        (
+            NotDetermined,
+            Failed,
+            NotDetermined,
+            ExecutionOutcome::Failed,
+        ),
+        (
+            NotDetermined,
+            OutcomeUnknown,
+            NotDetermined,
+            ExecutionOutcome::OutcomeUnknown,
+        ),
+        (Granted, Submitted, Denied, ExecutionOutcome::Failed),
+        (Denied, Submitted, Granted, ExecutionOutcome::Failed),
+        (Unavailable, Submitted, Granted, ExecutionOutcome::Failed),
+    ] {
+        let desktop = Arc::new(Desktop {
+            notification_permission: Some(permission),
+            notification_status: Some(status),
+            receipt_permission: Some(receipt),
+            ..Default::default()
+        });
+        let sink = Arc::new(PlatformActionSink::new(
+            desktop.clone(),
+            desktop.clone(),
+            desktop.clone(),
+        ));
+        let report = run(sink, &manifest).await;
+        assert_eq!(
+            report.outcome, expected,
+            "{permission:?} {status:?} {receipt:?}"
+        );
+        if matches!(permission, Denied | Unavailable) {
+            assert_eq!(
+                report.steps[0].error_code,
+                Some(ErrorCode::PermissionDenied)
+            );
+            assert!(desktop.actions.lock().unwrap().is_empty());
+        } else {
+            assert_eq!(*desktop.actions.lock().unwrap(), ["notify"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn notify_dry_run_warns_that_os_permission_and_delivery_are_unchecked() {
+    let h = host();
+    let candidate = workflow(vec![step("notice", notify())]);
+    let result = h
+        .manager
+        .test_plugin(
+            A.client_id,
+            TestPluginTarget::CandidateJson {
+                manifest_json: serde_json::to_string(&candidate).unwrap(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(result.valid && result.dry_run);
+    assert_eq!(result.step_traces[0].action_type, "notify");
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("notification permission"))
+    );
 }
 
 #[tokio::test]

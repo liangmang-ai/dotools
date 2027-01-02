@@ -18,7 +18,13 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::runtime::Handle as TokioHandle;
 
+#[cfg(all(test, debug_assertions))]
+mod click_tests;
+
 const MAX_VISIBLE_SEARCH_ITEMS: usize = 9;
+
+#[cfg(all(test, debug_assertions))]
+mod approval_tests;
 
 struct ApprovalDisplayItem {
     record: ApprovalRecord,
@@ -29,7 +35,6 @@ struct ApprovalDisplayItem {
 pub struct LauncherWindow {
     service: Arc<AppService>,
     tokio: TokioHandle,
-    focus_handle: FocusHandle,
     search_input: Entity<SearchInputView>,
     _input_sub: Subscription,
     state: LauncherState,
@@ -59,7 +64,6 @@ impl LauncherWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let focus_handle = cx.focus_handle();
         let search_input = cx.new(|input_cx| {
             SearchInputView::new(
                 "搜索应用、文件、快捷指令、算式 (=1+1) 或输入指令…",
@@ -77,7 +81,6 @@ impl LauncherWindow {
         let mut this = Self {
             service,
             tokio,
-            focus_handle,
             search_input,
             _input_sub: input_sub,
             state: LauncherState::default(),
@@ -813,6 +816,15 @@ impl LauncherWindow {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
 
+        // The editor is single-line. Don't also insert a newline or tab after
+        // dispatching one of these keys to the launcher.
+        if matches!(
+            key,
+            "enter" | "tab" | "backspace" | "escape" | "up" | "down"
+        ) {
+            cx.stop_propagation();
+        }
+
         if key == "escape" {
             if self.state.actions_panel_open {
                 self.state.actions_panel_open = false;
@@ -890,6 +902,7 @@ impl LauncherWindow {
         let tab = |id: &'static str, label: String, view: LauncherView, active: bool| {
             div()
                 .id(id)
+                .debug_selector(|| id.into())
                 .px(px(10.0))
                 .py(px(4.0))
                 .rounded(px(6.0))
@@ -1128,6 +1141,7 @@ impl LauncherWindow {
                 let active = f.active_field == idx;
                 div()
                     .id(id)
+                    .debug_selector(|| id.into())
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1461,22 +1475,32 @@ impl LauncherWindow {
     }
 
     fn render_approvals_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut container = div().flex().flex_col().flex_1().p(px(12.0)).gap(px(8.0));
+        let mut container = div()
+            .id("approval-scroll")
+            .debug_selector(|| "approval-scroll".into())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(px(12.0))
+            .gap(px(8.0));
         if self.approvals.is_empty() {
             container =
                 container.child(div().p(px(20.0)).text_sm().text_color(rgb(0x6b7280)).child(
                     "暂无待审批的高危插件/删除变更（所有 AI 高危操作必须在此由用户本人确认）。",
                 ));
         } else {
-            for (idx, item) in self.approvals.iter().take(4).enumerate() {
+            for (idx, item) in self.approvals.iter().enumerate() {
                 let op_approve = item.record.operation_id.clone();
                 let op_reject = item.record.operation_id.clone();
                 container = container.child(
                     div()
                         .id(("app-row", idx))
                         .flex()
-                        .items_center()
-                        .justify_between()
+                        .flex_shrink_0()
+                        .items_start()
+                        .gap(px(10.0))
                         .p(px(10.0))
                         .rounded(px(8.0))
                         .bg(rgb(0x1f2430))
@@ -1484,6 +1508,9 @@ impl LauncherWindow {
                             div()
                                 .flex()
                                 .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal()
                                 .gap(px(2.0))
                                 .child(div().text_sm().text_color(rgb(0xfef3c7)).child(format!(
                                     "{} · {:?} (rev {})",
@@ -1499,6 +1526,7 @@ impl LauncherWindow {
                                 )
                                 .child(
                                     div()
+                                        .debug_selector(|| format!("approval-preview-{idx}"))
                                         .text_xs()
                                         .text_color(rgb(0x9ca3af))
                                         .child(item.preview_summary.clone()),
@@ -1507,10 +1535,13 @@ impl LauncherWindow {
                         .child(
                             div()
                                 .flex()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .gap(px(6.0))
                                 .child(
                                     div()
                                         .id(("app-ok", idx))
+                                        .debug_selector(|| format!("approval-accept-{idx}"))
                                         .px(px(10.0))
                                         .py(px(4.0))
                                         .rounded(px(6.0))
@@ -1526,6 +1557,7 @@ impl LauncherWindow {
                                 .child(
                                     div()
                                         .id(("app-no", idx))
+                                        .debug_selector(|| format!("approval-reject-{idx}"))
                                         .px(px(10.0))
                                         .py(px(4.0))
                                         .rounded(px(6.0))
@@ -1932,8 +1964,8 @@ impl LauncherWindow {
 }
 
 impl Focusable for LauncherWindow {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.search_input.focus_handle(cx)
     }
 }
 
@@ -1956,8 +1988,9 @@ impl Render for LauncherWindow {
             .clone()
             .unwrap_or_else(|| "DoTools · 纯本地 Rust 原生引擎 · 零云端服务".into());
 
+        // Only the editor tracks focus. A focusable wrapper would take it on
+        // every mouse-down outside the editor, unregistering text input.
         div()
-            .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
             .flex()
@@ -2037,3 +2070,6 @@ fn kind_badge(kind: ItemKind) -> &'static str {
         ItemKind::Reminder => "提醒",
     }
 }
+
+#[cfg(test)]
+mod window_tests;

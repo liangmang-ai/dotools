@@ -70,6 +70,14 @@ fn unsupported() -> DomainError {
     )
 }
 
+// The OS may accept a request even when it cannot report authorization.
+fn can_attempt_notification(status: NotificationPermissionStatus) -> bool {
+    matches!(
+        status,
+        NotificationPermissionStatus::Granted | NotificationPermissionStatus::NotDetermined
+    )
+}
+
 async fn blocking<T: Send + 'static>(
     job: impl FnOnce() -> DomainResult<T> + Send + 'static,
 ) -> DomainResult<T> {
@@ -173,9 +181,7 @@ impl ActionSink for PlatformActionSink {
                     })??;
             }
             ActionSpec::Notify { title, body } => {
-                if self.notifications.permission_status().await
-                    != NotificationPermissionStatus::Granted
-                {
+                if !can_attempt_notification(self.notifications.permission_status().await) {
                     return Err(DomainError::new(
                         ErrorCode::PermissionDenied,
                         "notification permission unavailable",
@@ -185,7 +191,7 @@ impl ActionSink for PlatformActionSink {
                 return Ok(StepResult::Finished(match receipt.status {
                     OccurrenceStatus::OutcomeUnknown => ExecutionOutcome::OutcomeUnknown,
                     OccurrenceStatus::Submitted | OccurrenceStatus::Delivered
-                        if receipt.permission_status == NotificationPermissionStatus::Granted =>
+                        if can_attempt_notification(receipt.permission_status) =>
                     {
                         ExecutionOutcome::Succeeded
                     }

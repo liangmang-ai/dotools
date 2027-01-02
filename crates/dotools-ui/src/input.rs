@@ -1,8 +1,8 @@
 use crate::state::ImeBuffer;
 use gpui::{
     App, Bounds, Context, ElementInputHandler, Entity, EntityInputHandler, EventEmitter,
-    FocusHandle, Focusable, IntoElement, ParentElement, Pixels, Point, Render, Styled,
-    UTF16Selection, Window, canvas, div, px, rgb,
+    FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement, Pixels, Point, Render,
+    Styled, UTF16Selection, Window, canvas, div, px, rgb,
 };
 use std::ops::Range;
 
@@ -251,6 +251,7 @@ impl Render for SearchInputView {
         };
 
         div()
+            .track_focus(&self.focus_handle)
             .relative()
             .flex_1()
             .h(px(34.0))

@@ -216,6 +216,12 @@ pub(crate) fn hide_native_window(window: &gpui::Window, cx: &mut gpui::App) {
     #[cfg(not(windows))]
     {
         let _ = window;
+        // GPUI 0.3 TestPlatform::hide is unimplemented. Window tests still
+        // exercise the launcher lifecycle and key handling up to this OS call.
+        #[cfg(test)]
+        if cx.is_test() {
+            return;
+        }
         cx.hide();
     }
 }
