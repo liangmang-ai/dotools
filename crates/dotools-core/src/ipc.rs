@@ -518,6 +518,19 @@ fn project_permissions(permissions: &mut [Permission], grants: &ClientPrivacyGra
     }
 }
 
+/// Keep the service's source lookup and the final IPC projection in sync.
+/// The creator is the host-recorded principal, never a manifest field or label.
+pub(crate) fn may_read_plugin_source(
+    record: &PluginRecord,
+    authenticated_id: &str,
+    grants: &ClientPrivacyGrants,
+) -> bool {
+    grants.client_id == authenticated_id
+        && (grants.allow_plugin_source_read
+            || (record.origin == dotools_protocol::PluginOrigin::AiCreated
+                && record.created_by_client.as_deref() == Some(authenticated_id)))
+}
+
 fn project_record(record: &mut PluginRecord, grants: &ClientPrivacyGrants) {
     project_permissions(&mut record.approved_permissions, grants);
     record.created_by_client = record
@@ -643,7 +656,7 @@ pub(crate) fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) ->
             raw_manifest_json,
         } => {
             project_record(record, grants);
-            if !grants.allow_plugin_source_read {
+            if !may_read_plugin_source(record, &grants.client_id, grants) {
                 *manifest = None;
             }
             *raw_manifest_json = if let Some(m) = manifest {
@@ -1445,7 +1458,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn source_grant_never_releases_secret_defaults_or_candidate_paths() {
+    async fn creator_and_explicit_reader_receive_only_the_sanitized_manifest() {
         let f = Fixture::new();
         let create = |as_draft| IpcCommand::CreatePlugin {
             manifest_json: manifest(),
@@ -1457,18 +1470,33 @@ mod tests {
         let read = IpcCommand::GetPlugin {
             plugin_id: "test-plugin".into(),
         };
+        let own = f.command("owner", read.clone()).await.unwrap();
+        let IpcPayload::PluginDetail {
+            manifest: Some(ref manifest),
+            raw_manifest_json: Some(ref raw),
+            ..
+        } = own
+        else {
+            panic!("creator must receive its own manifest")
+        };
+        assert_eq!(
+            serde_json::from_str::<PluginManifest>(raw).unwrap(),
+            *manifest
+        );
+        assert_eq!(manifest.id, "test-plugin");
+        assert!(!json!(own).to_string().contains("hidden-secret"));
         assert!(matches!(
-            f.command("owner", read.clone()).await.unwrap(),
+            f.command("other", read.clone()).await.unwrap(),
             IpcPayload::PluginDetail {
                 manifest: None,
                 raw_manifest_json: None,
                 ..
             }
         ));
-        let mut grants = ClientPrivacyGrants::conservative_default("owner");
+        let mut grants = ClientPrivacyGrants::conservative_default("other");
         grants.allow_plugin_source_read = true;
         f.0.service.set_client_grants_ui(&grants).unwrap();
-        let detail = f.command("owner", read).await.unwrap();
+        let detail = f.command("other", read).await.unwrap();
         assert!(matches!(
             detail,
             IpcPayload::PluginDetail {

@@ -86,6 +86,9 @@ def exercise_proxy(proxy, previous=None):
           "Proxy identity changed across IPC sessions")
     if previous is not None:
         check(previous != ids, "New proxy inherited a same-label identity")
+        detail = tool("get_plugin", plugin_id="smoke")
+        check(detail.get("manifest") is None and detail.get("raw_manifest_json") is None,
+              "Unpaired proxy received another proxy's source")
         return ids
     manifest = {
         "schema_version": 1, "api_version": 1, "id": "smoke", "name": "Smoke",
@@ -95,6 +98,10 @@ def exercise_proxy(proxy, previous=None):
     }
     created = tool("create_plugin", manifest_json=json.dumps(manifest))
     check(created["kind"] == "plugin_mutated", "Unexpected plugin creation result")
+    detail = tool("get_plugin", plugin_id="smoke")
+    check(detail["manifest"]["id"] == "smoke" and
+          json.loads(detail["raw_manifest_json"]) == detail["manifest"],
+          "Creator did not receive a consistent manifest")
     items = tool("search_items", query="dtsmoke")["items"]
     check(any(item["title"] == "Smoke" for item in items), "Missing local shortcut")
     run = tool("run_plugin", plugin_id="smoke")

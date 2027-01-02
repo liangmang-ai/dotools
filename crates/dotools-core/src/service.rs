@@ -970,8 +970,8 @@ impl AppService {
                 let record = self.plugins.get_plugin(&plugin_id)?;
                 // Enforce PRD §12.2: only expose plugin source/manifest when client holds grant
                 // or is the original creator of this AI-created plugin.
-                let can_read_source = grants.allow_plugin_source_read
-                    || record.created_by_client.as_deref() == Some(authenticated_client_id);
+                let can_read_source =
+                    crate::ipc::may_read_plugin_source(&record, authenticated_client_id, &grants);
                 let (manifest, raw) = if can_read_source {
                     let m = self.plugins.current_manifest(&record)?;
                     let r = serde_json::to_string_pretty(&m).ok();
