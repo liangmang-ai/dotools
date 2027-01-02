@@ -1669,6 +1669,7 @@ dependencies = [
 name = "dotools-ui"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "chrono",
  "crossbeam-channel",
  "dotools-core",
