@@ -6,7 +6,7 @@
 
 - [ ] I reviewed the complete diff, including interactions with other changes and the failure or rollback path.
 - [ ] I reproduced the reported behavior and checked that the new tests cover the intended user outcome.
-- [ ] I checked whether the READMEs, screenshots, roadmap or changelog need updates.
+- [ ] I checked whether README.md, README_EN.md, screenshots, ROADMAP.md or CHANGELOG.md need updates.
 
 <!-- Record findings, remaining risks and links to related changes. Resolve every review thread before merging. -->
 

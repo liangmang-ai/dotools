@@ -1,8 +1,13 @@
 # DoTools Roadmap
 
-## M1 (Current — v0.1.0)
+## Current source (unreleased)
+- The DT menu opens shortcut management, reminders, clipboard history and unified settings from the new launcher home.
+- Local MCP exposes `4 Resources + 25 Tools`, including `get_activity` for recent runs, audit events and retained revisions. Validated actions run directly under per-client permissions, revision checks and the host read-only switch.
+- Configured AI clients can keep their identity across restarts using macOS Keychain or Windows Credential Manager.
+
+## M1 (v0.1.0 Developer Preview)
 - Pure-Rust GPUI 0.3 floating launcher (macOS & Windows) with Chinese IME, tray, and event-driven global hotkey
-- Local single-host authoritative MCP (`4 Resources + 23 Tools`)
+- Local MCP with `4 Resources + 24 Tools` and a separate approval screen
 - Fast app/file search (Chinese/full pinyin/initials) + Recent History & Pinned items + Instant calculator/UUID/timestamp
 - Reminders with separate definition, occurrence, and OS permission tracking (`jiff` IANA TZDB/DST) + Clipboard History (explicit opt-in + fail-closed sensitive exclusion)
 - L1 declarative shortcuts & A/B workflows (full end-to-end), L2 QuickJS isolated worker (`dotools-plugin-worker`), CLI (`init|validate|dev|pack`), TypeScript SDK
@@ -14,7 +19,6 @@
 - Native OS scheduled notification registration & interactive click-action callbacks (macOS `UNUserNotificationCenter` / Windows Toast)
 - Tier-2 OS search bridges (macOS Spotlight `MDQuery` / Windows Search Indexer)
 - Verified target-bound safe paste execution & clipboard image history with tiered thumbnail cache
-- Managed per-client MCP pairing tokens (replacing self-reported client labels for stronger same-user multi-client isolation)
 - Homebrew Cask & WinGet package manager manifests, Apple notarization & Windows Authenticode signing
 
 ## M3 (v0.3.0+)
