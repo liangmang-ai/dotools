@@ -76,7 +76,7 @@ pub(super) fn center_window(hwnd: windows_sys::Win32::Foundation::HWND) {
         },
     };
 
-    // SAFETY: the caller holds a borrowed GPUI handle throughout. All out
+    // SAFETY: the caller resolved the live HWND on this UI turn. All out
     // parameters point to initialized stack values and are checked before use.
     unsafe {
         let mut point = POINT::default();

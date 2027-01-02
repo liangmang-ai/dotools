@@ -445,12 +445,63 @@ pub(crate) fn hide_native_window(window: &gpui::Window, cx: &mut gpui::App) {
     }
 }
 
+// Win32 can synchronously send WM_PAINT, WM_SIZE and input while showing or
+// placing a window. Even a deferred update still holds GPUI's mutable App
+// borrow. Resolve the live window first and return from update before calling
+// Win32, without yielding or retaining a raw HWND across executor turns.
+#[cfg(windows)]
+fn queue_windows_operation(
+    window: &gpui::Window,
+    cx: &mut gpui::App,
+    seq: Option<u64>,
+    run: impl FnOnce(windows_sys::Win32::Foundation::HWND) + 'static,
+) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Some(handle) = window.window_handle().downcast::<LauncherWindow>() else {
+        return;
+    };
+    outside_window_update(
+        handle,
+        cx,
+        seq,
+        |win| match HasWindowHandle::window_handle(win).ok()?.as_raw() {
+            RawWindowHandle::Win32(w) => Some(w.hwnd),
+            _ => None,
+        },
+        move |hwnd, _| run(hwnd.get() as *mut _),
+    );
+}
+
+#[cfg(any(windows, test))]
+fn outside_window_update<T: 'static>(
+    handle: gpui::WindowHandle<LauncherWindow>,
+    cx: &mut gpui::App,
+    seq: Option<u64>,
+    prepare: impl FnOnce(&gpui::Window) -> Option<T> + 'static,
+    run: impl FnOnce(T, &mut gpui::AsyncApp) + 'static,
+) {
+    cx.spawn(async move |cx| {
+        let Ok(Some(value)) = handle.update(cx, |view, win, _| {
+            if !view.is_visible() || seq.is_some_and(|seq| !view.is_latest_show(seq)) {
+                return None;
+            }
+            prepare(win)
+        }) else {
+            return;
+        };
+        run(value, cx);
+    })
+    .detach();
+}
+
 fn center_launcher(window: &mut gpui::Window, cx: &mut gpui::App) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     if let Ok(handle) = HasWindowHandle::window_handle(&*window) {
         match handle.as_raw() {
             #[cfg(windows)]
-            RawWindowHandle::Win32(win) => position::center_window(win.hwnd.get() as *mut _),
+            RawWindowHandle::Win32(_) => {
+                queue_windows_operation(window, cx, None, position::center_window)
+            }
             #[cfg(target_os = "macos")]
             RawWindowHandle::AppKit(app) => {
                 // SAFETY: this is the retained native content view of the live window.
@@ -495,7 +546,16 @@ pub(crate) fn native_window_is_active(window: &gpui::Window) -> Option<bool> {
         };
         let hwnd = win32.hwnd.get() as HWND;
         // SAFETY: GPUI lends the live HWND on its UI thread for read-only state queries.
-        Some(unsafe { IsWindowVisible(hwnd) != 0 && GetForegroundWindow() == hwnd })
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 {
+                return Some(false);
+            }
+            // During a foreground transition (or on a non-input desktop),
+            // Windows can report no foreground HWND. Fall back to GPUI's
+            // activation event until the OS has a definitive answer.
+            let foreground = GetForegroundWindow();
+            (!foreground.is_null()).then_some(foreground == hwnd)
+        }
     }
     #[cfg(all(not(target_os = "macos"), not(windows)))]
     {
@@ -525,19 +585,13 @@ pub(crate) fn show_native_window(window: &mut gpui::Window, cx: &mut gpui::App) 
 
 fn show_native_window_inner(window: &mut gpui::Window, show_seq: Option<u64>, cx: &mut gpui::App) {
     #[cfg(windows)]
-    {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    queue_windows_operation(window, cx, show_seq, |hwnd| {
         use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOW, ShowWindow};
-
-        if let Ok(handle) = HasWindowHandle::window_handle(window)
-            && let RawWindowHandle::Win32(win32) = handle.as_raw()
-        {
-            // SAFETY: GPUI lends the live native window handle on its UI thread for this call.
-            unsafe {
-                ShowWindow(win32.hwnd.get() as *mut core::ffi::c_void, SW_SHOW);
-            }
+        // SAFETY: the live launcher HWND was resolved on this foreground turn.
+        unsafe {
+            ShowWindow(hwnd, SW_SHOW);
         }
-    }
+    });
     #[cfg(target_os = "macos")]
     {
         // GPUI's PopUp is a nonactivating NSPanel. Make it key on the
