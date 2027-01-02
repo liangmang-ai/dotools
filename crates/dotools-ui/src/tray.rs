@@ -2,6 +2,8 @@ use global_hotkey::{
     GlobalHotKeyManager,
     hotkey::{HotKey, Modifiers},
 };
+mod item_keys;
+pub(crate) use item_keys::ItemRoutes;
 use std::sync::{
     Arc,
     atomic::{AtomicU32, Ordering},
@@ -104,10 +106,11 @@ fn key_name(key: HotKey) -> String {
     parts.join("+")
 }
 
-/// Only the registered ID is shared with the event thread. Native handles remain on the UI thread.
+/// Only registered IDs and route generations cross threads. Native handles stay on the UI thread.
 pub struct HostShellHandles {
     registrar: Option<Box<dyn HotkeyRegistrar>>,
     active: Option<HotKey>,
+    item_keys: item_keys::ItemKeys,
     pub(crate) toggle_hotkey_id: Arc<AtomicU32>,
     pub _tray_icon: Option<TrayIcon>,
     pub menu_ids: Option<TrayMenuIds>,
@@ -144,6 +147,7 @@ impl HostShellHandles {
         Self {
             registrar,
             active,
+            item_keys: Default::default(),
             toggle_hotkey_id: Arc::new(AtomicU32::new(active.map_or(0, |k| k.id()))),
             _tray_icon: None,
             menu_ids: None,
@@ -193,6 +197,9 @@ impl HostShellHandles {
             .ok_or(crate::messages::no_registrar())?;
         if self.active == Some(key) {
             return Ok(key_name(key));
+        }
+        if self.item_key_owner(input).is_some() {
+            return Err(crate::messages::conflict_key());
         }
         mgr.try_register(key)?;
         if let Some(old) = self.active

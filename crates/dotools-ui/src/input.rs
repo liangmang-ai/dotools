@@ -31,6 +31,17 @@ pub struct SearchInputView {
 
 impl EventEmitter<InputChanged> for SearchInputView {}
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PasteKind {
+    Text,
+    File,
+    Image,
+    Multiple,
+}
+impl EventEmitter<PasteKind> for SearchInputView {}
+pub(crate) struct PastedPath(pub String);
+impl EventEmitter<PastedPath> for SearchInputView {}
+
 impl SearchInputView {
     pub fn new(placeholder: impl Into<String>, cx: &mut Context<Self>) -> Self {
         Self {
@@ -293,8 +304,35 @@ impl SearchInputView {
                 }
             }
             "v" if command => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    self.replace_text_in_range(None, &text, window, cx);
+                if let Some(item) = cx.read_from_clipboard() {
+                    // ClipboardItem::text concatenates file names. Never turn
+                    // multiple file entries into a single command or query.
+                    let mut paths = item
+                        .entries()
+                        .iter()
+                        .filter_map(|entry| match entry {
+                            gpui::ClipboardEntry::ExternalPaths(paths) => Some(paths.paths()),
+                            _ => None,
+                        })
+                        .flatten();
+                    if let Some(path) = paths.next() {
+                        if paths.next().is_none()
+                            && let Some(text) = path.to_str()
+                        {
+                            cx.emit(PastedPath(text.to_owned()));
+                        } else {
+                            cx.emit(PasteKind::Multiple);
+                        }
+                    } else if let Some(text) = item.text() {
+                        self.replace_text_in_range(None, &text, window, cx);
+                        cx.emit(PasteKind::Text);
+                    } else if item
+                        .entries()
+                        .iter()
+                        .any(|entry| matches!(entry, gpui::ClipboardEntry::Image(_)))
+                    {
+                        cx.emit(PasteKind::Image);
+                    }
                 }
             }
             _ => return,

@@ -61,6 +61,9 @@ labels! {
     invalid_shortcut_url => "请输入完整的 https:// 网址，不能包含用户名或密码", "Enter a full https:// URL without a username or password.";
     invalid_input => "输入格式不正确，请检查后重试", "Check your input and try again";
     too_large => "输入内容过长或嵌套过深", "Input is too long or too deeply nested";
+    template_suffix => "发送前缀后的文字", "Sends the text after the prefix";
+    template_entire_input => "发送全部输入", "Sends the entire input";
+    template_unavailable => "目标不固定，无法从启动器发送", "The launcher cannot send to a variable destination";
     review_launch => "请核对当前目标后再按回车", "Review the current target and press Enter to run it.";
     conflict => "记录已更新，请刷新后重试", "Record changed. Refresh and try again.";
     denied_hint => "权限不足，请检查授权设置", "Access denied. Check permissions.";
@@ -121,6 +124,28 @@ labels! {
     calc_parentheses => "括号不匹配", "Unmatched parentheses";
     calc_unsupported => "不支持的运算或格式，请使用 + − × ÷ 和括号", "Unsupported operator or format. Use + − × ÷ and parentheses.";
     calc_limit => "算式过长或括号嵌套过深", "The expression is too long or has too many nested parentheses.";
+    add_file_alias => "添加文件别名", "Add file alias";
+    alias_hint => "输入完整别名查找文件或目录。移除别名不会删除文件。", "Type the exact alias to find a file or folder. Removing the alias leaves the file untouched.";
+    file_alias => "别名", "Alias";
+    alias_path => "绝对路径", "Absolute path";
+    alias_conflict => "别名已存在或已被修改，请刷新后检查", "This alias is taken or has changed. Refresh to review.";
+    save_alias => "保存别名", "Save alias";
+    alias_invalid => "请填写不超过 64 个字符的别名和有效的本机目录或文档路径", "Enter an alias of up to 64 characters and an existing local folder or document path";
+    manage_files => "文件与目录", "Files and folders";
+    index_locations => "索引范围", "Indexed locations";
+    no_index_locations => "当前没有索引目录", "No folders indexed";
+    stale_references => "失效项 · 仅从最近使用移除，不删除文件", "Missing items · Remove recent requests only, never files";
+    no_stale_references => "未发现失效记录", "No missing items found";
+    stale_reference_changed => "目标已恢复或记录已变化，请刷新后核对", "The target has returned or the entry changed. Refresh to review.";
+    remove_recent => "移出最近使用", "Remove from Recent";
+    copy_path => "复制完整路径", "Copy path";
+    reveal_file => "打开所在目录并选中", "Reveal";
+    #[cfg(windows)]
+    choose_application => "打开方式…", "Open with…";
+    file_history_hint => "最近使用记录打开请求", "Recent shows open requests";
+    hide_file_keys => "收起提示", "Hide tips";
+    show_file_keys => "快捷键", "Key tips";
+    file_tool_keys => "Enter 执行 · Tab 切换操作 · Esc 返回输入", "Enter run · Tab next action · Esc back to search";
     file_action_requested => "请求已发送到系统", "Request sent to the system";
     open_website => "打开网址", "Open website";
     open_directory => "前往文件夹", "Go to folder";
@@ -510,6 +535,19 @@ labels! {
     reserved_key => "系统保留组合键，试试 Ctrl+Shift+F11", "Reserved system shortcut. Try Ctrl+Shift+F11.";
     registration_failed => "系统注册失败，请检查权限或试用其他热键", "Registration failed. Check permissions or try another key.";
     capture_key => "更换热键", "Change hotkey";
+    bind_item_key => "绑定热键", "Set hotkey";
+    item_hotkeys => "应用和指令热键", "App and shortcut hotkeys";
+    item_key_hint => "回车选择首项，或按 Tab 选择其他目标。目标变更后需重新绑定。", "Enter selects the first result. Tab to choose another. Rebind after a target changes.";
+    find_key_target => "搜索应用或快捷指令", "Find an app or shortcut";
+    item_key_bound => "热键已注册，按下会直接运行此目标", "Registered. The hotkey runs this target directly.";
+    item_key_removed => "热键已移除", "Hotkey removed";
+    unbind_key => "移除热键", "Remove hotkey";
+    undo_key => "撤销上次更改", "Undo last change";
+    item_key_undone => "已撤销热键更改", "Hotkey change undone";
+    other_app_key => "热键已被系统或其他应用占用，系统未提供名称", "Reserved by the OS or another app. Owner unavailable.";
+    item_key_stale => "目标已变更或不存在，请重新搜索并核对后再绑定", "Target changed or unavailable. Search and verify it before rebinding.";
+    item_key_direct => "按键将直接运行该目标，快捷指令不传入搜索内容", "Runs this target directly. No search text is passed to shortcuts.";
+    item_key_unregistered => "未注册", "Unregistered";
     capture_hint => "按组合键或输入名称", "Press or type a hotkey";
     recording_key => "按组合键或手动输入，如 Ctrl+Shift+F11。回车保存，Esc 放弃", "Press a shortcut or type Ctrl+Shift+F11. Enter saves, Esc cancels.";
     test_key => "试按", "Test";
@@ -536,7 +574,8 @@ messages! {
     retrying_task(count) => "正在重试 · 中断 {count} 次", "Retrying · Interruptions {count}";
     invalid_schedule(cycle) => "{cycle} · 已暂停，原定时间无效。请编辑时间以恢复，或删除提醒。", "{cycle} · Paused. Edit the invalid time to resume, or delete this reminder.";
     launched(title) => "已启动 {title}", "Launched {title}";
-    opened(title) => "已打开 {title}", "Opened {title}";
+    opened(title) => "已请求系统打开 {title}", "Sent an open request for {title}";
+    file_input_keys(key) => "Enter 打开 · Tab / {key}+K 文件操作 · Esc 清空搜索 · 按住 {key} 查看序号", "Enter open · Tab / {key}+K file actions · Esc clear search · Hold {key} for numbers";
     executed(title) => "执行成功 · {title}", "Completed · {title}";
     manual(detail) => "需要手动完成 · {detail}", "Finish manually · {detail}";
     failed(title) => "执行失败 · {title}", "Run failed · {title}";
@@ -617,6 +656,8 @@ messages! {
     on_failure(arg1) => "{arg1} 失败时", "If {arg1} failed";
     on_skip(arg1) => "{arg1} 跳过时", "If {arg1} was skipped";
     retry(max_attempts) => "最多尝试 {max_attempts} 次", "Up to {max_attempts} attempts";
+    item_key_taken(title) => "热键已被「{title}」占用", "Hotkey already assigned to “{title}”";
+    try_item_key(key) => "试用 {key}", "Try {key}";
     step(name, condition, on_error, irreversible, arg1, arg2, arg3) => "{arg1} {name} · {condition} · {arg2} · 超时 {arg3} 毫秒，失败则{on_error}{irreversible}", "{arg1} {name} · {condition} · {arg2} · Timeout {arg3} ms · On failure, {on_error}{irreversible}";
     workflow_steps(concurrency, steps, arg1) => "工作流，最长 {arg1} 毫秒，{concurrency}\n{steps}", "Workflow · Limit {arg1} ms · {concurrency}\n{steps}";
     entry(arg1) => "入口 {arg1}", "Entry point {arg1}";
@@ -676,4 +717,28 @@ messages! {
     tray_error(error) => "无法启动托盘事件线程：{error}", "Cannot start tray events · {error}";
     window_error(error) => "无法创建启动器窗口：{error}", "Cannot open launcher · {error}";
     open(name) => "打开 DoTools ({name})", "Open DoTools ({name})";
+}
+
+labels! {
+    content_local => "本地处理", "Local tools";
+    content_upper => "复制大写", "Copy uppercase";
+    content_trim => "复制去首尾空格", "Copy trimmed";
+    content_image => "未安装可用的图片工具，图片未保存", "No image tools available. Image discarded.";
+    content_single => "请一次粘贴一个文件或目录", "Paste one file or folder at a time";
+    content_file => "已粘贴路径，请选择文件操作", "Pasted path. Choose a file action.";
+    content_catalog => "扩展目录 · Ctrl+Shift+E", "Extensions · Ctrl+Shift+E";
+    content_installed => "已保存，可在管理指令中查看修订并回滚", "Saved. Open Manage to review or restore revisions.";
+    content_changed => "指令已变化，请核对后重试", "Shortcut changed. Review it again.";
+    content_conflict => "无法保存，请检查名称、触发词或锁定状态", "Could not save. Check the name, trigger or lock.";
+    content_manage => "管理 · 回滚 · 卸载", "Manage · Roll back · Remove";
+    content_source => "DoTools 内置模板 · Windows / macOS · 权限为打开 HTTPS。试用只预览示例。运行时将前缀后的文本交给所列网站。", "Bundled by DoTools · Windows / macOS · Opens HTTPS links. Trials stay offline. Running sends the text after the prefix to the listed site.";
+    content_available => "未安装", "Not installed";
+    content_install => "安装并启用", "Install and enable";
+    content_removed => "已卸载 · 可在回收站恢复", "Removed · Restore from Trash";
+    content_unavailable => "不可用 · 请检查来源、锁定或安全模式", "Unavailable · Check source, lock or Safe Mode";
+    content_upgrade => "升级至 1.1.0", "Update to 1.1.0";
+    content_try => "试用示例", "Try sample";
+    content_fill => "填入搜索框", "Fill search";
+    content_unchanged => "来源和权限不变", "Same source and permissions";
+    content_dry => "本地预览，未发送", "Offline preview";
 }

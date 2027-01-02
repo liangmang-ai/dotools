@@ -71,6 +71,17 @@ pub(crate) fn recent_for_display(
         .collect()
 }
 
+/// Forget a single recent item after the caller has verified that its target is missing.
+pub fn remove_history_entry(conn: &Connection, item_id: &str) -> DomainResult<bool> {
+    let changed = conn
+        .execute(
+            "DELETE FROM history_entries WHERE item_id = ?1",
+            params![item_id],
+        )
+        .map_err(storage_err)?;
+    Ok(changed > 0)
+}
+
 /// Deletes launch history and returns the number removed.
 pub fn clear_history(conn: &Connection) -> DomainResult<usize> {
     let changed = conn

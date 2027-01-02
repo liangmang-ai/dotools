@@ -594,6 +594,12 @@ impl Storage {
         history::recent_for_display(&conn, limit, Some(&self.skipped_records))
     }
 
+    /// Forget one missing reference after the launcher rechecks its path.
+    pub fn remove_history_entry(&self, item_id: &str) -> DomainResult<bool> {
+        let conn = self.lock_conn()?;
+        history::remove_history_entry(&conn, item_id)
+    }
+
     /// Deletes launch history and returns the number removed.
     pub fn clear_history(&self) -> DomainResult<usize> {
         let conn = self.lock_conn()?;

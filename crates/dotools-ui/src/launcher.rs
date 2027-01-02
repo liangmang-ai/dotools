@@ -24,6 +24,8 @@ use tokio::runtime::Handle as TokioHandle;
 #[cfg(all(test, debug_assertions))]
 mod click_tests;
 #[cfg(all(test, debug_assertions))]
+mod content_tests;
+#[cfg(all(test, debug_assertions))]
 mod editor_tests;
 #[cfg(all(test, debug_assertions))]
 mod management_tests;
@@ -46,11 +48,15 @@ mod settings_tests;
 
 mod blur;
 mod clipboard;
+mod content;
 mod controls;
+mod file_actions;
+mod file_settings;
 mod home_card;
 mod home_grid;
 mod icons;
 mod inline_fields;
+mod item_hotkeys;
 mod item_icons;
 mod keyboard;
 mod layout;
@@ -84,8 +90,11 @@ pub struct LauncherWindow {
     tokio: TokioHandle,
     search_input: Entity<SearchInputView>,
     _input_sub: Subscription,
+    _pastes: [Subscription; 2],
+    content: content::ContentTools,
     page_focus: FocusHandle,
     button_focus: Option<gpui::WeakFocusHandle>,
+    file_controls: file_actions::FileControls,
     shortcut_focus: keyboard::ButtonRows,
     inline_fields: Vec<inline_fields::Field>,
     _activation_sub: Subscription,
@@ -152,6 +161,25 @@ impl LauncherWindow {
         let input_sub = cx.subscribe(&search_input, |this, _input, ev: &InputChanged, cx| {
             this.on_query_updated(&ev.0, cx);
         });
+        let pastes = [
+            cx.subscribe(
+                &search_input,
+                |this, _, kind: &crate::input::PasteKind, cx| {
+                    if this.state.view == LauncherView::Search {
+                        this.receive_paste(*kind, cx);
+                    }
+                },
+            ),
+            cx.subscribe(
+                &search_input,
+                |this, _, path: &crate::input::PastedPath, cx| {
+                    if this.state.view == LauncherView::Search {
+                        this.fill_search(&path.0, cx);
+                        this.receive_paste(crate::input::PasteKind::File, cx);
+                    }
+                },
+            ),
+        ];
         let input_focus = search_input.read(cx).focus_handle(cx);
         window.focus(&input_focus, cx);
 
@@ -225,8 +253,11 @@ impl LauncherWindow {
             tokio,
             search_input,
             _input_sub: input_sub,
+            _pastes: pastes,
+            content: Default::default(),
             page_focus: cx.focus_handle(),
             button_focus: None,
+            file_controls: file_actions::FileControls::new(cx),
             shortcut_focus: keyboard::ButtonRows::default(),
             inline_fields: Vec::new(),
             _activation_sub: activation_sub,
@@ -469,7 +500,14 @@ impl LauncherWindow {
     }
 
     pub fn on_window_hidden(&mut self, cx: &mut Context<Self>) {
+        let item_keys = self.settings_ui.item_keys.open;
+        self.content.reset();
         self.settings_ui = Default::default();
+        if item_keys {
+            // Never let an item draft become the launcher key after a quick reopen.
+            self.restore_tab_input(cx);
+            self.state.status_message = None;
+        }
         self.button_focus = None;
         if self.pending_native_shows > 0 {
             self.discard_stale_activation = true;
@@ -522,6 +560,10 @@ impl LauncherWindow {
     }
 
     fn on_query_updated(&mut self, query: &str, cx: &mut Context<Self>) {
+        if self.state.view == LauncherView::Search && query.is_empty() {
+            self.content.clear_template();
+        }
+        self.content.reset();
         if !self.shows_search_input() {
             return;
         }
@@ -543,6 +585,7 @@ impl LauncherWindow {
     }
 
     pub fn switch_view(&mut self, view: LauncherView, cx: &mut Context<Self>) {
+        self.content.reset();
         self.queries.cancel();
         self.navigation.clear();
         self.clipboard_page.clear_rows();
@@ -633,6 +676,28 @@ impl LauncherWindow {
             cx.stop_propagation();
         }
 
+        if self.state.view == LauncherView::Search
+            && key == "e"
+            && mods.control
+            && mods.shift
+            && !mods.platform
+            && !mods.alt
+        {
+            cx.stop_propagation();
+            if !event.is_held {
+                self.open_catalog(cx);
+            }
+            return;
+        }
+        if self.content.is_open() && key == "escape" {
+            self.close_catalog(cx);
+            return;
+        }
+        if self.content.unsupported_paste() && key == "escape" {
+            self.content.reset();
+            cx.notify();
+            return;
+        }
         if self.handle_control_navigation(event, window, cx) {
             return;
         }
@@ -700,6 +765,9 @@ impl LauncherWindow {
             return;
         }
 
+        if self.content.blocks_results() {
+            return;
+        }
         if key == "f5" && mods == gpui::Modifiers::default() {
             cx.stop_propagation();
             if !event.is_held {
@@ -769,18 +837,11 @@ impl LauncherWindow {
                 return;
             }
         }
-        let quick_launch_mods = if cfg!(target_os = "macos") {
-            gpui::Modifiers {
-                platform: true,
-                ..Default::default()
-            }
-        } else {
-            gpui::Modifiers {
-                control: true,
-                ..Default::default()
-            }
-        };
-        if mods == quick_launch_mods
+        if self.handle_file_key(event, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if keyboard::quick_launch_modifier(mods)
             && !event.is_held
             && !event.prefer_character_input
             && key.len() == 1
@@ -873,6 +934,11 @@ impl Render for LauncherWindow {
                 root.capture_key_down(cx.listener(Self::capture_setting_key))
             })
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_modifiers_changed(cx.listener(|view, _, _, cx| {
+                if view.state.view == LauncherView::Search && !view.is_home_grid_active(cx) {
+                    cx.notify();
+                }
+            }))
             .size_full()
             .flex()
             .flex_col()
@@ -960,7 +1026,7 @@ impl Render for LauncherWindow {
                 self.render_removal(target, cx).into_any_element()
             } else {
                 match self.state.view {
-                    LauncherView::Search => self.render_search_body(cx).into_any_element(),
+                    LauncherView::Search => self.render_search_body(window, cx).into_any_element(),
                     LauncherView::QuickShortcutForm => {
                         self.render_quick_shortcut_body(cx).into_any_element()
                     }
@@ -1020,7 +1086,7 @@ impl Render for LauncherWindow {
     }
 }
 
-fn single_line(text: &str) -> String {
+pub(crate) fn single_line(text: &str) -> String {
     text.replace(['\r', '\n'], " ")
 }
 

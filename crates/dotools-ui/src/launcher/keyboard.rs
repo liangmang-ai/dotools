@@ -51,8 +51,17 @@ pub(super) fn confirm_modifier(mods: Modifiers) -> bool {
     !mods.alt && !mods.shift && (mods.control || (cfg!(target_os = "macos") && mods.platform))
 }
 
+pub(super) fn quick_launch_modifier(mods: Modifiers) -> bool {
+    mods == Modifiers {
+        platform: cfg!(target_os = "macos"),
+        control: !cfg!(target_os = "macos"),
+        ..Default::default()
+    }
+}
+
 impl LauncherWindow {
     pub(super) fn reconcile_control_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reconcile_file_focus(window);
         if self
             .button_focus
             .as_ref()
@@ -74,6 +83,30 @@ impl LauncherWindow {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
         let view = self.state.view;
+        if view == LauncherView::Search
+            && !self.content.blocks_results()
+            && !self.is_home_grid_active(cx)
+            && matches!(key, "pageup" | "pagedown")
+            && self
+                .state
+                .selected_item()
+                .and_then(super::search::template_targets)
+                .is_some()
+        {
+            self.scroll_home_target(key == "pagedown");
+            cx.stop_propagation();
+            window.prevent_default();
+            cx.notify();
+            return true;
+        }
+        if view == LauncherView::Search
+            && self.pending_removal.is_none()
+            && self.navigate_file_tools(event, window, cx)
+        {
+            cx.stop_propagation();
+            window.prevent_default();
+            return true;
+        }
         if key == "enter"
             && confirm_modifier(mods)
             && self.pending_removal.is_none()
@@ -87,6 +120,8 @@ impl LauncherWindow {
             return false;
         }
         if self.pending_removal.is_none()
+            && !self.content.is_open()
+            && !self.has_content_bar()
             && !matches!(
                 view,
                 LauncherView::QuickShortcutForm | LauncherView::Settings | LauncherView::Reminders
@@ -114,6 +149,8 @@ impl LauncherWindow {
                 self.shortcut_focus.reveal(window, cx);
             } else if view == LauncherView::Reminders {
                 self.reminder_page.focus.reveal(window, cx);
+            } else if view == LauncherView::Settings && self.settings_ui.item_keys.open {
+                self.settings_ui.item_keys.rows.reveal(window, cx);
             }
         }
         cx.notify();

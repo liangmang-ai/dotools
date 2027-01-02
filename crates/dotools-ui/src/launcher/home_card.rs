@@ -97,12 +97,16 @@ impl LauncherWindow {
     }
 
     pub(super) fn render_home_target(&self, index: usize, preview: &str) -> impl IntoElement {
+        let description = target_text(&super::search::launch_description(
+            &self.state.items[index],
+            preview,
+        ));
         let text = if self.hovered_home == Some(index) {
-            crate::messages::hover_target(target_text(preview))
-        } else if preview.len() > 112 {
-            crate::messages::selected_long_target(target_text(preview))
+            crate::messages::hover_target(description)
+        } else if description.len() > 112 {
+            crate::messages::selected_long_target(description)
         } else {
-            crate::messages::selected_target(target_text(preview))
+            crate::messages::selected_target(description)
         };
         let selected = self
             .state
@@ -138,7 +142,10 @@ impl LauncherWindow {
         let selected = global_idx == self.state.selected_index;
         let item_activate = item.clone();
         let path = item_path(item);
-        let preview = item.launch_preview.as_deref().map(target_text);
+        let preview = item
+            .launch_preview
+            .as_deref()
+            .map(|target| target_text(&super::search::launch_description(item, target)));
         let description = card_description(preview.as_deref().unwrap_or(path), item.stale);
         let folder = duplicate.then(|| parent_folder(path)).flatten();
         let show_path = !path.is_empty()

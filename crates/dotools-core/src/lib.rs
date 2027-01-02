@@ -18,7 +18,7 @@ pub use dotools_platform::{
 pub use dotools_plugin::ShortcutChange;
 pub use dotools_storage::{ClipboardPreview, ClipboardWindow, McpClientAccess};
 pub use reminders::{ReminderService, compute_next_fire_time};
-pub use service::{AppService, ClientGrantField, HOST_VERSION, McpWriteGuardStatus};
+pub use service::{AppService, ClientGrantField, FileAction, HOST_VERSION, McpWriteGuardStatus};
 
 /// Stable package identifier used by consumers of the core library.
 pub const CRATE_NAME: &str = "dotools-core";

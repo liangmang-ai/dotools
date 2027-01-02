@@ -163,6 +163,19 @@ pub trait PlatformActions: Send + Sync {
         }
     }
 
+    /// Native menu only. These actions are not part of the plugin action vocabulary.
+    fn reveal_path(&self, _: &str) -> DomainResult<()> {
+        Err(dotools_protocol::DomainError::new(
+            dotools_protocol::ErrorCode::PermissionDenied,
+            "file reveal unavailable",
+        ))
+    }
+    fn choose_application(&self, _: &str) -> DomainResult<()> {
+        Err(dotools_protocol::DomainError::new(
+            dotools_protocol::ErrorCode::PermissionDenied,
+            "application chooser unavailable",
+        ))
+    }
     fn is_window_running(&self, app_or_title: &str) -> DomainResult<bool>;
 
     fn is_app_running(&self, app: &DiscoveredApp) -> DomainResult<bool> {
@@ -191,6 +204,31 @@ impl PlatformActions for OsPlatformActions {
     #[cfg(windows)]
     fn navigate_local(&self, destination: &str, _: bool) -> DomainResult<()> {
         apps::navigate_local(destination)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn reveal_path(&self, path: &str) -> DomainResult<()> {
+        std::process::Command::new("/usr/bin/open")
+            .args(["-R", path])
+            .status()
+            .ok()
+            .filter(|exit| exit.success())
+            .map(|_| ())
+            .ok_or_else(|| {
+                dotools_protocol::DomainError::new(
+                    dotools_protocol::ErrorCode::Internal,
+                    "could not reveal file",
+                )
+            })
+    }
+    #[cfg(windows)]
+    fn reveal_path(&self, path: &str) -> DomainResult<()> {
+        apps::reveal_file(path)
+    }
+
+    #[cfg(windows)]
+    fn choose_application(&self, path: &str) -> DomainResult<()> {
+        apps::choose_application(path)
     }
 
     fn launch_app(&self, app_id: &str, args: &[String]) -> DomainResult<()> {

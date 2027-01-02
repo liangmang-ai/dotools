@@ -50,6 +50,41 @@ pub(super) fn search_title(item: &SearchItem) -> String {
     item.title.clone()
 }
 
+fn unavailable_template(item: &SearchItem) -> bool {
+    item.shortcut_label
+        .as_ref()
+        .is_some_and(|label| label.sends_query && label.destination.is_none())
+}
+
+// A result row can elide a long domain or an entire workflow step. The
+// expanded view uses only fixed, protocol-verified template destinations.
+pub(super) fn template_targets(item: &SearchItem) -> Option<&str> {
+    let label = item.shortcut_label.as_ref()?;
+    label.destination.as_deref().filter(|_| label.sends_query)
+}
+
+pub(super) fn launch_description(item: &SearchItem, target: &str) -> String {
+    if !item
+        .shortcut_label
+        .as_ref()
+        .is_some_and(|label| label.sends_query)
+    {
+        return target.to_owned();
+    }
+    if unavailable_template(item) {
+        return crate::messages::template_unavailable().into();
+    }
+    let scope = if matches!(
+        &item.primary_action,
+        dotools_protocol::ActionSpec::RunPlugin { input: Some(_), .. }
+    ) {
+        crate::messages::template_suffix()
+    } else {
+        crate::messages::template_entire_input()
+    };
+    format!("{target} · {scope}")
+}
+
 pub(super) fn search_subtitle(item: &SearchItem) -> String {
     if item.kind == ItemKind::Calculator {
         return if item.badge.as_deref() == Some("≈") {
@@ -78,7 +113,7 @@ pub(super) fn search_subtitle(item: &SearchItem) -> String {
         .or_else(|| item.shortcut_label.as_ref()?.destination.as_deref())
         .or(item.subtitle.as_deref())
         .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned)
+        .map(|target| launch_description(item, target))
         .unwrap_or_else(|| {
             let path = item.source_hint.as_deref().unwrap_or_default();
             if path.chars().count() <= 44 {
@@ -142,6 +177,11 @@ impl LauncherWindow {
                     .to_owned(),
             );
             self.switch_view(LauncherView::Shortcuts, cx);
+            return;
+        }
+        if unavailable_template(&item) {
+            self.state.status_message = Some(crate::messages::template_unavailable().into());
+            cx.notify();
             return;
         }
         if !self.activating.insert(id.clone()) {
@@ -264,7 +304,11 @@ impl LauncherWindow {
                 .home_launch_targets()
                 .any(|(_, shown)| shown == preview)
         } else {
-            !self.row_is_visible(index, cx)
+            // A number shortcut can point at a visible row whose full
+            // destination list has not yet been selected for review.
+            (index != self.state.selected_index
+                && template_targets(&self.state.items[index]).is_some())
+                || !self.row_is_visible(index, cx)
         }
     }
 

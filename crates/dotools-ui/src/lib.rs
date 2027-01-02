@@ -102,6 +102,7 @@ impl Global for LoginGlobal {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShellEvent {
     Toggle,
+    ItemHotkey(u32, u64),
     Open(Option<LauncherView>),
     Quit,
 }
@@ -133,6 +134,7 @@ impl ShellEvents {
         hotkeys: crossbeam_channel::Receiver<GlobalHotKeyEvent>,
         menus: crossbeam_channel::Receiver<MenuEvent>,
         hotkey_id: Arc<AtomicU32>,
+        item_routes: tray::ItemRoutes,
         menu_ids: Option<TrayMenuIds>,
     ) -> std::io::Result<Self> {
         let (sender, events) = mpsc::unbounded_channel();
@@ -145,8 +147,9 @@ impl ShellEvents {
                         recv(shutdown) -> _ => break,
                         recv(hotkeys) -> event => {
                             let Ok(event) = event else { break };
-                            (event.id != 0 && event.id == hotkey_id.load(Ordering::Acquire) && event.state == HotKeyState::Pressed)
-                                .then_some(ShellEvent::Toggle)
+                            if event.id==0 || event.state!=HotKeyState::Pressed {None}
+                            else if event.id==hotkey_id.load(Ordering::Acquire){Some(ShellEvent::Toggle)}
+                            else {item_routes.read().ok().and_then(|map|map.get(&event.id).copied()).map(|generation|ShellEvent::ItemHotkey(event.id,generation))}
                         }
                         recv(menus) -> event => {
                             let Ok(event) = event else { break };
@@ -236,13 +239,18 @@ pub fn run_gui(
         // Initialize tray & global hotkey AFTER GPUI event loop starts and store in App global
         i18n::load(&service);
         let configured = service.launcher_hotkey_ui().unwrap_or_default();
-        let shell =
+        let mut shell =
             HostShellHandles::initialize(configured.as_deref().unwrap_or(tray::DEFAULT_HOTKEY));
+        match service.item_hotkeys_ui() {
+            Ok(keys) => shell.restore_item_hotkeys(keys),
+            Err(_) => tracing::warn!("unable to load item hotkeys"),
+        }
         service.set_hotkey_registered(shell.active_name().is_some());
         let mut shell_events = match ShellEvents::start(
             GlobalHotKeyEvent::receiver().clone(),
             MenuEvent::receiver().clone(),
             shell.toggle_hotkey_id.clone(),
+            shell.item_routes(),
             shell.menu_ids.clone(),
         ) {
             Ok(events) => events,
@@ -343,6 +351,10 @@ fn handle_launcher_event(
     win: &mut gpui::Window,
     cx: &mut gpui::Context<LauncherWindow>,
 ) {
+    if let ShellEvent::ItemHotkey(id, generation) = event {
+        view.dispatch_item_hotkey(id, generation, cx);
+        return;
+    }
     if event == ShellEvent::Toggle
         && view.is_visible()
         && view
@@ -701,6 +713,7 @@ mod tests {
             hotkey_rx,
             crossbeam_channel::never(),
             super::Arc::new(super::AtomicU32::new(7)),
+            Default::default(),
             None,
         )
         .unwrap();
@@ -743,8 +756,10 @@ mod tests {
             quit_id: "quit".into(),
         };
         let selected = super::Arc::new(super::AtomicU32::new(7));
+        let routes = super::tray::ItemRoutes::default();
+        routes.write().unwrap().insert(11, 3);
         let mut bridge =
-            ShellEvents::start(hotkey_rx, menu_rx, selected.clone(), Some(ids)).unwrap();
+            ShellEvents::start(hotkey_rx, menu_rx, selected.clone(), routes, Some(ids)).unwrap();
         let deadline = Duration::from_secs(2);
         for (id, state) in [
             (7, HotKeyState::Released),
@@ -760,6 +775,15 @@ mod tests {
             Some(ShellEvent::Toggle)
         );
         selected.store(9, super::Ordering::Release);
+        for state in [HotKeyState::Released, HotKeyState::Pressed] {
+            hotkeys.send(GlobalHotKeyEvent { id: 11, state }).unwrap();
+        }
+        assert_eq!(
+            tokio::time::timeout(deadline, bridge.events.recv())
+                .await
+                .unwrap(),
+            Some(ShellEvent::ItemHotkey(11, 3))
+        );
         for id in [7, 9] {
             hotkeys
                 .send(GlobalHotKeyEvent {

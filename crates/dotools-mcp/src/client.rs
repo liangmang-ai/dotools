@@ -54,6 +54,7 @@ impl AutoWakeConfig {
 pub struct HostClient {
     data_root: PathBuf,
     client_name: String,
+    pub(crate) stdio_proxy: bool,
     credential: SessionCredential,
     configured_identity: Option<ConfiguredIdentity>,
     wake: AutoWakeConfig,
@@ -118,6 +119,7 @@ impl HostClient {
             configured_identity: None,
             data_root: data_root.into(),
             client_name: client_name.into(),
+            stdio_proxy: false,
             wake,
             starting: Arc::new(Mutex::new(())),
             #[cfg(all(test, unix))]
@@ -321,7 +323,12 @@ impl HostClient {
                 supported_versions: Some(SUPPORTED_IPC_VERSIONS),
                 client_name: self.client_name.clone(),
                 credential: Some(credential),
-                client_version: env!("CARGO_PKG_VERSION").into(),
+                client_version: if self.stdio_proxy {
+                    concat!(env!("CARGO_PKG_VERSION"), "+mcp-stdio")
+                } else {
+                    env!("CARGO_PKG_VERSION")
+                }
+                .into(),
                 pid: std::process::id(),
             },
         );

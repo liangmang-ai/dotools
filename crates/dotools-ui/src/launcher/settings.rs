@@ -1,4 +1,5 @@
 use super::*;
+mod processes;
 use crate::i18n::{self, Language};
 
 fn task_status(status: dotools_protocol::BackgroundTaskStatus) -> String {
@@ -76,7 +77,9 @@ pub(super) fn run_summary(op: &dotools_protocol::OperationRecord) -> String {
 
 impl LauncherWindow {
     /// Non-blocking diagnostics collection.
-    pub(super) fn refresh_diagnostics_async(&self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_diagnostics_async(&mut self, cx: &mut Context<Self>) {
+        self.settings_ui.diagnostic_epoch = self.settings_ui.diagnostic_epoch.wrapping_add(1);
+        let epoch = self.settings_ui.diagnostic_epoch;
         let svc = self.service.clone();
         let req_gen = self.view_generation;
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -87,6 +90,7 @@ impl LauncherWindow {
                     svc.recent_plugin_runs_ui()?,
                     svc.recent_audit_entries_ui()?,
                     svc.file_index_roots_ui(),
+                    svc.process_snapshot_ui(),
                 ))
             });
             let _ = tx.send(res);
@@ -94,11 +98,13 @@ impl LauncherWindow {
         cx.spawn(async move |this, cx| {
             if let Ok(result) = rx.await {
                 let _ = this.update(cx, |this, cx| {
-                    if this.view_generation != req_gen {
+                    if this.view_generation != req_gen || this.settings_ui.diagnostic_epoch != epoch
+                    {
                         return;
                     }
                     match result {
-                        Ok((rep, runs, entries, roots)) => {
+                        Ok((rep, runs, entries, roots, processes)) => {
+                            this.settings_ui.processes = Some(processes);
                             this.file_index_roots = roots;
                             this.diagnostics = Some(rep);
                             this.recent_runs = runs;
@@ -224,8 +230,12 @@ impl LauncherWindow {
 
 #[derive(Default)]
 pub(super) struct SettingsUi {
-    recording: bool,
-    testing: bool,
+    processes: Option<dotools_core::ipc::ProcessSnapshot>,
+    diagnostic_epoch: u64,
+    pub(super) recording: bool,
+    pub(super) testing: bool,
+    pub(super) item_keys: item_hotkeys::Editor,
+    pub(super) files: super::file_settings::FileSettings,
     scroll: gpui::ScrollHandle,
     previous: gpui::Point<gpui::Pixels>,
 }
@@ -233,9 +243,19 @@ pub(super) struct SettingsUi {
 impl LauncherWindow {
     pub(crate) fn handle_hotkey_test(&mut self, cx: &mut Context<Self>) -> bool {
         if self.state.view != LauncherView::Settings
-            || !(self.settings_ui.recording || self.settings_ui.testing)
+            || !(self.settings_ui.recording
+                || self.settings_ui.testing
+                || self.settings_ui.item_keys.draft.is_some())
         {
             return false;
+        }
+        if !self.settings_ui.testing
+            && let Some(key) = cx
+                .try_global::<crate::ShellGlobal>()
+                .and_then(|s| s.0.active_name())
+        {
+            self.fill_setting_key(key, cx);
+            return true;
         }
         self.settings_ui.testing = false;
         self.state.status_message = Some(crate::messages::tested_key().into());
@@ -249,11 +269,28 @@ impl LauncherWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.settings_ui.files.open {
+            if event.keystroke.key == "escape" && !self.is_composing(cx) {
+                self.close_file_settings(cx);
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+            return;
+        }
         if self.pending_removal.is_some() || self.is_composing(cx) {
             return;
         }
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
+        if key == "escape" && self.settings_ui.item_keys.open {
+            self.exit_item_keys(cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if self.settings_ui.item_keys.open && self.settings_ui.item_keys.draft.is_none() {
+            return;
+        }
         if key == "escape"
             && (self.settings_ui.recording
                 || self.settings_ui.testing
@@ -272,6 +309,17 @@ impl LauncherWindow {
             cx.notify();
             return;
         }
+        // Recording ends on the first key-down. Do not let repeats of the
+        // same modified Tab/Enter navigate away or submit the new draft.
+        if event.is_held
+            && matches!(key, "tab" | "enter")
+            && (mods.control || mods.platform || mods.alt)
+            && self.button_focus.is_none()
+        {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if self.settings_ui.testing
             || self.button_focus.is_some()
             || event.is_held
@@ -279,8 +327,9 @@ impl LauncherWindow {
                 .active_input()
                 .is_some_and(|input| input.focus_handle(cx).is_focused(window))
             || !(mods.control || mods.platform || mods.alt)
-            || key == "tab"
-            || key == "enter"
+            // Normal Tab navigation and Enter submission resume outside
+            // explicit recording. A modified Tab/Enter belongs to the chord.
+            || (!self.settings_ui.recording && matches!(key, "tab" | "enter"))
             || event.prefer_character_input
             || (!self.settings_ui.recording
                 && !mods.shift
@@ -310,21 +359,32 @@ impl LauncherWindow {
                 chord.push_str(name);
             }
         }
-        if key == "space" {
-            chord.push_str("Space");
-        } else {
-            chord.push_str(&key.to_ascii_uppercase());
+        match key {
+            "space" => chord.push_str("Space"),
+            "tab" => chord.push_str("Tab"),
+            "enter" => chord.push_str("Enter"),
+            _ => chord.push_str(&key.to_ascii_uppercase()),
         }
-        self.tab_inputs.insert(LauncherView::Settings, chord);
-        self.settings_ui.recording = false;
-        self.state.status_message = None;
-        self.restore_tab_input(cx);
+        self.fill_setting_key(chord, cx);
         window.prevent_default();
         cx.stop_propagation();
         cx.notify();
     }
 
     pub(super) fn submit_hotkey(&mut self, cx: &mut Context<Self>) {
+        if self.settings_ui.item_keys.open {
+            if let Some(draft) = self.settings_ui.item_keys.draft.clone() {
+                if draft.key.trim().is_empty() {
+                    self.state.status_message = Some(crate::messages::invalid_key().into());
+                    cx.notify();
+                } else {
+                    self.save_item_key(draft, false, cx);
+                }
+            } else if let Some(item) = self.settings_ui.item_keys.candidates.first().cloned() {
+                self.begin_item_hotkey(&item, cx);
+            }
+            return;
+        }
         let key = self
             .tab_inputs
             .get(&LauncherView::Settings)
@@ -341,6 +401,12 @@ impl LauncherWindow {
             self.state.status_message = Some(crate::messages::hotkey_service().into());
         } else {
             let shell = &mut cx.global_mut::<crate::ShellGlobal>().0;
+            if let Some(owner) = shell.item_key_owner(key) {
+                self.state.status_message =
+                    Some(crate::messages::item_key_taken(single_line(&owner.title)));
+                cx.notify();
+                return;
+            }
             let result = shell.change_hotkey(key, |name| {
                 self.service.set_launcher_hotkey_ui(name).is_ok()
             });
@@ -364,6 +430,12 @@ impl LauncherWindow {
     }
 
     pub(super) fn render_settings_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.settings_ui.item_keys.open {
+            return self.render_item_keys(cx);
+        }
+        if self.settings_ui.files.open {
+            return self.render_file_settings(cx);
+        }
         let key = cx
             .try_global::<crate::ShellGlobal>()
             .and_then(|shell| shell.0.active_name());
@@ -438,7 +510,20 @@ impl LauncherWindow {
                     )),
             );
         container = container
-            .child(self.login_controls(cx))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .gap(px(8.))
+                    .child(self.login_controls(cx).flex_1().min_w_0())
+                    .child(controls::button(
+                        "manage-item-hotkeys",
+                        crate::messages::item_hotkeys(),
+                        cx,
+                        Self::show_item_keys,
+                    )),
+            )
             .child(self.appearance_controls(cx))
             .child(self.render_mcp_body(cx))
             .child(
@@ -470,7 +555,12 @@ impl LauncherWindow {
         if self.status_expanded {
             container = container.child(self.render_status(cx));
         }
-        container
+        container.child(controls::button(
+            "manage-files",
+            crate::messages::manage_files(),
+            cx,
+            Self::open_file_settings,
+        ))
     }
 
     fn change_language(&mut self, mode: Language, cx: &mut Context<Self>) {
@@ -607,6 +697,9 @@ impl LauncherWindow {
                         },
                     )),
             );
+        if let Some(ref snapshot) = self.settings_ui.processes {
+            container = container.child(self.process_panel(snapshot, cx));
+        }
         if let Some(ref d) = self.diagnostics {
             if d.storage_degraded {
                 container = container.child(

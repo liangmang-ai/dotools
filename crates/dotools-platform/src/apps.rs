@@ -471,6 +471,103 @@ pub(crate) fn navigate_local(destination: &str) -> DomainResult<()> {
     }
 }
 
+/// A missing file can be removed from Recent only after a
+/// positive absence check. Treat disconnected volumes and inaccessible
+/// directories conservatively, and never follow a Windows reparse point.
+pub fn confirmed_missing_local_path(path: &Path) -> bool {
+    use std::path::Component;
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        local_path_exists(path) == Some(false)
+    }
+    #[cfg(not(windows))]
+    {
+        !path.starts_with("/Volumes")
+            && !path.starts_with("/Network")
+            && matches!(path.try_exists(), Ok(false))
+    }
+}
+
+/// Check a local alias target without following reparse points.
+#[cfg(windows)]
+pub fn is_regular_local_path(path: &Path) -> bool {
+    local_path_exists(path) == Some(true)
+}
+
+#[cfg(windows)]
+fn local_path_exists(path: &Path) -> Option<bool> {
+    use std::{
+        os::windows::fs::MetadataExt,
+        path::{Component, Prefix},
+    };
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, GetDriveTypeW};
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return None;
+    };
+    let Prefix::Disk(drive) = prefix.kind() else {
+        return None;
+    };
+    let root = [drive as u16, b':' as u16, b'\\' as u16, 0];
+    // SAFETY: root is a NUL-terminated drive root. Require a fixed local drive.
+    if unsafe { GetDriveTypeW(root.as_ptr()) } != 3 {
+        return None;
+    }
+    for part in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        match part.symlink_metadata() {
+            Ok(meta) if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => {
+                return None;
+            }
+            Ok(_) => {}
+            Err(error) => return (error.kind() == std::io::ErrorKind::NotFound).then_some(false),
+        }
+    }
+    Some(true)
+}
+#[cfg(windows)]
+pub(crate) fn reveal_file(path: &str) -> DomainResult<()> {
+    use windows::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{SHOpenFolderAndSelectItems, SHParseDisplayName},
+    };
+    use windows::core::HSTRING;
+    let _com = ShellApartment::new();
+    let mut item = std::ptr::null_mut();
+    let failed = |_| DomainError::new(ErrorCode::Internal, "could not reveal file");
+    // SAFETY: the absolute path and COM apartment outlive the call. With
+    // no children the shell selects the item in its containing directory.
+    // SHParseDisplayName allocates one PIDL, freed even on selection failure.
+    unsafe {
+        SHParseDisplayName(&HSTRING::from(path), None, &mut item, 0, None).map_err(failed)?;
+        let result = SHOpenFolderAndSelectItems(item, None, 0);
+        CoTaskMemFree(Some(item.cast()));
+        result.map_err(failed)
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn choose_application(path: &str) -> DomainResult<()> {
+    use windows::Win32::UI::Shell::{OAIF_EXEC, OPENASINFO, SHOpenWithDialog};
+    use windows::core::{HSTRING, PCWSTR};
+    let _com = ShellApartment::new();
+    let path = HSTRING::from(path);
+    let info = OPENASINFO {
+        pcszFile: PCWSTR(path.as_ptr()),
+        oaifInFlags: OAIF_EXEC,
+        ..Default::default()
+    };
+    // SAFETY: info and its NUL-terminated file path remain live until the
+    // dialog returns. No command line or file association is supplied.
+    unsafe { SHOpenWithDialog(None, &info) }.map_err(|_| {
+        DomainError::new(
+            ErrorCode::Internal,
+            "application selection did not complete",
+        )
+    })
+}
+
 pub fn open_path_native(path: &str) -> DomainResult<()> {
     let p = Path::new(path);
     if !p.exists() {

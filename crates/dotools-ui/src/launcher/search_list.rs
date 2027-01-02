@@ -10,12 +10,70 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, px, rgb,
 };
 
+pub(super) fn template_height(targets: &str) -> f32 {
+    // Leave room for four lines when domains may wrap or span steps.
+    if targets.contains(" → ") || targets.len() > 40 {
+        76.
+    } else {
+        25.
+    }
+}
+
 impl LauncherWindow {
-    pub(super) fn render_search_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let scroll_content = if self.is_home_grid_active(cx) {
+    fn render_template_targets(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.content.blocks_results()
+            || self.is_home_grid_active(cx)
+            || self.showing_previous_query(cx)
+        {
+            return None;
+        }
+        let item = self.state.selected_item()?;
+        let targets = super::search::template_targets(item)?;
+        let description = super::search::launch_description(item, targets);
+        let expanded = description.replace(" → ", "\n");
+        let text = if targets.contains(" → ") || targets.len() > 92 {
+            crate::messages::selected_long_target(expanded)
+        } else {
+            crate::messages::selected_target(expanded)
+        };
+        Some(
+            div()
+                .id("search-template-targets")
+                .debug_selector(|| "search-template-targets".into())
+                .role(gpui::Role::Status)
+                .aria_label(text.clone())
+                .flex_shrink_0()
+                .max_h(px(template_height(targets)))
+                .overflow_y_scroll()
+                .track_scroll(&self.home_target_scroll)
+                .whitespace_normal()
+                .px(px(14.))
+                .py(px(4.))
+                .text_xs()
+                .line_height(px(17.))
+                .bg(rgb(self.theme.panel))
+                .text_color(rgb(self.theme.primary))
+                .child(text)
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn render_search_body(
+        &self,
+        window: &gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let scroll_content = if self.content.is_open() {
+            self.catalog_panel(cx)
+        } else if self.content.unsupported_paste() {
+            div().flex_1().into_any_element()
+        } else if self.is_home_grid_active(cx) {
             self.render_home_grid(cx)
         } else {
-            self.render_result_list(cx)
+            let numbers = super::keyboard::quick_launch_modifier(window.modifiers())
+                && !self.showing_previous_query(cx)
+                && !self.is_composing(cx);
+            self.render_result_list(numbers, cx)
         };
         div()
             .flex()
@@ -23,6 +81,9 @@ impl LauncherWindow {
             .flex_1()
             .min_h_0()
             .child(scroll_content)
+            .children(self.render_template_targets(cx))
+            .children(self.file_tools(cx))
+            .children(self.content_bar(cx))
             .children(self.state.status_message.as_ref().map(|message| {
                 let success = self.feedback_is_success();
                 div()
@@ -71,7 +132,7 @@ impl LauncherWindow {
             }))
     }
 
-    fn render_result_list(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_result_list(&self, numbers: bool, cx: &mut Context<Self>) -> AnyElement {
         let mut scroll = div()
             .id("search-scroll")
             .role(gpui::Role::ListBox)
@@ -90,6 +151,8 @@ impl LauncherWindow {
         if self.state.items.is_empty() {
             let hint = if self.queries.pending {
                 crate::messages::searching()
+            } else if self.content.path_paste() {
+                crate::messages::content_file()
             } else if let Some(hint) = self.queries.direct_hint {
                 use dotools_core::builtins::DirectHint;
                 match hint {
@@ -123,7 +186,7 @@ impl LauncherWindow {
         } else {
             let visible = &self.state.items[..self.state.items.len().min(MAX_VISIBLE_SEARCH_ITEMS)];
             for (idx, item) in visible.iter().enumerate() {
-                scroll = scroll.child(self.result_row(idx, item, visible.len(), cx));
+                scroll = scroll.child(self.result_row(idx, item, visible.len(), numbers, cx));
             }
         }
         scroll.into_any_element()
@@ -156,6 +219,10 @@ impl LauncherWindow {
             text_col = text_col.child(
                 div()
                     .truncate()
+                    .when(
+                        item.shortcut_label.as_ref().is_some_and(|l| l.sends_query),
+                        |row| row.text_ellipsis_middle(),
+                    )
                     .text_size(px(13.))
                     .line_height(px(18.))
                     .text_color(rgb(self.theme.secondary))
@@ -171,6 +238,7 @@ impl LauncherWindow {
         idx: usize,
         item: &SearchItem,
         visible_total: usize,
+        numbers: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let selected = idx == self.state.selected_index;
@@ -189,6 +257,17 @@ impl LauncherWindow {
             .flex_shrink_0()
             .text_size(px(13.))
             .text_color(rgb(self.theme.secondary))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .when(numbers && idx < 9, |col| {
+                col.child(
+                    div()
+                        .debug_selector(move || format!("result-number-{}", idx + 1))
+                        .text_color(rgb(self.theme.accent))
+                        .child((idx + 1).to_string()),
+                )
+            })
             .child(badge);
 
         let row_selector = format!("search-row-{idx}");
@@ -229,8 +308,12 @@ impl LauncherWindow {
             .on_click(
                 cx.listener(move |this, event: &gpui::ClickEvent, _window, cx| {
                     if event.click_count() == 1 && this.queries.accepts_click(epoch) {
-                        if super::search::requires_enter(&item_clone) {
+                        if super::search::requires_enter(&item_clone)
+                            || (super::search::template_targets(&item_clone).is_some()
+                                && this.unseen_launch_target(idx, cx))
+                        {
                             this.state.quick_select(idx + 1);
+                            this.reveal_selected_item(cx);
                             this.state.status_message =
                                 Some(crate::messages::check_destination().into());
                             cx.notify();
@@ -281,4 +364,108 @@ impl LauncherWindow {
         });
         self.search_success = Some((message, timer));
     }
+}
+
+#[cfg(all(test, debug_assertions))]
+#[gpui::test]
+async fn multi_site_templates_reveal_every_destination_before_activation(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::window_tests::{Fixture, accessibility_nodes, settle_query, setup, wait_for};
+    use dotools_protocol::{IpcCommand, RequestMeta};
+    let (view, cx) = setup(cx);
+    cx.simulate_accessibility_activation();
+    let service = view.read_with(cx, |v, _| v.service.clone());
+    let domain = "a".repeat(55);
+    let hosts = [
+        format!("{domain}.{domain}.{domain}.first.example"),
+        "second.example".into(),
+        format!("{domain}.{domain}.{domain}.third.example"),
+    ];
+    let steps = hosts
+        .iter()
+        .enumerate()
+        .map(|(i, host)| {
+            serde_json::json!({
+                "id":format!("step{i}"), "action":{"type":"search_template",
+                "url_template":format!("https://{host}/private?q={{query}}")}
+            })
+        })
+        .collect::<Vec<_>>();
+    let manifest = serde_json::json!({
+        "schema_version":1,"api_version":1,"id":"site-preview","name":"Flow example","version":"1",
+        "kind":"workflow","runtime":"declarative",
+        "triggers":[{"type":"keyword","keywords":["flow-example"]}],
+        "permissions":[{"kind":"open_url","schemes":["https"]}],
+        "workflow":{"steps":steps}
+    });
+    service
+        .dispatch_ipc_command(
+            "writer",
+            &RequestMeta {
+                request_id: "preview".into(),
+                idempotency_key: None,
+                timeout_ms: None,
+            },
+            IpcCommand::CreatePlugin {
+                manifest_json: manifest.to_string(),
+                as_draft: false,
+            },
+        )
+        .await
+        .unwrap();
+    service
+        .index_discovered_apps(&[dotools_platform::DiscoveredApp {
+            app_id: "app:flow".into(),
+            name: "Flow".into(),
+            localized_name: None,
+            path: "/Applications/Flow.app".into(),
+            icon: None,
+        }])
+        .unwrap();
+    cx.simulate_input("flow");
+    settle_query(cx);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.items[1].kind, ItemKind::Workflow)
+    });
+    assert!(cx.debug_bounds("search-template-targets").is_none());
+
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-2"
+    } else {
+        "ctrl-2"
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(v.activating.is_empty());
+        assert_eq!(v.state.selected_index, 1);
+    });
+    assert!(cx.debug_bounds("search-template-targets").is_some());
+    let nodes = accessibility_nodes(cx);
+    assert!(nodes.iter().any(|n| n["role"] == "Status"
+        && n["label"].as_str().is_some_and(
+            |label| hosts.iter().all(|host| label.contains(host)) && !label.contains("private")
+        )));
+    cx.simulate_keystrokes("pagedown");
+    view.read_with(cx, |v, _| assert!(v.home_target_scroll.offset().y < px(0.)));
+    cx.simulate_keystrokes("up");
+    assert!(cx.debug_bounds("search-template-targets").is_none());
+    let point = cx.debug_bounds("search-row-1").unwrap().center();
+    cx.simulate_click(point, Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("search-template-targets").is_some());
+    view.read_with(cx, |v, _| assert!(v.activating.is_empty()));
+    cx.read(|app| assert!(app.global::<Fixture>().launches.try_recv().is_err()));
+    cx.simulate_keystrokes("enter");
+    wait_for(&view, cx, |v| !v.is_visible());
+    cx.read(|app| {
+        let calls = &app.global::<Fixture>().launches;
+        for host in hosts {
+            assert_eq!(
+                calls.try_recv().unwrap(),
+                format!("url:https://{host}/private?q=flow")
+            );
+        }
+        assert!(calls.try_recv().is_err());
+    });
 }

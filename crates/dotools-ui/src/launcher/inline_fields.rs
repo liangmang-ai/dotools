@@ -8,6 +8,34 @@ pub(super) struct Field {
 }
 
 impl Field {
+    // Explorer supplies a whole path, not text to insert at the caret. Only
+    // this field consumes it, for the lifetime of the current alias editor.
+    fn alias_path(value: &str, cx: &mut Context<LauncherWindow>) -> Self {
+        const INDEX: usize = 1;
+        let mut field = Self::new(INDEX, crate::messages::alias_path(), "", value, cx);
+        let paste = cx.subscribe(
+            &field.input,
+            |view, source, path: &crate::input::PastedPath, cx| {
+                if view
+                    .inline_fields
+                    .get(INDEX)
+                    .is_none_or(|f| f.input != source)
+                {
+                    return;
+                }
+                if path.0.chars().any(dotools_protocol::is_unsafe_display_char) {
+                    view.state.status_message = Some(crate::messages::alias_invalid().into());
+                    cx.notify();
+                    return;
+                }
+                source.update(cx, |input, cx| input.restore_draft(path.0.clone(), cx));
+                view.on_field_changed(INDEX, &path.0, cx);
+            },
+        );
+        field._subscription = Subscription::join(field._subscription, paste);
+        field
+    }
+
     fn new(
         idx: usize,
         label: &'static str,
@@ -69,6 +97,7 @@ impl LauncherWindow {
 
     fn field_index(&self) -> usize {
         match self.state.view {
+            LauncherView::Settings if self.settings_ui.files.open => self.settings_ui.files.active,
             LauncherView::QuickShortcutForm => self.state.shortcut_form.active_field,
             LauncherView::Shortcuts => self.shortcuts.editor.as_ref().map_or(0, |e| e.active),
             LauncherView::Reminders => self.reminder_page.editor.as_ref().map_or(0, |e| e.active),
@@ -79,6 +108,9 @@ impl LauncherWindow {
     pub(super) fn focus_field(&mut self, idx: usize, cx: &mut Context<Self>) {
         self.button_focus = None;
         match self.state.view {
+            LauncherView::Settings if self.settings_ui.files.open => {
+                self.settings_ui.files.active = idx
+            }
             LauncherView::QuickShortcutForm => self.state.shortcut_form.active_field = idx,
             LauncherView::Shortcuts => {
                 if let Some(editor) = self.shortcuts.editor.as_mut() {
@@ -132,8 +164,23 @@ impl LauncherWindow {
                     self.tab_inputs.insert(self.state.view, value.to_owned());
                 }
             }
+            LauncherView::Settings if self.settings_ui.files.open => {
+                if let Some(draft) = self.settings_ui.files.draft.as_mut() {
+                    value.clone_into(if idx == 0 {
+                        &mut draft.name
+                    } else {
+                        &mut draft.path
+                    });
+                }
+            }
             LauncherView::Settings => {
-                self.tab_inputs.insert(self.state.view, value.to_owned());
+                if let Some(draft) = self.settings_ui.item_keys.draft.as_mut() {
+                    value.clone_into(&mut draft.key);
+                } else if self.settings_ui.item_keys.open {
+                    self.find_key_target(value, cx);
+                } else {
+                    self.tab_inputs.insert(self.state.view, value.to_owned());
+                }
             }
             _ => return,
         }
@@ -216,11 +263,36 @@ impl LauncherWindow {
                     cx,
                 )],
             },
+            LauncherView::Settings
+                if self.settings_ui.item_keys.open
+                    && self.settings_ui.item_keys.draft.is_none() =>
+            {
+                vec![Field::new(
+                    0,
+                    crate::messages::find_key_target(),
+                    "",
+                    &self.settings_ui.item_keys.query,
+                    cx,
+                )]
+            }
+            LauncherView::Settings if self.settings_ui.files.open => {
+                match &self.settings_ui.files.draft {
+                    Some(draft) => vec![
+                        Field::new(0, crate::messages::file_alias(), "", &draft.name, cx),
+                        Field::alias_path(&draft.path, cx),
+                    ],
+                    None => vec![],
+                }
+            }
             LauncherView::Settings => vec![Field::new(
                 0,
                 crate::messages::key_input(),
                 crate::messages::capture_hint(),
-                draft,
+                self.settings_ui
+                    .item_keys
+                    .draft
+                    .as_ref()
+                    .map_or(draft, |d| d.key.as_str()),
                 cx,
             )],
             _ => Vec::new(),

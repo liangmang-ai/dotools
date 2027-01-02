@@ -1,5 +1,8 @@
 //! JSON-RPC over a platform-verified local stream. A connection owns its
 //! authenticated identity. Never accept a client ID or grants from a command.
+pub(crate) mod processes;
+pub use processes::{ProcessSnapshot, ProxyInfo};
+
 use crate::service::{AppService, HOST_VERSION};
 use dotools_platform::{
     VerifiedPeerIdentity, read_jsonrpc_request, transport::LocalIpcListener, write_jsonrpc_response,
@@ -294,6 +297,10 @@ async fn handle_connection(
         };
         return write_frame(&mut w, response).await;
     }
+    // The stdio marker is a display hint only. Never use it for access,
+    // identity, or to select a PID supplied in a request.
+    let stdio =
+        matches!(&first.params,IpcParams::Hello(h) if h.client_version.ends_with("+mcp-stdio"));
     let (mut hello, label) = match identify(&peer, first, host.service.safe_mode) {
         Ok(hello) => hello,
         Err(e) => return write_frame(&mut w, JsonRpcResponse::err(id, e)).await,
@@ -319,6 +326,14 @@ async fn handle_connection(
         id: session_id,
         client: cid,
     };
+    let process = peer
+        .peer_pid
+        .filter(|pid| stdio && *pid != std::process::id())
+        .and_then(|pid| {
+            host.service
+                .proxy_processes
+                .connected(pid, &label, &session.id)
+        });
     write_frame(&mut w, JsonRpcResponse::ok(id, IpcResult::Hello(hello))).await?;
     while let Some(req) = read_jsonrpc_request(&mut reader).await? {
         let IpcParams::Command { meta, command } = req.params else {
@@ -335,6 +350,9 @@ async fn handle_connection(
         // connection. An existing connection cannot silently gain new rights.
         if let Err(error) = session.check_pairing(&host.service) {
             return write_frame(&mut w, redacted_failure(req.id, error)).await;
+        }
+        if let Some(lease) = &process {
+            lease.activity();
         }
         let result = host
             .clone()
@@ -1110,6 +1128,7 @@ mod tests {
                 let mut first = connect().await;
                 let result = exchange(&mut first, hello()).await.unwrap();
                 assert!(matches!(result, IpcResult::Hello(_)));
+                assert!(service.process_snapshot_ui().proxies.is_empty());
                 // A connected but idle client must not block another session.
                 let mut second = connect().await;
                 assert_eq!(exchange(&mut second, hello()).await.unwrap(), result);
@@ -1130,6 +1149,127 @@ mod tests {
         })
         .await
         .expect("IPC lifecycle timed out");
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[tokio::test]
+    async fn stdio_runtime_fixture() {
+        // Parent starts this exact test in a dedicated process. No real AI
+        // client, credential store or user profile participates.
+        let Some(root) = std::env::var_os("DOTOOLS_TEST_PROCESS_ROOT") else {
+            return;
+        };
+        let mut stream = BufReader::new(
+            dotools_platform::transport::connect_local_ipc(std::path::Path::new(&root))
+                .await
+                .unwrap(),
+        );
+        let mut req = hello("synthetic", std::process::id(), IPC_PROTOCOL_VERSION);
+        let IpcParams::Hello(ref mut h) = req.params else {
+            panic!()
+        };
+        h.client_version = "0.1.0+mcp-stdio".into();
+        exchange(&mut stream, req).await.unwrap();
+        exchange(
+            &mut stream,
+            JsonRpcRequest::command(meta(), IpcCommand::Ping),
+        )
+        .await
+        .unwrap();
+        let mut line = String::new();
+        let mut stdin = BufReader::new(tokio::io::stdin());
+        tokio::io::AsyncBufReadExt::read_line(&mut stdin, &mut line)
+            .await
+            .unwrap();
+        drop(stream);
+        tokio::io::AsyncBufReadExt::read_line(&mut stdin, &mut line)
+            .await
+            .unwrap();
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[tokio::test]
+    async fn real_stdio_runtime_tracks_stream_close_process_exit_and_an_independent_peer() {
+        use tokio::io::AsyncWriteExt;
+        let fixture = Fixture::new();
+        let service = &fixture.0.service;
+        let root = &service.storage.paths().root;
+        let listener = LocalIpcListener::bind_for_startup(root).await.unwrap();
+        let server = tokio::spawn(serve_local_ipc(service.clone(), listener));
+        let spawn = || {
+            let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", "ipc::tests::stdio_runtime_fixture"])
+                .env("DOTOOLS_TEST_PROCESS_ROOT", root)
+                .stdin(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            #[cfg(windows)]
+            cmd.creation_flags(0x08000000);
+            cmd.spawn().unwrap()
+        };
+        let wait = |count: usize, streams: usize| async move {
+            timeout(Duration::from_secs(10), async {
+                loop {
+                    let state = service.process_snapshot_ui();
+                    if state.proxies.len() == count
+                        && state
+                            .proxies
+                            .iter()
+                            .map(|proxy| proxy.connections)
+                            .sum::<usize>()
+                            == streams
+                    {
+                        return state;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "expected {count} proxies with {streams} streams, got {:?}",
+                    service.process_snapshot_ui()
+                )
+            })
+        };
+        let mut first = spawn();
+        let one = wait(1, 1).await;
+        assert_eq!(one.host_pid, std::process::id());
+        #[cfg(windows)]
+        assert!(one.host_resident_bytes.is_some_and(|bytes| bytes > 0));
+        assert_eq!(one.proxies[0].pid, first.id().unwrap());
+        assert_eq!(one.proxies[0].label, "synthetic");
+        assert!(one.proxies[0].client_id.starts_with("mcp-"));
+        let mut second = spawn();
+        wait(2, 2).await;
+        first
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"close\n")
+            .await
+            .unwrap();
+        first.stdin.as_mut().unwrap().flush().await.unwrap();
+        wait(2, 1).await;
+        drop(first.stdin.take());
+        assert!(
+            timeout(Duration::from_secs(10), first.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(wait(1, 1).await.proxies[0].pid, second.id().unwrap());
+        drop(second.stdin.take());
+        assert!(
+            timeout(Duration::from_secs(10), second.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+        wait(0, 0).await;
+        server.abort();
+        let _ = server.await;
     }
 
     #[tokio::test]
@@ -2165,6 +2305,34 @@ mod tests {
                 .await
                 .unwrap_err();
         assert_eq!(err.code, ErrorCode::OutcomeUnknown);
+        assert!(matches!(
+            f.command("other", IpcCommand::Ping).await.unwrap(),
+            IpcPayload::Pong { .. }
+        ));
+        assert!(
+            f.0.service
+                .search_local("97+3", 2)
+                .unwrap()
+                .iter()
+                .any(|item| item.title == "100")
+        );
+        let mut launcher = f.0.service.subscribe_launcher_requests();
+        f.0.service.request_launcher().unwrap();
+        assert!(launcher.has_changed().unwrap());
+        launcher.borrow_and_update();
+        assert!(matches!(
+            f.command(
+                "other",
+                IpcCommand::ListReminders {
+                    limit: None,
+                    offset: 0,
+                    include_inactive: false
+                }
+            )
+            .await
+            .unwrap(),
+            IpcPayload::Reminders { .. }
+        ));
         let storage = &f.0.service.storage;
         let id = storage.list_pending_operations(Some("owner")).unwrap()[0]
             .operation_id

@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 from collections import defaultdict
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import NamedTuple, Optional
 
@@ -298,8 +299,9 @@ def sample_calculator(rpc):
     }
 
 
-def benchmark_mcp(api, data_dir):
-    cmd = [BIN_MAIN, "--data-dir", data_dir, "mcp", "--client-name", "bench-client"]
+@contextmanager
+def mcp_session(data_dir, name):
+    cmd = [BIN_MAIN, "--data-dir", data_dir, "mcp", "--client-name", name]
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           encoding="utf-8", stderr=subprocess.DEVNULL) as proxy:
         # Windows pipes cannot be passed to select(). Bound the wait on both platforms.
@@ -345,14 +347,19 @@ def benchmark_mcp(api, data_dir):
             if not any(tool.get("name") == "search_items" for tool in tools):
                 raise RuntimeError("MCP did not advertise search_items")
 
-            calculator = sample_calculator(rpc)
-            proxy_tree = summarize(api, api.snapshot(), [proxy.pid])
+            yield proxy, rpc, init_ms, list_ms, tools
             proxy.stdin.close()
             if proxy.wait(timeout=5):
                 raise RuntimeError(f"MCP exited with status {proxy.returncode}")
         finally:
             stop_process(proxy)
             reader.join(timeout=2)
+
+
+def benchmark_mcp(api, data_dir):
+    with mcp_session(data_dir, "bench-client") as (proxy, rpc, init_ms, list_ms, tools):
+        calculator = sample_calculator(rpc)
+        proxy_tree = summarize(api, api.snapshot(), [proxy.pid])
     return {
         "mcp_proxy": proxy_tree,
         "mcp_proxy_rss_mib": proxy_tree["rss_mib"],
@@ -361,6 +368,41 @@ def benchmark_mcp(api, data_dir):
         "mcp_tool_count": len(tools),
         **calculator,
     }
+
+
+def proxy_lifecycle(api, host, data_dir):
+    """Measure only the host and the two temporary proxies we own, in launch order."""
+    stages = []
+
+    def sample(label, *proxies):
+        sessions = [host, *proxies]
+        if any(proc.poll() is not None for proc in sessions):
+            raise RuntimeError("A measured process exited before its sample")
+        stages.append({"stage": label, **summarize(api, api.snapshot(), [p.pid for p in sessions])})
+
+    def calculate(rpc, request_id):
+        elapsed, result = rpc(request_id, "tools/call", {
+            "name": "search_items", "arguments": {"query": "=12*34"},
+        })
+        items = result.get("structuredContent", {}).get("items", [])
+        if result.get("isError") or not any(
+                i.get("kind") == "calculator" and i.get("title") == "408" for i in items):
+            raise RuntimeError("A proxy failed its calculator check")
+        return round(elapsed, 2)
+
+    sample("host")
+    # Separate lifetimes so EOF on A is observed while B is still connected.
+    with ExitStack() as remaining:
+        with mcp_session(data_dir, "bench-a") as (first, rpc_a, *_):
+            calculate(rpc_a, 10)
+            sample("a", first)
+            second, rpc_b, *_ = remaining.enter_context(mcp_session(data_dir, "bench-b"))
+            calculate(rpc_b, 10)
+            sample("a+b", first, second)
+        latency = calculate(rpc_b, 11)
+        sample("b", second)
+    sample("host_after_eof")
+    return {"stages": stages, "remaining_proxy_calculator_ms": latency}
 
 
 def benchmark(api, report):
@@ -390,6 +432,8 @@ def benchmark(api, report):
                     report["idle_headless_host_rss_mib"] = idle["rss_mib"]
                     report["idle_headless_host_phys_footprint_mib"] = idle["phys_footprint_mib"]
                 report.update(benchmark_mcp(api, data_dir))
+                if report.get("measure_proxy_lifecycle"):
+                    report["proxy_lifecycle"] = proxy_lifecycle(api, host, data_dir)
             finally:
                 stop_process(host)
 
@@ -399,10 +443,13 @@ def main():
     parser.add_argument("--mode", choices=["headless", "gui"], default="headless")
     parser.add_argument("--compare-app", metavar="NAME", action="append", default=[],
                         help="Exact running process name, with or without .exe or .app (repeatable)")
+    parser.add_argument("--proxy-lifecycle", action="store_true",
+                        help="Connect two temporary MCP proxies and check the survivor after EOF")
     args = parser.parse_args()
     report = {
         "platform": f"{platform.system()} {platform.release()} ({platform.machine()})",
         "mode": args.mode,
+        "measure_proxy_lifecycle": args.proxy_lifecycle,
         "disk_scope": "unique app bundles, same-named Windows install directories, or executable files",
     }
     try:

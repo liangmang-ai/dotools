@@ -26,7 +26,15 @@ use uuid::Uuid;
 mod clipboard;
 mod direct_input;
 mod dispatch;
+mod file_actions;
+pub use file_actions::FileAction;
+mod file_aliases;
+pub use file_aliases::FileAlias;
+mod file_settings;
+pub use file_settings::FileReference;
 mod indexing;
+mod item_hotkeys;
+pub use item_hotkeys::ItemHotkey;
 mod launcher;
 mod notifications;
 mod retention;
@@ -126,6 +134,7 @@ pub struct AppService {
     pub(crate) search_index: Arc<RwLock<SearchIndex>>,
     index_refresh: Mutex<()>,
     file_scanner: Mutex<()>,
+    file_aliases: file_aliases::AliasTable,
     // A failed publication must be retried even when discovery returns the same IDs.
     apps_published: Mutex<bool>,
     pub(crate) platform_actions: Arc<dyn PlatformActions>,
@@ -134,6 +143,7 @@ pub struct AppService {
     clipboard_capture: Mutex<clipboard::Capture>,
     clipboard_changes: watch::Sender<()>,
     pub(crate) ipc_online: AtomicBool,
+    pub(crate) proxy_processes: crate::ipc::processes::Registry,
     index_degraded: AtomicBool,
     reminder_worker: workers::Health,
     clipboard_worker: workers::Health,
@@ -149,6 +159,16 @@ pub struct AppService {
 }
 
 impl AppService {
+    /// Local diagnostics only. Do not attach PID, memory or owner information
+    /// to the general diagnostics report exposed over IPC.
+    pub fn process_snapshot_ui(&self) -> crate::ipc::ProcessSnapshot {
+        let active = self
+            .active_cancellations
+            .lock()
+            .map_or(0, |running| running.len());
+        self.proxy_processes.snapshot(active)
+    }
+
     /// Subscribe before binding IPC so requests during GUI startup are retained.
     pub fn subscribe_launcher_requests(&self) -> watch::Receiver<()> {
         self.launcher_requests.subscribe()
@@ -235,6 +255,7 @@ impl AppService {
         };
 
         let svc = Arc::new(Self {
+            file_aliases: file_aliases::AliasTable::load(&storage),
             storage,
             safe_mode,
             plugins,
@@ -250,6 +271,7 @@ impl AppService {
             clipboard_capture: Mutex::new(capture),
             clipboard_changes: watch::channel(()).0,
             ipc_online: AtomicBool::new(false),
+            proxy_processes: Default::default(),
             index_degraded: AtomicBool::new(false),
             reminder_worker: workers::Health::default(),
             clipboard_worker: workers::Health::default(),
@@ -468,12 +490,30 @@ impl AppService {
     ) -> DomainResult<(LauncherSearch, bool)> {
         let (mut result, guard) = self.search_with_context(query, limit, true, |_| true, true)?;
         if !guard && limit > 0 && result.calculation.is_none() {
+            self.include_file_alias(query, &mut result.items, limit);
             match direct_input::candidate(query) {
-                Ok(Some(item)) if !result.items.iter().any(|other| other.target == item.target) => {
-                    // Keep the existing ranking while reserving the last slot
-                    // for an exact destination, even with many fuzzy matches.
-                    result.items.truncate(limit - 1);
-                    result.items.push(item);
+                Ok(Some(item)) => {
+                    // Enter acts on the first row. A fuzzy path must not take
+                    // precedence over an explicit destination. Keep higher
+                    // ranked apps, shortcuts and local aliases in place.
+                    let fuzzy_path = |other: &SearchItem| {
+                        matches!(other.kind, ItemKind::Directory | ItemKind::File)
+                            && other.badge.as_deref() != Some("file-alias")
+                    };
+                    // Promote an indexed directory to the validated direct
+                    // row so activation repeats the local path checks.
+                    result
+                        .items
+                        .retain(|other| !fuzzy_path(other) || other.target != item.target);
+                    if !result.items.iter().any(|other| other.target == item.target) {
+                        let at = result
+                            .items
+                            .iter()
+                            .position(fuzzy_path)
+                            .unwrap_or(result.items.len());
+                        result.items.insert(at, item);
+                        result.items.truncate(limit);
+                    }
                 }
                 Err(hint) if result.items.is_empty() => result.direct_hint = Some(hint),
                 _ => {}
@@ -559,7 +599,10 @@ impl AppService {
                 }
             }
             ActionSpec::OpenPath { path } => {
-                if let Err(error) = self.platform_actions.open_path(path) {
+                if let Err(error) = self
+                    .check_open_path(item, input, path)
+                    .and_then(|()| self.platform_actions.open_path(path))
+                {
                     // A failed launch must not create history or increment its
                     // count. Only mark a confirmed missing path, never a denial.
                     if !privacy_mode
@@ -576,7 +619,7 @@ impl AppService {
                 }
                 ActionExecutionResult {
                     outcome: ExecutionOutcome::Succeeded,
-                    message: format!("Opened {path}"),
+                    message: format!("Submitted open request for {path}"),
                     operation_id: None,
                 }
             }
@@ -650,7 +693,14 @@ impl AppService {
                 &item.target,
             );
             if let Ok(mut idx) = self.search_index.write() {
-                idx.record_execution(item, ExecutionOutcome::Succeeded, false);
+                if item.badge.as_deref() == Some("file-alias") {
+                    // A normal Recent row has no alias text in the search box.
+                    let mut recent = item.clone();
+                    recent.badge = None;
+                    idx.record_execution(&recent, ExecutionOutcome::Succeeded, false);
+                } else {
+                    idx.record_execution(item, ExecutionOutcome::Succeeded, false);
+                }
             }
         }
 
@@ -937,14 +987,28 @@ impl AppService {
         // Compare against the exact snapshot sent to the executor. Checking
         // the cache before loading by ID would leave a second race window.
         let (record, manifest) = self.plugins.execution_snapshot(plugin_id)?;
-        if let Some(selected) = selected
-            && (manifest.has_high_risk_permissions() || selected.launch_preview.is_some())
-            && selected.launch_manifest_digest.as_ref() != Some(&record.content_hash)
-        {
-            return Err(DomainError::new(
-                ErrorCode::RevisionConflict,
-                "The displayed plugin changed. Refresh and review the new target before launching.",
-            ));
+        if let Some(selected) = selected {
+            let mut templates = manifest.search_templates().peekable();
+            let sends_query = templates.peek().is_some();
+            let previewed = selected.launch_preview.is_some();
+            let changed = selected.launch_manifest_digest.as_ref() != Some(&record.content_hash);
+            if (sends_query && !previewed)
+                || (changed
+                    && (selected.launch_manifest_digest.is_some()
+                        || previewed
+                        || manifest.has_high_risk_permissions()))
+            {
+                return Err(DomainError::new(
+                    ErrorCode::RevisionConflict,
+                    "The displayed plugin changed. Refresh and review the new target before launching.",
+                ));
+            }
+            if templates.any(|raw| dotools_protocol::template_destination(raw).is_none()) {
+                return Err(DomainError::new(
+                    ErrorCode::PermissionDenied,
+                    "The launcher requires a fixed search template destination.",
+                ));
+            }
         }
         if actor_client_id != "host_ui"
             && manifest

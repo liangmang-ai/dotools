@@ -83,6 +83,9 @@ impl LauncherWindow {
             match view {
                 LauncherView::QuickShortcutForm => return self.submit_quick_shortcut(cx),
                 LauncherView::Shortcuts => return self.preview_edit(cx),
+                LauncherView::Settings if self.settings_ui.files.open => {
+                    return self.save_file_alias(cx);
+                }
                 LauncherView::Settings => return self.submit_hotkey(cx),
                 _ => {}
             }
