@@ -1,0 +1,1040 @@
+use super::LauncherView;
+use super::window_tests::{Fixture, fixture_storage, settle_query, setup, wait_for};
+use crate::theme::LauncherThemeMode;
+use dotools_platform::DiscoveredApp;
+use dotools_protocol::{ItemId, ItemKind, ItemTarget, ScheduleSpec, sha256_hex};
+use gpui::{
+    EntityInputHandler, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent,
+    MouseUpEvent, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px, size,
+};
+
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    if selector.starts_with("tab-")
+        && cx.debug_bounds(selector).is_none()
+        && let Some(toggle) = cx.debug_bounds("nav-menu-toggle")
+    {
+        cx.simulate_click(toggle.center(), Modifiers::none());
+    }
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("missing selector `{selector}`"));
+    cx.simulate_click(bounds.center(), Modifiers::none());
+}
+
+fn drive_tokio(cx: &mut VisualTestContext) {
+    for _ in 0..8 {
+        cx.read(|app| {
+            app.global::<Fixture>()
+                .runtime
+                .block_on(tokio::task::yield_now())
+        });
+        cx.run_until_parked();
+    }
+}
+
+fn assert_no_launches(cx: &mut VisualTestContext) {
+    drive_tokio(cx);
+    cx.read(|app| {
+        assert!(
+            app.global::<Fixture>().launches.try_recv().is_err(),
+            "unexpected application activation"
+        );
+    });
+}
+
+fn seed_recent_apps(
+    launcher: &gpui::Entity<super::LauncherWindow>,
+    cx: &mut VisualTestContext,
+    count: usize,
+) {
+    let apps: Vec<DiscoveredApp> = (1..=count)
+        .map(|i| {
+            let path = format!("/Applications/App{i:02}.app");
+            DiscoveredApp {
+                app_id: format!("app:{}", sha256_hex(path.as_bytes())),
+                name: format!("App{i:02}"),
+                localized_name: None,
+                path,
+                icon: None,
+            }
+        })
+        .collect();
+    let storage = fixture_storage(cx);
+    launcher.update(cx, |view, cx| {
+        view.service.index_discovered_apps(&apps).unwrap();
+        for app in &apps {
+            storage
+                .record_history_launch(
+                    &ItemId::new(app.app_id.clone()),
+                    ItemKind::Application,
+                    &app.name,
+                    None,
+                    &ItemTarget::Application {
+                        app_id: app.app_id.clone(),
+                        path: app.path.clone(),
+                    },
+                )
+                .unwrap();
+        }
+        view.refresh_search(cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn reopen_resets_query_shortcut_form_view_and_stale_status(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    click(cx, "nav-menu-toggle");
+    click(cx, "tab-shortcut");
+    cx.simulate_input("StaleShortcut");
+    launcher.update(cx, |view, cx| {
+        view.state.status_message = Some("Launched /Applications/UURemote.app".into());
+        view.on_window_hidden(cx);
+    });
+    cx.run_until_parked();
+
+    let prev_epoch = launcher.read_with(cx, |view, _| view.activation_epoch);
+    let prev_gen = launcher.read_with(cx, |view, _| view.view_generation);
+    cx.update(|window, cx| {
+        launcher.update(cx, |view, cx| view.on_window_shown(window, cx));
+    });
+    cx.run_until_parked();
+
+    launcher.read_with(cx, |view, cx| {
+        assert_eq!(view.state.view, LauncherView::Search);
+        assert_eq!(view.search_input.read(cx).text(), "");
+        assert_eq!(view.state.status_message, None);
+        assert!(view.state.shortcut_form.name.is_empty());
+        assert!(!view.nav_menu_open);
+        assert!(!view.state.actions_panel_open);
+        assert_ne!(view.activation_epoch, prev_epoch);
+        assert_ne!(view.view_generation, prev_gen);
+    });
+}
+
+#[gpui::test]
+fn home_grid_four_way_navigation_pin_unpin_and_star_drag_never_launches(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    seed_recent_apps(&launcher, cx, 10);
+
+    launcher.read_with(cx, |view, _| {
+        assert_eq!(view.home_recent.len(), 10);
+        assert_eq!(view.state.selected_index, 0);
+    });
+    cx.simulate_keystrokes("right");
+    launcher.read_with(cx, |view, _| assert_eq!(view.state.selected_index, 1));
+    cx.simulate_keystrokes("down");
+    launcher.read_with(cx, |view, _| assert_eq!(view.state.selected_index, 9));
+    cx.simulate_keystrokes("left");
+    launcher.read_with(cx, |view, _| assert_eq!(view.state.selected_index, 8));
+    cx.simulate_keystrokes("up");
+    launcher.read_with(cx, |view, _| assert_eq!(view.state.selected_index, 0));
+
+    // Mouse-down on star + mouse-up elsewhere inside the card must NOT activate the app.
+    let epoch_before = launcher.read_with(cx, |view, _| view.activation_epoch);
+    let star_pos = cx.debug_bounds("home-pin-0").unwrap().center();
+    let card_pos = cx.debug_bounds("home-recent-card-0").unwrap().center();
+    cx.simulate_event(MouseDownEvent {
+        position: star_pos,
+        button: MouseButton::Left,
+        click_count: 1,
+        ..Default::default()
+    });
+    cx.simulate_event(MouseUpEvent {
+        position: card_pos,
+        button: MouseButton::Left,
+        click_count: 1,
+        ..Default::default()
+    });
+    assert_no_launches(cx);
+    assert_eq!(
+        launcher.read_with(cx, |view, _| view.activation_epoch),
+        epoch_before
+    );
+
+    // Direct Pin click on first recent card pins it without launching.
+    let first_id = launcher.read_with(cx, |view, _| view.home_recent[0].id.clone());
+    click(cx, "home-pin-0");
+    cx.run_until_parked();
+    assert_no_launches(cx);
+    assert_eq!(
+        launcher.read_with(cx, |view, _| view.activation_epoch),
+        epoch_before
+    );
+    launcher.read_with(cx, |view, _| {
+        assert!(view.is_visible());
+        assert_eq!(view.home_pinned.len(), 1);
+        assert_eq!(view.home_pinned[0].id, first_id);
+        assert!(view.home_recent[0].pinned);
+    });
+
+    // Selection on the Pinned duplicate must stay in Pinned across sync.
+    cx.simulate_keystrokes("down down");
+    launcher.read_with(cx, |view, _| {
+        assert_eq!(view.state.selected_index, 10);
+        assert_eq!(view.state.locked_home_pinned, Some(true));
+    });
+    launcher.update(cx, |view, _| view.sync_home_grid_items());
+    launcher.read_with(cx, |view, _| {
+        assert_eq!(view.state.selected_index, 10);
+    });
+
+    // Direct Unpin click removes it from "已固定" without launching.
+    click(cx, "home-unpin-10");
+    cx.run_until_parked();
+    assert_no_launches(cx);
+    launcher.read_with(cx, |view, _| {
+        assert!(view.home_pinned.is_empty());
+        assert!(!view.home_recent[0].pinned);
+    });
+
+    // Search row star drag must also never launch the app.
+    cx.simulate_input("App01");
+    settle_query(cx);
+    let search_epoch = launcher.read_with(cx, |view, _| view.activation_epoch);
+    let sp = cx.debug_bounds("search-pin-0").unwrap().center();
+    let sr = cx.debug_bounds("search-row-0").unwrap().center();
+    cx.simulate_event(MouseDownEvent {
+        position: sp,
+        button: MouseButton::Left,
+        click_count: 1,
+        ..Default::default()
+    });
+    cx.simulate_event(MouseUpEvent {
+        position: sr,
+        button: MouseButton::Left,
+        click_count: 1,
+        ..Default::default()
+    });
+    assert_no_launches(cx);
+    assert_eq!(
+        launcher.read_with(cx, |view, _| view.activation_epoch),
+        search_epoch
+    );
+}
+
+#[gpui::test]
+fn quick_launch_digits_work_and_ignore_extra_modifiers_and_held_repeat(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    seed_recent_apps(&launcher, cx, 4);
+
+    // Extra modifiers (AltGr, Fn+Cmd/Ctrl+2) and held repeats must NOT launch.
+    cx.simulate_event(KeyDownEvent {
+        keystroke: Keystroke {
+            modifiers: Modifiers {
+                control: true,
+                alt: true,
+                ..Default::default()
+            },
+            key: "2".into(),
+            key_char: None,
+        },
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.simulate_event(KeyDownEvent {
+        keystroke: Keystroke {
+            modifiers: if cfg!(target_os = "macos") {
+                Modifiers {
+                    platform: true,
+                    function: true,
+                    ..Default::default()
+                }
+            } else {
+                Modifiers {
+                    control: true,
+                    function: true,
+                    ..Default::default()
+                }
+            },
+            key: "2".into(),
+            key_char: None,
+        },
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.simulate_event(KeyDownEvent {
+        keystroke: Keystroke {
+            modifiers: if cfg!(target_os = "macos") {
+                Modifiers {
+                    platform: true,
+                    ..Default::default()
+                }
+            } else {
+                Modifiers {
+                    control: true,
+                    ..Default::default()
+                }
+            },
+            key: "2".into(),
+            key_char: None,
+        },
+        is_held: true,
+        prefer_character_input: false,
+    });
+    assert_no_launches(cx);
+
+    let (second_id, second_title) = launcher.read_with(cx, |view, _| {
+        (
+            view.state.items[1].id.0.clone(),
+            view.state.items[1].title.clone(),
+        )
+    });
+    let keystroke = if cfg!(target_os = "macos") {
+        "cmd-2"
+    } else {
+        "ctrl-2"
+    };
+    cx.simulate_keystrokes(keystroke);
+    wait_for(&launcher, cx, |view| !view.is_visible());
+
+    launcher.read_with(cx, |view, _| {
+        let msg = view.state.status_message.as_deref().unwrap_or("");
+        assert!(msg.contains(&second_title), "unexpected status: {msg}");
+    });
+
+    // Reopen cleanly: the launched app moves to slot 0 of recent, and Cmd/Ctrl+2 works in search.
+    cx.update(|window, cx| {
+        launcher.update(cx, |view, cx| view.on_window_shown(window, cx));
+    });
+    cx.run_until_parked();
+    launcher.read_with(cx, |view, _| {
+        assert_eq!(view.home_recent[0].id.0, second_id);
+    });
+    cx.simulate_input("App0");
+    settle_query(cx);
+    let search_second_title = launcher.read_with(cx, |view, _| view.state.items[1].title.clone());
+    cx.simulate_keystrokes(keystroke);
+    wait_for(&launcher, cx, |view| !view.is_visible());
+    launcher.read_with(cx, |view, _| {
+        let msg = view.state.status_message.as_deref().unwrap_or("");
+        assert!(
+            msg.contains(&search_second_title),
+            "unexpected status: {msg}"
+        );
+    });
+}
+
+#[gpui::test]
+fn home_recent_expand_actions_panel_scroll_hide_and_theme_persist(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    cx.executor().allow_parking();
+    cx.simulate_resize(size(px(720.), px(480.)));
+    let empty_h = launcher.read_with(cx, |view, _| view.desired_window_height(true));
+    seed_recent_apps(&launcher, cx, 24);
+    let populated_h = launcher.read_with(cx, |view, _| view.desired_window_height(true));
+    assert!(
+        populated_h > empty_h,
+        "adaptive height should grow when home grid has items ({empty_h} -> {populated_h})"
+    );
+
+    launcher.read_with(cx, |view, _| {
+        assert_eq!(view.visible_recent_count(), 16);
+        assert!(!view.recent_expanded);
+    });
+
+    click(cx, "home-recent-expand");
+    cx.run_until_parked();
+    launcher.read_with(cx, |view, _| {
+        assert_eq!(view.visible_recent_count(), 24);
+        assert!(view.recent_expanded);
+    });
+
+    // Actions Panel must remain visible inside the window even with expanded items.
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    let panel = cx.debug_bounds("search-actions").unwrap();
+    assert!(
+        panel.bottom() <= px(480.),
+        "actions panel clipped: {panel:?}"
+    );
+    cx.simulate_keystrokes("escape");
+
+    click(cx, "home-recent-hide");
+    cx.run_until_parked();
+    launcher.read_with(cx, |view, _| {
+        assert!(!view.show_recent_on_home);
+        assert_eq!(view.visible_recent_count(), 0);
+        assert!(!view.service.show_recent_on_home_ui().unwrap());
+    });
+
+    // Open menu drawer, switch to Light mode, and exercise all management views cleanly.
+    click(cx, "nav-menu-toggle");
+    click(cx, "theme-toggle");
+    cx.run_until_parked();
+    launcher.read_with(cx, |view, _| {
+        assert_eq!(view.theme_mode, LauncherThemeMode::Light);
+        assert_eq!(
+            view.service.launcher_theme_mode_ui().unwrap().as_deref(),
+            Some("light")
+        );
+    });
+    for tab in [
+        "tab-clipboard",
+        "tab-reminders",
+        "tab-approvals",
+        "tab-mcp",
+        "tab-shortcut",
+        "tab-diag",
+    ] {
+        click(cx, tab);
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+async fn management_reminders_scrolls_to_reach_eighth_cancel_button(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    cx.simulate_resize(size(px(720.), px(480.)));
+    let service = launcher.read_with(cx, |view, _| view.service.clone());
+    for i in 0..8 {
+        service
+            .create_reminder_ui(
+                format!("Reminder {i}"),
+                ScheduleSpec::RelativeSeconds { delay_seconds: 600 },
+            )
+            .await
+            .unwrap();
+    }
+    launcher.update(cx, |view, cx| view.switch_view(LauncherView::Reminders, cx));
+    wait_for(&launcher, cx, |view| view.reminder_page.items.len() == 8);
+
+    let viewport = cx.debug_bounds("reminder-scroll").unwrap();
+    cx.simulate_event(ScrollEvent {
+        position: viewport.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-2000.))),
+        ..Default::default()
+    });
+    let eighth_del = cx.debug_bounds("reminder-delete-7").unwrap();
+    assert!(
+        eighth_del.is_contained_within(&viewport),
+        "8th reminder cancel button must be reachable via scroll: {eighth_del:?} vs {viewport:?}"
+    );
+}
+
+#[gpui::test]
+fn ime_unmark_synchronizes_search_results_and_legacy_dynamic_pin_can_be_unpinned(
+    cx: &mut TestAppContext,
+) {
+    let (launcher, cx) = setup(cx);
+    seed_recent_apps(&launcher, cx, 3);
+
+    // Simulate preedit followed by unmark_text AND empty-preedit replacement cancellation.
+    cx.update(|window, cx| {
+        launcher.update(cx, |view, cx| {
+            view.search_input.update(cx, |inp, icx| {
+                inp.replace_and_mark_text_in_range(None, "App02", None, window, icx);
+                inp.unmark_text(window, icx);
+            });
+        });
+    });
+    settle_query(cx);
+    launcher.read_with(cx, |view, _| {
+        assert!(!view.state.items.is_empty());
+        assert_eq!(view.state.items[0].title, "App02");
+    });
+
+    // Replacing existing committed text with empty preedit clears composition and updates results.
+    cx.update(|window, cx| {
+        launcher.update(cx, |view, cx| {
+            view.search_input.update(cx, |inp, icx| {
+                inp.replace_and_mark_text_in_range(Some(0..5), "", None, window, icx);
+            });
+        });
+    });
+    settle_query(cx);
+    launcher.read_with(cx, |view, app| {
+        assert_eq!(view.search_input.read(app).text(), "");
+        assert_eq!(view.state.items.len(), 3);
+    });
+
+    // Dynamic calculator result cannot be newly pinned.
+    cx.simulate_input("=1+2*3");
+    settle_query(cx);
+    assert!(cx.debug_bounds("search-pin-0").is_none());
+    launcher.update(cx, |view, cx| view.toggle_pin_selected(cx));
+    cx.run_until_parked();
+    assert!(fixture_storage(cx).list_pinned_items().unwrap().is_empty());
+
+    // Pre-existing legacy dynamic pin MUST still expose an unpin button so users can remove it.
+    fixture_storage(cx)
+        .pin_item(
+            &ItemId::new("calc:legacy"),
+            ItemKind::Calculator,
+            "42",
+            None,
+            &ItemTarget::Builtin {
+                command_id: "calculator".into(),
+            },
+        )
+        .unwrap();
+    launcher.update(cx, |view, cx| {
+        view.show_recent_on_home = false;
+        view.on_window_hidden(cx);
+    });
+    cx.update(|window, cx| {
+        launcher.update(cx, |view, cx| view.on_window_shown(window, cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("home-unpin-0").is_some());
+    click(cx, "home-unpin-0");
+    cx.run_until_parked();
+    assert!(fixture_storage(cx).list_pinned_items().unwrap().is_empty());
+}
+
+#[gpui::test]
+fn short_hide_reopen_synchronizes_state_items_with_home_cards(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    seed_recent_apps(&launcher, cx, 3);
+    let expected_first = launcher.read_with(cx, |v, _| v.home_recent[0].id.clone());
+
+    // Search for a different item (`App03`), then short-hide and reopen.
+    cx.simulate_input("App03");
+    settle_query(cx);
+    launcher.read_with(cx, |v, _| {
+        assert_eq!(v.state.items[0].title, "App03");
+    });
+
+    launcher.update(cx, |v, cx| v.on_window_hidden(cx));
+    cx.update(|window, cx| {
+        launcher.update(cx, |v, cx| v.on_window_shown(window, cx));
+    });
+    // Immediately after on_window_shown (even before async refresh resolves), state.items
+    // must match rendered Home cards so keyboard activation can never target stale search results.
+    launcher.read_with(cx, |v, _| {
+        assert!(!v.state.items.is_empty());
+        assert_eq!(v.state.items[0].id, expected_first);
+    });
+    cx.run_until_parked();
+    launcher.read_with(cx, |v, _| {
+        assert_eq!(v.state.items[0].id, expected_first);
+    });
+}
+
+#[gpui::test]
+fn reminder_completion_after_reopen_never_leaks_title_onto_search_home(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    // Case 1: completion arrives BEFORE navigating back to Search via Esc.
+    click(cx, "nav-menu-toggle");
+    click(cx, "tab-reminders");
+    cx.simulate_input("私密诊断记录A");
+    click(cx, "rem-quick-add");
+    wait_for(&launcher, cx, |v| !v.reminder_page.items.is_empty());
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    launcher.read_with(cx, |v, _| {
+        assert_eq!(v.state.view, LauncherView::Search);
+        let msg = v.state.status_message.as_deref().unwrap_or("");
+        assert!(
+            !msg.contains("私密诊断记录A"),
+            "private reminder title leaked onto Search Home via Esc: {msg}"
+        );
+    });
+
+    // Case 2: completion arrives AFTER hiding and reopening onto Search Home.
+    click(cx, "nav-menu-toggle");
+    click(cx, "tab-reminders");
+    cx.simulate_input("私密体检报告B");
+    click(cx, "rem-quick-add");
+    launcher.update(cx, |v, cx| v.on_window_hidden(cx));
+    cx.update(|window, cx| {
+        launcher.update(cx, |v, cx| v.on_window_shown(window, cx));
+    });
+    wait_for(&launcher, cx, |v| v.reminder_page.items.len() == 2);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    launcher.read_with(cx, |v, _| {
+        assert!(!v.reminder_page.busy);
+        assert_eq!(v.state.view, LauncherView::Search);
+        let msg = v.state.status_message.as_deref().unwrap_or("");
+        assert!(
+            !msg.contains("私密体检报告B"),
+            "private reminder title leaked onto Search Home after reopen: {msg}"
+        );
+    });
+}
+
+#[gpui::test]
+fn rapid_preference_toggles_coalesce_to_final_persisted_state(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    launcher.update(cx, |view, cx| {
+        // Flip 3 times rapidly without awaiting intermediate writes: true -> false -> true -> false.
+        view.toggle_show_recent_on_home(cx);
+        view.toggle_show_recent_on_home(cx);
+        view.toggle_show_recent_on_home(cx);
+        // Cycle theme twice rapidly: System -> Light -> Dark.
+        view.cycle_theme_mode(cx);
+        view.cycle_theme_mode(cx);
+    });
+    cx.run_until_parked();
+    launcher.read_with(cx, |view, _| {
+        assert!(!view.show_recent_on_home);
+        assert!(!view.service.show_recent_on_home_ui().unwrap());
+        assert_eq!(view.theme_mode, LauncherThemeMode::Dark);
+        assert_eq!(
+            view.service.launcher_theme_mode_ui().unwrap().as_deref(),
+            Some("dark")
+        );
+    });
+}
+
+#[gpui::test]
+async fn home_grid_excludes_ai_shortcut_conflicting_with_discovered_app(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    let service = launcher.read_with(cx, |v, _| v.service.clone());
+    let storage = fixture_storage(cx);
+
+    // Create an AI-origin shortcut whose keyword matches a later-discovered application.
+    let manifest = serde_json::json!({
+        "schema_version": dotools_protocol::CURRENT_SCHEMA_VERSION,
+        "api_version": dotools_protocol::CURRENT_API_VERSION,
+        "id": "shortcut-ai-conflict",
+        "name": "AI Safari Link",
+        "version": "1.0.0",
+        "kind": "shortcut",
+        "runtime": "declarative",
+        "triggers": [{ "type": "keyword", "keywords": ["safari"] }],
+        "permissions": [{ "kind": "open_url", "schemes": ["https"] }],
+        "action": { "type": "open_url", "url": "https://example.org" }
+    })
+    .to_string();
+    service
+        .dispatch_ipc_command(
+            "test-ai-client",
+            &dotools_protocol::RequestMeta {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                timeout_ms: None,
+                idempotency_key: None,
+            },
+            dotools_protocol::IpcCommand::CreatePlugin {
+                manifest_json: manifest,
+                as_draft: false,
+            },
+        )
+        .await
+        .unwrap();
+    let plugin_id = service.list_shortcuts_ui(false).unwrap().remove(0).id;
+
+    // Pin and record history for the AI shortcut before the conflicting app is discovered.
+    let item_id = ItemId::new(format!("plugin:{plugin_id}"));
+    let target = ItemTarget::Plugin {
+        plugin_id: plugin_id.clone(),
+    };
+    storage
+        .pin_item(
+            &item_id,
+            ItemKind::Shortcut,
+            "AI Safari Link",
+            None,
+            &target,
+        )
+        .unwrap();
+    storage
+        .record_history_launch(
+            &item_id,
+            ItemKind::Shortcut,
+            "AI Safari Link",
+            None,
+            &target,
+        )
+        .unwrap();
+
+    // Load Home while the AI shortcut is still eligible so it is rendered on Home.
+    launcher.update(cx, |v, cx| v.refresh_search(cx));
+    cx.run_until_parked();
+    let stale_item = launcher.read_with(cx, |v, _| {
+        v.home_pinned
+            .iter()
+            .find(|i| i.id == item_id)
+            .cloned()
+            .expect("AI shortcut should appear before conflict")
+    });
+
+    // Now discover a native app named Safari, creating an app conflict for the AI shortcut.
+    service
+        .index_discovered_apps(&[DiscoveredApp {
+            app_id: format!("app:{}", sha256_hex(b"/Applications/Safari.app")),
+            name: "Safari".into(),
+            localized_name: None,
+            path: "/Applications/Safari.app".into(),
+            icon: None,
+        }])
+        .unwrap();
+
+    // 1. Live Home Grid automatically invalidates the newly-conflicting shortcut.
+    wait_for(&launcher, cx, |v| {
+        !v.home_pinned.iter().any(|i| i.id == item_id)
+            && !v.home_recent.iter().any(|i| i.id == item_id)
+    });
+
+    // 2. Fresh snapshot excludes the conflicting shortcut from both recent and pinned.
+    let (recent, pinned) = service.home_grid_snapshot_ui(48).unwrap();
+    assert!(
+        !recent.iter().any(|i| i.id == item_id),
+        "conflicting AI shortcut must not appear in Home recent"
+    );
+    assert!(
+        !pinned.iter().any(|i| i.id == item_id),
+        "conflicting AI shortcut must not appear in Home pinned"
+    );
+
+    // 3. Even activating a stale copy directly is rejected by service-level conflict revalidation.
+    let err = service
+        .activate_ui_item(&stale_item, "", false)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, dotools_protocol::ErrorCode::KeywordConflict);
+}
+
+#[gpui::test]
+async fn index_refresh_during_ime_composition_preserves_home_grid_alignment(
+    cx: &mut TestAppContext,
+) {
+    let (launcher, cx) = setup(cx);
+    let service = launcher.read_with(cx, |v, _| v.service.clone());
+    let storage = fixture_storage(cx);
+
+    // Seed two native apps and a newer AI shortcut so Home starts with [AI Safari, App02, App01].
+    seed_recent_apps(&launcher, cx, 2);
+    let manifest = serde_json::json!({
+        "schema_version": dotools_protocol::CURRENT_SCHEMA_VERSION,
+        "api_version": dotools_protocol::CURRENT_API_VERSION,
+        "id": "shortcut-ai-ime-shift",
+        "name": "AI Safari Shortcut",
+        "version": "1.0.0",
+        "kind": "shortcut",
+        "runtime": "declarative",
+        "triggers": [{ "type": "keyword", "keywords": ["safari"] }],
+        "permissions": [{ "kind": "open_url", "schemes": ["https"] }],
+        "action": { "type": "open_url", "url": "https://example.org" }
+    })
+    .to_string();
+    service
+        .dispatch_ipc_command(
+            "test-ai-ime-client",
+            &dotools_protocol::RequestMeta {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                timeout_ms: None,
+                idempotency_key: None,
+            },
+            dotools_protocol::IpcCommand::CreatePlugin {
+                manifest_json: manifest,
+                as_draft: false,
+            },
+        )
+        .await
+        .unwrap();
+    let plugin_id = service.list_shortcuts_ui(false).unwrap().remove(0).id;
+    let shortcut_id = ItemId::new(format!("plugin:{plugin_id}"));
+    storage
+        .record_history_launch(
+            &shortcut_id,
+            ItemKind::Shortcut,
+            "AI Safari Shortcut",
+            None,
+            &ItemTarget::Plugin {
+                plugin_id: plugin_id.clone(),
+            },
+        )
+        .unwrap();
+    launcher.update(cx, |v, cx| v.refresh_search(cx));
+    cx.run_until_parked();
+    launcher.read_with(cx, |v, _| {
+        assert_eq!(v.home_recent.len(), 3);
+        assert_eq!(v.home_recent[0].id, shortcut_id);
+    });
+
+    // Enter uncommitted IME preedit on Home, then discover Safari.app so Home membership
+    // shifts from [AI Safari, App02, App01] -> [App02, App01] during active composition.
+    cx.update(|window, cx| {
+        launcher.update(cx, |view, cx| {
+            view.search_input.update(cx, |inp, icx| {
+                inp.replace_and_mark_text_in_range(None, "App01", None, window, icx);
+            });
+        });
+    });
+    service
+        .index_discovered_apps(&[
+            DiscoveredApp {
+                app_id: format!("app:{}", sha256_hex(b"/Applications/App01.app")),
+                name: "App01".into(),
+                localized_name: None,
+                path: "/Applications/App01.app".into(),
+                icon: None,
+            },
+            DiscoveredApp {
+                app_id: format!("app:{}", sha256_hex(b"/Applications/App02.app")),
+                name: "App02".into(),
+                localized_name: None,
+                path: "/Applications/App02.app".into(),
+                icon: None,
+            },
+            DiscoveredApp {
+                app_id: format!("app:{}", sha256_hex(b"/Applications/Safari.app")),
+                name: "Safari".into(),
+                localized_name: None,
+                path: "/Applications/Safari.app".into(),
+                icon: None,
+            },
+        ])
+        .unwrap();
+    wait_for(&launcher, cx, |v| {
+        v.home_recent.len() == 2 && !v.home_recent.iter().any(|i| i.id == shortcut_id)
+    });
+
+    // Cancel composition cleanly back to empty input (no InputChanged emitted).
+    cx.update(|window, cx| {
+        launcher.update(cx, |view, cx| {
+            view.search_input.update(cx, |inp, icx| {
+                inp.replace_and_mark_text_in_range(None, "", None, window, icx);
+            });
+        });
+    });
+    cx.run_until_parked();
+
+    let expected_second_path = launcher.read_with(cx, |v, app| {
+        assert_eq!(v.search_input.read(app).text(), "");
+        assert_eq!(v.state.items.len(), 2);
+        assert_eq!(v.state.items[0].id, v.home_recent[0].id);
+        assert_eq!(v.state.items[1].id, v.home_recent[1].id);
+        match &v.home_recent[1].target {
+            ItemTarget::Application { path, .. } => path.clone(),
+            other => panic!("expected app target, got {other:?}"),
+        }
+    });
+
+    // Quick-launching slot 2 MUST launch the currently displayed second card, not a stale slot.
+    let keystroke = if cfg!(target_os = "macos") {
+        "cmd-2"
+    } else {
+        "ctrl-2"
+    };
+    cx.simulate_keystrokes(keystroke);
+    wait_for(&launcher, cx, |v| !v.is_visible());
+    let launched = cx.read(|app| app.global::<Fixture>().launches.try_recv().unwrap());
+    assert_eq!(launched, expected_second_path);
+}
+
+#[gpui::test]
+async fn mouse_down_across_index_refresh_never_launches_replacement_card(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    let service = launcher.read_with(cx, |v, _| v.service.clone());
+    let storage = fixture_storage(cx);
+
+    seed_recent_apps(&launcher, cx, 2);
+    let manifest = serde_json::json!({
+        "schema_version": dotools_protocol::CURRENT_SCHEMA_VERSION,
+        "api_version": dotools_protocol::CURRENT_API_VERSION,
+        "id": "shortcut-ai-mouse-shift",
+        "name": "AI Safari Mouse",
+        "version": "1.0.0",
+        "kind": "shortcut",
+        "runtime": "declarative",
+        "triggers": [{ "type": "keyword", "keywords": ["safari"] }],
+        "permissions": [{ "kind": "open_url", "schemes": ["https"] }],
+        "action": { "type": "open_url", "url": "https://example.org" }
+    })
+    .to_string();
+    service
+        .dispatch_ipc_command(
+            "test-ai-mouse-client",
+            &dotools_protocol::RequestMeta {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                timeout_ms: None,
+                idempotency_key: None,
+            },
+            dotools_protocol::IpcCommand::CreatePlugin {
+                manifest_json: manifest,
+                as_draft: false,
+            },
+        )
+        .await
+        .unwrap();
+    let plugin_id = service.list_shortcuts_ui(false).unwrap().remove(0).id;
+    let shortcut_id = ItemId::new(format!("plugin:{plugin_id}"));
+    storage
+        .record_history_launch(
+            &shortcut_id,
+            ItemKind::Shortcut,
+            "AI Safari Mouse",
+            None,
+            &ItemTarget::Plugin {
+                plugin_id: plugin_id.clone(),
+            },
+        )
+        .unwrap();
+    launcher.update(cx, |v, cx| v.refresh_search(cx));
+    cx.run_until_parked();
+
+    // Press mouse down on slot 1 (currently App02 behind the AI shortcut).
+    let slot1_pos = cx.debug_bounds("home-recent-card-1").unwrap().center();
+    cx.simulate_event(MouseDownEvent {
+        position: slot1_pos,
+        button: MouseButton::Left,
+        click_count: 1,
+        ..Default::default()
+    });
+
+    // Discover Safari.app while mouse button is held: AI shortcut vanishes, shifting App01 into slot 1.
+    service
+        .index_discovered_apps(&[
+            DiscoveredApp {
+                app_id: format!("app:{}", sha256_hex(b"/Applications/App01.app")),
+                name: "App01".into(),
+                localized_name: None,
+                path: "/Applications/App01.app".into(),
+                icon: None,
+            },
+            DiscoveredApp {
+                app_id: format!("app:{}", sha256_hex(b"/Applications/App02.app")),
+                name: "App02".into(),
+                localized_name: None,
+                path: "/Applications/App02.app".into(),
+                icon: None,
+            },
+            DiscoveredApp {
+                app_id: format!("app:{}", sha256_hex(b"/Applications/Safari.app")),
+                name: "Safari".into(),
+                localized_name: None,
+                path: "/Applications/Safari.app".into(),
+                icon: None,
+            },
+        ])
+        .unwrap();
+    wait_for(&launcher, cx, |v| {
+        v.home_recent.len() == 2 && !v.home_recent.iter().any(|i| i.id == shortcut_id)
+    });
+
+    // Release mouse at the same coordinates — MUST NOT launch the replacement item in slot 1.
+    cx.simulate_event(MouseUpEvent {
+        position: slot1_pos,
+        button: MouseButton::Left,
+        click_count: 1,
+        ..Default::default()
+    });
+    assert_no_launches(cx);
+    assert!(launcher.read_with(cx, |v, _| v.is_visible()));
+}
+
+#[gpui::test]
+async fn actions_panel_press_across_index_refresh_never_mutates_replacement_item(
+    cx: &mut TestAppContext,
+) {
+    let (launcher, cx) = setup(cx);
+    let service = launcher.read_with(cx, |v, _| v.service.clone());
+    let storage = fixture_storage(cx);
+
+    seed_recent_apps(&launcher, cx, 2);
+    let manifest = serde_json::json!({
+        "schema_version": dotools_protocol::CURRENT_SCHEMA_VERSION,
+        "api_version": dotools_protocol::CURRENT_API_VERSION,
+        "id": "shortcut-ai-actions-shift",
+        "name": "AI Safari Actions",
+        "version": "1.0.0",
+        "kind": "shortcut",
+        "runtime": "declarative",
+        "triggers": [{ "type": "keyword", "keywords": ["safari"] }],
+        "permissions": [{ "kind": "open_url", "schemes": ["https"] }],
+        "action": { "type": "open_url", "url": "https://example.org" }
+    })
+    .to_string();
+    service
+        .dispatch_ipc_command(
+            "test-ai-actions-client",
+            &dotools_protocol::RequestMeta {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                timeout_ms: None,
+                idempotency_key: None,
+            },
+            dotools_protocol::IpcCommand::CreatePlugin {
+                manifest_json: manifest,
+                as_draft: false,
+            },
+        )
+        .await
+        .unwrap();
+    let plugin_id = service.list_shortcuts_ui(false).unwrap().remove(0).id;
+    let shortcut_id = ItemId::new(format!("plugin:{plugin_id}"));
+    storage
+        .record_history_launch(
+            &shortcut_id,
+            ItemKind::Shortcut,
+            "AI Safari Actions",
+            None,
+            &ItemTarget::Plugin {
+                plugin_id: plugin_id.clone(),
+            },
+        )
+        .unwrap();
+    launcher.update(cx, |v, cx| v.refresh_search(cx));
+    cx.run_until_parked();
+
+    // Open Actions panel while slot 0 is the AI shortcut, then press "移出最近使用".
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    let rm_pos = cx.debug_bounds("act-rm-hist").unwrap().center();
+    cx.simulate_event(MouseDownEvent {
+        position: rm_pos,
+        button: MouseButton::Left,
+        click_count: 1,
+        ..Default::default()
+    });
+
+    // Discover Safari.app while mouse is held: AI shortcut vanishes and slot 0 shifts to App02.
+    service
+        .index_discovered_apps(&[
+            DiscoveredApp {
+                app_id: format!("app:{}", sha256_hex(b"/Applications/App01.app")),
+                name: "App01".into(),
+                localized_name: None,
+                path: "/Applications/App01.app".into(),
+                icon: None,
+            },
+            DiscoveredApp {
+                app_id: format!("app:{}", sha256_hex(b"/Applications/App02.app")),
+                name: "App02".into(),
+                localized_name: None,
+                path: "/Applications/App02.app".into(),
+                icon: None,
+            },
+            DiscoveredApp {
+                app_id: format!("app:{}", sha256_hex(b"/Applications/Safari.app")),
+                name: "Safari".into(),
+                localized_name: None,
+                path: "/Applications/Safari.app".into(),
+                icon: None,
+            },
+        ])
+        .unwrap();
+    wait_for(&launcher, cx, |v| {
+        v.home_recent.len() == 2 && !v.home_recent.iter().any(|i| i.id == shortcut_id)
+    });
+
+    // Release mouse at the same coordinates — MUST NOT remove App02 from history or alter pins.
+    cx.simulate_event(MouseUpEvent {
+        position: rm_pos,
+        button: MouseButton::Left,
+        click_count: 1,
+        ..Default::default()
+    });
+    cx.run_until_parked();
+
+    launcher.read_with(cx, |v, _| {
+        assert_eq!(v.home_recent.len(), 2);
+        assert!(v.home_pinned.is_empty());
+    });
+    assert!(storage.list_pinned_items().unwrap().is_empty());
+    assert_eq!(
+        storage
+            .list_recent_history(10)
+            .unwrap()
+            .into_iter()
+            .filter(|h| h.kind == ItemKind::Application)
+            .count(),
+        2
+    );
+}

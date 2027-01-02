@@ -73,11 +73,11 @@ impl PlatformActions for LaunchRecorder {
     }
 }
 
-struct Fixture {
-    storage: Storage,
+pub(super) struct Fixture {
+    pub(super) storage: Storage,
     clipboard: Arc<MemoryClipboard>,
-    launches: mpsc::Receiver<String>,
-    runtime: tokio::runtime::Runtime,
+    pub(super) launches: mpsc::Receiver<String>,
+    pub(super) runtime: tokio::runtime::Runtime,
     _profile: tempfile::TempDir,
 }
 impl gpui::Global for Fixture {}
@@ -322,6 +322,8 @@ fn clipboard_history_click_copies_and_requests_manual_paste(cx: &mut TestAppCont
         .record_text_clipboard(&policy, "a copied note", None)
         .unwrap()
         .unwrap();
+    let menu = cx.debug_bounds("nav-menu-toggle").unwrap().center();
+    cx.simulate_click(menu, Default::default());
     let tab = cx.debug_bounds("tab-clipboard").unwrap().center();
     cx.simulate_click(tab, Default::default());
     let row = cx.debug_bounds("cb-copy-0").unwrap().center();
@@ -449,6 +451,12 @@ fn long_hide_restores_filtered_clipboard(cx: &mut TestAppContext) {
     settle_query(cx);
     assert_eq!(view.read_with(cx, |v, _| v.clipboard_page.items.len()), 1);
     reopen_after_long_hide(&view, cx);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.view),
+        LauncherView::Search
+    );
+    view.update(cx, |v, cx| v.switch_view(LauncherView::Clipboard, cx));
+    cx.run_until_parked();
     view.read_with(cx, |v, _| {
         assert_eq!(v.clipboard_page.items.len(), 1);
         assert_eq!(v.clipboard_page.items[0].preview.as_deref(), Some("beta"));
@@ -469,6 +477,11 @@ async fn long_hide_reloads_reminders(cx: &mut TestAppContext) {
     view.update(cx, |v, cx| v.switch_view(LauncherView::Reminders, cx));
     wait_for(&view, cx, |v| v.reminder_page.items.len() == 1);
     reopen_after_long_hide(&view, cx);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.view),
+        LauncherView::Search
+    );
+    view.update(cx, |v, cx| v.switch_view(LauncherView::Reminders, cx));
     wait_for(&view, cx, |v| v.reminder_page.items.len() == 1);
 }
 
@@ -478,6 +491,11 @@ fn long_hide_reloads_diagnostics(cx: &mut TestAppContext) {
     view.update(cx, |v, cx| v.switch_view(LauncherView::Diagnostics, cx));
     wait_for(&view, cx, |v| v.diagnostics.is_some());
     reopen_after_long_hide(&view, cx);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.view),
+        LauncherView::Search
+    );
+    view.update(cx, |v, cx| v.switch_view(LauncherView::Diagnostics, cx));
     wait_for(&view, cx, |v| v.diagnostics.is_some());
 }
 

@@ -3,6 +3,12 @@ use super::window_tests::{setup, wait_for};
 use gpui::{Modifiers, TestAppContext, VisualTestContext, point, px};
 
 fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    if selector.starts_with("tab-")
+        && cx.debug_bounds(selector).is_none()
+        && let Some(toggle) = cx.debug_bounds("nav-menu-toggle")
+    {
+        cx.simulate_click(toggle.center(), Modifiers::none());
+    }
     let bounds = cx
         .debug_bounds(selector)
         .unwrap_or_else(|| panic!("missing {selector}"));

@@ -27,6 +27,7 @@ impl LauncherWindow {
     pub(super) fn refresh_reminders_async(&mut self, cx: &mut Context<Self>) {
         self.reminder_page.refresh = self.reminder_page.refresh.wrapping_add(1);
         let generation = self.reminder_page.refresh;
+        let req_gen = self.view_generation;
         let svc = self.service.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio.spawn(async move {
@@ -68,8 +69,12 @@ impl LauncherWindow {
                                 && matches!(this.service.login_prompt_dismissed_ui(), Ok(false));
                         }
                         Err(e) => {
-                            this.state.status_message =
-                                Some(format!("读取提醒失败: {}", labels::error(&e)))
+                            if this.state.view == LauncherView::Reminders
+                                && this.view_generation == req_gen
+                            {
+                                this.state.status_message =
+                                    Some(format!("读取提醒失败: {}", labels::error(&e)));
+                            }
                         }
                     }
                     cx.notify();
@@ -84,6 +89,7 @@ impl LauncherWindow {
             return;
         }
         self.reminder_page.busy = true;
+        let req_gen = self.view_generation;
         cx.notify();
         let submitted = self.tab_inputs.get(&LauncherView::Reminders).cloned();
         let raw = self.search_input.read(cx).text().trim().to_string();
@@ -104,10 +110,14 @@ impl LauncherWindow {
             let result = rx.await;
             let created = matches!(result, Ok(Ok(_)));
             let _ = this.update(cx, |this, cx| {
+                let show_status =
+                    this.state.view == LauncherView::Reminders && this.view_generation == req_gen;
                 match result {
                     Ok(Ok(def)) => {
-                        this.state.status_message =
-                            Some(format!("已创建 10 分钟后提醒: {}", def.title));
+                        if show_status {
+                            this.state.status_message =
+                                Some(format!("已创建 10 分钟后提醒: {}", def.title));
+                        }
                         // Only clear the submitted draft, never a newly typed title.
                         if this.tab_inputs.get(&LauncherView::Reminders) == submitted.as_ref() {
                             this.tab_inputs.remove(&LauncherView::Reminders);
@@ -120,10 +130,16 @@ impl LauncherWindow {
                         this.refresh_reminders_async(cx);
                     }
                     Ok(Err(e)) => {
-                        this.state.status_message =
-                            Some(format!("创建提醒失败: {}", labels::error(&e)))
+                        if show_status {
+                            this.state.status_message =
+                                Some(format!("创建提醒失败: {}", labels::error(&e)));
+                        }
                     }
-                    Err(_) => this.state.status_message = Some("创建提醒任务已中断".into()),
+                    Err(_) => {
+                        if show_status {
+                            this.state.status_message = Some("创建提醒任务已中断".into());
+                        }
+                    }
                 }
                 cx.notify();
             });

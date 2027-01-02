@@ -1,6 +1,60 @@
 //! Launcher colors. Button treatments use fixed high-contrast pairs on both
-//! backgrounds. Surfaces and text follow the appearance of the current window.
+//! backgrounds. Surfaces and text follow the selected theme mode or window appearance.
 use gpui::WindowAppearance;
+
+/// User-selectable launcher theme preference (persisted in SQLite `host_settings`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LauncherThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl LauncherThemeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "light" => Self::Light,
+            "dark" => Self::Dark,
+            _ => Self::System,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::System => Self::Light,
+            Self::Light => Self::Dark,
+            Self::Dark => Self::System,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "跟随系统",
+            Self::Light => "浅色",
+            Self::Dark => "深色",
+        }
+    }
+
+    pub fn is_light(self, appearance: WindowAppearance) -> bool {
+        match self {
+            Self::Light => true,
+            Self::Dark => false,
+            Self::System => matches!(
+                appearance,
+                WindowAppearance::Light | WindowAppearance::VibrantLight
+            ),
+        }
+    }
+}
 
 pub(crate) const BLUE: u32 = 0x2563eb;
 pub(crate) const ON_BUTTON: u32 = 0xffffff;
@@ -39,6 +93,15 @@ pub(crate) struct Palette {
     pub(crate) caret: u32,
 }
 impl Palette {
+    pub(crate) fn for_mode(mode: LauncherThemeMode, appearance: WindowAppearance) -> Self {
+        let effective = match mode {
+            LauncherThemeMode::System => appearance,
+            LauncherThemeMode::Light => WindowAppearance::Light,
+            LauncherThemeMode::Dark => WindowAppearance::Dark,
+        };
+        Self::for_appearance(effective)
+    }
+
     pub(crate) fn for_appearance(appearance: WindowAppearance) -> Self {
         match appearance {
             WindowAppearance::Dark | WindowAppearance::VibrantDark => Self {

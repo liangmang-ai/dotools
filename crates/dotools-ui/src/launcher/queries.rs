@@ -28,6 +28,10 @@ impl Queries {
 }
 
 enum Results {
+    HomeGrid {
+        recent: Vec<SearchItem>,
+        pinned: Vec<SearchItem>,
+    },
     Search(Vec<SearchItem>),
     Clipboard {
         items: Vec<ClipboardPreview>,
@@ -40,7 +44,7 @@ enum Results {
 impl LauncherWindow {
     pub(super) fn refresh_search(&mut self, cx: &mut Context<Self>) {
         if self.state.view == LauncherView::Search {
-            let query = self.search_input.read(cx).text().to_owned();
+            let query = self.search_input.read(cx).committed_text().to_owned();
             self.request_results(query, 0, false, cx);
         }
     }
@@ -51,7 +55,7 @@ impl LauncherWindow {
 
     pub(super) fn load_clipboard_page(&mut self, offset: usize, cx: &mut Context<Self>) {
         if self.state.view == LauncherView::Clipboard {
-            let query = self.search_input.read(cx).text().to_owned();
+            let query = self.search_input.read(cx).committed_text().to_owned();
             self.request_results(query, offset, false, cx);
         }
     }
@@ -65,14 +69,17 @@ impl LauncherWindow {
     ) {
         let tab = self.state.view;
         let clipboard = tab == LauncherView::Clipboard;
+        let is_home_query = !clipboard && query.is_empty();
         self.queries.cancel();
         let epoch = self.queries.epoch;
         self.queries.pending = true;
-        // Never allow a key or delayed click to activate the previous query.
+        // Never allow a key or delayed click to activate a stale or invisible previous query.
         if clipboard {
             self.clipboard_page.offset = offset;
             self.clipboard_page.total = 0;
             self.clipboard_page.items.clear();
+        } else if is_home_query {
+            self.sync_home_grid_items();
         } else if typed {
             self.state.set_results(Vec::new());
         }
@@ -85,6 +92,10 @@ impl LauncherWindow {
                 .background_executor()
                 .spawn(async move {
                     if !clipboard {
+                        if query.is_empty() {
+                            let (recent, pinned) = service.home_grid_snapshot_ui(48)?;
+                            return Ok(Results::HomeGrid { recent, pinned });
+                        }
                         return service
                             .search_local(&query, MAX_VISIBLE_SEARCH_ITEMS)
                             .map(Results::Search);
@@ -112,9 +123,23 @@ impl LauncherWindow {
                 }
                 view.queries.pending = false;
                 match result {
+                    Ok(Results::HomeGrid { recent, pinned }) => {
+                        view.home_recent = recent;
+                        view.home_pinned = pinned;
+                        if view.is_home_grid_active(cx) {
+                            view.sync_home_grid_items();
+                            view.schedule_icon_loads_for_visible_items(cx);
+                            view.reveal_selected_item(cx);
+                        }
+                    }
                     Ok(Results::Search(items)) => {
-                        view.state.set_results(items);
-                        view.search_scroll.scroll_to_item(view.state.selected_index);
+                        if view.is_home_grid_active(cx) {
+                            view.sync_home_grid_items();
+                        } else {
+                            view.state.set_results(items);
+                            view.schedule_icon_loads_for_visible_items(cx);
+                            view.search_scroll.scroll_to_item(view.state.selected_index);
+                        }
                     }
                     Ok(Results::Clipboard {
                         enabled,
@@ -129,6 +154,13 @@ impl LauncherWindow {
                         view.clipboard_page.scroll.scroll_to_top_of_item(0);
                     }
                     Err(error) => {
+                        if is_home_query {
+                            view.home_recent.clear();
+                            view.home_pinned.clear();
+                            view.sync_home_grid_items();
+                        } else if !clipboard {
+                            view.state.set_results(Vec::new());
+                        }
                         let action = if clipboard {
                             "读取剪贴板"
                         } else {

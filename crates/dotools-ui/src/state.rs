@@ -1,7 +1,19 @@
 use dotools_protocol::{
     CURRENT_API_VERSION, CURRENT_SCHEMA_VERSION, DomainError, DomainResult, ErrorCode, ItemId,
-    SearchItem, parse_strict_plugin_bytes,
+    ItemKind, SearchItem, parse_strict_plugin_bytes,
 };
+
+/// Number of icon tiles per row in the empty-state launcher home grid (uTools / ZTools style).
+pub const HOME_GRID_COLS: usize = 8;
+
+/// Maximum number of "最近使用" tiles shown before clicking "展开".
+pub const HOME_RECENT_COLLAPSED_LIMIT: usize = 16;
+
+/// Returns whether an item can be newly pinned to the Home grid / top of search.
+/// Dynamic calculator results and built-in generator commands are excluded (#95).
+pub fn is_pinnable_item(item: &SearchItem) -> bool {
+    !matches!(item.kind, ItemKind::Calculator | ItemKind::BuiltinCommand)
+}
 use std::ops::Range;
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
@@ -361,6 +373,9 @@ pub struct LauncherState {
     pub selected_index: usize,
     /// Anti-jump selection lock: once user moves cursor, async batch merges keep this item selected.
     pub locked_item_id: Option<ItemId>,
+    /// Tracks which home-grid section (`false` = recent, `true` = pinned) owns `locked_item_id`
+    /// so duplicate items appearing in both sections keep selection stable in the active section.
+    pub locked_home_pinned: Option<bool>,
     pub actions_panel_open: bool,
     pub lifecycle: LifecycleTier,
     pub status_message: Option<String>,
@@ -375,6 +390,7 @@ impl Default for LauncherState {
             items: Vec::new(),
             selected_index: 0,
             locked_item_id: None,
+            locked_home_pinned: None,
             actions_panel_open: false,
             lifecycle: LifecycleTier::Visible,
             status_message: None,
@@ -386,18 +402,49 @@ impl Default for LauncherState {
 impl LauncherState {
     /// Applies a new batch of search results while respecting anti-jump selection lock (PRD §7.3).
     pub fn set_results(&mut self, items: Vec<SearchItem>) {
+        self.set_results_with_home_split(items, None);
+    }
+
+    /// Applies results with optional home-grid section boundary (`recent_count`) so selection
+    /// stays in the same section (`最近使用` vs `已固定`) when an item appears in both.
+    pub fn set_results_with_home_split(
+        &mut self,
+        items: Vec<SearchItem>,
+        recent_count: Option<usize>,
+    ) {
         self.items = items;
-        if let Some(ref locked_id) = self.locked_item_id
-            && let Some(pos) = self.items.iter().position(|it| &it.id == locked_id)
-        {
-            self.selected_index = pos;
-            return;
+        if let Some(ref locked_id) = self.locked_item_id {
+            let preferred = match (recent_count, self.locked_home_pinned) {
+                (Some(rc), Some(true)) => self
+                    .items
+                    .iter()
+                    .enumerate()
+                    .skip(rc.min(self.items.len()))
+                    .find(|(_, it)| &it.id == locked_id)
+                    .map(|(i, _)| i),
+                (Some(rc), Some(false)) => self
+                    .items
+                    .iter()
+                    .enumerate()
+                    .take(rc.min(self.items.len()))
+                    .find(|(_, it)| &it.id == locked_id)
+                    .map(|(i, _)| i),
+                _ => None,
+            }
+            .or_else(|| self.items.iter().position(|it| &it.id == locked_id));
+            if let Some(pos) = preferred {
+                self.selected_index = pos;
+                self.locked_home_pinned = recent_count.map(|rc| pos >= rc);
+                return;
+            }
         }
         if self.items.is_empty() {
             self.selected_index = 0;
             self.locked_item_id = None;
+            self.locked_home_pinned = None;
         } else {
             self.selected_index = self.selected_index.min(self.items.len() - 1);
+            self.locked_home_pinned = recent_count.map(|rc| self.selected_index >= rc);
         }
     }
 
@@ -409,6 +456,56 @@ impl LauncherState {
         let next = (self.selected_index as isize + delta).rem_euclid(len) as usize;
         self.selected_index = next;
         self.locked_item_id = Some(self.items[next].id.clone());
+        self.locked_home_pinned = None;
+    }
+
+    /// 4-way keyboard navigation across a two-section home grid (`最近使用` + `已固定`).
+    /// Handles ragged final rows in the first section cleanly when moving vertically.
+    pub fn move_grid_selection(&mut self, dx: isize, dy: isize, recent_count: usize, cols: usize) {
+        let total = self.items.len();
+        if self.ime.is_composing() || total == 0 || cols == 0 {
+            return;
+        }
+        let rc = recent_count.min(total);
+        if dx != 0 {
+            let len = total as isize;
+            let next = (self.selected_index as isize + dx).rem_euclid(len) as usize;
+            self.selected_index = next;
+            self.locked_item_id = Some(self.items[next].id.clone());
+            self.locked_home_pinned = Some(next >= rc);
+            return;
+        }
+        if dy == 0 {
+            return;
+        }
+
+        let mut rows: Vec<Range<usize>> = Vec::new();
+        for start in (0..rc).step_by(cols) {
+            rows.push(start..(start + cols).min(rc));
+        }
+        for start in (rc..total).step_by(cols) {
+            rows.push(start..(start + cols).min(total));
+        }
+        if rows.is_empty() {
+            return;
+        }
+
+        let cur = self.selected_index.min(total - 1);
+        let Some((row_idx, row_range)) = rows
+            .iter()
+            .enumerate()
+            .find(|(_, r)| cur >= r.start && cur < r.end)
+        else {
+            return;
+        };
+        let col = cur - row_range.start;
+        let target_row_idx = (row_idx as isize + dy).rem_euclid(rows.len() as isize) as usize;
+        let target_row = &rows[target_row_idx];
+        let target_col = col.min(target_row.len().saturating_sub(1));
+        let next = target_row.start + target_col;
+        self.selected_index = next;
+        self.locked_item_id = Some(self.items[next].id.clone());
+        self.locked_home_pinned = Some(next >= rc);
     }
 
     pub fn quick_select(&mut self, one_based: usize) -> Option<&SearchItem> {
@@ -470,6 +567,7 @@ impl LauncherState {
 
     pub fn on_query_changed(&mut self) {
         self.locked_item_id = None;
+        self.locked_home_pinned = None;
         self.selected_index = 0;
         self.actions_panel_open = false;
     }
@@ -483,12 +581,27 @@ impl LauncherState {
         self.lifecycle = LifecycleTier::Visible;
     }
 
+    /// Resets transient launcher state on reopen so users always land on a clean search bar.
+    pub fn reset_for_reopen(&mut self) {
+        self.lifecycle = LifecycleTier::Visible;
+        self.view = LauncherView::Search;
+        self.ime.clear();
+        self.items.clear();
+        self.actions_panel_open = false;
+        self.status_message = None;
+        self.selected_index = 0;
+        self.locked_item_id = None;
+        self.locked_home_pinned = None;
+        self.shortcut_form = ShortcutFormState::default();
+    }
+
     pub fn tick_lifecycle(&mut self, now: Instant) -> bool {
         if self.lifecycle.tick(now) {
             // Long-hide memory trim: drop cached UI lists while keeping Tier-1 hot index
             self.items.clear();
             self.selected_index = 0;
             self.locked_item_id = None;
+            self.locked_home_pinned = None;
             return true;
         }
         false

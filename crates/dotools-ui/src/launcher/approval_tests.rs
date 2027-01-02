@@ -476,12 +476,7 @@ async fn screen_reader_sees_the_selected_result_and_individual_decisions(cx: &mu
     assert!(
         nodes
             .iter()
-            .any(|n| n["role"] == "TabList" && n["label"] == "功能页签")
-    );
-    assert!(
-        nodes
-            .iter()
-            .any(|n| n["role"] == "Tab" && n["label"] == "搜索" && n["selected"] == true)
+            .any(|n| n["role"] == "Button" && n["label"] == "功能菜单与外观设置")
     );
     assert!(
         nodes
@@ -496,6 +491,20 @@ async fn screen_reader_sees_the_selected_result_and_individual_decisions(cx: &mu
     assert!(nodes.iter().any(|n| n["role"] == "ListBoxOption"
         && n["selected"] == true
         && n["label"].as_str().unwrap().contains('3')));
+    // Opening the DT navigation menu exposes the TabList and active Search tab to screen readers.
+    let menu = cx.debug_bounds("nav-menu-toggle").unwrap().center();
+    cx.simulate_click(menu, Default::default());
+    let menu_nodes = accessibility_nodes(cx);
+    assert!(
+        menu_nodes
+            .iter()
+            .any(|n| n["role"] == "TabList" && n["label"] == "功能页签")
+    );
+    assert!(
+        menu_nodes
+            .iter()
+            .any(|n| n["role"] == "Tab" && n["label"] == "搜索" && n["selected"] == true)
+    );
     let service = view.read_with(cx, |view, _| view.service.clone());
     request_path_approval(&service, "access-review").await;
     view.update(cx, |view, cx| view.switch_view(LauncherView::Approvals, cx));
