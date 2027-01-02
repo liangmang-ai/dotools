@@ -131,9 +131,23 @@ impl SingleInstanceLock {
     }
 }
 
+#[test]
+fn relative_and_absolute_profile_names_identify_one_endpoint() {
+    for relative in [
+        PathBuf::from("./profile"),
+        PathBuf::from("relative-profile".repeat(9)),
+    ] {
+        let absolute = crate::normalize_path_absolute(&relative);
+        assert_eq!(ipc_socket_path(&relative), ipc_socket_path(&absolute));
+    }
+}
+
 /// Prefer the profile's own socket. Long Unix paths need a short, user-owned
 /// runtime directory shared by the GUI host and the MCP proxy.
 pub fn ipc_socket_path(data_root: &Path) -> PathBuf {
+    // Direct transport users may bypass CLI normalization. Choose the short
+    // socket fallback and its hash from the same absolute path on both sides.
+    let data_root = crate::normalize_path_absolute(data_root);
     let preferred = data_root.join("run").join("host.sock");
     #[cfg(unix)]
     if preferred.as_os_str().len() > 96 {
@@ -142,7 +156,7 @@ pub fn ipc_socket_path(data_root: &Path) -> PathBuf {
             Some(std::env::temp_dir()),
             dirs::home_dir(),
         ];
-        if let Some(path) = short_socket_path(data_root, candidates.into_iter().flatten()) {
+        if let Some(path) = short_socket_path(&data_root, candidates.into_iter().flatten()) {
             return path;
         }
         // Fail closed on systems without a suitable directory. Never create or
