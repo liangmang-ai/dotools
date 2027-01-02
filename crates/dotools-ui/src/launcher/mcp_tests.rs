@@ -211,6 +211,7 @@ fn check_mcp_controls(cx: &mut TestAppContext) {
     let remove = cx.debug_bounds("mcp-remove-0").unwrap();
     for bounds in [
         cx.debug_bounds("mcp-ro-toggle").unwrap(),
+        cx.debug_bounds("mcp-credential-0").unwrap(),
         path,
         install,
         copy,
@@ -231,9 +232,44 @@ fn check_mcp_controls(cx: &mut TestAppContext) {
     assert!(path.size.height <= px(24.), "{path:?}");
     assert!(cx.debug_bounds("mcp-identity-update-0").is_none());
 
+    // Inject probe responses. A settings test must never open a real vault.
+    cx.executor().allow_parking();
+    cx.simulate_accessibility_activation();
+    let target = McpClientTarget::ClaudeDesktop;
+    for (answer, expected) in [
+        (Ok(true), crate::messages::vault_available()),
+        (Ok(false), crate::messages::vault_missing()),
+        (
+            Err(dotools_protocol::DomainError::new(
+                ErrorCode::CredentialUnavailable,
+                "denied",
+            )),
+            crate::messages::vault_unavailable(),
+        ),
+    ] {
+        launcher.update(cx, |view, cx| {
+            view.check_mcp_credential(target, std::future::ready(answer), cx);
+        });
+        wait_for(&launcher, cx, |view| {
+            !view.mcp.busy_targets.contains(&target)
+        });
+        let nodes = super::window_tests::accessibility_nodes(cx);
+        let label = format!("{expected} Claude Desktop");
+        assert!(nodes.iter().any(|node| node["label"] == label), "{label}");
+        assert!(
+            cx.debug_bounds("mcp-credential-0")
+                .unwrap()
+                .is_contained_within(&viewport)
+        );
+    }
+    launcher.update(cx, |view, cx| {
+        view.state.status_message = None;
+        cx.notify();
+    });
+    cx.run_until_parked();
+
     // A legacy client must show why updating is useful without obscuring
     // the existing update control, including for screen-reader users.
-    cx.simulate_accessibility_activation();
     launcher.update(cx, |view, cx| {
         let client = &mut view.mcp.clients[0];
         client.state = McpClientInstallState::NeedsUpdate;
@@ -241,6 +277,7 @@ fn check_mcp_controls(cx: &mut TestAppContext) {
         cx.notify();
     });
     cx.run_until_parked();
+    assert!(cx.debug_bounds("mcp-credential-0").is_none());
     let hint = cx.debug_bounds("mcp-identity-update-0").unwrap();
     let update = cx.debug_bounds("mcp-install-0").unwrap();
     assert!(

@@ -18,8 +18,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-#[cfg(any(windows, target_os = "macos"))]
-mod identity;
+use dotools_platform::mcp_setup::identity::ConfiguredIdentity;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(DEFAULT_IPC_TIMEOUT_MS);
 
@@ -56,6 +55,7 @@ pub struct HostClient {
     data_root: PathBuf,
     client_name: String,
     credential: SessionCredential,
+    configured_identity: Option<ConfiguredIdentity>,
     wake: AutoWakeConfig,
     starting: Arc<Mutex<()>>,
     #[cfg(all(test, unix))]
@@ -98,21 +98,9 @@ impl HostClient {
             .ok_or_else(|| {
                 DomainError::new(ErrorCode::ValidationFailed, "Invalid MCP identity slot")
             })?;
-        #[cfg(any(windows, target_os = "macos"))]
-        {
-            let entry = keyring::Entry::new("ai.liangmang.dotools.mcp", &slot.to_string())
-                .map_err(|_| identity::unavailable())?;
-            self.credential = identity::load(&entry, slot, &self.credential)?;
-            Ok(())
-        }
-        #[cfg(not(any(windows, target_os = "macos")))]
-        {
-            let _ = slot;
-            Err(DomainError::new(
-                ErrorCode::PlatformUnsupported,
-                "MCP identity slots require Windows or macOS",
-            ))
-        }
+        // Do not touch the OS vault before MCP initialize and tools/list.
+        self.configured_identity = Some(ConfiguredIdentity::new(slot));
+        Ok(())
     }
 
     pub fn new(
@@ -127,6 +115,7 @@ impl HostClient {
         bytes[16..].copy_from_slice(Uuid::new_v4().as_bytes());
         Self {
             credential: SessionCredential(bytes),
+            configured_identity: None,
             data_root: data_root.into(),
             client_name: client_name.into(),
             wake,
@@ -306,6 +295,12 @@ impl HostClient {
     }
 
     pub async fn connect(&self) -> DomainResult<HostSession> {
+        // A configured proxy never falls back to an ephemeral capability.
+        // Resolve before opening IPC or starting a host.
+        let credential = match &self.configured_identity {
+            Some(identity) => identity.resolve(&self.credential).await?,
+            None => self.credential.clone(),
+        };
         let budget = match self.wake {
             AutoWakeConfig::Disabled => DEFAULT_TIMEOUT,
             AutoWakeConfig::Enabled { timeout, .. } => timeout,
@@ -321,7 +316,7 @@ impl HostClient {
                 protocol_version: IPC_PROTOCOL_VERSION,
                 supported_versions: Some(SUPPORTED_IPC_VERSIONS),
                 client_name: self.client_name.clone(),
-                credential: Some(self.credential.clone()),
+                credential: Some(credential),
                 client_version: env!("CARGO_PKG_VERSION").into(),
                 pid: std::process::id(),
             },
