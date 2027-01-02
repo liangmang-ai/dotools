@@ -95,3 +95,74 @@ fn long_paste_scrolls_the_caret_and_home_moves_it_back(cx: &mut TestAppContext) 
     cx.simulate_input("a");
     input.read_with(cx, |input, _| assert_eq!(input.text(), "a"));
 }
+
+#[gpui::test]
+fn system_unmark_commits_once_and_updates_the_active_query(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    view.update(cx, |v, cx| {
+        v.switch_view(super::LauncherView::QuickShortcutForm, cx)
+    });
+    let input = view.read_with(cx, |v, _| v.search_input.clone());
+    cx.update(|window, app| {
+        input.update(app, |i, cx| {
+            i.replace_and_mark_text_in_range(None, "xiang", None, window, cx);
+            i.replace_and_mark_text_in_range(None, "项目", None, window, cx);
+        })
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert_eq!(v.state.shortcut_form.name, ""));
+    let before = view.read_with(cx, |v, _| v.activation_epoch);
+    cx.update(|window, app| {
+        input.update(app, |i, cx| {
+            i.unmark_text(window, cx);
+            i.unmark_text(window, cx);
+        })
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.shortcut_form.name, "项目");
+        assert_eq!(v.activation_epoch, before + 1);
+    });
+}
+
+#[gpui::test]
+fn backspace_removes_one_entire_composed_grapheme(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    cx.simulate_input("文👨‍👩‍👧🇨🇳");
+    for expected in ["文👨‍👩‍👧", "文"] {
+        cx.simulate_keystrokes("backspace");
+        view.read_with(cx, |v, app| {
+            assert_eq!(v.search_input.read(app).text(), expected)
+        });
+    }
+}
+
+#[gpui::test]
+fn marked_text_after_a_long_prefix_uses_the_scrolled_layout(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let input = view.read_with(cx, |v, _| v.search_input.clone());
+    cx.update(|_, app| app.write_to_clipboard(ClipboardItem::new_string("Wi".repeat(150))));
+    cx.simulate_keystrokes("ctrl-v");
+    cx.update(|window, app| {
+        input.update(app, |i, cx| {
+            i.replace_and_mark_text_in_range(None, "项目", None, window, cx)
+        })
+    });
+    cx.run_until_parked();
+    let mut bounds = cx.debug_bounds("launcher-input").unwrap();
+    bounds.origin.x += px(8.);
+    bounds.size.width -= px(16.);
+    cx.update(|window, app| {
+        input.update(app, |i, cx| {
+            let range = i.marked_text_range(window, cx).unwrap();
+            let anchor = i
+                .bounds_for_range(range.clone(), bounds, window, cx)
+                .unwrap();
+            assert!(anchor.left() > bounds.center().x && anchor.right() <= bounds.right());
+            assert_eq!(
+                i.character_index_for_point(anchor.origin, window, cx),
+                Some(range.start)
+            );
+        })
+    });
+}

@@ -22,6 +22,7 @@ pub struct SearchInputView {
     last_layout: Option<ShapedLine>,
     scroll_x: Pixels,
     dragging: bool,
+    before_composition: Option<String>,
 }
 
 impl EventEmitter<InputChanged> for SearchInputView {}
@@ -36,6 +37,7 @@ impl SearchInputView {
             last_layout: None,
             scroll_x: px(0.),
             dragging: false,
+            before_composition: None,
         }
     }
 
@@ -48,12 +50,28 @@ impl SearchInputView {
     }
 
     pub fn unmark(&mut self, cx: &mut Context<Self>) {
+        let was_marked = self.buffer.is_composing();
         self.buffer.unmark_text();
+        // Some IMEs end composition without a final replace_text callback.
+        let changed = self
+            .before_composition
+            .take()
+            .map_or(was_marked, |previous| previous != self.text());
+        if changed {
+            cx.emit(InputChanged(self.text().to_owned()));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn restore_draft(&mut self, draft: String, cx: &mut Context<Self>) {
+        self.before_composition = None;
+        self.buffer.set_text(draft);
         cx.notify();
     }
 
     /// Clears buffer and returns the new empty string without synchronously re-entering parent.
     pub fn clear_direct(&mut self, cx: &mut Context<Self>) -> String {
+        self.before_composition = None;
         self.buffer.clear();
         cx.notify();
         String::new()
@@ -107,8 +125,7 @@ impl EntityInputHandler for SearchInputView {
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.buffer.unmark_text();
-        cx.notify();
+        self.unmark(cx);
     }
 
     fn replace_text_in_range(
@@ -118,6 +135,7 @@ impl EntityInputHandler for SearchInputView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.before_composition = None;
         self.buffer
             .replace_text_in_utf16_range(range_utf16, &text.replace(['\n', '\r'], " "));
         let current = self.buffer.text().to_string();
@@ -133,12 +151,19 @@ impl EntityInputHandler for SearchInputView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.buffer.is_composing() {
+            self.before_composition = Some(self.text().to_owned());
+        }
         self.buffer.replace_and_mark_text_in_utf16_range(
             range_utf16,
             &new_text.replace(['\n', '\r'], " "),
             new_selected_range_utf16,
         );
-        cx.notify();
+        if self.buffer.is_composing() {
+            cx.notify();
+        } else {
+            self.unmark(cx);
+        }
     }
 
     fn bounds_for_range(

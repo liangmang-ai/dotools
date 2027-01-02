@@ -791,8 +791,7 @@ impl LauncherWindow {
                 .unwrap_or_default()
         };
         self.search_input.update(cx, |input, cx| {
-            input.buffer.set_text(value.replace(['\r', '\n'], " "));
-            cx.notify();
+            input.restore_draft(value.replace(['\r', '\n'], " "), cx);
         });
     }
 
