@@ -120,7 +120,7 @@ cargo build --release --locked
 **方式 A　通过界面或命令行接入**
 
 - 打开 **DT → 设置**，在 AI 接入区域找到 Codex、Claude Desktop、Cursor 或 Claude Code，点击「一键接入」。已有配置需要修复时选「更新配置」，手动接入时选「复制片段」。
-- 有原配置时，首次备份名以 `.dotools.bak` 结尾，后续备份名附加 UUID。若其他程序同时改写配置，请检查内容后重试。
+- 接入配置有实际变化时，保留首份 `.dotools.bak` 和最近 3 份带 UUID 的备份。配置旁的 `.dotools-state.json` 记录备份编号和内容指纹。备份可能含其他服务的密钥。移除时可选择删除已核实的备份，命令行可加 `--uninstall --delete-backups`。未登记、改动过的或旧版备份请自行核对。若其他程序同时改写配置，请检查内容后重试。
 - 也可在终端使用下列命令。
 
 ```bash

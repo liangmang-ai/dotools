@@ -232,6 +232,12 @@ fn check_mcp_controls(cx: &mut TestAppContext) {
     assert!(path.size.height <= px(24.), "{path:?}");
     assert!(cx.debug_bounds("mcp-identity-update-0").is_none());
 
+    click(cx, "mcp-remove-0");
+    assert!(launcher.read_with(cx, |view, _| matches!(&view.pending_removal, Some(super::Removal::Mcp { options, .. }) if !options.delete_backups)));
+    click(cx, "remove-mcp-backups");
+    assert!(launcher.read_with(cx, |view, _| matches!(&view.pending_removal, Some(super::Removal::Mcp { options, .. }) if options.delete_backups)));
+    click(cx, "removal-cancel");
+    assert!(launcher.read_with(cx, |view, _| view.pending_removal.is_none()));
     // Inject probe responses. A settings test must never open a real vault.
     cx.executor().allow_parking();
     cx.simulate_accessibility_activation();

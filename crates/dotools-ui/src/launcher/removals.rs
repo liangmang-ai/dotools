@@ -1,8 +1,12 @@
 use super::{LauncherWindow, controls};
 use dotools_protocol::{DomainError, ErrorCode};
-use gpui::{Context, IntoElement, ParentElement, Styled, div, px, rgb};
+use gpui::{Context, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div, px, rgb};
 
 pub(super) enum Removal {
+    Mcp {
+        target: dotools_core::McpClientTarget,
+        options: dotools_core::McpRemovalOptions,
+    },
     UnpinnedClipboard,
     Clipboard {
         id: String,
@@ -37,6 +41,11 @@ impl LauncherWindow {
             return;
         };
         let message = match target {
+            Removal::Mcp { target, options } => {
+                self.uninstall_mcp_client(target, options, cx);
+                cx.notify();
+                return;
+            }
             Removal::UnpinnedClipboard => {
                 let result = self.service.clear_unpinned_clipboard_ui();
                 self.refresh_clipboard(cx);
@@ -64,6 +73,10 @@ impl LauncherWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (warning, confirm) = match target {
+            Removal::Mcp { target, .. } => (
+                crate::messages::remove_mcp_warning(target.display_name()),
+                crate::messages::remove(),
+            ),
             Removal::UnpinnedClipboard => (
                 crate::messages::clear_warning().to_owned(),
                 crate::messages::confirm_clear(),
@@ -76,6 +89,28 @@ impl LauncherWindow {
                 crate::messages::cancel_warning(title),
                 crate::messages::confirm_cancel(),
             ),
+        };
+        let backup_choice = if let Removal::Mcp { options, .. } = target {
+            Some(
+                controls::button(
+                    "remove-mcp-backups",
+                    if options.delete_backups {
+                        crate::messages::delete_backups()
+                    } else {
+                        crate::messages::keep_backups()
+                    },
+                    cx,
+                    |view, cx| {
+                        if let Some(Removal::Mcp { options, .. }) = &mut view.pending_removal {
+                            options.delete_backups = !options.delete_backups;
+                            cx.notify();
+                        }
+                    },
+                )
+                .aria_selected(options.delete_backups),
+            )
+        } else {
+            None
         };
         div()
             .flex()
@@ -93,6 +128,7 @@ impl LauncherWindow {
                     .text_color(rgb(self.theme.warning))
                     .child(warning),
             )
+            .children(backup_choice)
             .child(
                 div()
                     .flex()

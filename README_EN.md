@@ -106,7 +106,7 @@ Choose **DT → Settings → Language** (DT → 设置 → 语言) to switch bet
 **Option A — Connect through Settings or the CLI**
 
 - Open **DT → Settings** and find Codex, Claude Desktop, Cursor or Claude Code in the AI client section. Choose **Connect** (一键接入), **Update** (更新配置) to repair a configuration or **Copy snippet** (复制片段) to configure it manually.
-- The first backup of an existing configuration ends in `.dotools.bak`. Later backups append a UUID. If another program edits the configuration during installation, review the changes and retry.
+- When the configuration changes, DoTools keeps the original `.dotools.bak` and the three most recent UUID-suffixed copies. A `.dotools-state.json` file alongside the config records backup IDs and content fingerprints. Backups can include keys for other services. Choose to delete verified backups on removal, or use `--uninstall --delete-backups`. Review older, modified or untracked copies manually. If another program edits the configuration during installation, review the changes and retry.
 - The following commands also work from a terminal.
 
 ```bash
