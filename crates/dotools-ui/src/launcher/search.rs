@@ -58,7 +58,7 @@ fn kind_badge(kind: ItemKind) -> &'static str {
 }
 
 impl LauncherWindow {
-    /// Non-blocking item activation off GPUI UI thread (fixes P1-04).
+    /// Non-blocking item activation off GPUI UI thread.
     fn activate_item(&mut self, item: SearchItem, cx: &mut Context<Self>) {
         let id = item.id.clone();
         if !self.is_visible()

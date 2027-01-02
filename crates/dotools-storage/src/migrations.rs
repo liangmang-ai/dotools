@@ -10,6 +10,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (3, MIGRATION_V3),
     (4, MIGRATION_V4),
 ];
+/// Most recent schema version understood by this build.
 pub const LATEST_DB_VERSION: i64 = MIGRATIONS.len() as i64;
 
 // A legacy record has no verified connection time or recoverable display label.
@@ -44,6 +45,7 @@ CREATE TABLE IF NOT EXISTS host_settings (
 
 const MIGRATION_V1: &str = include_str!("migrations/001_initial.sql");
 
+/// Configures SQLite pragmas for a host connection before migrations run.
 pub fn configure_connection(conn: &Connection) -> DomainResult<()> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;

@@ -274,7 +274,7 @@ impl SearchIndex {
         }
     }
 
-    /// Removes all registered plugin/shortcut/workflow entries before a clean re-index (P1-07).
+    /// Removes all registered plugin/shortcut/workflow entries before a clean re-index.
     pub fn clear_plugins(&mut self) {
         for entry in self.catalog.values_mut() {
             if matches!(
@@ -394,7 +394,7 @@ impl SearchIndex {
     }
 
     /// Searches ONLY registered catalog entries and indexed files WITHOUT using history
-    /// frecency or pin weights (P0-07: zero history leakage for unauthorized MCP clients).
+    /// frecency or pin weights that could disclose activity to unauthorized clients.
     pub fn search_without_history(&self, text: &str, limit: usize) -> Vec<SearchItem> {
         self.search_filtered(text, limit, false, |_| true)
     }

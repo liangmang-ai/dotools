@@ -104,7 +104,7 @@ impl LauncherWindow {
                 input_cx,
             )
         });
-        // P0-05: Subscribe asynchronously via GPUI EventEmitter instead of synchronous parent re-entry
+        // Subscribe asynchronously via GPUI EventEmitter instead of synchronous parent re-entry
         let input_sub = cx.subscribe(&search_input, |this, _input, ev: &InputChanged, cx| {
             this.on_query_updated(&ev.0, cx);
         });
@@ -466,7 +466,7 @@ impl LauncherWindow {
             return;
         }
 
-        // P0-05: Scope Search navigation & quick-select strictly to Search view so other tabs never
+        // Scope Search navigation & quick-select strictly to Search view so other tabs never
         // accidentally execute invisible search results.
         if self.state.view != LauncherView::Search {
             self.on_tab_key(event, cx);

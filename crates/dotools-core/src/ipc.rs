@@ -94,6 +94,8 @@ async fn restart_on_exit(
     }
 }
 
+/// Accepts verified peers on a bound listener and dispatches their requests.
+/// Use [supervise_local_ipc] for automatic restart after a listener failure.
 pub async fn serve_local_ipc(
     service: Arc<AppService>,
     listener: LocalIpcListener,

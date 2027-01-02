@@ -1,7 +1,7 @@
 use super::*;
 
 impl LauncherWindow {
-    /// Non-blocking diagnostics collection (fixes P1-04).
+    /// Non-blocking diagnostics collection.
     pub(super) fn refresh_diagnostics_async(&self, cx: &mut Context<Self>) {
         let svc = self.service.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();

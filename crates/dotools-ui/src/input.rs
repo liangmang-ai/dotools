@@ -9,7 +9,7 @@ use gpui::{
 use std::ops::Range;
 
 /// Emitted asynchronously by `SearchInputView` whenever committed text changes.
-/// Using GPUI `EventEmitter` completely avoids synchronous parent-child double-lease reentrancy (P0-05).
+/// Using GPUI `EventEmitter` completely avoids synchronous parent-child double-lease reentrancy.
 #[derive(Debug, Clone)]
 pub struct InputChanged(pub String);
 

@@ -104,7 +104,7 @@ impl LauncherWindow {
                     });
                 })
                 .detach();
-                // P0-06: Always report the authoritative returned OperationStatus (never claim Approved on Expired!)
+                // Always report the authoritative returned OperationStatus (never claim Approved on Expired!)
                 self.state.status_message = Some(match rec.status {
                     OperationStatus::Succeeded => format!("已批准并生效: {}", rec.operation_id),
                     OperationStatus::Rejected => format!("已拒绝变更: {}", rec.operation_id),

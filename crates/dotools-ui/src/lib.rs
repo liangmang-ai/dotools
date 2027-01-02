@@ -24,7 +24,7 @@ use tray_icon::menu::MenuEvent;
 pub const CRATE_NAME: &str = "dotools-ui";
 
 /// Stored in GPUI App globals so system tray icon and global hotkey manager live for the
-/// entire application lifecycle and are never dropped when the startup `FnOnce` returns (P0-04).
+/// entire application lifecycle and are never dropped when the startup `FnOnce` returns.
 struct ShellGlobal(#[allow(dead_code)] HostShellHandles);
 impl Global for ShellGlobal {}
 
@@ -131,7 +131,7 @@ pub fn run_gui(
         });
     }
     app.run(move |cx| {
-        // P0-04: Initialize tray & global hotkey AFTER GPUI event loop starts and store in App global
+        // Initialize tray & global hotkey AFTER GPUI event loop starts and store in App global
         let configured = service.launcher_hotkey_ui().unwrap_or_default();
         let shell =
             HostShellHandles::initialize(configured.as_deref().unwrap_or(tray::DEFAULT_HOTKEY));

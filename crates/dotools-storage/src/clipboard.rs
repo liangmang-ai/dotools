@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 const MAX_RETENTION_DAYS: u32 = 3650;
 
-/// Checks available disk space on the filesystem hosting `path` using `libc::statvfs` (fixes ST-13, P0-08).
+/// Checks available disk space on the filesystem hosting `path` using `libc::statvfs`.
 #[cfg(unix)]
 fn available_disk_bytes(path: &Path) -> Option<u64> {
     use std::ffi::CString;
@@ -84,8 +84,8 @@ fn delete_pending_images(paths: &DataPaths, rel_paths: Vec<String>) {
     }
 }
 
-/// Records a text clipboard entry with deduplication, disk-space protection (ST-13),
-/// post-commit image deletion (ST-14), and quota enforcement.
+/// Records a text clipboard entry with deduplication, disk-space protection,
+/// post-commit image deletion, and quota enforcement.
 pub fn record_text_clipboard(
     conn: &mut Connection,
     paths: &DataPaths,
@@ -112,7 +112,7 @@ pub fn record_text_clipboard(
         ));
     }
 
-    // Enforce minimum free disk space (fixes ST-13)
+    // Enforce minimum free disk space
     if let Some(avail) = available_disk_bytes(&paths.root)
         && avail < policy.min_free_disk_bytes
     {
@@ -314,8 +314,11 @@ pub fn list_clipboard(
 /// A short list preview cannot accidentally be used as a full ClipboardEntry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClipboardPreview {
+    /// Stable ID used to load the full clipboard entry.
     pub id: String,
+    /// Short display text for the clipboard list.
     pub preview: Option<String>,
+    /// Whether the user has pinned this entry.
     pub pinned: bool,
 }
 
@@ -396,6 +399,7 @@ fn clipboard_rows(
     rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)
 }
 
+/// Changes whether an entry is pinned against ordinary cleanup.
 pub fn set_clipboard_pinned(conn: &Connection, id: &str, pinned: bool) -> DomainResult<()> {
     let changed = conn
         .execute(
@@ -440,7 +444,7 @@ pub fn delete_clipboard_entry(
     Ok(())
 }
 
-/// Transactional clipboard clear with post-commit safe image deletion (fixes ST-14).
+/// Transactional clipboard clear with post-commit safe image deletion.
 pub fn clear_clipboard(
     conn: &mut Connection,
     paths: &DataPaths,
@@ -474,6 +478,7 @@ pub fn clear_clipboard(
     Ok(count)
 }
 
+/// Reports clipboard usage and whether pinned entries exhaust the quota.
 pub fn clipboard_stats(
     conn: &Connection,
     policy: &ClipboardPolicy,

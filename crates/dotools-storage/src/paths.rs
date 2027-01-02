@@ -36,15 +36,22 @@ fn startup_leaves_reserved_directories_alone() {
 /// Never sync `data.db` (SQLite WAL), `clipboard_images/`, `cache/`, or local target bindings via cloud drives.
 #[derive(Debug, Clone)]
 pub struct DataPaths {
+    /// Local host data directory.
     pub root: PathBuf,
+    /// SQLite database file under the data root.
     pub db_path: PathBuf,
+    /// Immutable plugin revision snapshots.
     pub revisions_dir: PathBuf,
+    /// Proposed plugin manifests awaiting review.
     pub candidates_dir: PathBuf,
+    /// Local image files referenced by clipboard entries.
     pub clipboard_images_dir: PathBuf,
+    /// Private database backups.
     pub backups_dir: PathBuf,
 }
 
 impl DataPaths {
+    /// Computes the data layout without creating files or directories.
     pub fn from_root(root: impl AsRef<Path>) -> Self {
         let root = root.as_ref().to_path_buf();
         Self {
@@ -57,6 +64,7 @@ impl DataPaths {
         }
     }
 
+    /// Creates missing directories and restricts private directory permissions on Unix.
     pub fn ensure_dirs(&self) -> DomainResult<()> {
         for dir in [
             &self.root,
@@ -79,6 +87,7 @@ impl DataPaths {
         Ok(())
     }
 
+    /// Returns the snapshot path for a validated plugin ID and revision.
     pub fn revision_file(&self, plugin_id: &str, revision: u64) -> PathBuf {
         self.revisions_dir
             .join(plugin_id)
@@ -86,11 +95,14 @@ impl DataPaths {
             .join("plugin.json")
     }
 
+    /// Returns the proposed manifest path for a validated operation ID.
     pub fn candidate_file(&self, operation_id: &str) -> PathBuf {
         self.candidates_dir
             .join(format!("{operation_id}.plugin.json"))
     }
 
+    /// Recursively sums readable file sizes under the data root, skipping symlinks.
+    /// This traversal blocks and can take time for large installations.
     pub fn total_bytes(&self) -> u64 {
         dir_size(&self.root)
     }

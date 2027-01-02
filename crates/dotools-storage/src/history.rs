@@ -35,6 +35,7 @@ pub fn record_history_launch(
     Ok(())
 }
 
+/// Returns up to `limit` entries ordered by most recent successful launch.
 pub fn list_recent_history(conn: &Connection, limit: usize) -> DomainResult<Vec<HistoryEntry>> {
     let mut stmt = conn
         .prepare(
@@ -62,6 +63,7 @@ pub fn list_recent_history(conn: &Connection, limit: usize) -> DomainResult<Vec<
     rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)
 }
 
+/// Removes one history entry and reports whether it existed. Pins are independent.
 pub fn remove_history_entry(conn: &Connection, item_id: &str) -> DomainResult<bool> {
     let changed = conn
         .execute(
@@ -72,6 +74,7 @@ pub fn remove_history_entry(conn: &Connection, item_id: &str) -> DomainResult<bo
     Ok(changed > 0)
 }
 
+/// Deletes launch history and returns the number removed, preserving pins.
 pub fn clear_history(conn: &Connection) -> DomainResult<usize> {
     let changed = conn
         .execute("DELETE FROM history_entries", [])
@@ -79,6 +82,7 @@ pub fn clear_history(conn: &Connection) -> DomainResult<usize> {
     Ok(changed)
 }
 
+/// Marks whether a previously launched target is no longer available.
 pub fn mark_history_stale(conn: &Connection, item_id: &str, stale: bool) -> DomainResult<()> {
     conn.execute(
         "UPDATE history_entries SET stale = ?1 WHERE item_id = ?2",
@@ -88,7 +92,7 @@ pub fn mark_history_stale(conn: &Connection, item_id: &str, stale: bool) -> Doma
     Ok(())
 }
 
-/// Pins an item atomically and returns the exact persisted `sort_order` and `pinned_at` (fixes ST-18).
+/// Pins an item atomically and returns the exact persisted `sort_order` and `pinned_at`.
 pub fn pin_item(
     conn: &mut Connection,
     item_id: &ItemId,
@@ -143,6 +147,7 @@ pub fn pin_item(
     Ok(pinned)
 }
 
+/// Removes a pin without touching the item's launch history.
 pub fn unpin_item(conn: &Connection, item_id: &str) -> DomainResult<()> {
     let changed = conn
         .execute(
@@ -159,6 +164,7 @@ pub fn unpin_item(conn: &Connection, item_id: &str) -> DomainResult<()> {
     Ok(())
 }
 
+/// Lists pinned targets in their stored display order.
 pub fn list_pinned_items(conn: &Connection) -> DomainResult<Vec<PinnedItem>> {
     let mut stmt = conn
         .prepare(

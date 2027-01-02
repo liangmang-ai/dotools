@@ -85,6 +85,7 @@ impl AppService {
         Ok(result)
     }
 
+    /// Scans the selected directory synchronously and returns the number of files indexed.
     pub fn scan_user_directory(&self, dir: &Path) -> DomainResult<usize> {
         // Publish even an empty replacement so previously indexed paths vanish
         // when a directory is replaced by a link. The monitor logs this error.

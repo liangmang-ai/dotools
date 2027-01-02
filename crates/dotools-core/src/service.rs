@@ -31,6 +31,7 @@ mod dispatch;
 mod indexing;
 mod launcher;
 
+/// Host build version reported during IPC negotiation and in diagnostics.
 pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
 const HOST_SETTING_MCP_READ_ONLY: &str = "mcp_read_only";
 #[cfg(test)]
@@ -39,22 +40,31 @@ const WORKER_REQUEST_ID: &str = "host-js-1";
 /// Global MCP write-protection state exposed to the native host UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct McpWriteGuardStatus {
+    /// Whether writes are currently blocked by either policy source.
     pub read_only: bool,
+    /// Whether environment settings force read-only mode independently of the UI preference.
     pub enforced_by_env: bool,
 }
 
 /// Individual privacy grant fields toggleable atomically from the native host UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ClientGrantField {
+    /// Access to launch history, pinned results and usage-based ranking.
     HistoryRead,
+    /// Read access to stored clipboard entries.
     ClipboardRead,
+    /// Permission to change the system clipboard.
     ClipboardWrite,
+    /// Access to the contents of reminders created by other clients.
     RemindersBodyRead,
+    /// Permission to modify reminders and request notifications.
     RemindersWrite,
+    /// Permission to include file matches in search results.
     SearchFiles,
 }
 
 impl ClientGrantField {
+    /// Returns the label used on the native consent screen.
     pub fn display_label(self) -> &'static str {
         match self {
             Self::HistoryRead => "最近历史/置顶读取",
@@ -66,6 +76,8 @@ impl ClientGrantField {
         }
     }
 
+    /// Updates one field in memory. Use [AppService::update_client_grant_field_ui]
+    /// to save and audit a change.
     pub fn set(self, grants: &mut ClientPrivacyGrants, enabled: bool) {
         match self {
             Self::HistoryRead => grants.allow_history_read = enabled,
@@ -89,7 +101,30 @@ fn mcp_read_only_enforced_by_env() -> bool {
 }
 
 /// Single authoritative DoTools host service (PRD §11.1 & §13.1).
-/// All UI, MCP IPC, and CLI state mutations go through `AppService`.
+/// Share one instance between the launcher and the IPC server. Methods ending
+/// in `_ui` are for trusted local actions. Route client commands through
+/// [Self::dispatch_ipc_command] with the identity verified by the transport.
+///
+/// Storage and filesystem calls block, including those inside async methods.
+/// Schedule slow work away from the UI thread. When an edit returns
+/// `RevisionConflict`, reload the record before asking the user to retry.
+///
+/// # Examples
+///
+/// Subscribe before accepting requests. A host with no GUI reports the missing
+/// receiver so a command cannot claim that an invisible launcher opened.
+///
+/// ```
+/// use dotools_core::AppService;
+/// use dotools_protocol::ErrorCode;
+/// let dir = tempfile::tempdir().unwrap();
+/// let host = AppService::open_default(dir.path(), true).unwrap();
+/// let error = host.request_launcher().unwrap_err();
+/// assert_eq!(error.code, ErrorCode::PlatformUnsupported);
+/// let requests = host.subscribe_launcher_requests();
+/// host.request_launcher().unwrap();
+/// assert!(requests.has_changed().unwrap());
+/// ```
 pub struct AppService {
     pub(crate) storage: Storage,
     pub(crate) safe_mode: bool,
@@ -118,6 +153,8 @@ impl AppService {
         self.launcher_requests.subscribe()
     }
 
+    /// Signals the local GUI to show the launcher. Returns `PlatformUnsupported`
+    /// when the host has no subscribed UI.
     pub fn request_launcher(&self) -> DomainResult<()> {
         self.launcher_requests.send(()).map_err(|_| {
             DomainError::new(
@@ -127,6 +164,8 @@ impl AppService {
         })
     }
 
+    /// Opens the local data directory with OS backends and performs startup recovery.
+    /// This blocks on database migrations and filesystem access.
     pub fn open_default(data_root: impl AsRef<Path>, safe_mode: bool) -> DomainResult<Arc<Self>> {
         let storage = Storage::open(data_root)?;
         Self::with_backends(
@@ -139,6 +178,9 @@ impl AppService {
         )
     }
 
+    /// Constructs a shared host with the supplied storage and platform adapters.
+    /// Restores settings, reconciles interrupted work and populates the search index.
+    /// Call once at startup, before accepting commands.
     pub fn with_backends(
         storage: Storage,
         safe_mode: bool,
@@ -218,7 +260,7 @@ impl AppService {
     }
 
     /// Rebuilds in-memory Tier-1 index from history, pins, and active plugins (skipped in safe mode).
-    /// Also filters out history/pins referencing deleted or disabled plugins (P1-05).
+    /// Also filters out history/pins referencing deleted or disabled plugins.
     pub(crate) fn refresh_index_from_storage(&self) -> DomainResult<()> {
         let mut history = self.storage.list_recent_history(200)?;
         let mut pins = self.storage.list_pinned_items()?;
@@ -298,17 +340,21 @@ impl AppService {
         Ok(apps.len())
     }
 
+    /// Discovers installed applications synchronously and indexes their launch targets.
     pub fn scan_os_apps(&self) -> DomainResult<usize> {
         let apps = discover_installed_apps();
         self.index_discovered_apps(&apps)
     }
 
+    /// Disables an automatically created shortcut only at the displayed revision,
+    /// then refreshes the launcher index.
     pub fn undo_auto_shortcut_ui(&self, id: &str, revision: u64) -> DomainResult<()> {
         self.plugins
             .disable_created_shortcut_internal(id, revision)?;
         self.refresh_index_from_storage()
     }
 
+    /// Updates the diagnostic flag after a hotkey registration attempt.
     pub fn set_hotkey_registered(&self, ok: bool) {
         if let Ok(mut flag) = self.hotkey_registered.write() {
             *flag = ok;
@@ -327,7 +373,7 @@ impl AppService {
     }
 
     /// Tier-1 search with explicit history isolation (`include_history = false` prevents
-    /// any history frecency, pin weighting, or history-only item leakage — P0-07).
+    /// usage weighting, pin boosts and results sourced only from history).
     pub fn search_local_with_history(
         &self,
         query: &str,
@@ -450,7 +496,7 @@ impl AppService {
             }
         };
 
-        // P0-07: Never persist dynamic built-in command outputs (UUID/timestamp/calculator) into history.
+        // Never persist dynamic built-in command outputs (UUID/timestamp/calculator) into history.
         if result.outcome == ExecutionOutcome::Succeeded
             && !privacy_mode
             && !matches!(
@@ -486,6 +532,7 @@ impl AppService {
         self.storage.clipboard_page(query, offset, limit)
     }
 
+    /// Loads full text on demand. Non-text entries yield `None` and missing IDs yield `NotFound`.
     pub fn clipboard_text_ui(&self, id: &str) -> DomainResult<Option<String>> {
         let entry = self.storage.clipboard_entry(id)?.ok_or_else(|| {
             DomainError::new(ErrorCode::NotFound, "clipboard item no longer exists")
@@ -500,19 +547,24 @@ impl AppService {
         self.plugins.subscribe_approval_changes()
     }
 
+    /// Expires overdue requests before returning approvals awaiting a user decision.
     pub fn list_pending_approvals_ui(&self) -> DomainResult<Vec<ApprovalRecord>> {
         self.expire_approvals()?;
         self.storage.list_pending_approvals()
     }
 
+    /// Processes elapsed approval deadlines without requiring a launcher refresh.
     pub fn expire_approvals(&self) -> DomainResult<()> {
         self.plugins.expire_approvals_internal()
     }
 
+    /// Loads the proposed change for review without deciding it.
     pub fn preview_approval_ui(&self, operation_id: &str) -> DomainResult<ApprovalPreview> {
         self.plugins.approval_preview_internal(operation_id)
     }
 
+    /// Applies the local decision and attempts to refresh search. Inspect the returned
+    /// operation status because the approval may have expired during review.
     pub fn decide_approval_ui(
         &self,
         operation_id: &str,
@@ -541,10 +593,13 @@ impl AppService {
         Ok(record)
     }
 
+    /// Replaces and audits a complete grant set. For independent toggles, prefer
+    /// [Self::update_client_grant_field_ui] to avoid overwriting concurrent edits.
     pub fn set_client_grants_ui(&self, grants: &ClientPrivacyGrants) -> DomainResult<()> {
         self.storage.save_client_grants(grants)
     }
 
+    /// Loads recent audit summaries for local review, omitting raw event details.
     pub fn recent_audit_entries_ui(&self) -> DomainResult<Vec<String>> {
         self.storage.recent_audit_entries()
     }
@@ -578,6 +633,7 @@ impl AppService {
         )
     }
 
+    /// Returns all locally stored client privacy settings.
     pub fn list_mcp_client_grants_ui(&self) -> DomainResult<Vec<ClientPrivacyGrants>> {
         self.storage.list_all_client_grants()
     }
@@ -592,20 +648,25 @@ impl AppService {
         self.storage.set_mcp_pairing(session, identity, linked)
     }
 
+    /// Loads client labels, last connection times, pairing state and grants for review.
     pub fn list_mcp_client_access_ui(&self) -> DomainResult<Vec<crate::McpClientAccess>> {
         self.storage.list_mcp_client_access()
     }
 
+    /// Returns an explicit profile path when the host uses a non-default data directory.
     pub fn custom_profile_data_dir(&self) -> Option<std::path::PathBuf> {
         resolve_custom_profile_data_dir(self.storage.paths().root.as_path())
     }
 
+    /// Inspects local MCP client configuration files for this host and profile.
     pub fn detect_mcp_clients_ui(&self) -> DomainResult<Vec<McpClientStatus>> {
         let bin = resolve_dotools_binary()?;
         let custom = self.custom_profile_data_dir();
         Ok(detect_all_clients(&bin, custom.as_deref()))
     }
 
+    /// Writes this host's configuration to the selected client, then audits the change.
+    /// The file may already have changed if audit logging fails.
     pub fn install_mcp_client_ui(
         &self,
         target: McpClientTarget,
@@ -625,6 +686,8 @@ impl AppService {
         Ok(outcome)
     }
 
+    /// Removes the selected client's matching DoTools configuration, then audits it.
+    /// The file may already have changed if audit logging fails.
     pub fn uninstall_mcp_client_ui(
         &self,
         target: McpClientTarget,
@@ -644,10 +707,12 @@ impl AppService {
         Ok(outcome)
     }
 
+    /// Writes text to the system clipboard for a local user action.
     pub fn copy_text_to_clipboard_ui(&self, text: &str) -> DomainResult<()> {
         self.clipboard.write_text(text)
     }
 
+    /// Combines the saved preference and current environment restrictions.
     pub fn mcp_write_guard(&self) -> McpWriteGuardStatus {
         let enforced_by_env = mcp_read_only_enforced_by_env();
         let read_only = enforced_by_env || self.mcp_read_only.load(Ordering::Relaxed);
@@ -657,10 +722,13 @@ impl AppService {
         }
     }
 
+    /// Returns the saved read-only preference before applying environment restrictions.
     pub fn persisted_mcp_read_only(&self) -> bool {
         self.mcp_read_only.load(Ordering::Relaxed)
     }
 
+    /// Persists and audits the preference, then returns the effective write policy.
+    /// An environment restriction remains in force when the preference is cleared.
     pub fn set_mcp_read_only_ui(&self, read_only: bool) -> DomainResult<McpWriteGuardStatus> {
         self.storage.set_host_setting_with_audit(
             HOST_SETTING_MCP_READ_ONLY,
@@ -685,6 +753,9 @@ impl AppService {
 
     // --- Plugin Execution & Logs ---
 
+    /// Executes one immutable plugin revision and returns operation ID, outcome and summary.
+    /// Supply the authenticated actor. The `host_ui` identity is reserved for the native
+    /// host. Safe mode disables execution and remote actors face extra permission checks.
     pub async fn run_plugin_by_id(
         &self,
         actor_client_id: &str,
@@ -871,6 +942,7 @@ impl AppService {
         ))
     }
 
+    /// Formats recent execution statuses, step outcomes and attempt counts for the UI.
     pub fn recent_plugin_runs_ui(&self) -> DomainResult<Vec<String>> {
         Ok(self
             .storage
@@ -912,6 +984,7 @@ impl AppService {
         }
     }
 
+    /// Returns at most `limit` recent redacted lines from this host's in-memory log.
     pub fn get_plugin_logs_redacted(&self, plugin_id: &str, limit: usize) -> Vec<String> {
         let Ok(logs) = self.plugin_logs.lock() else {
             return Vec::new();
@@ -923,6 +996,8 @@ impl AppService {
         lines[start..].to_vec()
     }
 
+    /// Collects host health, permissions and counts. The directory size scan and
+    /// SQLite queries block, so collect this report away from the UI thread.
     pub async fn diagnostics_report(&self) -> DomainResult<DiagnosticReport> {
         let policy = self.clipboard_policy();
         let clipboard_stats = self.storage.clipboard_stats(&policy)?;
@@ -962,14 +1037,17 @@ impl AppService {
         })
     }
 
+    /// Loads up to `limit` recent successful launches for the local user.
     pub fn list_recent_history_ui(&self, limit: usize) -> DomainResult<Vec<HistoryEntry>> {
         self.storage.list_recent_history(limit)
     }
 
+    /// Lists the user's pinned targets in display order.
     pub fn list_pinned_ui(&self) -> DomainResult<Vec<PinnedItem>> {
         self.storage.list_pinned_items()
     }
 
+    /// Looks up the plugin and loads its active revision's manifest.
     pub fn get_active_manifest_ui(&self, plugin_id: &str) -> DomainResult<PluginManifest> {
         let rec = self.plugins.get_plugin(plugin_id)?;
         self.plugins.current_manifest(&rec)

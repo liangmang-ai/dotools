@@ -26,7 +26,7 @@ pub trait NotificationBackend: Send + Sync {
     ) -> DomainResult<NotificationReceipt>;
 }
 
-/// Native OS notification backend with honest permission & delivery semantics (fixes PF-06):
+/// Native OS notification backend. Permission and delivery are reported independently.
 /// - Never hardcodes `Granted` when permission cannot be verified via OS authorization APIs.
 /// - Returns `OccurrenceStatus::Submitted` when OS accepts the request (not `Delivered`).
 #[derive(Debug, Default, Clone)]

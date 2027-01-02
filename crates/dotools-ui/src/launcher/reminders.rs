@@ -23,7 +23,7 @@ impl ReminderPage {
 }
 
 impl LauncherWindow {
-    /// Non-blocking async refresh via Tokio + GPUI `cx.spawn` (fixes P1-04).
+    /// Non-blocking async refresh via Tokio + GPUI `cx.spawn`.
     pub(super) fn refresh_reminders_async(&mut self, cx: &mut Context<Self>) {
         self.reminder_page.refresh = self.reminder_page.refresh.wrapping_add(1);
         let generation = self.reminder_page.refresh;

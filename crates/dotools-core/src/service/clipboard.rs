@@ -91,12 +91,14 @@ impl AppService {
             .map_err(|_| DomainError::new(ErrorCode::Internal, "clipboard capture lock poisoned"))
     }
 
+    /// Returns a snapshot of the active capture and retention policy.
     pub fn clipboard_policy(&self) -> ClipboardPolicy {
         self.capture()
             .map(|state| state.policy.clone())
             .unwrap_or_default()
     }
 
+    /// Persists and audits the policy before publishing the change to clipboard capture.
     pub fn set_clipboard_policy(&self, policy: ClipboardPolicy) -> DomainResult<()> {
         let mut state = self.capture()?;
         let value = serde_json::to_string(&policy).map_err(|err| {
@@ -171,6 +173,7 @@ impl AppService {
         }
     }
 
+    /// Checks for new allowed text and stores it if eligible. OS and storage calls block.
     pub fn poll_clipboard_once(&self) -> DomainResult<Option<ClipboardEntry>> {
         let (epoch, last_count) = {
             let state = self.capture()?;

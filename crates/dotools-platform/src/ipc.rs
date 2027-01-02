@@ -222,7 +222,7 @@ pub struct VerifiedPeerIdentity {
     pub peer_pid: Option<u32>,
 }
 
-/// Reads a single newline-delimited JSON-RPC 2.0 request frame with timeout & strict EOF handling (PF-12).
+/// Reads a single newline-delimited JSON-RPC 2.0 request frame with timeout & strict EOF handling.
 pub async fn read_jsonrpc_request<R>(
     reader: &mut BufReader<R>,
 ) -> DomainResult<Option<JsonRpcRequest>>
@@ -476,7 +476,7 @@ pub mod transport {
 
     pub type LocalIpcStream = UnixStream;
 
-    /// Verifies that `dir` is a real directory owned by `expected_uid` with strict 0700 mode (PF-03).
+    /// Verifies that `dir` is a real directory owned by `expected_uid` with strict 0700 mode.
     fn ensure_verified_private_dir(dir: &Path, expected_uid: u32) -> DomainResult<()> {
         if !dir.exists() {
             fs::create_dir_all(dir).map_err(|e| {
@@ -528,7 +528,7 @@ pub mod transport {
     }
 
     impl LocalIpcListener {
-        /// Binds the UDS after verifying directory ownership/mode and verifying no live host listens on an old path (PF-03, PF-04).
+        /// Binds the UDS after verifying directory ownership/mode and verifying no live host listens on an old path.
         pub fn bind(data_root: &Path) -> DomainResult<Self> {
             // SAFETY: geteuid takes no arguments and always returns the process effective UID.
             let current_uid = unsafe { libc_geteuid() };
@@ -537,7 +537,7 @@ pub mod transport {
                 ensure_verified_private_dir(parent, current_uid)?;
             }
             if socket_path.exists() {
-                // Only remove stale socket if connecting fails (PF-04)
+                // Only remove stale socket if connecting fails
                 if std::os::unix::net::UnixStream::connect(&socket_path).is_ok() {
                     return Err(DomainError::new(
                         ErrorCode::Internal,
@@ -613,7 +613,7 @@ pub mod transport {
 
     impl Drop for LocalIpcListener {
         fn drop(&mut self) {
-            // Only remove socket if inode still matches our bound instance (PF-04)
+            // Only remove socket if inode still matches our bound instance
             if let Ok(meta) = fs::symlink_metadata(&self.socket_path)
                 && meta.ino() == self.bound_ino
             {
@@ -622,7 +622,7 @@ pub mod transport {
         }
     }
 
-    /// Connects to the local UDS and verifies the server's peer UID matches our own (PF-03).
+    /// Connects to the local UDS and verifies the server's peer UID matches our own.
     pub async fn connect_local_ipc(data_root: &Path) -> DomainResult<UnixStream> {
         let socket_path = ipc_socket_path(data_root);
         let stream = UnixStream::connect(&socket_path).await.map_err(|e| {
