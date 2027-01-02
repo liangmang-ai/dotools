@@ -1345,6 +1345,22 @@ mod tests {
             panic!("operation expected")
         };
         assert_eq!(json!(operation.status), "handover_required");
+        let stored =
+            f.0.service
+                .storage
+                .get_operation(&operation_id)
+                .unwrap()
+                .unwrap();
+        assert!(!json!(stored).to_string().contains("private handover note"));
+        assert_eq!(json!(operation)["steps"][0]["step_id"], "action");
+        assert_eq!(json!(operation)["steps"][0]["attempts"], 1);
+        let query = IpcCommand::GetOperation {
+            operation_id: operation_id.clone(),
+        };
+        assert_eq!(
+            f.command("other", query).await.unwrap_err().code,
+            ErrorCode::PermissionDenied
+        );
         assert_eq!(
             f.0.service
                 .storage
@@ -1363,6 +1379,33 @@ mod tests {
         project_operation(&mut legacy);
         assert_eq!(legacy.status, OperationStatus::HandoverRequired);
         assert!(legacy.result_json.is_none());
+        let mut failed = stored;
+        failed.operation_id = "failed-workflow".into();
+        failed.status = OperationStatus::Failed;
+        failed.result_json = Some(json!({"steps":[{"step_id":"notify","attempts":2,"outcome":"failed","error_code":"permission_denied","body":"private"}]}).to_string());
+        f.0.service.storage.upsert_operation(&failed).unwrap();
+        let failure = f
+            .command(
+                "owner",
+                IpcCommand::GetOperation {
+                    operation_id: failed.operation_id,
+                },
+            )
+            .await
+            .unwrap();
+        let projected = json!(failure);
+        assert_eq!(
+            projected["operation"]["steps"][0]["error_code"],
+            "permission_denied"
+        );
+        assert!(!projected.to_string().contains("private"));
+        assert!(
+            f.0.service
+                .recent_plugin_runs_ui()
+                .unwrap()
+                .iter()
+                .any(|line| line.contains("notify · 2 次 · PermissionDenied"))
+        );
         assert!(
             f.0.service
                 .storage

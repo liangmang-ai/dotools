@@ -517,6 +517,11 @@ impl Storage {
         operations::append_audit_log(&conn, actor_client_id, action, target_id, detail)
     }
 
+    pub fn recent_plugin_runs(&self) -> DomainResult<Vec<OperationRecord>> {
+        let conn = self.lock_conn()?;
+        operations::recent_plugin_runs(&conn)
+    }
+
     pub fn cancel_operation_and_approval(
         &self,
         operation_id: &str,
@@ -704,6 +709,7 @@ mod tests {
                 client_id: "client".into(),
                 kind: "run_plugin:test".into(),
                 status: Status::Running,
+                steps: vec![],
                 summary: None,
                 result_json: None,
                 error: None,

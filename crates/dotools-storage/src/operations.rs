@@ -422,7 +422,30 @@ pub fn append_audit_log(
     Ok(())
 }
 
+pub fn recent_plugin_runs(conn: &Connection) -> DomainResult<Vec<OperationRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT operation_id, client_id, kind, status, summary, result_json, error_json, created_at, updated_at
+         FROM operations WHERE kind GLOB 'run_plugin:*' ORDER BY updated_at DESC LIMIT 20"
+    ).map_err(storage_err)?;
+    stmt.query_map([], row_to_operation)
+        .map_err(storage_err)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(storage_err)
+}
+
 fn row_to_operation(r: &rusqlite::Row<'_>) -> rusqlite::Result<OperationRecord> {
+    #[derive(serde::Deserialize)]
+    struct RunDetails {
+        steps: Vec<dotools_protocol::WorkflowStepResult>,
+    }
+    let kind: String = r.get(2)?;
+    let result_json: Option<String> = r.get(5)?;
+    let steps = result_json
+        .as_deref()
+        .filter(|_| kind.starts_with("run_plugin:"))
+        .and_then(|s| serde_json::from_str::<RunDetails>(s).ok())
+        .map(|details| details.steps)
+        .unwrap_or_default();
     let status_s: String = r.get(3)?;
     let err_s: Option<String> = r.get(6)?;
     let created_s: String = r.get(7)?;
@@ -430,10 +453,11 @@ fn row_to_operation(r: &rusqlite::Row<'_>) -> rusqlite::Result<OperationRecord> 
     Ok(OperationRecord {
         operation_id: r.get(0)?,
         client_id: r.get(1)?,
-        kind: r.get(2)?,
+        kind,
         status: serde_json::from_str(&status_s).map_err(|e| decode_sql_err(3, e))?,
         summary: r.get(4)?,
-        result_json: r.get(5)?,
+        result_json,
+        steps,
         error: err_s
             .map(|s| serde_json::from_str(&s))
             .transpose()

@@ -337,6 +337,15 @@ impl OperationStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowStepResult {
+    pub step_id: String,
+    pub attempts: u8,
+    /// None denotes a skipped step.
+    pub outcome: Option<ExecutionOutcome>,
+    pub error_code: Option<ErrorCode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationRecord {
     pub operation_id: String,
     pub client_id: String,
@@ -346,6 +355,8 @@ pub struct OperationRecord {
     pub summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<WorkflowStepResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<DomainError>,
     pub created_at: DateTime<Utc>,

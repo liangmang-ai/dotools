@@ -110,6 +110,7 @@ pub struct LauncherWindow {
     login_state: LoginState,
     login_prompt: bool,
     diagnostics: Option<DiagnosticReport>,
+    recent_runs: Vec<String>,
 }
 
 impl LauncherWindow {
@@ -205,6 +206,7 @@ impl LauncherWindow {
             login_state: LoginState::Unavailable("登录项不可用"),
             login_prompt: false,
             diagnostics: None,
+            recent_runs: Vec::new(),
         };
         this.refresh_search("");
         this.refresh_approvals();
@@ -272,6 +274,7 @@ impl LauncherWindow {
             self.mcp_clients.clear();
             self.mcp_grants.clear();
             self.diagnostics = None;
+            self.recent_runs.clear();
             cx.notify();
         }
     }
@@ -445,14 +448,20 @@ impl LauncherWindow {
         let svc = self.service.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio.spawn(async move {
-            let res = svc.diagnostics_report().await;
+            let res = svc
+                .diagnostics_report()
+                .await
+                .and_then(|d| Ok((d, svc.recent_plugin_runs_ui()?)));
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
             if let Ok(result) = rx.await {
                 let _ = this.update(cx, |this, cx| {
                     match result {
-                        Ok(rep) => this.diagnostics = Some(rep),
+                        Ok((rep, runs)) => {
+                            this.diagnostics = Some(rep);
+                            this.recent_runs = runs;
+                        }
                         Err(e) => {
                             this.state.status_message = Some(format!("读取诊断失败: {}", e.message))
                         }
@@ -2673,6 +2682,14 @@ impl LauncherWindow {
                         .child(div().text_xs().text_color(rgb(0x9ca3af)).child(k))
                         .child(div().text_xs().text_color(rgb(0xf3f4f6)).child(v)),
                 );
+            }
+            container = container.child(div().text_sm().child("最近 20 次指令运行"));
+            if self.recent_runs.is_empty() {
+                container = container.child(div().text_xs().child("暂无运行记录"));
+            }
+            for run in &self.recent_runs {
+                container =
+                    container.child(div().flex_shrink_0().p_2().text_xs().child(run.clone()));
             }
         } else {
             container = container.child(

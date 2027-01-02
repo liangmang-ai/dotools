@@ -775,6 +775,7 @@ impl PluginManager {
             client_id: client.into(),
             kind: kind.into(),
             status: OperationStatus::PendingApproval,
+            steps: vec![],
             summary: Some(approval.action_summary.clone()),
             result_json: None,
             error: None,

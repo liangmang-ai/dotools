@@ -715,6 +715,7 @@ impl AppService {
             client_id: actor_client_id.to_string(),
             kind: format!("run_plugin:{plugin_id}"),
             status: OperationStatus::Running,
+            steps: vec![],
             summary: Some(format!("Running plugin `{plugin_id}`")),
             result_json: None,
             error: None,
@@ -739,13 +740,26 @@ impl AppService {
 
         match exec_res {
             Ok(report) => {
-                let summary_msg = report.handover_message.clone().unwrap_or_else(|| {
-                    format!(
-                        "workflow finished with outcome {:?} ({} steps)",
-                        report.outcome,
-                        report.steps.len()
-                    )
-                });
+                let steps: Vec<_> = report
+                    .steps
+                    .iter()
+                    .map(|step| dotools_protocol::WorkflowStepResult {
+                        step_id: step.step_id.clone(),
+                        attempts: step.attempts,
+                        outcome: match step.result {
+                            dotools_plugin::StepResult::Skipped => None,
+                            dotools_plugin::StepResult::Finished(outcome) => Some(outcome),
+                        },
+                        error_code: step.error_code,
+                    })
+                    .collect();
+                let summary = format!(
+                    "workflow finished with outcome {:?} ({} steps)",
+                    report.outcome,
+                    steps.len()
+                );
+                // Handover prompts are for the immediate local caller only.
+                let summary_msg = report.handover_message.unwrap_or_else(|| summary.clone());
                 self.append_plugin_log(
                     plugin_id,
                     format!(
@@ -753,7 +767,7 @@ impl AppService {
                         Utc::now().to_rfc3339(),
                         report.outcome,
                         report.steps.len(),
-                        summary_msg
+                        summary
                     ),
                 );
                 let final_status = match report.outcome {
@@ -765,12 +779,12 @@ impl AppService {
                 };
                 let finished = OperationRecord {
                     status: final_status,
-                    summary: Some(summary_msg.clone()),
+                    summary: Some(summary),
                     result_json: Some(
                         serde_json::json!({
                             "outcome": report.outcome,
                             "steps_count": report.steps.len(),
-                            "handover_message": report.handover_message,
+                            "steps": steps,
                         })
                         .to_string(),
                     ),
@@ -796,12 +810,12 @@ impl AppService {
             Err(err) => {
                 self.append_plugin_log(
                     plugin_id,
-                    format!("[{}] error={}", Utc::now().to_rfc3339(), err.message),
+                    format!("[{}] error={:?}", Utc::now().to_rfc3339(), err.code),
                 );
                 let failed = OperationRecord {
                     status: OperationStatus::Failed,
-                    summary: Some(err.message.clone()),
-                    error: Some(err.clone()),
+                    summary: Some(format!("Workflow failed: {:?}", err.code)),
+                    error: Some(DomainError::new(err.code, "Workflow failed")),
                     updated_at: Utc::now(),
                     ..running_op
                 };
@@ -830,6 +844,36 @@ impl AppService {
             ErrorCode::PermissionDenied,
             "cannot change another owner's reminder",
         ))
+    }
+
+    pub fn recent_plugin_runs_ui(&self) -> DomainResult<Vec<String>> {
+        Ok(self
+            .storage
+            .recent_plugin_runs()?
+            .into_iter()
+            .map(|op| {
+                let mut line = format!(
+                    "{}  {}  {:?}",
+                    op.updated_at
+                        .with_timezone(&chrono::Local)
+                        .format("%m-%d %H:%M:%S"),
+                    op.kind.trim_start_matches("run_plugin:"),
+                    op.status
+                );
+                for step in op.steps {
+                    let status = match (step.error_code, step.outcome) {
+                        (Some(code), _) => format!("{code:?}"),
+                        (_, Some(outcome)) => format!("{outcome:?}"),
+                        _ => "已跳过".into(),
+                    };
+                    line.push_str(&format!(
+                        "\n  {} · {} 次 · {status}",
+                        step.step_id, step.attempts
+                    ));
+                }
+                line
+            })
+            .collect())
     }
 
     fn append_plugin_log(&self, plugin_id: &str, line: String) {
