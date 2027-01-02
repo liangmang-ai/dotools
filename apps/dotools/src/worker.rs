@@ -1,13 +1,31 @@
-use std::io;
-use std::process::ExitCode;
+use dotools_plugin::quickjs_worker::{TIME_LIMIT, run_once};
+use std::{
+    io,
+    process::{self, ExitCode},
+    thread,
+    time::Instant,
+};
 
 /// Isolated L2 QuickJS plugin worker subprocess (`dotools-plugin-worker`).
-/// Reads a single JSON request line from stdin, executes JS under strict 32 MiB / 3s limits,
-/// writes a single JSON `ViewSpec` response line to stdout, and exits.
+/// The entire one-shot worker, including input and output, shares a wall deadline.
+/// A watchdog expiry means exit status 124 and no guaranteed response frame.
 fn main() -> ExitCode {
+    // Native QuickJS functions and blocking pipe operations cannot be interrupted
+    // by the bytecode callback. Keep this process-wide limit out of the library.
+    let deadline = Instant::now() + TIME_LIMIT;
+    if thread::Builder::new()
+        .name("worker-deadline".into())
+        .spawn(move || {
+            thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            process::exit(124);
+        })
+        .is_err()
+    {
+        return ExitCode::FAILURE;
+    }
     let stdin = io::stdin();
     let stdout = io::stdout();
-    match dotools_plugin::quickjs_worker::run_once(stdin.lock(), stdout.lock()) {
+    match run_once(stdin.lock(), stdout.lock()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("dotools-plugin-worker error: {e}");

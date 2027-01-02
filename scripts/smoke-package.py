@@ -135,7 +135,7 @@ def smoke(exe):
                  "params": {"source": 'function main(input) { return {view:"detail", title:"OK", body:input}; }',
                             "input": "offline"}}
         result = subprocess.check_output([str(worker)], input=json.dumps(frame) + "\n",
-                                         env=env, encoding="utf-8", timeout=10)
+                                         env=env, encoding="utf-8", timeout=4)
         check(json.loads(result)["result"]["body"] == "offline", "Worker did not render")
     print("Package smoke passed (headless startup, IPC, search, delay execution, "
           "notification dry run, worker, clean exit)")
