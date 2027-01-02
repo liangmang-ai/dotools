@@ -404,6 +404,7 @@ pub fn clear_clipboard(
     };
     let count = tx.execute(delete_sql, []).map_err(storage_err)?;
     tx.commit().map_err(storage_err)?;
+    crate::checkpoint_after_delete(conn);
     delete_pending_images(paths, imgs);
     Ok(count)
 }

@@ -87,6 +87,18 @@ pub struct Storage {
     conn: Arc<Mutex<Connection>>,
 }
 
+/// Run only after a committed explicit deletion. A reader can hold a snapshot
+/// across the commit. Do not report a failed mutation and invite a duplicate.
+fn checkpoint_after_delete(conn: &Connection) {
+    match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+        row.get::<_, i64>(0)
+    }) {
+        Ok(0) => {}
+        Ok(_) => tracing::warn!("WAL truncation deferred while another reader is active"),
+        Err(error) => tracing::warn!("WAL truncation after deletion failed: {error}"),
+    }
+}
+
 impl Storage {
     pub fn open(root_dir: impl AsRef<Path>) -> DomainResult<Self> {
         let paths = DataPaths::from_root(root_dir);

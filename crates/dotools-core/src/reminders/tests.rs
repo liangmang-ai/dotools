@@ -68,6 +68,53 @@ async fn once(
 }
 
 #[tokio::test]
+async fn deleting_private_data_scrubs_active_database_wal_and_replays() {
+    let service = ReminderService::new(database(), Arc::new(Notifier::default()));
+    let secret = format!("private-{}", Uuid::new_v4());
+    let text = format!("clipboard-{}", Uuid::new_v4());
+    let policy = dotools_protocol::ClipboardPolicy {
+        enabled: true,
+        ..Default::default()
+    };
+    let create = || {
+        service.create_reminder_idempotent(
+            Some("client".into()),
+            Some("retry"),
+            Some("hash"),
+            secret.clone(),
+            Some(secret.clone()),
+            ScheduleSpec::RelativeSeconds { delay_seconds: 60 },
+            None,
+        )
+    };
+    let (def, _, _) = create().await.unwrap();
+    service
+        .storage
+        .record_text_clipboard(&policy, &text, None)
+        .unwrap();
+    let path = service.storage.paths().db_path.clone();
+    service.storage.clear_clipboard(true).unwrap();
+    service.delete_reminder(&def.id, 1).unwrap();
+    let (replayed, _, _) = create().await.unwrap();
+    assert_eq!(replayed.status, ReminderDefinitionStatus::Cancelled);
+    assert_eq!(replayed.body, None);
+    assert_eq!(service.storage.list_reminders(true).unwrap().len(), 1);
+    let wal = path.with_extension("db-wal");
+    for file in [path, wal] {
+        if file.exists() {
+            let bytes = std::fs::read(file).unwrap();
+            for value in [&secret, &text] {
+                assert!(
+                    !bytes
+                        .windows(value.len())
+                        .any(|window| window == value.as_bytes())
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn reminder_text_limits_apply_on_create_and_update() {
     let (service, id, _) = once([]).await;
     let create = |title, body| {

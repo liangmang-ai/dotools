@@ -495,7 +495,8 @@ pub fn cancel_reminder_cas(
     let cancelled_s =
         serde_json::to_string(&ReminderDefinitionStatus::Cancelled).map_err(ser_err)?;
     tx.execute(
-        "UPDATE reminders SET status = ?1, revision = revision + 1, updated_at = ?2 WHERE id = ?3",
+        "UPDATE reminders SET status = ?1, revision = revision + 1, updated_at = ?2,
+         title = '', body = NULL, on_click_action_json = NULL WHERE id = ?3",
         params![cancelled_s, now_str, reminder_id],
     )
     .map_err(storage_err)?;
@@ -511,7 +512,25 @@ pub fn cancel_reminder_cas(
     )
     .map_err(storage_err)?;
 
+    // Keep a content-free acknowledgement for idempotent retries. Deleting
+    // the key outright would let a delayed retry create the reminder again.
+    let tombstone = get_reminder(&tx, reminder_id)?.ok_or_else(|| {
+        DomainError::new(ErrorCode::StorageError, "cancelled reminder disappeared")
+    })?;
+    tx.execute(
+        "UPDATE idempotency_records SET response_json =
+            json_set(json_remove(response_json, '$.occurrence'), '$.reminder', json(?1))
+         WHERE CASE WHEN json_valid(response_json) THEN
+             json_extract(response_json, '$.kind') = 'reminder_mutated'
+             AND json_extract(response_json, '$.reminder.id') = ?2 END",
+        params![
+            serde_json::to_string(&tombstone).map_err(ser_err)?,
+            reminder_id
+        ],
+    )
+    .map_err(storage_err)?;
     tx.commit().map_err(storage_err)?;
+    crate::checkpoint_after_delete(conn);
     Ok(())
 }
 
