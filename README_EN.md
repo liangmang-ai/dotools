@@ -158,7 +158,8 @@ dotools plugin pack ./my-shortcut --out ./my-shortcut.bundle.json
 ## Security & Privacy Boundaries
 
 - **Compile-Time Isolation & Verified Local IPC**: `dotools-mcp` has zero dependency on `dotools-core` or `dotools-storage` (enforced in CI). All commands flow over OS-authenticated local IPC (macOS `0700`/`0600` UDS UID/PID checks; Windows Named Pipe current-user DACL + bidirectional SID/PID verification).
-- **Current Trust Boundary**: The local OS user account is the current IPC trust boundary (`--client-name` is caller-provided; managed per-client pairing tokens are planned for M2).
+- **Identity and permissions**. The host checks the local OS account. Each MCP proxy launch gets its own temporary credential, shared by that proxy's connections. A one-shot CLI process gets a temporary identity too. Matching `--client-name` values alone never transfer permissions or data.
+- **Reconnect to a previous identity**. Call `get_diagnostics` in the new client and check the ID in `report.connected_mcp_clients`. Within ten minutes, refresh the MCP tab in DoTools, choose **关联已有身份** on the new ID and verify the older ID before confirming. The next request uses the older identity's data and grants. **解除关联** revokes this association. Only identities with matching recorded labels can be linked. Grant permissions separately if either ID is uncertain or the old record has no label.
 - **External AI Provider Note**: DoTools itself runs zero cloud servers. However, an external cloud AI client connected over MCP may transmit authorized tool results to its own remote model provider.
 - **Fail-Closed Defaults**: Clipboard history is disabled by default; unauthorized MCP clients cannot read clipboard history, recent launch history, or other clients' reminders; high-risk permissions require native UI approval; L2 JS host activation/execution is intentionally disabled in `v0.1.0` until source-bound code approval ships in M2.
 
