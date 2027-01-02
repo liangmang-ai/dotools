@@ -761,6 +761,7 @@ mod tests {
             secondary_actions: Vec::new(),
             launch_preview: None,
             launch_manifest_digest: None,
+            shortcut_label: None,
             source_hint: None,
             badge: None,
             pinned: false,

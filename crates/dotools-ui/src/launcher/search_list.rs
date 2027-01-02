@@ -1,6 +1,6 @@
 //! Search results and the fixed UI surrounding the scroll viewport.
 use super::layout::{RESULT_GAP, RESULT_HEIGHT, RESULT_PADDING};
-use super::search::{kind_badge, search_subtitle};
+use super::search::{kind_badge, search_subtitle, search_title};
 use super::{LauncherView, LauncherWindow, MAX_VISIBLE_SEARCH_ITEMS, single_line};
 use dotools_protocol::SearchItem;
 use gpui::{
@@ -126,7 +126,7 @@ impl LauncherWindow {
                     } else {
                         self.theme.primary
                     }))
-                    .child(single_line(&item.title)),
+                    .child(single_line(&search_title(item))),
             );
         if !subtitle.is_empty() {
             text_col = text_col.child(
@@ -184,7 +184,7 @@ impl LauncherWindow {
                 } else {
                     ""
                 },
-                single_line(&item.title)
+                single_line(&search_title(item))
             ))
             .aria_description(subtitle.clone())
             .aria_selected(selected)

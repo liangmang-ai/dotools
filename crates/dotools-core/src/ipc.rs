@@ -795,6 +795,7 @@ pub(crate) fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) ->
             items.retain_mut(|item| {
                 item.launch_preview = None;
                 item.launch_manifest_digest = None;
+                item.shortcut_label = None;
                 if !project_target(
                     grants,
                     item.kind,

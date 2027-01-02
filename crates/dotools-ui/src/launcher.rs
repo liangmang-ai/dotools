@@ -562,11 +562,13 @@ impl LauncherWindow {
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
         self.view_generation = self.view_generation.wrapping_add(1);
         if self.state.view != view {
+            self.shortcuts.remember(self.state.view);
             // Reminder titles and shortcut form errors belong to their own page.
             if matches!(
                 self.state.view,
-                LauncherView::Reminders | LauncherView::QuickShortcutForm
-            ) {
+                LauncherView::Reminders | LauncherView::QuickShortcutForm | LauncherView::Shortcuts
+            ) || view == LauncherView::Shortcuts
+            {
                 self.state.status_message = None;
             }
             self.status_expanded = false;

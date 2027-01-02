@@ -63,7 +63,7 @@ fn english_shortcut_status_actions_and_review_are_distinct(cx: &mut TestAppConte
     click(cx, "history-0");
     click(cx, "restore-1");
     let restore = labels(cx);
-    assert!(restore.contains("as a new version · Enabled"), "{restore}");
+    assert!(restore.contains("as a new revision · Enabled"), "{restore}");
 }
 
 #[gpui::test]

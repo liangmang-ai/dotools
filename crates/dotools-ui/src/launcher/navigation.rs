@@ -52,7 +52,15 @@ impl LauncherWindow {
             self.state.view
         };
         let index = TABS.iter().position(|v| *v == view).unwrap_or_default();
-        self.switch_view(TABS[next_index(index, TABS.len(), backward)], cx);
+        let next = TABS[next_index(index, TABS.len(), backward)];
+        self.switch_view(
+            if next == LauncherView::QuickShortcutForm {
+                self.shortcuts.last_tab()
+            } else {
+                next
+            },
+            cx,
+        );
     }
 
     /// Keep selection by ID across refreshes. No action is inferred from a row

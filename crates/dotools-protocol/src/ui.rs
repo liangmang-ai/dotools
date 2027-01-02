@@ -63,6 +63,9 @@ pub struct SearchItem {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<String>,
+    /// Local-only label for native search, never exported to IPC.
+    #[serde(skip)]
+    pub shortcut_label: Option<crate::ShortcutLabel>,
     /// Local-only target shown before launching an AI shortcut. Never send
     /// paths, arguments or protocol payloads to clients in a search response.
     #[serde(skip)]

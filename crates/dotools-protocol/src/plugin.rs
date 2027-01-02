@@ -415,7 +415,58 @@ pub struct PluginManifest {
     pub metadata: BTreeMap<String, String>,
 }
 
+/// A compact display hint, separate from the executable URL and launch checks.
+/// Never render user information, query arguments, or fragments in a list.
+pub fn https_destination(raw: &str) -> Option<String> {
+    if !raw.starts_with("https://") || raw.contains(['\\', '\r', '\n', '\t', ' ']) {
+        return None;
+    }
+    let url = url::Url::parse(raw).ok()?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let host = url.host_str()?;
+    let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
+    let path = url.path();
+    let path = if path.len() > 50 {
+        // URL serialisation is ASCII, including percent-encoded path segments.
+        format!("{}…{}", &path[..22], &path[path.len() - 25..])
+    } else {
+        path.to_owned()
+    };
+    Some(format!("{host}{port}{path}"))
+}
+
+/// Local-only labels. These are never a substitute for a launch preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShortcutLabel {
+    pub keywords: String,
+    pub destination: Option<String>,
+}
+
 impl PluginManifest {
+    pub fn keyword_triggers(&self) -> impl Iterator<Item = &str> {
+        self.triggers
+            .iter()
+            .flat_map(|trigger| match trigger {
+                TriggerSpec::Keyword { keywords } | TriggerSpec::Prefix { keywords, .. } => {
+                    keywords.as_slice()
+                }
+                _ => &[],
+            })
+            .map(|key| key.as_str())
+    }
+
+    pub fn shortcut_label(&self) -> ShortcutLabel {
+        ShortcutLabel {
+            keywords: self.keyword_triggers().collect::<Vec<_>>().join(", "),
+            destination: match &self.action {
+                Some(ActionSpec::OpenUrl { url }) => https_destination(url),
+                _ => None,
+            },
+        }
+    }
+
     /// Offline validation remains portable. The host checks its own target
     /// before accepting a candidate, activating a revision or indexing it.
     pub fn require_current_platform(&self) -> crate::DomainResult<()> {

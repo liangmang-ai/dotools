@@ -274,6 +274,7 @@ impl AppService {
     /// Returns active plugin manifests passing Safe Mode and platform checks. Shared by Tier-1 search indexing and Home Grid snapshot construction.
     pub(crate) fn eligible_active_plugin_manifests(
         &self,
+        mut disabled: Option<&mut Vec<String>>,
     ) -> DomainResult<Vec<(PluginManifest, dotools_protocol::PluginOrigin)>> {
         if self.safe_mode {
             return Ok(Vec::new());
@@ -281,10 +282,17 @@ impl AppService {
         let inventory = self.storage.plugin_inventory()?;
         let mut manifests = Vec::new();
         for (rec, json) in inventory.bound_manifests() {
-            if rec.status == PluginStatus::Active
+            if (rec.status == PluginStatus::Active
+                || (rec.status == PluginStatus::Disabled && disabled.is_some()))
                 && let Ok(manifest) = dotools_protocol::parse_strict_plugin_str(json)
             {
                 if manifest.require_current_platform().is_err() {
+                    continue;
+                }
+                if rec.status == PluginStatus::Disabled {
+                    if let Some(words) = &mut disabled {
+                        words.extend(manifest.keyword_triggers().map(str::to_owned));
+                    }
                     continue;
                 }
                 // Display and rank the last writer without transferring ownership.
@@ -313,7 +321,8 @@ impl AppService {
         let mut history = self.storage.list_recent_history(200)?;
         let mut pins = self.storage.list_pinned_items()?;
 
-        let manifests = self.eligible_active_plugin_manifests()?;
+        let mut disabled = Vec::new();
+        let manifests = self.eligible_active_plugin_manifests(Some(&mut disabled))?;
         let active_ids: std::collections::HashSet<_> =
             manifests.iter().map(|(p, _)| p.id.as_str()).collect();
 
@@ -339,6 +348,7 @@ impl AppService {
             .write()
             .map_err(|_| DomainError::new(ErrorCode::Internal, "search index lock poisoned"))?;
         idx.clear_plugins();
+        idx.register_disabled_keywords(disabled);
         idx.set_recent(&history, &pins);
 
         for (manifest, origin) in manifests {
@@ -448,8 +458,30 @@ impl AppService {
         include_history: bool,
         allow: impl Fn(ItemKind) -> bool,
     ) -> DomainResult<Vec<SearchItem>> {
+        self.search_with_context(query, limit, include_history, allow, false)
+            .map(|(items, _)| items)
+    }
+
+    /// Only native launcher queries get the disabled-keyword signal. IPC
+    /// never gains a way to probe for private keywords via result order.
+    pub fn search_launcher_ui(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> DomainResult<(Vec<SearchItem>, bool)> {
+        self.search_with_context(query, limit, true, |_| true, true)
+    }
+
+    fn search_with_context(
+        &self,
+        query: &str,
+        limit: usize,
+        include_history: bool,
+        allow: impl Fn(ItemKind) -> bool,
+        launcher: bool,
+    ) -> DomainResult<(Vec<SearchItem>, bool)> {
         if limit == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         let (mut results, files_first) = evaluate_search_builtins(query);
         results.retain(|item| allow(item.kind));
@@ -465,13 +497,15 @@ impl AppService {
                     .into_iter()
                     .take(limit.saturating_sub(indexed.len())),
             );
-            return Ok(indexed);
+            return Ok((indexed, false));
         }
         let remaining = limit.saturating_sub(results.len());
         if remaining > 0 {
             results.extend(idx.search_filtered(query, remaining, include_history, allow));
         }
-        Ok(results)
+        let guard =
+            launcher && remaining == limit && idx.guard_disabled_keyword(query, &mut results);
+        Ok((results, guard))
     }
 
     /// Activates a selected launcher item from the native UI and records history ONLY on success (PRD §7.2).

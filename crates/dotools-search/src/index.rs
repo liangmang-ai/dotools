@@ -16,6 +16,7 @@ use std::{
 pub struct SearchIndex {
     catalog: HashMap<ItemId, Entry>,
     app_targets: HashMap<String, String>,
+    disabled_keywords: HashSet<String>,
     ai_launches: HashMap<ItemId, Vec<ActionSpec>>,
     pub(crate) files: FileIndex,
 }
@@ -153,6 +154,7 @@ impl SearchIndex {
             catalog: HashMap::new(),
             app_targets: HashMap::new(),
             ai_launches: HashMap::new(),
+            disabled_keywords: HashSet::new(),
             files: FileIndex::new(config),
         }
     }
@@ -256,6 +258,13 @@ impl SearchIndex {
         item.launch_manifest_digest = canonical_manifest_json_and_hash(m)
             .ok()
             .map(|(_, digest)| digest);
+        let mut label = m.shortcut_label();
+        if origin == PluginOrigin::AiCreated
+            && let Some(url) = &mut label.destination
+        {
+            *url = format!("AI · {url}");
+        }
+        item.shortcut_label = Some(label);
         item.icon = m.icon.clone();
         if origin == PluginOrigin::AiCreated {
             // Authenticated provenance must precede any author-supplied text.
@@ -334,6 +343,7 @@ impl SearchIndex {
 
     /// Removes all registered plugin/shortcut/workflow entries before a clean re-index.
     pub fn clear_plugins(&mut self) {
+        self.disabled_keywords.clear();
         self.ai_launches.clear();
         for entry in self.catalog.values_mut() {
             if matches!(
@@ -347,6 +357,43 @@ impl SearchIndex {
             }
         }
         self.prune();
+    }
+
+    /// Keep only normalized trigger words for the local launcher. Disabled
+    /// manifests never enter the searchable catalog or its history.
+    pub fn register_disabled_keywords(&mut self, words: impl IntoIterator<Item = String>) {
+        self.disabled_keywords.extend(
+            words
+                .into_iter()
+                .map(|word| word.trim().to_lowercase())
+                .filter(|word| !word.is_empty()),
+        );
+    }
+
+    /// An exact active binding may still be used. Bring it to the front if
+    /// frequency or a pin would otherwise put a fuzzy result ahead of it.
+    pub fn guard_disabled_keyword(&self, text: &str, rows: &mut [SearchItem]) -> bool {
+        if self.disabled_keywords.is_empty()
+            || !self.disabled_keywords.contains(&text.trim().to_lowercase())
+        {
+            return false;
+        }
+        let query = Query::new(text);
+        let exact = rows.iter().position(|item| {
+            !item.stale
+                && (item.title.trim().to_lowercase() == query.text
+                    || self.catalog.get(&item.id).is_some_and(|entry| {
+                        entry.user_keywords.contains(&query.text)
+                            || entry.app_bindings.contains(&query.binding)
+                            || entry.aliases.iter().any(|(key, _)| *key == query.text)
+                    }))
+        });
+        if let Some(index) = exact {
+            rows[..=index].rotate_right(1);
+            false
+        } else {
+            true
+        }
     }
 
     /// Mark missing history or pinned targets after a host-side availability
@@ -692,6 +739,7 @@ fn make_item(
         source_hint,
         launch_preview: None,
         launch_manifest_digest: None,
+        shortcut_label: None,
         icon: None,
         badge: None,
         pinned: false,

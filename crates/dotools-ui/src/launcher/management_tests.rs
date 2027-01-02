@@ -504,3 +504,93 @@ async fn legacy_author_can_read_metadata_without_exposing_source(cx: &mut TestAp
             .is_err()
     );
 }
+
+#[gpui::test]
+fn disabled_keyword_never_auto_selects_a_fuzzy_file(cx: &mut TestAppContext) {
+    use super::window_tests::{fixture_storage, settle_query};
+    use dotools_protocol::{ItemId, ItemKind, ItemTarget};
+    let (launcher, cx) = start(cx);
+    let title = "docs-link-notes.txt";
+    fixture_storage(cx)
+        .record_history_launch(
+            &ItemId::new("fixture:fuzzy"),
+            ItemKind::File,
+            title,
+            None,
+            &ItemTarget::File { path: title.into() },
+        )
+        .unwrap();
+    click(cx, "toggle-0");
+    confirm(&launcher, cx);
+    click(cx, "tab-search");
+    cx.simulate_input("docs-link");
+    settle_query(cx);
+    launcher.read_with(cx, |v, _| {
+        assert!(v.state.items.iter().any(|item| item.title == title));
+        assert_ne!(v.state.selected_item().unwrap().title, title);
+        assert_eq!(v.service.search_local("docs-link", 8).unwrap().len(), 1);
+        assert!(
+            v.service
+                .search_local_with_history("docs-link", 8, false)
+                .unwrap()
+                .is_empty()
+        );
+    });
+    cx.simulate_keystrokes("down");
+    launcher.read_with(cx, |v, _| {
+        assert_eq!(v.state.selected_item().unwrap().title, title)
+    });
+    cx.simulate_keystrokes("up enter");
+    launcher.read_with(cx, |v, _| {
+        assert_eq!(v.state.view, super::LauncherView::Shortcuts)
+    });
+}
+
+#[gpui::test]
+fn completing_https_is_explicit_and_no_success_leaks_to_history(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    click(cx, "tab-shortcut");
+    cx.simulate_input("Docs");
+    click(cx, "sc-kw");
+    cx.simulate_input("docs-link");
+    click(cx, "sc-url");
+    cx.simulate_input("example.org/one?secret=anonymous");
+    click(cx, "sc-complete-https");
+    launcher.read_with(cx, |v, _| {
+        assert_eq!(
+            v.state.shortcut_form.url,
+            "https://example.org/one?secret=anonymous"
+        )
+    });
+    click(cx, "sc-submit");
+    wait_for(&launcher, cx, |v| {
+        v.state.view == super::LauncherView::Search
+    });
+    launcher.read_with(cx, |v, _| {
+        let item = v
+            .service
+            .search_local("docs-link", 1)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(super::search::search_title(&item), "Docs · docs-link");
+        assert_eq!(super::search::search_subtitle(&item), "example.org/one");
+        assert!(item.launch_preview.is_none());
+        assert!(
+            !serde_json::to_string(&item)
+                .unwrap()
+                .contains("example.org")
+        );
+    });
+    click(cx, "tab-shortcut");
+    click(cx, "manage-shortcuts");
+    click(cx, "toggle-0");
+    confirm(&launcher, cx);
+    click(cx, "history-0");
+    launcher.read_with(cx, |v, _| assert!(v.state.status_message.is_none()));
+    click(cx, "copy-shortcut-id");
+    click(cx, "tab-search");
+    launcher.read_with(cx, |v, _| assert!(v.state.status_message.is_none()));
+    click(cx, "tab-shortcut");
+    assert!(cx.debug_bounds("shortcut-history").is_some());
+}

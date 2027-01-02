@@ -1,5 +1,41 @@
 use super::*;
 
+const DISABLED_NOTICE: &str = "builtin:disabled-shortcut";
+
+pub(super) fn disabled_notice() -> SearchItem {
+    use dotools_protocol::{ActionSpec, ItemId, ItemTarget};
+    SearchItem {
+        id: ItemId::new(DISABLED_NOTICE),
+        kind: ItemKind::BuiltinCommand,
+        target: ItemTarget::Builtin {
+            command_id: DISABLED_NOTICE.into(),
+        },
+        title: crate::messages::disabled_trigger().into(),
+        subtitle: Some(crate::messages::manage_trigger().into()),
+        launch_preview: None,
+        launch_manifest_digest: None,
+        shortcut_label: None,
+        icon: None,
+        badge: None,
+        source_hint: None,
+        pinned: false,
+        stale: false,
+        primary_action: ActionSpec::PromptHandover {
+            message: crate::messages::manage().into(),
+        },
+        secondary_actions: Vec::new(),
+    }
+}
+
+pub(super) fn search_title(item: &SearchItem) -> String {
+    if let Some(label) = &item.shortcut_label
+        && !label.keywords.is_empty()
+    {
+        return format!("{} · {}", item.title, label.keywords);
+    }
+    item.title.clone()
+}
+
 pub(super) fn search_subtitle(item: &SearchItem) -> String {
     if item.kind == ItemKind::Calculator {
         return if item.badge.as_deref() == Some("≈") {
@@ -25,6 +61,7 @@ pub(super) fn search_subtitle(item: &SearchItem) -> String {
     let subtitle = item
         .launch_preview
         .as_deref()
+        .or_else(|| item.shortcut_label.as_ref()?.destination.as_deref())
         .or(item.subtitle.as_deref())
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned)
@@ -77,11 +114,23 @@ impl LauncherWindow {
     /// Non-blocking item activation off GPUI UI thread.
     pub(super) fn activate_item(&mut self, item: SearchItem, cx: &mut Context<Self>) {
         let id = item.id.clone();
-        if !self.is_visible()
-            || self.state.view != LauncherView::Search
-            || self.queries.pending
-            || !self.activating.insert(id.clone())
-        {
+        if !self.is_visible() || self.state.view != LauncherView::Search || self.queries.pending {
+            return;
+        }
+        if id.0 == DISABLED_NOTICE && item.kind == ItemKind::BuiltinCommand {
+            self.shortcuts.open_list();
+            self.tab_inputs.insert(
+                LauncherView::Shortcuts,
+                self.search_input
+                    .read(cx)
+                    .committed_text()
+                    .trim()
+                    .to_owned(),
+            );
+            self.switch_view(LauncherView::Shortcuts, cx);
+            return;
+        }
+        if !self.activating.insert(id.clone()) {
             return;
         }
         // A late completion must not dismiss a new query or a reopened window.
