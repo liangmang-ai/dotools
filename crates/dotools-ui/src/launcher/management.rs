@@ -1,8 +1,8 @@
 //! Local shortcut management, kept separate from the new-shortcut draft.
 use super::{
     LauncherView, LauncherWindow,
-    approval_details::{describe, field, permissions, quote},
     controls::scroll,
+    plugin_details::{describe, field, permissions, quote},
 };
 use dotools_core::ShortcutChange;
 use dotools_protocol::{
@@ -521,7 +521,7 @@ impl LauncherWindow {
             PluginStatus::Active => "启用",
             PluginStatus::Disabled => "停用",
             PluginStatus::Deleted => "已删除",
-            PluginStatus::PendingApproval => "待审批",
+            PluginStatus::PendingApproval => "旧版未启用",
             PluginStatus::Quarantined => "已隔离",
         };
         let mut controls = bar().child(label(format!(

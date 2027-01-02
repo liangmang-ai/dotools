@@ -37,6 +37,19 @@ fn automatic_creation_limit_is_client_scoped_and_covers_drafts() {
         m.create_plugin(A, &low(), false).unwrap_err().code,
         ErrorCode::QuotaExceeded
     );
+    assert_eq!(
+        m.create_plugin(A, &high(), false).unwrap_err().code,
+        ErrorCode::QuotaExceeded
+    );
+    mutated(m.delete_plugin(A, "app0", 1).unwrap());
+    mutated(
+        m.create_plugin(A, &shortcut("another", "another").to_string(), false)
+            .unwrap(),
+    );
+    assert_eq!(
+        m.restore_plugin(B, "app0", 2, None).unwrap_err().code,
+        ErrorCode::QuotaExceeded
+    );
     assert!(matches!(
         m.create_plugin(B, &low(), false).unwrap(),
         IpcPayload::PluginMutated { .. }

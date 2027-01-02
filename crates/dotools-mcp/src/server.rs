@@ -110,8 +110,41 @@ impl McpServer {
             Err(e) => Err(e),
         };
         Ok(match result {
-            Ok(payload) => CallToolResult::structured(json!(payload)),
-            Err(error) => CallToolResult::structured_error(json!(error)),
+            Ok(payload) => {
+                let mut data = json!(payload);
+                if let IpcPayload::PluginMutated {
+                    record, previous, ..
+                } = &payload
+                {
+                    use dotools_protocol::PluginStatus;
+                    data["revision"] = json!(record.active_revision);
+                    let mut undo = match previous {
+                        None if record.active_revision == 1 => json!({"tool":"delete_plugin"}),
+                        None => json!({"tool":"get_activity"}),
+                        Some(old) if old.status == PluginStatus::Deleted => {
+                            json!({"tool":"delete_plugin"})
+                        }
+                        Some(old) if request.name == "toggle_plugin" => json!({
+                            "tool":"toggle_plugin", "enabled":old.status == PluginStatus::Active,
+                        }),
+                        Some(old) => json!({
+                            "tool":"restore_plugin", "target_revision":old.revision,
+                            "restores_as":"active",
+                        }),
+                    };
+                    undo["plugin_id"] = json!(record.id);
+                    if undo["tool"] != "get_activity" {
+                        undo["expected_revision"] = json!(record.active_revision);
+                    }
+                    data["rollback"] = undo;
+                }
+                CallToolResult::structured(data)
+            }
+            Err(error) => {
+                let mut data = json!(error);
+                data["suggestion"] = json!(error.recovery_hint());
+                CallToolResult::structured_error(data)
+            }
         })
     }
 }
@@ -120,7 +153,7 @@ impl ServerHandler for McpServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_resources().enable_tools().build())
             .with_server_info(Implementation::new("dotools", env!("CARGO_PKG_VERSION")))
-            .with_instructions("Local DoTools host. Call get_plugin_schema or read dotools://schema/plugin before writing a manifest. Test raw manifests with test_plugin before saving. Approval decisions are made in the native UI. Use operation_id to check status. Data read here may be forwarded to a remote AI provider.")
+            .with_instructions("Local DoTools host. Call get_plugin_schema or read dotools://schema/plugin before writing a manifest. Test raw manifests with test_plugin before saving. Changes take effect immediately unless the host is read-only. Check get_activity before restoring a revision. Use operation_id to check status. Data read here may be forwarded to a remote AI provider.")
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {

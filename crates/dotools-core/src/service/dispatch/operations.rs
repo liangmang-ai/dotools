@@ -4,7 +4,6 @@ use dotools_storage::PluginStore;
 
 impl Request<'_> {
     pub(super) fn get_operation(&self, operation_id: String) -> DomainResult<IpcPayload> {
-        self.service.expire_approvals()?;
         let op = self
             .service
             .storage
@@ -25,7 +24,6 @@ impl Request<'_> {
     }
 
     pub(super) fn list_pending_operations(&self) -> DomainResult<IpcPayload> {
-        self.service.expire_approvals()?;
         let operations = self
             .service
             .storage
@@ -34,21 +32,10 @@ impl Request<'_> {
     }
 
     pub(super) fn cancel_operation(&self, operation_id: String) -> DomainResult<IpcPayload> {
-        // Atomically cancel operation and any pending approval in one IMMEDIATE transaction.
         let updated = self
             .service
             .storage
-            .cancel_operation_and_approval(&operation_id, self.client)?;
-        self.service.plugins.notify_approval_change();
-        let candidate = self.service.storage.paths().candidate_file(&operation_id);
-        if candidate.is_file()
-            && let Err(err) = std::fs::remove_file(&candidate)
-        {
-            tracing::warn!(
-                operation_id = %operation_id,
-                "failed removing cancelled candidate file: {err}"
-            );
-        }
+            .cancel_operation(&operation_id, self.client)?;
         if let Ok(mut map) = self.service.active_cancellations.lock()
             && let Some(tx) = map.remove(&operation_id)
         {

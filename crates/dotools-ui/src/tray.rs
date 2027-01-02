@@ -15,9 +15,7 @@ use tray_icon::{
 #[derive(Debug, Clone)]
 pub struct TrayMenuIds {
     pub open_id: String,
-    pub approvals_id: String,
-    pub mcp_id: String,
-    pub diagnostics_id: String,
+    pub settings_id: String,
     pub quit_id: String,
 }
 
@@ -87,7 +85,6 @@ pub struct HostShellHandles {
     pub(crate) toggle_hotkey_id: Arc<AtomicU32>,
     pub _tray_icon: Option<TrayIcon>,
     pub menu_ids: Option<TrayMenuIds>,
-    approval_item: Option<MenuItem>,
     open_item: Option<MenuItem>,
 }
 
@@ -100,10 +97,9 @@ impl HostShellHandles {
             mgr.map(|m| Box::new(m) as Box<dyn HotkeyRegistrar>),
             configured,
         );
-        if let Some((icon, ids, approvals, open)) = build_tray_icon(&shell.open_label()) {
+        if let Some((icon, ids, open)) = build_tray_icon(&shell.open_label()) {
             shell._tray_icon = Some(icon);
             shell.menu_ids = Some(ids);
-            shell.approval_item = Some(approvals);
             shell.open_item = Some(open);
         }
         shell
@@ -117,7 +113,7 @@ impl HostShellHandles {
             .ok()
             .filter(|key| registrar.as_ref().is_some_and(|mgr| mgr.register(*key)));
         if active.is_none() {
-            tracing::warn!("launcher hotkey unavailable; choose a replacement in Diagnostics");
+            tracing::warn!("launcher hotkey unavailable; choose a replacement in Settings");
         }
         Self {
             registrar,
@@ -125,7 +121,6 @@ impl HostShellHandles {
             toggle_hotkey_id: Arc::new(AtomicU32::new(active.map_or(0, |k| k.id()))),
             _tray_icon: None,
             menu_ids: None,
-            approval_item: None,
             open_item: None,
         }
     }
@@ -182,50 +177,22 @@ impl HostShellHandles {
         self.publish(Some(key));
         Ok(key_name(key))
     }
-
-    pub(crate) fn update_approval_count(&self, count: usize) {
-        let text = if count == 0 {
-            "待审批列表".to_owned()
-        } else {
-            format!("待审批列表 ({count})")
-        };
-        if let Some(item) = &self.approval_item {
-            item.set_text(&text);
-        }
-        if let Some(icon) = &self._tray_icon {
-            let tooltip = if count == 0 {
-                "DoTools".to_owned()
-            } else {
-                format!("DoTools · {count} 项待审批")
-            };
-            if let Err(error) = icon.set_tooltip(Some(tooltip)) {
-                tracing::debug!("cannot update approval tooltip: {error}");
-            }
-        }
-    }
 }
 
-fn build_tray_icon(open_label: &str) -> Option<(TrayIcon, TrayMenuIds, MenuItem, MenuItem)> {
+fn build_tray_icon(open_label: &str) -> Option<(TrayIcon, TrayMenuIds, MenuItem)> {
     let menu = Menu::new();
     let open = MenuItem::new(open_label, true, None);
-    let approvals = MenuItem::new("待审批列表", true, None);
-    let mcp = MenuItem::new("MCP 配置与权限", true, None);
-    let diagnostics = MenuItem::new("诊断与状态", true, None);
+    let settings = MenuItem::new("设置", true, None);
     let quit = MenuItem::new("退出 DoTools", true, None);
     let sep = PredefinedMenuItem::separator();
 
-    if menu
-        .append_items(&[&open, &approvals, &mcp, &diagnostics, &sep, &quit])
-        .is_err()
-    {
+    if menu.append_items(&[&open, &settings, &sep, &quit]).is_err() {
         return None;
     }
 
     let ids = TrayMenuIds {
         open_id: open.id().0.clone(),
-        approvals_id: approvals.id().0.clone(),
-        mcp_id: mcp.id().0.clone(),
-        diagnostics_id: diagnostics.id().0.clone(),
+        settings_id: settings.id().0.clone(),
         quit_id: quit.id().0.clone(),
     };
 
@@ -239,7 +206,7 @@ fn build_tray_icon(open_label: &str) -> Option<(TrayIcon, TrayMenuIds, MenuItem,
         .with_menu(Box::new(menu))
         .build()
     {
-        Ok(tray) => Some((tray, ids, approvals, open)),
+        Ok(tray) => Some((tray, ids, open)),
         Err(e) => {
             tracing::warn!("system tray icon unavailable: {e}");
             None

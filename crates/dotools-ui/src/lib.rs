@@ -42,12 +42,8 @@ impl TrayMenuIds {
     fn action(&self, id: &str) -> Option<ShellEvent> {
         if id == self.open_id {
             Some(ShellEvent::Open(None))
-        } else if id == self.approvals_id {
-            Some(ShellEvent::Open(Some(LauncherView::Approvals)))
-        } else if id == self.mcp_id {
-            Some(ShellEvent::Open(Some(LauncherView::Mcp)))
-        } else if id == self.diagnostics_id {
-            Some(ShellEvent::Open(Some(LauncherView::Diagnostics)))
+        } else if id == self.settings_id {
+            Some(ShellEvent::Open(Some(LauncherView::Settings)))
         } else if id == self.quit_id {
             Some(ShellEvent::Quit)
         } else {
@@ -382,9 +378,7 @@ mod tests {
         let (menus, menu_rx) = crossbeam_channel::unbounded();
         let ids = TrayMenuIds {
             open_id: "show".into(),
-            approvals_id: "approvals".into(),
-            mcp_id: "mcp".into(),
-            diagnostics_id: "diagnostics".into(),
+            settings_id: "settings".into(),
             quit_id: "quit".into(),
         };
         let selected = super::Arc::new(super::AtomicU32::new(7));
@@ -426,12 +420,7 @@ mod tests {
             .unwrap();
         for (id, expected) in [
             ("show", ShellEvent::Open(None)),
-            ("mcp", ShellEvent::Open(Some(LauncherView::Mcp))),
-            ("approvals", ShellEvent::Open(Some(LauncherView::Approvals))),
-            (
-                "diagnostics",
-                ShellEvent::Open(Some(LauncherView::Diagnostics)),
-            ),
+            ("settings", ShellEvent::Open(Some(LauncherView::Settings))),
             ("quit", ShellEvent::Quit),
         ] {
             menus.send(MenuEvent { id: id.into() }).unwrap();
@@ -501,7 +490,7 @@ mod tests {
         let mut st = LauncherState::default();
         st.set_results(vec![sample_item("1", "Safari")]);
         st.ime.set_text("saf");
-        st.view = LauncherView::Approvals;
+        st.view = LauncherView::Settings;
         st.actions_panel_open = true;
         st.ime.replace_and_mark_text_in_utf16_range(None, "a", None);
 

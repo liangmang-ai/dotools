@@ -504,14 +504,14 @@ async fn long_hide_reloads_reminders(cx: &mut TestAppContext) {
 #[gpui::test]
 fn long_hide_reloads_diagnostics(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx);
-    view.update(cx, |v, cx| v.switch_view(LauncherView::Diagnostics, cx));
+    view.update(cx, |v, cx| v.switch_view(LauncherView::Settings, cx));
     wait_for(&view, cx, |v| v.diagnostics.is_some());
     reopen_after_long_hide(&view, cx);
     assert_eq!(
         view.read_with(cx, |v, _| v.state.view),
         LauncherView::Search
     );
-    view.update(cx, |v, cx| v.switch_view(LauncherView::Diagnostics, cx));
+    view.update(cx, |v, cx| v.switch_view(LauncherView::Settings, cx));
     wait_for(&view, cx, |v| v.diagnostics.is_some());
 }
 
@@ -534,7 +534,7 @@ fn hotkey_conflict_offers_a_replacement_in_diagnostics(cx: &mut TestAppContext) 
     let (view, cx) = setup(cx);
     assert_eq!(
         view.read_with(cx, |v, _| v.state.view),
-        LauncherView::Diagnostics
+        LauncherView::Settings
     );
     wait_for(&view, cx, |v| v.diagnostics.is_some());
     let notices = cx.delivered_system_notifications();
@@ -551,7 +551,7 @@ fn hotkey_conflict_offers_a_replacement_in_diagnostics(cx: &mut TestAppContext) 
     cx.run_until_parked();
     assert_eq!(
         view.read_with(cx, |v, _| v.state.view),
-        LauncherView::Diagnostics
+        LauncherView::Settings
     );
     assert!(cx.debug_bounds("launcher-input").is_none());
     assert!(cx.debug_bounds("hotkey-input").is_some());
@@ -619,7 +619,7 @@ fn diagnostics_can_repair_or_remove_a_previous_login_item(cx: &mut TestAppContex
         state.replace(LoginState::Previous(
             r#""C:\DoTools old\dotools.exe" --hidden"#.into(),
         ));
-        view.update(cx, |v, cx| v.switch_view(LauncherView::Diagnostics, cx));
+        view.update(cx, |v, cx| v.switch_view(LauncherView::Settings, cx));
         cx.run_until_parked();
         let button = cx.debug_bounds(action).unwrap().center();
         cx.simulate_click(button, Default::default());
@@ -684,7 +684,7 @@ fn first_reminder_offers_login_startup_without_enabling_it(cx: &mut TestAppConte
     let later = cx.debug_bounds("login-later").unwrap().center();
     cx.simulate_click(later, Default::default());
     assert!(!enabled.get());
-    view.update(cx, |v, cx| v.switch_view(LauncherView::Diagnostics, cx));
+    view.update(cx, |v, cx| v.switch_view(LauncherView::Settings, cx));
     cx.run_until_parked();
     let toggle = cx.debug_bounds("toggle-login").unwrap().center();
     cx.simulate_click(toggle, Default::default());
@@ -924,6 +924,17 @@ fn keyboard_copy_and_reminder_confirmation_do_not_launch_search_results(cx: &mut
     cx.simulate_keystrokes("ctrl-enter");
     wait_for(&view, cx, |v| v.reminder_page.items.is_empty());
     cx.read(|app| assert!(app.global::<Fixture>().launches.try_recv().is_err()));
+}
+
+pub(super) fn accessibility_nodes(cx: &mut gpui::VisualTestContext) -> Vec<serde_json::Value> {
+    let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
+    let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
+    tree["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|node| node["aria"].clone())
+        .collect()
 }
 
 pub(super) fn settle_query(cx: &mut VisualTestContext) {

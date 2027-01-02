@@ -45,7 +45,7 @@ fn manifest(app_id: &str) -> String {
 }
 
 #[tokio::test]
-async fn an_app_from_search_can_be_approved_and_launched_by_id() {
+async fn an_app_from_search_can_be_installed_and_launched_by_id() {
     let (service, desktop, _) = make_service(false);
     let app = DiscoveredApp {
         app_id: "app:notes".into(),
@@ -78,16 +78,13 @@ async fn an_app_from_search_can_be_approved_and_launched_by_id() {
     };
     assert!(path.is_empty());
     assert_eq!(app_id, "app:notes");
-    let IpcPayload::ApprovalPending { approval, .. } = service
+    let IpcPayload::PluginMutated { .. } = service
         .plugins
         .create_plugin(MutationContext::new("client"), &manifest(app_id), false)
         .unwrap()
     else {
         panic!()
     };
-    service
-        .decide_approval_ui(&approval.operation_id, true)
-        .unwrap();
     let (_, outcome, _) = service
         .run_plugin_by_id("host_ui", "quick-notes", "")
         .await
@@ -183,7 +180,7 @@ async fn diagnostics_show_truncation_only_to_clients_with_file_access() {
 }
 
 #[test]
-fn unknown_app_never_reaches_the_approval_queue() {
+fn unknown_app_cannot_be_installed() {
     let (service, _, _) = make_service(false);
     assert!(
         service
@@ -195,11 +192,11 @@ fn unknown_app_never_reaches_the_approval_queue() {
             )
             .is_err()
     );
-    assert!(service.list_pending_approvals_ui().unwrap().is_empty());
+    assert!(service.list_shortcuts_ui(false).unwrap().is_empty());
 }
 
 #[test]
-fn interpreter_and_script_targets_are_rejected_before_approval() {
+fn interpreter_and_script_targets_are_rejected_before_installation() {
     let (service, _, _) = make_service(false);
     let mut interpreter = manifest("app:terminal");
     let app = DiscoveredApp {
@@ -225,7 +222,7 @@ fn interpreter_and_script_targets_are_rejected_before_approval() {
         interpreter = value.to_string();
         assert!(create(&interpreter).is_err(), "{ext}");
     }
-    assert!(service.list_pending_approvals_ui().unwrap().is_empty());
+    assert!(service.list_shortcuts_ui(false).unwrap().is_empty());
 }
 
 #[test]
@@ -282,16 +279,13 @@ async fn running_app_policies_continue_to_the_next_workflow_step() {
             {"id":"launch", "action":launch},
             {"id":"continue", "action":{"type":"notify","title":"ready","body":"ok"}}
         ]});
-        let IpcPayload::ApprovalPending { approval, .. } = service
+        let IpcPayload::PluginMutated { .. } = service
             .plugins
             .create_plugin(MutationContext::new("client"), &m.to_string(), false)
             .unwrap()
         else {
-            panic!("approval required")
+            panic!("direct mutation required")
         };
-        service
-            .decide_approval_ui(&approval.operation_id, true)
-            .unwrap();
         let (_, outcome, _) = service
             .run_plugin_by_id("host_ui", "quick-notes", "")
             .await

@@ -28,26 +28,26 @@
 
 - **Rust + GPUI 0.3 原生界面**使用 SQLite 和隔离的 QuickJS Worker，无需 Electron、Chromium 或 Node.js 运行时。[性能基准](./benchmarks/README.md)分别测量搜索、事件转发和空闲内存。
 - **零云端服务端**：数据、搜索索引、快捷指令和审计记录全部保存在本机。
-- **保守隐私默认**：剪贴板历史默认关闭；高危权限与插件修改必须经过原生 UI 人工审批。
+- **本地执行与隐私**。剪贴板历史默认关闭。接入的 AI 可直接创建、修改和运行允许的动作。需要暂停时，在「设置」打开 MCP 只读开关。
 
 > **[v0.1.0 开发者预览版](https://github.com/liangmang-ai/dotools/releases/tag/v0.1.0)** 面向测试用户。界面以中文为主，安装限制见下方「快速开始」，验证范围见功能矩阵。
 
 ---
 
-## 搜索与审批演示
+## 搜索与快捷指令
 
 输入 `studio`，用方向键选中 Studio Calendar，按回车启动。接着试着向 AI 提出这个请求。
 
 > 帮我建一个快捷指令，以后输入 `nt` 就打开 Studio Notes。
 
-在「审批」中核对请求方、目标应用和启动参数，确认后点「批准」。回到「搜索」输入 `nt`，选中「快速打开工作笔记」并按回车。
+通过校验后立即生效。回到搜索，输入 `nt`，选中快捷指令并按回车。可在「快捷指令」中检查、锁定或恢复版本。
+
+<details>
+<summary>旧版演示（含当前已移除的审批界面）</summary>
 
 ![搜索 Studio 应用、审批快捷指令并用 nt 运行](./docs/assets/dotools-demo.gif)
 
 这段 16 秒演示来自 **DoTools v0.1.0 开发版**（Windows，`2bf0def`）的实际窗口。使用独立临时资料，`demo-ai` 请求和应用启动均由测试程序模拟。
-
-<details>
-<summary>查看搜索与审批静态截图</summary>
 
 ![搜索结果和快捷键](./docs/assets/dotools-search.png)
 
@@ -91,7 +91,7 @@ cargo build --release --locked
 
 ### 2. 不用 AI，先体验原生启动器
 
-1. 默认按下 **`Alt + Space`**。若热键冲突，通过系统托盘打开「诊断与状态」，在「启动热键」栏输入组合键（如 `Ctrl+Shift+K`）并按回车。注册成功后立即生效，重启后保留。
+1. 默认按下 **`Alt + Space`**。若热键冲突，通过系统托盘打开「设置」，在「启动热键」栏输入组合键（如 `Ctrl+Shift+K`）并按回车。注册成功后立即生效，重启后保留。
 2. 输入 `=12*34`，即时得出 `408`，按 `Enter` 复制结果；
 3. 输入应用或桌面文件的中文、全拼或拼音首字母（如 `xm` → 项目）快速打开；
 4. 打开右上角 DT 菜单，选择「快捷指令」，在各字段内直接填写名称、关键词和 HTTPS 地址，按回车创建。
@@ -103,8 +103,8 @@ cargo build --release --locked
 | 搜索、剪贴板、管理指令列表 | 顶部搜索框，仅用于搜索或筛选 | 执行搜索结果或复制选中记录，管理指令列表通过按钮操作 |
 | 快捷指令新建、编辑 | 名称、触发条件、网址或动作各有独立输入框 | 新建时提交，编辑时先核对变更，确认后才写入 |
 | 提醒 | 提醒列表内填写快速提醒标题，指定时间或周期时分别填写标题、时间、时区 | 快速创建 10 分钟后提醒，或保存当前表单 |
-| 诊断 | 启动热键栏 | 保存组合键 |
-| 审批、MCP、历史与确认页 | 不显示输入框 | 审批列表可查看选中项，敏感操作仍需明确确认 |
+| 设置 | 启动热键栏 | 保存组合键 |
+| 历史与确认页 | 不显示输入框 | 查看记录或确认当前选择 |
 
 启动器默认索引桌面。需要同时搜索其他目录时，在启动宿主时传入一个或多个
 `--index-dir`，例如 `dotools --index-dir "D:\资料" --index-dir "D:\文档"`。
@@ -114,7 +114,7 @@ cargo build --release --locked
 
 **方式 A — 原生界面 / CLI 一键接入（推荐）**：
 
-- 打开 DoTools 界面，切换到顶部 **「MCP」** 标签页，直接点击 Codex / Claude Desktop / Cursor / Claude Code 右侧的 **「一键接入」**（自动识别当前可执行文件路径并原子写入，原配置文件自动生成 `.dotools.bak` 备份；也可点击「复制片段」手动粘贴）；
+- 打开 DoTools 界面，从 DT 菜单进入 **「设置」** 的 AI 接入区域，直接点击 Codex / Claude Desktop / Cursor / Claude Code 右侧的 **「一键接入」**（自动识别当前可执行文件路径并原子写入，原配置文件自动生成 `.dotools.bak` 备份；也可点击「复制片段」手动粘贴）；
 - 或在终端执行：
 
 ```bash
@@ -124,7 +124,7 @@ dotools mcp install --target cursor --dry-run   # 预览将要写入的配置，
 dotools mcp snippet --target claude-desktop     # 输出可直接粘贴的配置片段
 ```
 
-> 同一个 **「MCP」** 标签页还内置了 **全局 MCP 只读总开关**（一键暂停所有 AI 写入/执行工具，亦可通过 `DOTOOLS_MCP_READ_ONLY=1` 或 `DOTOOLS_MCP_ALLOW_WRITES=0` 环境变量强制锁定）与 **分客户端隐私权限开关**（历史、剪贴板读写、提醒正文/写入、文件搜索）。
+> **「设置」**还内置了 **全局 MCP 只读总开关**（一键暂停所有 AI 写入/执行工具，亦可通过 `DOTOOLS_MCP_READ_ONLY=1` 或 `DOTOOLS_MCP_ALLOW_WRITES=0` 环境变量强制锁定）与 **分客户端隐私权限开关**（历史、剪贴板读写、提醒正文/写入、文件搜索）。
 
 **方式 B — 手动写入配置**：
 
@@ -149,7 +149,17 @@ args = ["mcp", "--client-name", "codex", "--auto-wake"]
 }
 ```
 
-> 开启 `--auto-wake` 后，如果 DoTools 尚未启动，MCP 代理会自动以 `--hidden` 托盘模式唤醒原生宿主，确保所有高危变更都可立即在原生审批中心确认。
+> 开启 `--auto-wake` 后，如果 DoTools 尚未启动，MCP 代理会自动以 `--hidden` 托盘模式唤醒原生宿主。
+
+### 检查与恢复
+
+在「设置 → 高级 / 状态」查看宿主信息。AI 可调用 `get_diagnostics` 查看热键、通知和索引状态，用 `get_activity` 查询当前身份的最近运行与审计事件。传入 `plugin_id` 可查看保留的修订。用 `test_plugin` 模拟动作，按错误码和建议修正参数，再用当前 `expected_revision` 提交或调用 `restore_plugin` 恢复旧版本。恢复配置无法撤回已发送的通知或已经打开的应用。
+
+宿主运行时，使用 `dotools diag` 查看状态。要查看已接入客户端的活动，在本机从其配置中取出名称与槽位，替换下列示例的占位符。
+
+```sh
+dotools diag --activity --client-name codex --identity-slot "<UUID>" --plugin-id "<plugin-id>"
+```
 
 ---
 
@@ -175,11 +185,11 @@ AI 可以通过工具 `get_plugin_schema` 或资源 `dotools://schema/plugin` �
 
 > 「10 分钟后提醒我起身活动一下，顺便把每天 18:00 的日报提醒也加上（时区 `Asia/Shanghai`）。」
 
-DoTools 会将提醒及触发记录保存在本地。**到点发送通知需要 DoTools 正在运行**，退出程序或关机期间无法按时通知。「提醒」页首次显示活跃提醒时会询问是否开启登录启动。默认关闭，可随时在「诊断与状态」中更改。
+DoTools 会将提醒及触发记录保存在本地。**到点发送通知需要 DoTools 正在运行**，退出程序或关机期间无法按时通知。「提醒」页首次显示活跃提醒时会询问是否开启登录启动。默认关闭，可随时在「设置」中更改。
 
 macOS 会在首次创建提醒后询问通知权限。等待授权或通知被关闭时，已到期的提醒留在本地等待，不消耗重试次数。可在「系统设置 → 通知 → DoTools」允许通知，回到「提醒」页刷新权限状态。
 
-Windows 将当前程序和数据目录登记到当前用户的启动项，登录后在托盘运行。移动或升级便携版后，在「诊断与状态」核对原登录项，选择「改为当前程序」可更新启动路径和数据目录，选择「移除」可关闭登录启动。macOS 13 及以上版本请从已签名的 `DoTools.app` 使用默认数据目录启动，如系统提示，请在「系统设置 → 通用 → 登录项」中批准。
+Windows 将当前程序和数据目录登记到当前用户的启动项，登录后在托盘运行。移动或升级便携版后，在「设置」核对原登录项，选择「改为当前程序」可更新启动路径和数据目录，选择「移除」可关闭登录启动。macOS 13 及以上版本请从已签名的 `DoTools.app` 使用默认数据目录启动，如系统提示，请在「系统设置 → 通用 → 登录项」中批准。
 
 ### 场景 3：声明式多步工作流 & 社区插件开发
 
@@ -199,14 +209,14 @@ dotools plugin pack ./my-shortcut --out ./my-shortcut.bundle.json
 
 - **单宿主架构与编译期隔离**：`dotools-mcp` 在编译期严禁依赖 `dotools-core` 或 `dotools-storage`（由 CI 检查 `cargo tree` 强制保证），所有请求经 OS 验证的本地 IPC（macOS `0700`/`0600` UDS UID/PID 校验、Windows Named Pipe 当前用户 DACL + 双向 SID/PID 校验）转发至唯一权威宿主。
 - **身份与授权**。用一键接入或新生成的配置片段为每个客户端创建独立的 `--identity-slot`。首次连接将随机凭证写入 macOS 钥匙串或 Windows 凭据管理器。更新路径会保留原槽位，重启后可继续操作自己的提醒和草稿。旧配置请执行一次更新。没有槽位的手写配置及单次 CLI 仍使用临时身份。
-- **恢复旧身份**。在目标 AI 客户端调用 `get_diagnostics`，核对 `report.connected_mcp_clients` 中的 ID。在十分钟内打开 DoTools 的 MCP 页面，点击「刷新」，从新 ID 发起「关联已有身份」，核对同名旧 ID 后确认。新会话从下次请求起使用旧身份的全部权限和数据。「解除关联」恢复新会话原有权限和数据。只读开关依然有效。只有已记录名称且同名的身份可关联。旧记录没有名称或无法确认两个 ID 时，请分别授权。
+- **恢复旧身份**。在目标 AI 客户端调用 `get_diagnostics`，核对 `report.connected_mcp_clients` 中的 ID。在十分钟内打开 DoTools 的设置页，点击「刷新」，从新 ID 发起「关联已有身份」，核对同名旧 ID 后确认。新会话从下次请求起使用旧身份的全部权限和数据。「解除关联」恢复新会话原有权限和数据。只读开关依然有效。只有已记录名称且同名的身份可关联。旧记录没有名称或无法确认两个 ID 时，请分别授权。
 - **凭证边界**。配置只保存槽位标识，宿主只保存派生 ID 和关联。请勿在客户端间复制整套配置。仅靠名称无法继承身份。不能防范可访问同一账户凭据库和配置或能改写本地数据库的程序。超过 90 天未连接、无授权变更、关联和业务数据的会话会自动清理。
 - **外部 AI 服务商提示**：DoTools 本身无任何云端服务；但当你将外部云端 AI 客户端接入 `dotools mcp` 时，该客户端读取到的授权结果可能会被发送到其自身的远端模型服务商。
 - **默认最小披露**：
   - 剪贴板历史默认**关闭**；手动开启后自动过滤密码管理器敏感标记，重复轮询相同内容不会延长过期时间；
   - 默认 MCP 客户端无法读取剪贴板历史、最近启动历史或**其他客户端创建的提醒标题与正文**；
-  - 任何高危权限（启动应用、打开本地路径、读写剪贴板等）与删除/更新变更均须在原生审批中心手动批准；AI 严禁启用 `shell_exec` 或任意外部程序权限；
-  - 为防止未绑定源码哈希的脚本执行，v0.1.0 已在宿主侧主动关闭 L2 JS 插件激活与运行（离线 `validate` / `pack` 与独立 Worker 测试仍可用），待 M2 完整代码级审批上线后开放。
+  - AI 可以直接执行已允许的本地操作。宿主检查权限、锁定状态、参数和修订号，拒绝 `shell_exec` 与任意外部程序权限；
+  - 为防止未绑定源码哈希的脚本执行，v0.1.0 已在宿主侧主动关闭 L2 JS 插件激活与运行（离线 `validate` / `pack` 与独立 Worker 测试仍可用）。
 
 ---
 
@@ -218,13 +228,13 @@ dotools plugin pack ./my-shortcut --out ./my-shortcut.bundle.json
 |---|---|---|---|
 | GPUI 窗口、托盘、热键与中文输入 | 已实现 | [窗口按键和热键冲突](./crates/dotools-ui/src/launcher/window_tests.rs) · [光标与粘贴](./crates/dotools-ui/src/launcher/editor_tests.rs) | 无头窗口测试使用模拟输入。仍需实测系统热键、窗口焦点和输入法候选框。 |
 | 应用与文件搜索、历史和计算器 | 已实现 | [本地化名称、拼音和历史](./crates/dotools-search/src/tests.rs) · [即时计算](./crates/dotools-core/src/lib.rs) | 需实测 Finder 和 Windows Shell 对不同语言应用名的返回值。搜索范围取决于索引目录。 |
-| 本地 MCP（4 Resources + 24 Tools）与 `--auto-wake` | 已实现 | [工具路由、`get_plugin_schema` 与自动唤醒](./crates/dotools-mcp/src/tests.rs) | 客户端是否展示资源和工具取决于其 MCP 支持。 |
+| 本地 MCP（4 Resources + 25 Tools）与 `--auto-wake` | 已实现 | [工具路由、`get_plugin_schema` 与自动唤醒](./crates/dotools-mcp/src/tests.rs) | 客户端是否展示资源和工具取决于其 MCP 支持。 |
 | MCP 客户端权限 | 已实现 | [按客户端授权与撤销](./crates/dotools-ui/src/launcher/mcp_tests.rs) | 剪贴板读取和写入需分别授权。显示名称由客户端提供。 |
 | L1 多步工作流 | 已实现 | [通知权限和提交结果](./crates/dotools-plugin/src/tests/execution.rs) · [运行中应用的处理策略](./crates/dotools-core/src/tests/app_launch.rs) | 测试使用模拟平台。实际通知送达和前台切换受系统权限及窗口策略限制。 |
-| 快捷指令管理与原生审批 | 已实现 | [审批前后对比](./crates/dotools-ui/src/launcher/approval_tests.rs) · [锁定、删除与恢复](./crates/dotools-ui/src/launcher/management_tests.rs) | 需实测从托盘或系统通知打开审批页。 |
+| 快捷指令、工作流与设置 | 已实现 | [统一设置](./crates/dotools-ui/src/launcher/settings_tests.rs) · [锁定、删除与恢复](./crates/dotools-ui/src/launcher/management_tests.rs) | 需实测托盘入口与系统授权。 |
 | 本地提醒 | 已实现 | [时区、重启恢复和重试](./crates/dotools-core/src/reminders/tests.rs) | 提醒依赖宿主运行，关机或退出期间无法按时通知。 |
 | 剪贴板历史 | 已实现 | [采集、保留期限与重启](./crates/dotools-core/src/tests/clipboard.rs) | 默认关闭。来源识别和敏感标记依赖系统及复制内容的应用。 |
-| L2 QuickJS 开发工具 | Experimental | [校验与打包](./crates/dotools-cli/src/tests.rs) · [独立 Worker 示例](./scripts/ci-check.sh) | 宿主尚未开放 JS 包安装、代码审批和执行。 |
+| L2 QuickJS 开发工具 | Experimental | [校验与打包](./crates/dotools-cli/src/tests.rs) · [独立 Worker 示例](./scripts/ci-check.sh) | 宿主尚未开放 JS 包安装和执行。 |
 
 ---
 
@@ -237,7 +247,7 @@ flowchart LR
     UI["GPUI 0.3 Native UI (dotools-ui)"] --> HOST
     CLI["Developer CLI (dotools-cli)"] -->|"dev dry-run"| MCP
     HOST --> SEARCH["dotools-search (Pinyin / Tier-1)"]
-    HOST --> PLUGIN["dotools-plugin (L1 Engine & Approvals)"]
+    HOST --> PLUGIN["dotools-plugin (L1 Engine & Revisions)"]
     HOST --> STORAGE["dotools-storage (SQLite WAL + Snapshots)"]
     HOST --> PLATFORM["dotools-platform (macOS / Windows)"]
 ```

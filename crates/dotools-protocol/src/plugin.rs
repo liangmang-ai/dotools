@@ -499,27 +499,6 @@ pub struct DraftRecord {
     pub updated_at: DateTime<Utc>,
 }
 
-impl DraftRecord {
-    /// Checks all 7 PRD §11.4 D1 conditions for approval-free draft iteration.
-    pub fn can_auto_edit(
-        &self,
-        caller_client_id: &str,
-        expected_draft_revision: u64,
-        candidate_is_low_risk: bool,
-        now: DateTime<Utc>,
-    ) -> bool {
-        self.status == DraftStatus::Draft
-            && self.origin == PluginOrigin::AiCreated
-            && !self.locked
-            && !self.user_taken_over
-            && self.revoked_at.is_none()
-            && self.client_id == caller_client_id
-            && self.draft_revision == expected_draft_revision
-            && candidate_is_low_risk
-            && now < self.expires_at
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalStatus {
@@ -543,7 +522,7 @@ pub enum ApprovalAction {
     AuthorizeUrlRun,
 }
 
-/// Asynchronous approval record bound to exact client, base/target revision,
+/// Legacy approval record for reading pre-upgrade requests. Bound to client, revisions,
 /// candidate snapshot, content hash, and requested permissions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalRecord {

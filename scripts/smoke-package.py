@@ -107,6 +107,36 @@ def exercise_proxy(proxy, previous=None):
     run = tool("run_plugin", plugin_id="smoke")
     check(run["outcome"] == "succeeded", "Delay action failed")
 
+    check(created["rollback"]["tool"] == "delete_plugin", "Creation has no earlier snapshot")
+    first = created["revision"]
+    changed = tool("update_plugin", plugin_id="smoke", expected_revision=first,
+                   manifest_json=json.dumps(dict(manifest, name="Changed")))
+    check(changed["revision"] > first and
+          changed["rollback"]["expected_revision"] == changed["revision"],
+          "Update did not return a revision-bound undo action")
+    check(changed["rollback"]["target_revision"] == first, "Incorrect undo revision")
+    restored = tool("restore_plugin", plugin_id="smoke", target_revision=first,
+                    expected_revision=changed["revision"])
+    check(restored["revision"] > changed["revision"] and
+          tool("get_plugin", plugin_id="smoke")["manifest"]["name"] == "Smoke",
+          "Restore did not immediately reinstate the saved snapshot")
+    disabled = tool("toggle_plugin", plugin_id="smoke", enabled=False,
+                    expected_revision=restored["revision"])
+    check(disabled["rollback"]["tool"] == "toggle_plugin" and disabled["rollback"]["enabled"],
+          "Disabling must not restore older content")
+    again = tool("toggle_plugin", plugin_id="smoke", enabled=False,
+                 expected_revision=disabled["revision"], idempotency_key="repeat-off")
+    check(not again["rollback"]["enabled"], "A repeated disable must not suggest enabling")
+    check(again == tool("toggle_plugin", plugin_id="smoke", enabled=False,
+                        expected_revision=disabled["revision"], idempotency_key="repeat-off"),
+          "An idempotent retry must keep the original undo metadata")
+    tool("toggle_plugin", plugin_id="smoke", enabled=True, expected_revision=again["revision"])
+    activity = tool("get_activity", plugin_id="smoke")["activity"]
+    check(activity["runs"] and activity["audit"] and
+          {row["revision"] for row in activity["revisions"]} >=
+          {first, changed["revision"], restored["revision"]},
+          "Run, audit or revision history missing")
+
     # Keep notifications strictly on the simulator. Never request OS delivery.
     manifest.update(id="preview", permissions=[{"kind": "notify"}],
                     triggers=[{"type": "keyword", "keywords": ["dtpreview"]}],

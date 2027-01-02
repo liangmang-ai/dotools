@@ -7,8 +7,8 @@ use dotools_core::{
     McpClientStatus, McpClientTarget, McpWriteGuardStatus,
 };
 use dotools_protocol::{
-    ApprovalRecord, DiagnosticReport, ItemKind, NotificationPermissionStatus, OperationStatus,
-    ReminderDefinition, ReminderDefinitionStatus, ScheduleSpec, SearchItem,
+    DiagnosticReport, ItemKind, NotificationPermissionStatus, ReminderDefinition,
+    ReminderDefinitionStatus, ScheduleSpec, SearchItem,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -34,21 +34,17 @@ const MAX_VISIBLE_SEARCH_ITEMS: usize = 9;
 const CLIPBOARD_PAGE_SIZE: usize = 30;
 const SEARCH_HINT: &str = "搜索应用、文件、快捷指令...";
 const HOTKEY_NOTIFICATION_TAG: &str = "hotkey-conflict";
-const APPROVAL_NOTIFICATION_TAG: &str = "approvals";
 
-#[cfg(all(test, debug_assertions))]
-mod approval_tests;
 #[cfg(all(test, debug_assertions))]
 mod home_tests;
 #[cfg(all(test, debug_assertions))]
 mod list_tests;
+#[cfg(all(test, debug_assertions))]
+mod settings_tests;
 
-mod approval_details;
-mod approvals;
 mod blur;
 mod clipboard;
 mod controls;
-mod diagnostics;
 mod home_grid;
 mod icons;
 mod inline_fields;
@@ -56,13 +52,14 @@ mod management;
 mod mcp;
 mod navigation;
 mod pairing;
+mod plugin_details;
 mod queries;
 mod quick_shortcut;
 mod reminder_details;
 mod reminders;
 mod removals;
 mod search;
-use approval_details::ApprovalDisplayItem;
+mod settings;
 use removals::Removal;
 
 pub struct LauncherWindow {
@@ -108,10 +105,9 @@ pub struct LauncherWindow {
     navigation: navigation::ListNavigation,
     pending_removal: Option<Removal>,
     queries: queries::Queries,
-    approvals: Vec<ApprovalDisplayItem>,
     new_shortcut: Option<dotools_protocol::PluginRecord>,
-    approval_cooldown: bool,
-    _approval_watcher: gpui::Task<()>,
+    status_expanded: bool,
+    _plugin_watcher: gpui::Task<()>,
     _index_watcher: gpui::Task<()>,
     login_state: LoginState,
     login_prompt: bool,
@@ -154,11 +150,11 @@ impl LauncherWindow {
         #[cfg(target_os = "macos")]
         let icon_cache_fd = icons::open_icon_cache_dir_fd(&service.cache_dir_ui()).map(Arc::new);
         search_input.update(cx, |inp, _| inp.set_theme_mode(theme_mode));
-        let mut changes = service.subscribe_approval_changes_ui();
-        let approval_watcher = cx.spawn(async move |this, cx| {
+        let mut changes = service.subscribe_plugin_changes_ui();
+        let plugin_watcher = cx.spawn(async move |this, cx| {
             while changes.changed().await.is_ok() {
                 if this
-                    .update(cx, |view, cx| view.on_approval_change(cx))
+                    .update(cx, |view, cx| view.on_plugin_change(cx))
                     .is_err()
                 {
                     break;
@@ -183,17 +179,13 @@ impl LauncherWindow {
         cx.set_app_identity("ai.liangmang.dotools", "DoTools");
         if let Some(handle) = window.window_handle().downcast::<Self>() {
             cx.on_system_notification_response(move |response, cx| {
-                let target = if response.tag == APPROVAL_NOTIFICATION_TAG {
-                    LauncherView::Approvals
-                } else if response.tag == HOTKEY_NOTIFICATION_TAG {
-                    LauncherView::Diagnostics
-                } else {
+                if response.tag != HOTKEY_NOTIFICATION_TAG {
                     return;
-                };
+                }
                 let _ = handle.update(cx, |view, window, cx| {
                     crate::show_native_window(window, cx);
                     view.on_window_shown(window, cx);
-                    view.switch_view(target, cx);
+                    view.switch_view(LauncherView::Settings, cx);
                 });
             });
         }
@@ -243,9 +235,8 @@ impl LauncherWindow {
             navigation: Default::default(),
             pending_removal: None,
             queries: Default::default(),
-            approvals: Vec::new(),
-            approval_cooldown: false,
-            _approval_watcher: approval_watcher,
+            status_expanded: false,
+            _plugin_watcher: plugin_watcher,
             _index_watcher: index_watcher,
             login_state: LoginState::Unavailable("登录项不可用"),
             login_prompt: false,
@@ -254,22 +245,30 @@ impl LauncherWindow {
             audit_entries: Vec::new(),
         };
         this.refresh_search(cx);
-        this.refresh_approvals();
-        this.update_approval_badge(cx);
         if cx
             .try_global::<crate::ShellGlobal>()
             .is_some_and(|shell| shell.0.active_name().is_none())
         {
-            this.switch_view(LauncherView::Diagnostics, cx);
-            this.state.status_message = Some("热键不可用，请在诊断页更换组合键".into());
+            this.switch_view(LauncherView::Settings, cx);
+            this.state.status_message = Some("热键不可用，请在设置中更换组合键".into());
             cx.show_system_notification(gpui::SystemNotification {
                 tag: HOTKEY_NOTIFICATION_TAG.into(),
                 title: "DoTools · 启动热键未注册".into(),
-                body: "组合键可能被占用。点击通知或通过托盘打开诊断页更换。".into(),
+                body: "组合键可能被占用。点击通知或通过托盘打开设置更换。".into(),
                 actions: Vec::new(),
             });
         }
         this
+    }
+
+    fn on_plugin_change(&mut self, cx: &mut Context<Self>) {
+        if self.new_shortcut.is_none() {
+            self.new_shortcut = self.service.take_new_shortcut_ui();
+        }
+        if self.is_visible() && self.state.view == LauncherView::Search {
+            self.refresh_search(cx);
+        }
+        cx.notify();
     }
 
     pub fn is_visible(&self) -> bool {
@@ -287,7 +286,7 @@ impl LauncherWindow {
             LauncherView::Shortcuts => self.shortcuts.editing(),
             LauncherView::Reminders if self.reminder_page.editor.is_some() => true,
             LauncherView::Reminders if self.reminder_page.busy => false,
-            LauncherView::Reminders | LauncherView::Diagnostics => self
+            LauncherView::Reminders | LauncherView::Settings => self
                 .tab_inputs
                 .get(&self.state.view)
                 .is_some_and(|value| !value.is_empty()),
@@ -300,8 +299,6 @@ impl LauncherWindow {
         let was_visible = self.is_visible();
         self.trim_task = None;
         self.window_appearance = window.appearance();
-        self.refresh_approvals();
-        self.update_approval_badge(cx);
         self.mcp.guard = self.service.mcp_write_guard();
 
         if !was_visible {
@@ -418,15 +415,12 @@ impl LauncherWindow {
             if self.state.view == LauncherView::Reminders {
                 self.state.status_message = None;
             }
+            self.status_expanded = false;
             self.state.view = view;
             self.restore_tab_input(cx);
         }
         self.state.actions_panel_open = false;
         match view {
-            LauncherView::Approvals => {
-                self.refresh_approvals();
-                self.update_approval_badge(cx);
-            }
             LauncherView::QuickShortcutForm => self.state.status_message = None,
             _ => {
                 self.reload_tab_data(cx);
@@ -441,7 +435,7 @@ impl LauncherWindow {
     fn reload_tab_data(&mut self, cx: &mut Context<Self>) {
         if matches!(
             self.state.view,
-            LauncherView::Diagnostics | LauncherView::Reminders
+            LauncherView::Settings | LauncherView::Reminders
         ) && let Some(login) = cx.try_global::<crate::LoginGlobal>()
         {
             self.login_state = login.0.state();
@@ -453,10 +447,12 @@ impl LauncherWindow {
             }
             LauncherView::Clipboard => self.refresh_clipboard(cx),
             LauncherView::Reminders => self.refresh_reminders_async(cx),
-            LauncherView::Mcp => self.refresh_mcp_state_async(cx),
-            LauncherView::Diagnostics => self.refresh_diagnostics_async(cx),
+            LauncherView::Settings => {
+                self.refresh_mcp_state_async(cx);
+                self.refresh_diagnostics_async(cx);
+            }
             LauncherView::Shortcuts => self.refresh_shortcuts(),
-            LauncherView::QuickShortcutForm | LauncherView::Approvals => {}
+            LauncherView::QuickShortcutForm => {}
         }
     }
 
@@ -512,10 +508,6 @@ impl LauncherWindow {
                 self.cancel_reminder_editor(cx);
                 return;
             }
-            if self.navigation.review.take().is_some() {
-                cx.notify();
-                return;
-            }
             if self.state.actions_panel_open {
                 self.state.actions_panel_open = false;
                 cx.notify();
@@ -535,7 +527,7 @@ impl LauncherWindow {
             }
             if matches!(
                 self.state.view,
-                LauncherView::Diagnostics | LauncherView::Reminders
+                LauncherView::Settings | LauncherView::Reminders
             ) {
                 self.tab_inputs.remove(&self.state.view);
             }
@@ -776,11 +768,7 @@ impl Render for LauncherWindow {
                     LauncherView::Shortcuts => self.render_shortcuts(cx).into_any_element(),
                     LauncherView::Clipboard => self.render_clipboard_body(cx).into_any_element(),
                     LauncherView::Reminders => self.render_reminders_body(cx).into_any_element(),
-                    LauncherView::Approvals => self.render_approvals_body(cx).into_any_element(),
-                    LauncherView::Mcp => self.render_mcp_body(cx).into_any_element(),
-                    LauncherView::Diagnostics => {
-                        self.render_diagnostics_body(cx).into_any_element()
-                    }
+                    LauncherView::Settings => self.render_settings_body(cx).into_any_element(),
                 }
             })
             .when(self.state.view != LauncherView::Search, |root| {
@@ -819,8 +807,6 @@ impl Render for LauncherWindow {
                                 .text_color(rgb(self.theme.secondary))
                                 .child(if self.pending_removal.is_some() {
                                     "Ctrl+回车 确认 · Esc 返回".into()
-                                } else if self.navigation.review.is_some() {
-                                    "Ctrl+回车 批准 · Ctrl+Shift+回车 拒绝 · Esc 返回".into()
                                 } else {
                                     labels::footer(self.state.view)
                                 }),

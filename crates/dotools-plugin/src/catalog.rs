@@ -6,7 +6,7 @@ use std::{
 };
 
 /// The host supplies a complete snapshot. A manifest can refer to a key, but
-/// cannot supply its own mapping, even after approval.
+/// cannot supply its own mapping.
 #[derive(Clone, Default)]
 pub struct AppCatalog(Arc<RwLock<HashMap<String, DiscoveredApp>>>);
 

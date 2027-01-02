@@ -34,7 +34,7 @@ struct Cli {
     #[arg(long)]
     safe_mode: bool,
 
-    /// Start native GUI host hidden in the system tray (used by MCP auto-wake so Approval UI stays reachable).
+    /// Start native GUI host hidden in the system tray (used by MCP auto-wake).
     #[arg(long)]
     hidden: bool,
 
@@ -130,7 +130,19 @@ enum Command {
     #[command(subcommand)]
     Plugin(dotools_cli::PluginCommand),
     /// Print redacted host diagnostics as JSON.
-    Diag,
+    Diag {
+        /// Return this client's recent runs and audit events instead of health.
+        #[arg(long)]
+        activity: bool,
+        /// Include retained revisions and filter activity by this plugin.
+        #[arg(long)]
+        plugin_id: Option<String>,
+        /// Use an existing client configuration to inspect its scoped history.
+        #[arg(long, requires = "identity_slot")]
+        client_name: Option<String>,
+        #[arg(long, requires = "client_name")]
+        identity_slot: Option<String>,
+    },
 }
 
 fn init_stderr_logging() {
@@ -362,9 +374,27 @@ fn main() -> ExitCode {
                 Err(_) => ExitCode::FAILURE,
             }
         }
-        Some(Command::Diag) => {
-            let host = HostClient::new(&data_dir, "dotools-diag", AutoWakeConfig::Disabled);
-            let result = rt.block_on(host.command(IpcCommand::GetDiagnostics));
+        Some(Command::Diag {
+            activity,
+            plugin_id,
+            client_name,
+            identity_slot,
+        }) => {
+            let mut host = HostClient::new(
+                &data_dir,
+                client_name.as_deref().unwrap_or("dotools-diag"),
+                AutoWakeConfig::Disabled,
+            );
+            let command = if activity || plugin_id.is_some() {
+                IpcCommand::GetActivity { plugin_id }
+            } else {
+                IpcCommand::GetDiagnostics
+            };
+            let result = identity_slot
+                .as_deref()
+                .map(|id| host.use_identity_slot(id))
+                .transpose()
+                .and_then(|_| rt.block_on(host.command(command)));
             match result {
                 Ok(payload) => {
                     println!(
@@ -374,7 +404,9 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    eprintln!("Diagnostics error (is DoTools host running?): {e}");
+                    let mut data = serde_json::json!(e);
+                    data["suggestion"] = serde_json::json!(e.recovery_hint());
+                    eprintln!("{data}");
                     ExitCode::FAILURE
                 }
             }
@@ -477,9 +509,6 @@ fn run_host(
                 tokio::select! {
                     _ = shutdown_rx.changed() => break,
                     _ = rem_tick.tick() => {
-                        if let Err(e) = svc.expire_approvals() {
-                            tracing::warn!("approval expiry failed: {e}");
-                        }
                         if let Err(e) = svc.reconcile_reminders(chrono::Utc::now()).await {
                             tracing::warn!("reminder reconcile error: {e}");
                         }

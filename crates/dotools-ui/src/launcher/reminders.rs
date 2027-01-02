@@ -289,7 +289,7 @@ impl LauncherWindow {
                 .track_scroll(&self.navigation.reminders);
             for (idx, rem) in self.reminder_page.items.iter().enumerate() {
                 let rid = rem.id.clone();
-                let title = approval_details::quote(&rem.title);
+                let title = plugin_details::quote(&rem.title);
                 let rev = rem.revision;
                 let edit = rem.clone();
                 let info = self

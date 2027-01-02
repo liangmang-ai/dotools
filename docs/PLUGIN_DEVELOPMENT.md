@@ -67,7 +67,7 @@ dotools plugin dev ./my-plugin
 | `prompt_handover` | 无 | 低。暂停自动处理，交由用户继续。 |
 | `invoke_target` | `gui_automation.target_ids` | 高。保留格式，当前宿主拒绝激活。 |
 
-高风险权限、更新及删除需要本地审批。仅满足宿主策略的新低风险声明式插件可能自动激活，MCP 运行打开网址的插件还可能需要单独授权。`http`、`fs_read`、`fs_write` 等额外权限不会自动提供对应 API。AI 不能授权 `shell_exec` 或 `local_program`。
+通过校验且在允许范围内的操作会立即生效。用 `test_plugin` 预演，检查锁定状态、客户端授权与只读开关，用 `get_activity` 查找历史修订。`http`、`fs_read`、`fs_write` 等额外权限不会自动提供对应 API。AI 不能授权 `shell_exec` 或 `local_program`。
 
 下方每项都是独立的**清单片段**。替换上例中的 `permissions` 和 `action`，按需补充 `targets`。请将演示路径、应用 ID 换成本机值。最后一项只用于展示保留格式。
 
@@ -103,7 +103,7 @@ SDK 中的 `{"type":"run_plugin","plugin_id":"example.docs"}` 仅供宿主界面
 | `validation_failed` −32602、`duplicate_key` −32001 | 检查字段名、重复键、权限范围与工作流引用。 |
 | `payload_too_large` −32002、`depth_exceeded` −32003、`invalid_utf8` −32004 | 缩小文件、减少嵌套或转为 UTF-8。 |
 | `revision_conflict` −32010、`idempotency_conflict` −32011 | 重新读取当前修订号，同一幂等键只用于原请求。 |
-| `permission_denied` −32020、`approval_required` −32021、`keyword_conflict` −32025 | 收窄权限、等待本地审批或修改冲突关键词。 |
+| `permission_denied` −32020、`keyword_conflict` −32025 | 收窄权限、核对客户端授权或修改冲突关键词。 |
 | `host_not_running` −32040、`platform_unsupported` −32060、`quota_exceeded` −32061 | 启动宿主，确认平台、运行时和配额。 |
 | `timeout` −32051、`outcome_unknown` −32052 | 先确认系统动作是否已发生，避免重复派发。 |
 | `storage_error` −32070 | 在本地宿主日志中搜索 `error_id`。默认日志输出到标准错误。 |

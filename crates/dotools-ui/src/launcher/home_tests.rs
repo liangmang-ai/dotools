@@ -8,7 +8,7 @@ use gpui::{
     MouseUpEvent, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px, size,
 };
 
-fn click(cx: &mut VisualTestContext, selector: &'static str) {
+pub(super) fn click(cx: &mut VisualTestContext, selector: &'static str) {
     if selector.starts_with("tab-")
         && cx.debug_bounds(selector).is_none()
         && let Some(toggle) = cx.debug_bounds("nav-menu-toggle")
@@ -426,6 +426,7 @@ fn home_recent_is_capped_at_two_rows_and_theme_persists(cx: &mut TestAppContext)
     // Open menu drawer, switch to Light mode, and exercise all management views cleanly.
     click(cx, "nav-menu-toggle");
     assert!(cx.debug_bounds("toggle-home-recent").is_none());
+    click(cx, "tab-settings");
     click(cx, "theme-toggle");
     cx.run_until_parked();
     launcher.read_with(cx, |view, _| {
@@ -438,10 +439,8 @@ fn home_recent_is_capped_at_two_rows_and_theme_persists(cx: &mut TestAppContext)
     for tab in [
         "tab-clipboard",
         "tab-reminders",
-        "tab-approvals",
-        "tab-mcp",
         "tab-shortcut",
-        "tab-diag",
+        "tab-settings",
     ] {
         click(cx, tab);
         cx.run_until_parked();

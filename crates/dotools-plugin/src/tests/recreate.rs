@@ -17,7 +17,7 @@ fn recreate_locally_uses_next_revision_and_does_not_overwrite_live_items() {
 }
 
 #[tokio::test]
-async fn recreate_from_mcp_requires_approval_bound_to_the_tombstone() {
+async fn recreate_from_mcp_advances_the_tombstone_revision() {
     let h = host();
     let m = &h.manager;
     m.create_local_shortcut_internal(&low()).unwrap();
@@ -33,16 +33,15 @@ async fn recreate_from_mcp_requires_approval_bound_to_the_tombstone() {
         )
         .await
         .unwrap();
-    assert!(test.valid && test.requires_approval);
+    assert!(test.valid && !test.requires_approval);
     let first = m.create_plugin(B, &candidate, false).unwrap();
-    let stale = pending(m.create_plugin(A, &low(), false).unwrap());
-    let record = approved(m, first);
+    let record = mutated(first);
     assert_eq!(record.active_revision, 3);
     assert_eq!(record.origin, PluginOrigin::AiCreated);
     assert_eq!(record.created_by_client.as_deref(), Some(B.client_id));
-    assert!(
-        m.decide_approval_internal(&stale.operation_id, true)
-            .is_err()
+    assert_eq!(
+        m.create_plugin(A, &low(), false).unwrap_err().code,
+        ErrorCode::RevisionConflict
     );
     assert_eq!(m.get_plugin("repo").unwrap(), record);
 }

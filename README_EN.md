@@ -28,26 +28,26 @@ Connect any MCP-compatible assistant (Codex, Claude Desktop, Cursor) to create l
 
 - **Built with Rust and GPUI 0.3**: No Electron, Chromium, or Node.js runtime. ~**25 MiB** idle physical footprint in a macOS Intel tray-resident benchmark (core app in Rust with bundled SQLite and an isolated QuickJS worker).
 - **Zero-Server Local First**: All shortcuts, indexes, reminders, and audit logs live strictly on your machine.
-- **Conservative Privacy Defaults**: Clipboard history is disabled by default; high-risk permissions and plugin mutations require human approval in the native UI.
+- **Local execution and privacy**. Clipboard history is off by default. Connected agents can immediately create, edit and run permitted actions. Enable MCP read-only mode in Settings to pause writes and execution.
 
 > **[v0.1.0 Developer Preview](https://github.com/liangmang-ai/dotools/releases/tag/v0.1.0)** is intended for testing. The interface is primarily in Chinese. See Quick start for signing limitations and the feature matrix for test coverage.
 
 ---
 
-## Search and approval walkthrough
+## Search and shortcuts
 
 Type `studio`, select Studio Calendar with the arrow keys, and press Enter to launch it. Then ask your AI assistant for a shortcut.
 
 > Create a shortcut that opens Studio Notes when I type `nt`.
 
-In **审批** (Approvals), check the client, target app and launch arguments before choosing **批准** (Approve). Return to **搜索** (Search), type `nt`, select the shortcut, and press Enter.
+The shortcut takes effect once validated. Return to search, type `nt`, select the shortcut and press Enter. Use Shortcuts to inspect, lock or restore a version.
+
+<details>
+<summary>Historical demo showing the retired approval screen</summary>
 
 ![Searching for a Studio app, approving a shortcut and running it with nt](./docs/assets/dotools-demo.gif)
 
 This 16-second demo shows the native **DoTools v0.1.0 development build** on Windows (`2bf0def`). A test harness used a temporary profile and simulated the `demo-ai` request and app launches.
-
-<details>
-<summary>View still images of search and approval</summary>
 
 ![Search results and keyboard shortcuts](./docs/assets/dotools-search.png)
 
@@ -94,13 +94,13 @@ cargo build --release --locked
 1. Press **`Alt + Space`** (or click the DoTools tray icon if the hotkey conflicts).
 2. Type `=12*34` to see `408`, then press `Enter` to copy.
 3. Search apps and Desktop files with keywords or Chinese/pinyin initials.
-4. Click `+ 快捷指令` to create your first persistent HTTPS shortcut.
+4. Open the DT menu, choose **快捷指令** (Shortcuts), fill in the name, keyword and HTTPS URL, and press Enter.
 
 ### 3. One-Click AI Assistant Setup via Local MCP (Optional)
 
 **Option A — Native UI or CLI One-Click Installer (Recommended)**:
 
-- Open DoTools, switch to the **`MCP`** tab, and click **一键接入** next to Codex, Claude Desktop, Cursor, or Claude Code (resolves the current binary path, writes atomically, and backs up existing configs to `.dotools.bak`).
+- Open DoTools, choose **设置** (Settings) in the DT menu, and click **一键接入** next to Codex, Claude Desktop, Cursor, or Claude Code (resolves the current binary path, writes atomically, and backs up existing configs to `.dotools.bak`).
 - Or run from the terminal:
 
 ```bash
@@ -110,7 +110,7 @@ dotools mcp install --target cursor --dry-run    # Preview changes without modif
 dotools mcp snippet --target claude-desktop      # Print a copy-pasteable config snippet
 ```
 
-> The native **`MCP`** tab also includes a **Global MCP Read-Only Switch** (pauses all mutating MCP tools while keeping read-only queries & dry-runs working; can also be locked via `DOTOOLS_MCP_READ_ONLY=1` or `DOTOOLS_MCP_ALLOW_WRITES=0`) and **per-client privacy grant toggles** (history, clipboard read/write, reminder body/write, file search).
+> **Settings** also includes a **Global MCP Read-Only Switch** (pauses all mutating MCP tools while keeping read-only queries & dry-runs working; can also be locked via `DOTOOLS_MCP_READ_ONLY=1` or `DOTOOLS_MCP_ALLOW_WRITES=0`) and **per-client privacy grant toggles** (history, clipboard read/write, reminder body/write, file search).
 
 **Option B — Manual Configuration**:
 
@@ -135,7 +135,17 @@ args = ["mcp", "--client-name", "codex", "--auto-wake"]
 }
 ```
 
-> With `--auto-wake`, `dotools mcp` automatically starts the native GUI host in `--hidden` tray mode if it is not already running, keeping the native Approval Center reachable.
+> With `--auto-wake`, `dotools mcp` automatically starts the native GUI host in `--hidden` tray mode if it is not already running.
+
+### Diagnostics and recovery
+
+Open Settings → Advanced / Status or call `get_diagnostics` for hotkey, notification and index health. Call `get_activity` for recent runs and audit events scoped to the caller. Supply `plugin_id` to include retained revisions. Simulate with `test_plugin`, use the error code and suggestion to correct the input, then submit with the current `expected_revision` or call `restore_plugin`. Restoring a configuration cannot undo external effects such as a notification or an app launch.
+
+With the host running, use `dotools diag` for health. For a client's activity, substitute its configured name and slot on the same machine.
+
+```sh
+dotools diag --activity --client-name codex --identity-slot "<UUID>" --plugin-id "<plugin-id>"
+```
 
 ---
 
@@ -168,9 +178,9 @@ dotools plugin pack ./my-shortcut --out ./my-shortcut.bundle.json
 
 - **Compile-Time Isolation & Verified Local IPC**: `dotools-mcp` has zero dependency on `dotools-core` or `dotools-storage` (enforced in CI). All commands flow over OS-authenticated local IPC (macOS `0700`/`0600` UDS UID/PID checks; Windows Named Pipe current-user DACL + bidirectional SID/PID verification).
 - **Identity and permissions**. Install or update the integration once. Each installation or newly generated snippet gets its own `--identity-slot`. On first use, DoTools stores the random credential in macOS Keychain or Windows Credential Manager. Updating the path preserves the slot. Restarts retain grants, drafts and reminders. Manual configurations without a slot and one-shot CLI commands still use temporary identities. Matching a client name alone grants no access.
-- **Reconnect to a previous identity**. Call `get_diagnostics` in the new client and check the ID in `report.connected_mcp_clients`. Within ten minutes, refresh the MCP tab in DoTools, choose **关联已有身份** on the new ID and verify the older ID before confirming. The next request uses the older identity's data and grants. **解除关联** revokes this association. Only identities with matching recorded labels can be linked. Grant permissions separately if either ID is uncertain or the old record has no label.
+- **Reconnect to a previous identity**. Call `get_diagnostics` in the new client and check the ID in `report.connected_mcp_clients`. Within ten minutes, refresh Settings in DoTools, choose **关联已有身份** on the new ID and verify the older ID before confirming. The next request uses the older identity's data and grants. **解除关联** revokes this association. Only identities with matching recorded labels can be linked. Grant permissions separately if either ID is uncertain or the old record has no label.
 - **External AI Provider Note**: DoTools itself runs zero cloud servers. However, an external cloud AI client connected over MCP may transmit authorized tool results to its own remote model provider.
-- **Fail-Closed Defaults**: Clipboard history is disabled by default; unauthorized MCP clients cannot read clipboard history, recent launch history, or other clients' reminders; high-risk permissions require native UI approval; L2 JS host activation/execution is intentionally disabled in `v0.1.0` until source-bound code approval ships in M2.
+- **Access controls**. History and reminder bodies require the relevant client grants. The host checks permissions, locks, arguments and revisions before local execution. Agents cannot enable shell execution or arbitrary external programs. Host-side L2 JS activation and execution remain disabled.
 
 ---
 
@@ -182,13 +192,13 @@ dotools plugin pack ./my-shortcut --out ./my-shortcut.bundle.json
 |---|---|---|---|
 | GPUI launcher, tray, hotkey and CJK input | Implemented | [Keyboard navigation and hotkey conflicts](./crates/dotools-ui/src/launcher/window_tests.rs) · [Caret and paste](./crates/dotools-ui/src/launcher/editor_tests.rs) | Headless tests simulate input. Global hotkeys, window focus and IME candidate placement need desktop checks. |
 | App and file search, history and calculator | Implemented | [Localized names, pinyin and history](./crates/dotools-search/src/tests.rs) · [Instant calculations](./crates/dotools-core/src/lib.rs) | Check localized app names from Finder and Windows Shell on each OS. File coverage depends on indexed folders. |
-| Local MCP (4 Resources + 24 Tools) and `--auto-wake` | Implemented | [Tool routing, `get_plugin_schema` and auto-wake](./crates/dotools-mcp/src/tests.rs) | MCP clients vary in how they expose tools and resources. |
+| Local MCP (4 Resources + 25 Tools) and `--auto-wake` | Implemented | [Tool routing, `get_plugin_schema` and auto-wake](./crates/dotools-mcp/src/tests.rs) | MCP clients vary in how they expose tools and resources. |
 | MCP client permissions | Implemented | [Per-client grants and revocation](./crates/dotools-ui/src/launcher/mcp_tests.rs) | Clipboard reads and writes require separate grants. Clients supply their own display names. |
 | L1 multi-step workflows | Implemented | [Notification permissions and submission](./crates/dotools-plugin/src/tests/execution.rs) · [Running app policies](./crates/dotools-core/src/tests/app_launch.rs) | Tests use platform substitutes. Notification delivery and foreground focus depend on OS permissions and window policies. |
-| Shortcut management and native approvals | Implemented | [Approval previews](./crates/dotools-ui/src/launcher/approval_tests.rs) · [Lock, delete and restore](./crates/dotools-ui/src/launcher/management_tests.rs) | Opening approvals from the tray and system notifications needs desktop verification. |
+| Shortcuts, workflows and settings | Implemented | [Unified settings](./crates/dotools-ui/src/launcher/settings_tests.rs) · [Lock, delete and restore](./crates/dotools-ui/src/launcher/management_tests.rs) | Check the tray and OS prompts on each desktop. |
 | Local reminders | Implemented | [Time zones, restart recovery and retries](./crates/dotools-core/src/reminders/tests.rs) | Timely delivery requires a running host. Reminders cannot fire while DoTools or the computer is off. |
 | Clipboard history | Implemented | [Capture, retention and restarts](./crates/dotools-core/src/tests/clipboard.rs) | Opt-in. Source identification and sensitive markers depend on the OS and originating app. |
-| L2 QuickJS developer tools | Experimental | [Validation and packaging](./crates/dotools-cli/src/tests.rs) · [Standalone worker example](./scripts/ci-check.sh) | Host-side JS package installation, code approval and execution remain disabled. |
+| L2 QuickJS developer tools | Experimental | [Validation and packaging](./crates/dotools-cli/src/tests.rs) · [Standalone worker example](./scripts/ci-check.sh) | Host-side JS package installation and execution remain disabled. |
 
 ---
 

@@ -51,7 +51,7 @@ impl PluginManager {
             current.status,
             PluginStatus::Active | PluginStatus::Disabled
         );
-        let (manifest, status, action) = match change {
+        let (manifest, status, action, copied_from_revision) = match change {
             ShortcutChange::Edit(m) if editable => {
                 verify_id(&m, id)?;
                 let before = self.inspect_manifest_internal(&current)?;
@@ -66,6 +66,7 @@ impl PluginManager {
                     parse_candidate(&encode(&m)?)?,
                     current.status,
                     "ui_update_shortcut",
+                    None,
                 )
             }
             ShortcutChange::Restore {
@@ -85,7 +86,7 @@ impl PluginManager {
                 } else {
                     PluginStatus::Disabled
                 };
-                (old.manifest, status, "ui_restore_shortcut")
+                (old.manifest, status, "ui_restore_shortcut", Some(revision))
             }
             ShortcutChange::Toggle(enabled) if editable => {
                 let status = if enabled {
@@ -138,11 +139,38 @@ impl PluginManager {
             status,
             actor_client_id: "host_ui".into(),
             audit_action: action.into(),
-            operation_id: None,
             commit_draft_id: None,
+            copied_from_revision,
             idempotency_key: None,
             request_hash: None,
         })?;
         Ok(record)
+    }
+
+    /// Atomically consume a native UI notification for an auto-activated item.
+    pub fn take_new_shortcut_internal(&self) -> Option<PluginRecord> {
+        self.new_shortcuts.lock().ok()?.pop_front()
+    }
+
+    pub fn disable_created_shortcut_internal(
+        &self,
+        id: &str,
+        expected_revision: u64,
+    ) -> DomainResult<()> {
+        let _guard = writer()?;
+        let record = self.existing(id, expected_revision)?;
+        if record.origin != PluginOrigin::AiCreated || record.status != PluginStatus::Active {
+            return Err(invalid("shortcut is no longer eligible for undo"));
+        }
+        self.store.update_plugin_status_cas(
+            id,
+            expected_revision,
+            PluginStatus::Disabled,
+            "host_ui",
+            "ui_undo_auto_activation",
+            None,
+        )?;
+        self.plugin_changes.send_replace(());
+        Ok(())
     }
 }

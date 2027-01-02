@@ -55,7 +55,7 @@ fn rejects_credentials_in_url_and_template() {
 }
 
 #[tokio::test]
-async fn first_url_run_waits_for_the_user_and_is_scoped_to_the_client() {
+async fn url_run_dispatches_immediately_and_rechecks_revision_and_write_guard() {
     let (service, desktop, _) = make_service(false);
     service
         .plugins
@@ -75,36 +75,17 @@ async fn first_url_run_waits_for_the_user_and_is_scoped_to_the_client() {
         input: None,
     };
     let run = |client| service.dispatch_ipc_command(client, &meta, cmd.clone());
-    let IpcPayload::ApprovalPending { approval, .. } = run("agent").await.unwrap() else {
-        panic!("first run must wait")
-    };
-    assert!(desktop.opened_urls.lock().unwrap().is_empty());
-    assert!(matches!(
-        run("agent").await.unwrap(),
-        IpcPayload::ApprovalPending { .. }
-    ));
-    assert_eq!(service.list_pending_approvals_ui().unwrap().len(), 1);
-    service
-        .decide_approval_ui(&approval.operation_id, true)
-        .unwrap();
-    assert!(desktop.opened_urls.lock().unwrap().is_empty());
     assert!(matches!(
         run("agent").await.unwrap(),
         IpcPayload::RunResult { .. }
     ));
-    let IpcPayload::ApprovalPending { approval, .. } = run("another").await.unwrap() else {
-        panic!("second client must wait")
-    };
-    service
-        .decide_approval_ui(&approval.operation_id, false)
-        .unwrap();
-    assert!(matches!(
-        run("another").await.unwrap(),
-        IpcPayload::ApprovalPending { .. }
-    ));
+    assert_eq!(
+        *desktop.opened_urls.lock().unwrap(),
+        ["https://example.org/"]
+    );
     let mut updated = shortcut();
     updated["action"]["url"] = json!("https://example.org/updated");
-    let IpcPayload::ApprovalPending { approval, .. } = service
+    let IpcPayload::PluginMutated { record, .. } = service
         .plugins
         .update_plugin(
             MutationContext::new("agent"),
@@ -117,14 +98,20 @@ async fn first_url_run_waits_for_the_user_and_is_scoped_to_the_client() {
     else {
         panic!("expected update")
     };
-    service
-        .decide_approval_ui(&approval.operation_id, true)
-        .unwrap();
+    assert_eq!(record.active_revision, 2);
     assert!(matches!(
-        run("agent").await.unwrap(),
-        IpcPayload::ApprovalPending { .. }
+        run("another").await.unwrap(),
+        IpcPayload::RunResult { .. }
     ));
-    assert_eq!(desktop.opened_urls.lock().unwrap().len(), 1);
+    service.set_mcp_read_only_ui(true).unwrap();
+    assert_eq!(
+        run("agent").await.unwrap_err().code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        *desktop.opened_urls.lock().unwrap(),
+        ["https://example.org/", "https://example.org/updated"]
+    );
 }
 
 #[test]
@@ -150,46 +137,4 @@ fn later_app_discovery_removes_ai_conflicts_from_search() {
         }])
         .unwrap();
     assert!(service.search_local("webex", 10).unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn expired_approval_disappears_before_the_next_query_without_restart() {
-    use dotools_storage::PluginStore;
-    let (svc, _, _) = make_service(false);
-    svc.create_local_shortcut_ui(&shortcut().to_string())
-        .unwrap();
-    let Some(IpcPayload::ApprovalPending {
-        mut approval,
-        mut operation,
-        ..
-    }) = svc.plugins.request_url_run("agent", "tools-url").unwrap()
-    else {
-        panic!()
-    };
-    let expired = uuid::Uuid::new_v4().to_string();
-    approval.operation_id = expired.clone();
-    operation.operation_id = expired.clone();
-    approval.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
-    svc.storage
-        .save_approval_and_operation(&approval, &operation)
-        .unwrap();
-    let result = svc
-        .dispatch_ipc_command(
-            "agent",
-            &RequestMeta {
-                request_id: "expiry".into(),
-                idempotency_key: None,
-                timeout_ms: None,
-            },
-            IpcCommand::GetOperation {
-                operation_id: expired,
-            },
-        )
-        .await
-        .unwrap();
-    let IpcPayload::Operation { operation } = result else {
-        panic!()
-    };
-    assert_eq!(operation.status, dotools_protocol::OperationStatus::Expired);
-    assert_eq!(svc.list_pending_approvals_ui().unwrap().len(), 1);
 }

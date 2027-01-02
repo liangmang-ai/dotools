@@ -347,50 +347,6 @@ mod tests {
     }
 
     #[test]
-    fn enforces_draft_revocation_and_all_seven_conditions() {
-        // Regression test 4: Draft auto-edit revocation rules (PRD §11.4 D1)
-        let now = Utc::now();
-        let mut draft = DraftRecord {
-            draft_id: "draft-1".into(),
-            plugin_id: "dotools-repo".into(),
-            status: DraftStatus::Draft,
-            origin: PluginOrigin::AiCreated,
-            locked: false,
-            base_revision: None,
-            draft_revision: 1,
-            client_id: "client-a".into(),
-            content_hash: "abc".into(),
-            manifest_json: sample_shortcut_json().into(),
-            user_taken_over: false,
-            expires_at: now + Duration::minutes(15),
-            revoked_at: None,
-            created_at: now,
-            updated_at: now,
-        };
-
-        assert!(draft.can_auto_edit("client-a", 1, true, now));
-        // Wrong client
-        assert!(!draft.can_auto_edit("client-b", 1, true, now));
-        // Stale expected revision
-        assert!(!draft.can_auto_edit("client-a", 0, true, now));
-        // High-risk escalation
-        assert!(!draft.can_auto_edit("client-a", 1, false, now));
-        // Expired
-        assert!(!draft.can_auto_edit("client-a", 1, true, now + Duration::minutes(16)));
-        // Committed -> permanently revoked
-        draft.status = DraftStatus::Committed;
-        assert!(!draft.can_auto_edit("client-a", 1, true, now));
-        // User takeover
-        draft.status = DraftStatus::Draft;
-        draft.user_taken_over = true;
-        assert!(!draft.can_auto_edit("client-a", 1, true, now));
-        // Locked
-        draft.user_taken_over = false;
-        draft.locked = true;
-        assert!(!draft.can_auto_edit("client-a", 1, true, now));
-    }
-
-    #[test]
     fn enforces_conservative_privacy_defaults() {
         // Regression test 5: Clipboard off by default; MCP grants hide sensitive fields
         let clip = ClipboardPolicy::default();

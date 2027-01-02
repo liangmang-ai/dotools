@@ -457,7 +457,7 @@ fn check_command(service: &AppService, cid: &str, command: &IpcCommand) -> Domai
             }
         }
         IpcCommand::RunPlugin { plugin_id, .. } => {
-            // Activation grants are not a per-call user confirmation.
+            // Only the local launcher may dispatch high-risk actions.
             if service
                 .plugins
                 .execution_manifest(plugin_id)?
@@ -465,7 +465,7 @@ fn check_command(service: &AppService, cid: &str, command: &IpcCommand) -> Domai
             {
                 return Err(DomainError::new(
                     ErrorCode::PermissionDenied,
-                    "high-risk execution requires confirmation in DoTools",
+                    "run high-risk actions from the local launcher",
                 ));
             }
         }
@@ -1167,6 +1167,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn activity_is_read_only_scoped_and_does_not_expose_snapshots() {
+        use dotools_storage::PluginStore;
+        let f = Fixture::new();
+        let storage = &f.0.service.storage;
+        for client in ["owner", "another"] {
+            storage
+                .append_audit_log(client, "run_plugin", Some("tea"), &json!({"secret":client}))
+                .unwrap();
+            let now = chrono::Utc::now();
+            storage
+                .upsert_operation(&OperationRecord {
+                    operation_id: format!("run-{client}"),
+                    client_id: client.into(),
+                    kind: "run_plugin:tea".into(),
+                    status: dotools_protocol::OperationStatus::Failed,
+                    summary: Some("secret".into()),
+                    result_json: Some(r#"{"secret":true}"#.into()),
+                    steps: vec![],
+                    error: Some(DomainError::new(ErrorCode::NotFound, "secret")),
+                    created_at: now,
+                    updated_at: now,
+                })
+                .unwrap();
+        }
+        f.0.service.set_mcp_read_only_ui(true).unwrap();
+        let IpcPayload::Activity { activity } = f
+            .command(
+                "owner",
+                IpcCommand::GetActivity {
+                    plugin_id: Some("tea".into()),
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(activity.runs.len(), 1);
+        assert_eq!(activity.audit.len(), 1);
+        assert_eq!(activity.runs[0].operation_id, "run-owner");
+        assert_eq!(activity.runs[0].error_code, Some(ErrorCode::NotFound));
+        assert!(activity.runs[0].suggestion.is_some());
+        assert!(!json!(activity).to_string().contains("secret"));
+    }
+
+    #[tokio::test]
     async fn restart_preserves_reminder_ownership_and_grants_across_verified_connections() {
         let f = Fixture::new();
         let mut before = f.connect();
@@ -1684,6 +1730,124 @@ mod tests {
             }
         ));
         assert!(!json!(deleted).to_string().contains("hidden-secret"));
+    }
+
+    async fn can_read_source(f: &Fixture, client: &str) -> bool {
+        let command = IpcCommand::GetPlugin {
+            plugin_id: "test-plugin".into(),
+        };
+        let IpcPayload::PluginDetail {
+            manifest,
+            raw_manifest_json,
+            ..
+        } = f.command(client, command).await.unwrap()
+        else {
+            panic!("expected plugin detail")
+        };
+        assert_eq!(manifest.is_some(), raw_manifest_json.is_some());
+        manifest.is_some()
+    }
+
+    #[tokio::test]
+    async fn source_access_tracks_the_content_author_through_edits_and_status_changes() {
+        let f = Fixture::new();
+        f.command(
+            "creator",
+            IpcCommand::CreatePlugin {
+                manifest_json: manifest(),
+                as_draft: false,
+            },
+        )
+        .await
+        .unwrap();
+        f.command(
+            "editor",
+            IpcCommand::UpdatePlugin {
+                plugin_id: "test-plugin".into(),
+                expected_revision: 1,
+                draft_id: None,
+                manifest_json: manifest().replace("180", "190"),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!can_read_source(&f, "creator").await);
+        for (expected_revision, enabled) in [(2, false), (3, true)] {
+            f.command(
+                "creator",
+                IpcCommand::TogglePlugin {
+                    plugin_id: "test-plugin".into(),
+                    enabled,
+                    expected_revision,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(!can_read_source(&f, "creator").await);
+        }
+        f.command(
+            "editor",
+            IpcCommand::RestorePlugin {
+                plugin_id: "test-plugin".into(),
+                expected_revision: 4,
+                target_revision: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(can_read_source(&f, "creator").await);
+        assert!(!can_read_source(&f, "editor").await);
+    }
+
+    #[tokio::test]
+    async fn reusing_a_deleted_id_does_not_transfer_source_access_to_older_revisions() {
+        let f = Fixture::new();
+        f.command(
+            "first",
+            IpcCommand::CreatePlugin {
+                manifest_json: manifest(),
+                as_draft: false,
+            },
+        )
+        .await
+        .unwrap();
+        f.command(
+            "first",
+            IpcCommand::DeletePlugin {
+                plugin_id: "test-plugin".into(),
+                expected_revision: 1,
+            },
+        )
+        .await
+        .unwrap();
+        f.command(
+            "next",
+            IpcCommand::CreatePlugin {
+                manifest_json: manifest().replace("180", "190"),
+                as_draft: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(can_read_source(&f, "next").await);
+        f.command(
+            "next",
+            IpcCommand::RestorePlugin {
+                plugin_id: "test-plugin".into(),
+                expected_revision: 3,
+                target_revision: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!can_read_source(&f, "next").await);
+        let mut grants = ClientPrivacyGrants::conservative_default("next");
+        grants.allow_plugin_source_read = true;
+        f.0.service.set_client_grants_ui(&grants).unwrap();
+        assert!(can_read_source(&f, "next").await);
+        grants.allow_plugin_source_read = false;
+        f.0.service.set_client_grants_ui(&grants).unwrap();
+        assert!(!can_read_source(&f, "next").await);
     }
 
     #[tokio::test(start_paused = true)]
