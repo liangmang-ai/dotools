@@ -69,18 +69,18 @@ fn s04_chinese_pinyin_initials_resolve_distinct_launch_targets() {
 fn shortcuts_aliases_prefixes_win_over_pins_and_frecency() {
     let mut index = SearchIndex::default();
     let mut m = parse_strict_plugin_str(r#"{
-        "schema_version":1,"api_version":1,"version":"1","id":"chick","name":"小鸡",
-        "runtime":"declarative","kind":"shortcut","triggers":[{"type":"keyword","keywords":["game"]},{"type":"prefix","keywords":["find"]}],
-        "metadata":{"aliases":"chick,play"},"action":{"type":"open_url","url":"https://example.org"},
+        "schema_version":1,"api_version":1,"version":"1","id":"dotools-repo","name":"项目",
+        "runtime":"declarative","kind":"shortcut","triggers":[{"type":"keyword","keywords":["repo"]},{"type":"prefix","keywords":["find"]}],
+        "metadata":{"aliases":"dotools,open"},"action":{"type":"open_url","url":"https://github.com/liangmang-ai/dotools"},
         "permissions":[{"kind":"open_url","schemes":["https"]}]}"#).unwrap();
     let id = index.index_plugin(&m);
-    let item = file_item(Path::new("/gameplay"), false);
+    let item = file_item(Path::new("/repository"), false);
     index.upsert(item.clone(), &[]);
     index.set_pinned(&item, Some(1));
     for _ in 0..100 {
         index.record_execution(&item, ExecutionOutcome::Succeeded, false);
     }
-    for q in ["xj", "xiaoji", "game", "PLAY", "小鸡"] {
+    for q in ["xm", "xiangmu", "repo", "OPEN", "项目"] {
         assert_eq!(index.search(q, 1)[0].id, id, "{q}");
     }
     let hit = index.search("FIND Rust 中文", 1).pop().unwrap();

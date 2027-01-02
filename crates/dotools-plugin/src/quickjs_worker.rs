@@ -15,6 +15,7 @@ use std::{
 
 pub const MEMORY_LIMIT: usize = 32 * 1024 * 1024;
 pub const TIME_LIMIT: Duration = Duration::from_secs(3);
+pub const MAX_RESPONSE_FRAME_BYTES: usize = MAX_PLUGIN_JSON_BYTES + 4096;
 const MAX_FRAME: usize = 2 * MAX_PLUGIN_JSON_BYTES;
 
 fn invalid() -> DomainError {
@@ -102,7 +103,20 @@ pub fn run_once(reader: impl BufRead, mut writer: impl Write) -> io::Result<()> 
             serde_json::json!({"jsonrpc":"2.0", "id":id, "error":{"code":e.code.to_jsonrpc_code(), "message":e.message}})
         }
     };
-    serde_json::to_writer(&mut writer, &reply)?;
+    let encoded = serde_json::to_vec(&reply)?;
+    if encoded.len() + 1 > MAX_RESPONSE_FRAME_BYTES {
+        let err_reply = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": ErrorCode::PayloadTooLarge.to_jsonrpc_code(),
+                "message": "worker response frame exceeds wire limit"
+            }
+        });
+        serde_json::to_writer(&mut writer, &err_reply)?;
+    } else {
+        writer.write_all(&encoded)?;
+    }
     writer.write_all(b"\n")?;
     writer.flush()
 }

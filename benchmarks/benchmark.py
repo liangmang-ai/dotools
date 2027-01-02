@@ -354,7 +354,7 @@ def benchmark_mcp(api, data_dir):
 
 def benchmark(api, report):
     if not BIN_MAIN.is_file() or not BIN_WORKER.is_file():
-        raise RuntimeError("Build the release binaries with cargo build --release --offline first")
+        raise RuntimeError("Build the release binaries with `cargo build --release --locked` first")
     main_size, worker_size = BIN_MAIN.stat().st_size, BIN_WORKER.stat().st_size
     report["binary_size_mib"] = {
         "dotools": round(main_size / MIB, 2),

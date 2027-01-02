@@ -58,7 +58,17 @@ impl DataPaths {
         {
             use std::os::unix::fs::PermissionsExt;
             for private_dir in [&self.root, &self.clipboard_images_dir, &self.backups_dir] {
-                let _ = fs::set_permissions(private_dir, fs::Permissions::from_mode(0o700));
+                fs::set_permissions(private_dir, fs::Permissions::from_mode(0o700)).map_err(
+                    |e| {
+                        DomainError::new(
+                            ErrorCode::StorageError,
+                            format!(
+                                "failed setting 0700 permissions on `{}`: {e}",
+                                private_dir.display()
+                            ),
+                        )
+                    },
+                )?;
             }
         }
         Ok(())

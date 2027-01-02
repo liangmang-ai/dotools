@@ -220,12 +220,13 @@ fn run_host(
         })
     };
 
-    // Supervised reminder reconciliation & clipboard poll loop
+    // Supervised reminder reconciliation, clipboard poll & periodic retention sweep loop
     let bg_task = {
         let svc = service.clone();
         rt.spawn(async move {
             let mut rem_tick = tokio::time::interval(Duration::from_secs(5));
             let mut cb_tick = tokio::time::interval(Duration::from_millis(1500));
+            let mut prune_tick = tokio::time::interval(Duration::from_secs(300));
             loop {
                 tokio::select! {
                     _ = shutdown_rx.changed() => break,
@@ -237,6 +238,11 @@ fn run_host(
                     _ = cb_tick.tick() => {
                         if let Err(e) = svc.poll_clipboard_once() {
                             tracing::warn!("clipboard poll error: {e}");
+                        }
+                    }
+                    _ = prune_tick.tick() => {
+                        if let Err(e) = svc.prune_expired_clipboard_now() {
+                            tracing::warn!("clipboard retention sweep error: {e}");
                         }
                     }
                 }

@@ -672,7 +672,12 @@ pub fn update_plugin_status_cas(
     )
     .map_err(storage_err)?;
 
-    let updated = get_plugin(&tx, plugin_id)?.expect("plugin just updated");
+    let updated = get_plugin(&tx, plugin_id)?.ok_or_else(|| {
+        DomainError::new(
+            ErrorCode::StorageError,
+            format!("plugin `{plugin_id}` disappeared during status update"),
+        )
+    })?;
     tx.commit().map_err(storage_err)?;
     Ok(updated)
 }

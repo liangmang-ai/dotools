@@ -41,17 +41,17 @@ const B: MutationContext<'_> = MutationContext {
 };
 fn shortcut(id: &str, key: &str) -> Value {
     json!({
-        "schema_version":1,"api_version":1,"version":"1.0.0","id":id,"name":"小鸡",
+        "schema_version":1,"api_version":1,"version":"1.0.0","id":id,"name":"项目仓库",
         "kind":"shortcut","runtime":"declarative","triggers":[{"type":"keyword","keywords":[key]}],
         "permissions":[{"kind":"open_url","schemes":["https"]}],
-        "action":{"type":"open_url","url":"https://example.org/game"}
+        "action":{"type":"open_url","url":"https://github.com/liangmang-ai/dotools"}
     })
 }
 fn low() -> String {
-    shortcut("game", "xj").to_string()
+    shortcut("repo", "dt").to_string()
 }
 fn high() -> String {
-    let mut m = shortcut("game", "xj");
+    let mut m = shortcut("repo", "dt");
     m["permissions"] = json!([{"kind":"clipboard_write"}]);
     m["action"] = json!({"type":"clipboard_set","text":"private content"});
     m.to_string()
@@ -129,14 +129,16 @@ fn a01_low_risk_persists_and_client_scoped_idempotency_is_checked_first() {
         m.list_plugins(
             Some(PluginRuntime::Declarative),
             Some(PluginStatus::Active),
-            Some("小鸡")
+            Some("项目仓库")
         )
         .unwrap(),
         [record]
     );
     let reopened = PluginManager::new(Arc::new(Storage::open(&h.root.0).unwrap()));
-    let action = reopened.execution_manifest("game").unwrap().action.unwrap();
-    assert!(matches!(action, ActionSpec::OpenUrl { url } if url == "https://example.org/game"));
+    let action = reopened.execution_manifest("repo").unwrap().action.unwrap();
+    assert!(
+        matches!(action, ActionSpec::OpenUrl { url } if url == "https://github.com/liangmang-ai/dotools")
+    );
 }
 
 #[test]
@@ -145,8 +147,8 @@ fn a03_only_live_original_low_risk_draft_is_editable_and_commit_revokes_it() {
     let m = &h.manager;
     let d = draft(m.create_plugin(A, &low(), true).unwrap());
     assert!(m.list_plugins(None, None, None).unwrap().is_empty());
-    assert!(m.execution_manifest("game").is_err());
-    let edit = |who, revision| m.update_plugin(who, "game", &low(), revision, Some(&d.draft_id));
+    assert!(m.execution_manifest("repo").is_err());
+    let edit = |who, revision| m.update_plugin(who, "repo", &low(), revision, Some(&d.draft_id));
     assert_eq!(edit(B, 1).unwrap_err().code, ErrorCode::PermissionDenied);
     assert_eq!(
         m.commit_draft(B, &d.draft_id, 1).unwrap_err().code,
@@ -166,7 +168,7 @@ fn a03_only_live_original_low_risk_draft_is_editable_and_commit_revokes_it() {
         m.commit_draft(A, &d.draft_id, 2).unwrap_err().code,
         ErrorCode::DraftRevoked
     );
-    pending(m.update_plugin(A, "game", &low(), 1, None).unwrap());
+    pending(m.update_plugin(A, "repo", &low(), 1, None).unwrap());
 }
 
 #[test]
@@ -194,7 +196,7 @@ fn a03_expiry_takeover_lock_origin_or_revocation_block_draft_edits_and_commit() 
         h.store.save_draft(&d).unwrap();
         assert_eq!(
             h.manager
-                .update_plugin(A, "game", &low(), 1, Some(&d.draft_id))
+                .update_plugin(A, "repo", &low(), 1, Some(&d.draft_id))
                 .unwrap_err()
                 .code,
             code
@@ -212,13 +214,13 @@ fn a03_approving_a_risk_increase_in_a_draft_does_not_publish_it() {
     let m = &h.manager;
     let d = draft(m.create_plugin(A, &low(), true).unwrap());
     let approval = pending(
-        m.update_plugin(A, "game", &high(), 1, Some(&d.draft_id))
+        m.update_plugin(A, "repo", &high(), 1, Some(&d.draft_id))
             .unwrap(),
     );
     assert_eq!(h.store.get_draft(&d.draft_id).unwrap().unwrap(), d);
     m.decide_approval_internal(&approval.operation_id, true)
         .unwrap();
-    assert!(m.get_plugin("game").is_err());
+    assert!(m.get_plugin("repo").is_err());
     let saved = h.store.get_draft(&d.draft_id).unwrap().unwrap();
     assert_eq!(saved.draft_revision, 2);
     assert_eq!(saved.status, DraftStatus::Draft);
@@ -236,7 +238,7 @@ fn a03_keyword_prefix_alias_and_hotkey_protection_rechecked_on_approval() {
     reserved.reserve_keyword("terminal");
     reserved.reserve_hotkey("Ctrl+Option+K");
     let m = h.manager.with_bindings(reserved);
-    let mut first = shortcut("game", "xj");
+    let mut first = shortcut("repo", "dt");
     first["metadata"] = json!({"aliases":"play, game"});
     first["triggers"]
         .as_array_mut()
@@ -244,7 +246,7 @@ fn a03_keyword_prefix_alias_and_hotkey_protection_rechecked_on_approval() {
         .push(json!({"type":"hotkey","accelerator":"ctrl+shift+j"}));
     m.create_plugin(A, &first.to_string(), false).unwrap();
     for trigger in [
-        json!({"type":"prefix","keywords":[" XJ "]}),
+        json!({"type":"prefix","keywords":[" DT "]}),
         json!({"type":"keyword","keywords":["pLAY"]}),
         json!({"type":"hotkey","accelerator":"Shift+Control+J"}),
         json!({"type":"hotkey","accelerator":"alt+K+ctrl"}),
@@ -260,7 +262,7 @@ fn a03_keyword_prefix_alias_and_hotkey_protection_rechecked_on_approval() {
         );
     }
     let approval = pending(
-        m.update_plugin(A, "game", &shortcut("game", "late").to_string(), 1, None)
+        m.update_plugin(A, "repo", &shortcut("repo", "late").to_string(), 1, None)
             .unwrap(),
     );
     m.create_plugin(B, &shortcut("other", "late").to_string(), false)
@@ -271,7 +273,7 @@ fn a03_keyword_prefix_alias_and_hotkey_protection_rechecked_on_approval() {
             .code,
         ErrorCode::KeywordConflict
     );
-    assert_eq!(m.get_plugin("game").unwrap().active_revision, 1);
+    assert_eq!(m.get_plugin("repo").unwrap().active_revision, 1);
 }
 
 #[test]
@@ -279,8 +281,8 @@ fn a04_two_clients_competing_for_same_revision_cannot_overwrite() {
     let h = host();
     let m = &h.manager;
     m.create_plugin(A, &low(), false).unwrap();
-    let a = pending(m.update_plugin(A, "game", &low(), 1, None).unwrap());
-    let b = pending(m.update_plugin(B, "game", &high(), 1, None).unwrap());
+    let a = pending(m.update_plugin(A, "repo", &low(), 1, None).unwrap());
+    let b = pending(m.update_plugin(B, "repo", &high(), 1, None).unwrap());
     let decisions = std::thread::scope(|s| {
         let left = s.spawn(|| m.decide_approval_internal(&a.operation_id, true));
         let right = s.spawn(|| m.decide_approval_internal(&b.operation_id, true));
@@ -291,9 +293,9 @@ fn a04_two_clients_competing_for_same_revision_cannot_overwrite() {
         decisions.into_iter().find_map(Result::err).unwrap().code,
         ErrorCode::RevisionConflict
     );
-    assert_eq!(m.get_plugin("game").unwrap().active_revision, 2);
+    assert_eq!(m.get_plugin("repo").unwrap().active_revision, 2);
     assert_eq!(
-        m.delete_plugin(A, "game", 1).unwrap_err().code,
+        m.delete_plugin(A, "repo", 1).unwrap_err().code,
         ErrorCode::RevisionConflict
     );
 }
@@ -304,7 +306,7 @@ fn a04_concurrent_draft_edits_allow_exactly_one_writer() {
     let d = draft(h.manager.create_plugin(A, &low(), true).unwrap());
     let edit = || {
         h.manager
-            .update_plugin(A, "game", &low(), 1, Some(&d.draft_id))
+            .update_plugin(A, "repo", &low(), 1, Some(&d.draft_id))
     };
     let pair = std::thread::scope(|s| {
         let left = s.spawn(edit);
@@ -323,23 +325,23 @@ fn a05_rejection_preserves_exact_version_and_grants_and_is_terminal() {
     let h = host();
     let m = &h.manager;
     m.create_plugin(A, &low(), false).unwrap();
-    let before = m.get_plugin("game").unwrap();
+    let before = m.get_plugin("repo").unwrap();
     let ctx = MutationContext {
         idempotency_key: Some("u1"),
         ..B
     };
-    let payload = m.update_plugin(ctx, "game", &high(), 1, None).unwrap();
+    let payload = m.update_plugin(ctx, "repo", &high(), 1, None).unwrap();
     assert_eq!(
-        m.update_plugin(ctx, "game", &high(), 1, None).unwrap(),
+        m.update_plugin(ctx, "repo", &high(), 1, None).unwrap(),
         payload
     );
     let a = pending(payload);
     assert_eq!(a.requested_permissions, [Permission::ClipboardWrite]);
     assert_eq!(a.client_id, B.client_id);
-    assert_eq!(m.get_plugin("game").unwrap(), before);
+    assert_eq!(m.get_plugin("repo").unwrap(), before);
     let result = m.decide_approval_internal(&a.operation_id, false).unwrap();
     assert_eq!(result.status, OperationStatus::Rejected);
-    assert_eq!(m.get_plugin("game").unwrap(), before);
+    assert_eq!(m.get_plugin("repo").unwrap(), before);
     assert!(m.decide_approval_internal(&a.operation_id, true).is_err());
     assert!(h.store.list_pending_approvals().unwrap().is_empty());
     assert!(
@@ -378,7 +380,7 @@ fn a05_rejects_tampering_expiration_and_cancelled_operations() {
     op.status = OperationStatus::Cancelled;
     h.store.upsert_operation(&op).unwrap();
     assert!(m.decide_approval_internal(&a.operation_id, true).is_err());
-    assert!(m.get_plugin("game").is_err());
+    assert!(m.get_plugin("repo").is_err());
 }
 
 #[test]
@@ -386,8 +388,8 @@ fn a05_lock_applies_during_approval_and_builtins_are_protected() {
     let h = host();
     let m = &h.manager;
     m.create_plugin(A, &low(), false).unwrap();
-    let a = pending(m.delete_plugin(B, "game", 1).unwrap());
-    m.set_plugin_locked_internal("game", true).unwrap();
+    let a = pending(m.delete_plugin(B, "repo", 1).unwrap());
+    m.set_plugin_locked_internal("repo", true).unwrap();
     assert_eq!(
         m.decide_approval_internal(&a.operation_id, true)
             .unwrap_err()
@@ -395,10 +397,10 @@ fn a05_lock_applies_during_approval_and_builtins_are_protected() {
         ErrorCode::PluginLocked
     );
     for error in [
-        m.update_plugin(A, "game", &high(), 1, None),
-        m.toggle_plugin(A, "game", false, 1),
-        m.delete_plugin(A, "game", 1),
-        m.restore_plugin(A, "game", 1, Some(1)),
+        m.update_plugin(A, "repo", &high(), 1, None),
+        m.toggle_plugin(A, "repo", false, 1),
+        m.delete_plugin(A, "repo", 1),
+        m.restore_plugin(A, "repo", 1, Some(1)),
     ] {
         assert_eq!(error.unwrap_err().code, ErrorCode::PluginLocked);
     }
@@ -435,33 +437,33 @@ fn a06_toggle_delete_restore_and_rollback_rebind_permissions_monotonically() {
     let h = host();
     let m = &h.manager;
     let first = approved(m, m.create_plugin(A, &high(), false).unwrap());
-    let second = approved(m, m.update_plugin(B, "game", &low(), 1, None).unwrap());
+    let second = approved(m, m.update_plugin(B, "repo", &low(), 1, None).unwrap());
     assert_ne!(first.approved_permissions, second.approved_permissions);
-    let reverted = approved(m, m.restore_plugin(A, "game", 2, Some(1)).unwrap());
+    let reverted = approved(m, m.restore_plugin(A, "repo", 2, Some(1)).unwrap());
     assert_eq!(reverted.content_hash, first.content_hash);
     assert_eq!(reverted.approved_permissions, first.approved_permissions);
     assert_eq!(reverted.active_revision, 3);
     assert_eq!(
-        approved(m, m.toggle_plugin(A, "game", false, 3).unwrap()).status,
+        approved(m, m.toggle_plugin(A, "repo", false, 3).unwrap()).status,
         PluginStatus::Disabled
     );
-    assert!(m.execution_manifest("game").is_err());
+    assert!(m.execution_manifest("repo").is_err());
     assert_eq!(
-        approved(m, m.toggle_plugin(A, "game", true, 4).unwrap()).status,
+        approved(m, m.toggle_plugin(A, "repo", true, 4).unwrap()).status,
         PluginStatus::Active
     );
     assert_eq!(
-        approved(m, m.delete_plugin(A, "game", 5).unwrap()).status,
+        approved(m, m.delete_plugin(A, "repo", 5).unwrap()).status,
         PluginStatus::Deleted
     );
     assert!(m.list_plugins(None, None, None).unwrap().is_empty());
     assert_eq!(
-        approved(m, m.restore_plugin(A, "game", 6, None).unwrap()).active_revision,
+        approved(m, m.restore_plugin(A, "repo", 6, None).unwrap()).active_revision,
         7
     );
-    assert!(m.execution_manifest("game").is_ok());
+    assert!(m.execution_manifest("repo").is_ok());
     assert_eq!(
-        m.restore_plugin(A, "game", 7, Some(99)).unwrap_err().code,
+        m.restore_plugin(A, "repo", 7, Some(99)).unwrap_err().code,
         ErrorCode::NotFound
     );
 }
@@ -479,7 +481,7 @@ async fn a08_three_dry_run_targets_and_invalid_candidates_have_no_effects() {
     let simulate = |target| m.test_plugin(A.client_id, target, None);
     for target in [
         TestPluginTarget::ActivePlugin {
-            plugin_id: "game".into(),
+            plugin_id: "repo".into(),
         },
         TestPluginTarget::Draft {
             draft_id: d.draft_id.clone(),
@@ -499,10 +501,10 @@ async fn a08_three_dry_run_targets_and_invalid_candidates_have_no_effects() {
         }
     }
     let candidate = |s| TestPluginTarget::CandidateJson { manifest_json: s };
-    let conflict = simulate(candidate(shortcut("other", "XJ").to_string()))
+    let conflict = simulate(candidate(shortcut("other", "DT").to_string()))
         .await
         .unwrap();
-    assert_eq!(conflict.keyword_conflicts, ["xj"]);
+    assert_eq!(conflict.keyword_conflicts, ["dt"]);
     assert!(!conflict.valid);
     let invalid = simulate(candidate(r#"{"id":"one","id":"two"}"#.into()))
         .await
@@ -540,10 +542,10 @@ async fn a08_three_dry_run_targets_and_invalid_candidates_have_no_effects() {
 fn cannot_forge_ownership_change_plugin_id_or_install_stdio() {
     let h = host();
     let m = &h.manager;
-    let mut bad = shortcut("game", "xj");
+    let mut bad = shortcut("repo", "dt");
     bad["origin"] = json!("builtin");
     assert!(m.create_plugin(A, &bad.to_string(), false).is_err());
-    let mut stdio = shortcut("game", "xj");
+    let mut stdio = shortcut("repo", "dt");
     stdio["runtime"] = json!("stdio");
     stdio["entry"] = json!("bin/main");
     stdio["permissions"] = json!([{"kind":"local_program"}]);
@@ -556,7 +558,7 @@ fn cannot_forge_ownership_change_plugin_id_or_install_stdio() {
     );
     m.create_plugin(A, &low(), false).unwrap();
     assert!(
-        m.update_plugin(A, "game", &shortcut("other", "zz").to_string(), 1, None)
+        m.update_plugin(A, "repo", &shortcut("other", "zz").to_string(), 1, None)
             .is_err()
     );
 }
@@ -566,7 +568,7 @@ fn native_preview_and_interrupted_approval_recovery_do_not_apply_twice() {
     let h = host();
     let m = &h.manager;
     m.create_plugin(A, &low(), false).unwrap();
-    let a = pending(m.update_plugin(B, "game", &high(), 1, None).unwrap());
+    let a = pending(m.update_plugin(B, "repo", &high(), 1, None).unwrap());
     let preview = m.approval_preview_internal(&a.operation_id).unwrap();
     assert_eq!(
         preview.before.unwrap(),
@@ -595,7 +597,7 @@ fn native_preview_and_interrupted_approval_recovery_do_not_apply_twice() {
     // so reconciliation must safely remain idempotent (0 or 1) without ever applying twice.
     assert!(reopened.reconcile_approvals_internal().unwrap() <= 1);
     assert_eq!(reopened.reconcile_approvals_internal().unwrap(), 0);
-    assert_eq!(reopened.get_plugin("game").unwrap().active_revision, 2);
+    assert_eq!(reopened.get_plugin("repo").unwrap().active_revision, 2);
     assert_eq!(
         h.store
             .get_approval(&a.operation_id)
@@ -622,14 +624,14 @@ fn a03_draft_never_reserves_bindings_and_checks_again_on_commit() {
     let h = host();
     let m = &h.manager;
     let d = draft(m.create_plugin(A, &low(), true).unwrap());
-    m.create_plugin(B, &shortcut("already-live", "XJ").to_string(), false)
+    m.create_plugin(B, &shortcut("already-live", "DT").to_string(), false)
         .unwrap();
     assert_eq!(
         m.commit_draft(A, &d.draft_id, 1).unwrap_err().code,
         ErrorCode::KeywordConflict
     );
     assert_eq!(h.store.get_draft(&d.draft_id).unwrap().unwrap(), d);
-    assert!(m.get_plugin("game").is_err());
+    assert!(m.get_plugin("repo").is_err());
 }
 
 #[test]
@@ -638,7 +640,7 @@ fn a03_native_takeover_invalidates_pending_edits_and_survives_unlock() {
     let m = &h.manager;
     let d = draft(m.create_plugin(A, &low(), true).unwrap());
     let edit = pending(
-        m.update_plugin(A, "game", &high(), 1, Some(&d.draft_id))
+        m.update_plugin(A, "repo", &high(), 1, Some(&d.draft_id))
             .unwrap(),
     );
     let mut owned = m.take_over_draft_internal(&d.draft_id, 1, true).unwrap();
@@ -652,11 +654,11 @@ fn a03_native_takeover_invalidates_pending_edits_and_survives_unlock() {
     owned.locked = false;
     h.store.save_draft(&owned).unwrap();
     assert_eq!(
-        m.update_plugin(A, "game", &low(), 2, Some(&d.draft_id))
+        m.update_plugin(A, "repo", &low(), 2, Some(&d.draft_id))
             .unwrap_err()
             .code,
         ErrorCode::DraftTakenOver
     );
     assert!(m.commit_draft(A, &d.draft_id, 2).is_err());
-    assert!(m.get_plugin("game").is_err());
+    assert!(m.get_plugin("repo").is_err());
 }

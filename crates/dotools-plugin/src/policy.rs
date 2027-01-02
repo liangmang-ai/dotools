@@ -80,11 +80,29 @@ impl TriggerBindings {
 }
 
 pub(crate) fn low_risk(m: &PluginManifest) -> bool {
-    !m.has_high_risk_permissions()
+    m.runtime == PluginRuntime::Declarative
+        && !m.has_high_risk_permissions()
         && !m
             .triggers
             .iter()
             .any(|t| matches!(t, TriggerSpec::Clipboard { .. } | TriggerSpec::Regex { .. }))
+}
+
+/// Runtime guard for host activation, restoration, and execution.
+/// L2 JS plugins require source-bound code approval (planned for M2), so v0.1.0 only
+/// permits offline validation/packing (`dotools plugin validate|pack`) and direct worker testing.
+pub(crate) fn runnable_runtime(m: &PluginManifest) -> DomainResult<()> {
+    match m.runtime {
+        PluginRuntime::Declarative => Ok(()),
+        PluginRuntime::Js => Err(DomainError::new(
+            ErrorCode::PlatformUnsupported,
+            "L2 JS plugin activation and execution require source-bound code approval (planned for M2); use `dotools plugin validate/pack` and `dotools-plugin-worker` for offline development",
+        )),
+        PluginRuntime::Stdio => Err(DomainError::new(
+            ErrorCode::PermissionDenied,
+            "external programs and shell access cannot be enabled by AI",
+        )),
+    }
 }
 
 pub(crate) fn allowed(m: &PluginManifest) -> DomainResult<()> {

@@ -175,10 +175,10 @@ fn template(id: &str, kind: PluginKind) -> DomainResult<String> {
         }
         PluginKind::Workflow => {
             m["kind"] = json!("workflow");
-            m["permissions"] = json!([{"kind":"notify"}]);
+            m["permissions"] = json!([{"kind":"open_url","schemes":["https"]}]);
             m["workflow"] = json!({"steps":[
-                {"id":"wait","action":{"type":"delay","duration_ms":250}},
-                {"id":"greet","action":{"type":"notify","title":id,"body":"Hello from DoTools!"}}
+                {"id":"open-docs","action":{"type":"open_url","url":"https://github.com/liangmang-ai/dotools"}},
+                {"id":"handover","action":{"type":"prompt_handover","message":format!("Opened target for {id}; continue manually.")}}
             ]});
         }
         PluginKind::Js => {

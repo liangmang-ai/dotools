@@ -575,17 +575,17 @@ mod tests {
         Storage::open(dir).expect("open temp storage")
     }
 
-    fn xiaoji_manifest(url: &str) -> dotools_protocol::PluginManifest {
+    fn shortcut_manifest(url: &str) -> dotools_protocol::PluginManifest {
         let json = format!(
             r#"{{
               "schema_version": 1,
               "api_version": 1,
-              "id": "xiaoji-game",
-              "name": "小鸡网页游戏",
+              "id": "dotools-repo",
+              "name": "项目开源仓库",
               "version": "1.0.0",
               "kind": "shortcut",
               "runtime": "declarative",
-              "triggers": [{{ "type": "keyword", "keywords": ["小鸡", "xj"] }}],
+              "triggers": [{{ "type": "keyword", "keywords": ["项目", "dt"] }}],
               "permissions": [{{ "kind": "open_url", "schemes": ["https"] }}],
               "action": {{ "type": "open_url", "url": "{url}" }}
             }}"#
@@ -596,7 +596,7 @@ mod tests {
     #[test]
     fn atomic_activation_cas_idempotency_and_orphan_cleanup() {
         let store = temp_storage();
-        let m1 = xiaoji_manifest("https://example.com/v1");
+        let m1 = shortcut_manifest("https://example.com/v1");
         let (rec1, cached) = store
             .activate_plugin(&ActivationPlan {
                 manifest: m1.clone(),
@@ -637,7 +637,7 @@ mod tests {
         // Same idempotency_key + different request_hash -> IdempotencyConflict
         let err = store
             .activate_plugin(&ActivationPlan {
-                manifest: xiaoji_manifest("https://example.com/v2"),
+                manifest: shortcut_manifest("https://example.com/v2"),
                 origin: PluginOrigin::AiCreated,
                 status: PluginStatus::Active,
                 approved_permissions: vec![Permission::OpenUrl {
@@ -657,7 +657,7 @@ mod tests {
         // Stale expected_revision -> RevisionConflict
         let rev_err = store
             .activate_plugin(&ActivationPlan {
-                manifest: xiaoji_manifest("https://example.com/v2"),
+                manifest: shortcut_manifest("https://example.com/v2"),
                 origin: PluginOrigin::AiCreated,
                 status: PluginStatus::Active,
                 approved_permissions: m1.permissions.clone(),
@@ -673,13 +673,13 @@ mod tests {
         assert_eq!(rev_err.code, ErrorCode::RevisionConflict);
 
         // Orphan snapshot cleanup removes unreferenced snapshots only
-        let orphan_path = store.paths().revision_file("xiaoji-game", 99);
+        let orphan_path = store.paths().revision_file("dotools-repo", 99);
         std::fs::create_dir_all(orphan_path.parent().unwrap()).unwrap();
         std::fs::write(&orphan_path, "{}").unwrap();
         let cleaned = store.cleanup_orphan_snapshots().unwrap();
         assert_eq!(cleaned, 1);
         assert!(!orphan_path.exists());
-        assert!(store.paths().revision_file("xiaoji-game", 1).exists());
+        assert!(store.paths().revision_file("dotools-repo", 1).exists());
     }
 
     #[test]
@@ -787,7 +787,7 @@ mod tests {
         let store = Storage::open(&dir).unwrap();
 
         // ST-09 & ST-11: status update increments revision and preserves created_by_client
-        let m1 = xiaoji_manifest("https://example.com/v1");
+        let m1 = shortcut_manifest("https://example.com/v1");
         let (rec1, _) = store
             .activate_plugin(&ActivationPlan {
                 manifest: m1.clone(),
@@ -805,7 +805,7 @@ mod tests {
             .unwrap();
         let disabled = store
             .update_plugin_status_cas(
-                "xiaoji-game",
+                "dotools-repo",
                 rec1.active_revision,
                 PluginStatus::Disabled,
                 "other-client",
@@ -821,7 +821,7 @@ mod tests {
         assert_eq!(
             store
                 .update_plugin_status_cas(
-                    "xiaoji-game",
+                    "dotools-repo",
                     1,
                     PluginStatus::Active,
                     "other-client",

@@ -40,7 +40,7 @@ cli, worker = bins["dotools"], bins["dotools-plugin-worker"]
 
 examples = Path("examples/plugins")
 projects = sorted(path for path in examples.iterdir() if path.is_dir())
-check({"cs-prepare", "exchange-rate", "xiaoji-game"} <= {p.name for p in projects},
+check({"dotools-repo", "review-issues", "temperature-converter"} <= {p.name for p in projects},
       "Missing required example plugin")
 for project in projects:
     result = json.loads(subprocess.check_output(
@@ -66,20 +66,23 @@ def render(request_id, source, value):
     return frame["result"]
 
 
-source = (examples / "exchange-rate/main.js").read_text(encoding="utf-8")
-detail = render("exchange", source, "200")
-check(detail.get("view") == "detail" and "200 USD" in detail["body"]
-      and detail["metadata"] == [["USD -> CNY", "¥1444.00"], ["EUR -> CNY", "¥1562.00"],
-                                 ["JPY -> CNY", "¥9.60"], ["HKD -> CNY", "¥184.00"]],
-      f"Unexpected exchange result: {detail}")
-print("Exchange-rate worker OK")
+source = (examples / "temperature-converter/main.js").read_text(encoding="utf-8")
+detail = render("temp-25", source, "25")
+check(detail.get("view") == "detail" and "77.00 °F" in detail["body"]
+      and detail["metadata"] == [["Celsius (°C)", "25.00 °C"], ["Fahrenheit (°F)", "77.00 °F"],
+                                 ["Kelvin (K)", "298.15 K"]],
+      f"Unexpected temperature-converter result: {detail}")
+invalid_detail = render("temp-bad", source, "abc")
+check(invalid_detail.get("view") == "detail" and "无效" in invalid_detail["title"],
+      f"Expected explicit invalid-input view: {invalid_detail}")
+print("Temperature-converter worker OK")
 
 targets = {
     "application": {"app_id": "sample", "path": "/Applications/Sample.app"},
     "file": {"path": "/tmp/示例.txt"},
     "directory": {"path": "/tmp"},
-    "plugin": {"plugin_id": "xiaoji-game"},
-    "url": {"url": "https://example.com/"},
+    "plugin": {"plugin_id": "dotools-repo"},
+    "url": {"url": "https://github.com/liangmang-ai/dotools"},
     "builtin": {"command_id": "uuid"},
 }
 sdk = Path("sdk/dotools.d.ts").read_text(encoding="utf-8")
@@ -130,7 +133,7 @@ spec = importlib.util.spec_from_file_location("gen", "scripts/generate-third-par
 gen = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gen)
 
-overview = Path("scripts/third_party_licenses/objc2-d7d2fa23ce-LICENSE.md.txt").read_text(encoding="utf-8")
+overview = Path("scripts/third_party_licenses/objc2-b4167b582b-LICENSE.md.txt").read_text(encoding="utf-8")
 full_mit = Path("scripts/third_party_licenses/objc2-ee9a7ada21-LICENSE-MIT.txt").read_text(encoding="utf-8")
 assert not gen.has_substantive_license_terms(overview), "overview-only LICENSE.md must be rejected"
 assert gen.has_substantive_license_terms(full_mit), "full MIT license text must be accepted"

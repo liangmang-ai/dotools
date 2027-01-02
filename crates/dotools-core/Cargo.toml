@@ -17,6 +17,7 @@ chrono = { workspace = true }
 jiff = "1.2"
 uuid = { workspace = true }
 url = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }

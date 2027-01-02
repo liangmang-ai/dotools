@@ -375,7 +375,7 @@ fn cases() -> Vec<(&'static str, Value)> {
     vec![
         (
             "list_plugins",
-            json!({"runtime":"declarative","status":"active","keyword":"小鸡"}),
+            json!({"runtime":"declarative","status":"active","keyword":"项目"}),
         ),
         ("get_plugin", json!({"plugin_id":"xj"})),
         (

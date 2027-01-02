@@ -4,7 +4,7 @@
 - Pure-Rust GPUI 0.3 floating launcher (macOS & Windows) with Chinese IME, tray, and event-driven global hotkey
 - Local single-host authoritative MCP (`4 Resources + 23 Tools`)
 - Fast app/file search (Chinese/full pinyin/initials) + Recent History & Pinned items + Instant calculator/UUID/timestamp
-- 3D Reminders with `jiff` IANA TZDB/DST, Clipboard History (explicit opt-in + fail-closed sensitive exclusion)
+- Reminders with separate definition, occurrence, and OS permission tracking (`jiff` IANA TZDB/DST) + Clipboard History (explicit opt-in + fail-closed sensitive exclusion)
 - L1 declarative shortcuts & A/B workflows (full end-to-end), L2 QuickJS isolated worker (`dotools-plugin-worker`), CLI (`init|validate|dev|pack`), TypeScript SDK
 - Dual-platform CI (with `cargo-deny`), automated release packaging with complete `THIRD_PARTY_NOTICES.txt`, and reproducible benchmark suite
 

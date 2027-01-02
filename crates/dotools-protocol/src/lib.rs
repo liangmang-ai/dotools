@@ -21,33 +21,33 @@ mod tests {
     use super::*;
     use chrono::{Duration, Utc};
 
-    fn sample_xiaoji_json() -> &'static str {
+    fn sample_shortcut_json() -> &'static str {
         r#"{
           "schema_version": 1,
           "api_version": 1,
-          "id": "xiaoji-game",
-          "name": "小鸡网页游戏",
+          "id": "dotools-repo",
+          "name": "项目开源仓库",
           "version": "1.0.0",
           "kind": "shortcut",
           "runtime": "declarative",
           "triggers": [
-            { "type": "keyword", "keywords": ["小鸡", "xiaoji", "xj"] }
+            { "type": "keyword", "keywords": ["项目", "xiangmu", "dt"] }
           ],
           "permissions": [
             { "kind": "open_url", "schemes": ["https"] }
           ],
           "action": {
             "type": "open_url",
-            "url": "https://example.com/xiaoji"
+            "url": "https://github.com/liangmang-ai/dotools"
           }
         }"#
     }
 
     #[test]
     fn accepts_valid_declarative_shortcut_and_roundtrips_canonical_snapshot() {
-        let manifest = parse_strict_plugin_bytes(sample_xiaoji_json().as_bytes())
-            .expect("valid xiaoji manifest");
-        assert_eq!(manifest.id, "xiaoji-game");
+        let manifest = parse_strict_plugin_bytes(sample_shortcut_json().as_bytes())
+            .expect("valid shortcut manifest");
+        assert_eq!(manifest.id, "dotools-repo");
         assert_eq!(manifest.runtime, PluginRuntime::Declarative);
         assert_eq!(manifest.kind, PluginKind::Shortcut);
         assert!(!manifest.has_high_risk_permissions());
@@ -292,7 +292,7 @@ mod tests {
         let now = Utc::now();
         let mut draft = DraftRecord {
             draft_id: "draft-1".into(),
-            plugin_id: "xiaoji-game".into(),
+            plugin_id: "dotools-repo".into(),
             status: DraftStatus::Draft,
             origin: PluginOrigin::AiCreated,
             locked: false,
@@ -300,7 +300,7 @@ mod tests {
             draft_revision: 1,
             client_id: "client-a".into(),
             content_hash: "abc".into(),
-            manifest_json: sample_xiaoji_json().into(),
+            manifest_json: sample_shortcut_json().into(),
             user_taken_over: false,
             expires_at: now + Duration::minutes(15),
             revoked_at: None,
@@ -355,7 +355,7 @@ mod tests {
                 timeout_ms: Some(5000),
             },
             IpcCommand::CreatePlugin {
-                manifest_json: sample_xiaoji_json().into(),
+                manifest_json: sample_shortcut_json().into(),
                 as_draft: true,
             },
         );
@@ -475,7 +475,7 @@ mod tests {
         assert_eq!(err.code, ErrorCode::ValidationFailed);
 
         // Also rejected by business validator if constructed in Rust
-        let mut manifest = parse_strict_plugin_bytes(sample_xiaoji_json().as_bytes()).unwrap();
+        let mut manifest = parse_strict_plugin_bytes(sample_shortcut_json().as_bytes()).unwrap();
         manifest.action = Some(ActionSpec::RunPlugin {
             plugin_id: "other".into(),
             input: None,
@@ -523,7 +523,7 @@ mod tests {
 
     #[test]
     fn canonical_serializer_rejects_pretty_output_exceeding_size_limit() {
-        let mut manifest = parse_strict_plugin_bytes(sample_xiaoji_json().as_bytes()).unwrap();
+        let mut manifest = parse_strict_plugin_bytes(sample_shortcut_json().as_bytes()).unwrap();
         // Pack metadata strings so pretty-printed JSON exceeds MAX_PLUGIN_JSON_BYTES
         for i in 0..300 {
             manifest

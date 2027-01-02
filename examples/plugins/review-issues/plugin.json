@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "api_version": 1,
+  "id": "review-issues",
+  "name": "GitHub Issues 巡检流程",
+  "version": "1.0.0",
+  "kind": "workflow",
+  "runtime": "declarative",
+  "triggers": [
+    {
+      "type": "keyword",
+      "keywords": ["issues", "gh-issues"]
+    }
+  ],
+  "permissions": [
+    {
+      "kind": "open_url",
+      "schemes": ["https"]
+    }
+  ],
+  "workflow": {
+    "steps": [
+      {
+        "id": "open-issues",
+        "action": {
+          "type": "open_url",
+          "url": "https://github.com/liangmang-ai/dotools/issues"
+        }
+      },
+      {
+        "id": "handover-triage",
+        "action": {
+          "type": "prompt_handover",
+          "message": "已在默认浏览器打开 DoTools Issues 列表，请继续手动筛选与回复。"
+        }
+      }
+    ]
+  }
+}

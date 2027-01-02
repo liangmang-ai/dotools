@@ -1,7 +1,11 @@
-# DoTools
+<p align="center">
+  <img src="./docs/assets/dotools-banner.png" alt="DoTools — Rust Desktop Launcher & Local MCP Host" width="840">
+</p>
+
+<h1 align="center">DoTools</h1>
 
 <p align="center">
-  <strong>纯 Rust 原生 · 零云端服务 · 内置本地 MCP 的跨平台桌面效率启动器与自动化平台</strong>
+  <strong>一个可以让 AI 帮你创建永久快捷指令的本地桌面启动器</strong>
 </p>
 
 <p align="center">
@@ -9,6 +13,7 @@
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License"></a>
   <img src="https://img.shields.io/badge/rust-Edition%202024-orange.svg" alt="Rust">
   <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows-lightgrey.svg" alt="Platforms">
+  <img src="https://img.shields.io/badge/release-v0.1.0%20Developer%20Preview-blueviolet.svg" alt="Developer Preview">
 </p>
 
 <p align="center">
@@ -17,114 +22,53 @@
 
 ---
 
-**DoTools** 是一款完全开源（Apache-2.0）、纯本地运行、零云端依赖的跨平台（macOS & Windows）桌面效率启动器与 AI 原生本地自动化宿主。
+按下 **`Alt + Space`**（macOS 亦为 `Option + Space`），搜索本地应用与文件、做即时计算、设置提醒，或者运行你自己的快捷指令。
 
-它采用 **Rust + GPUI 0.3 GPU 渲染** 构建原生桌面 UI，彻底告别 Electron / Chromium 的高内存与多进程开销；同时内置 **单宿主权威本地 MCP 服务（`dotools mcp`）**，让 Codex、Claude Desktop、Cursor 等 AI Agent 可以通过自然语言为你创建本地提醒、永久快捷指令、多步骤本地工作流和社区插件——而且所有高危权限与删除变更必须经过原生 UI 审批确认。
+通过内置的本地 **MCP（Model Context Protocol）**，你还可以用自然语言让 Codex、Claude Desktop、Cursor 等 AI 助手把一句话变成**永久生效的本地工具**——**关闭 AI 客户端后，快捷指令与提醒依然持续可用。**
 
-## 核心亮点
+- **Rust + GPUI 0.3 原生界面**：无 Electron / Chromium / Node.js 运行时，同机 macOS Intel 托盘常驻静置约 **25 MiB** 物理内存，压缩发行包仅 **7.7–8.6 MiB**（核心应用为 Rust 编写，内嵌轻量 SQLite 与隔离 QuickJS Worker）。
+- **零云端服务端**：数据、搜索索引、快捷指令和审计记录全部保存在本机。
+- **保守隐私默认**：剪贴板历史默认关闭；高危权限与插件修改必须经过原生 UI 人工审批。
 
-- **极低内存与原生响应**：纯 Rust 单进程 GUI，无 Electron/Node.js；macOS `x86_64` 实测完整 GUI 托盘常驻静置（`--hidden`）仅 **25.24 MiB Physical Footprint（40.69 MiB RSS）**，压缩安装包仅 **7.9 MiB**；事件驱动热键转发 P95 **0.118 ms**；10,000 中文/拼音文件名搜索 P95 **1.02–2.10 ms**。
-- **AI 原生本地 MCP（4 Resources + 23 Tools）**：
-  - 对话创建系统级提醒并由本地宿主触发通知（支持 `jiff` 全量 IANA 时区与夏令时）；
-  - 对话创建持久化本地快捷指令（如“小鸡” → 打开网页游戏，关闭 AI 客户端后永久生效）；
-  - 编排 A/B 级声明式多步骤本地工作流（启动应用、等待窗口、用户接管提示，严禁模拟键鼠与自动过登录）；
-  - 支持 L1 声明式插件完整 CRUD、零副作用试运行（`test_plugin`）、草稿编辑、原生 UI 审批预览与版本快照回滚。
-- **严格安全与保守隐私边界**：
-  - `dotools-mcp` 在编译期严格禁止依赖 `dotools-core` 或 `dotools-storage`，所有状态写入均经 OS 验证的本地 IPC（macOS UDS UID/PID 校验、Windows Named Pipe 用户 DACL + SID/PID 校验）转发至唯一权威宿主；
-  - 剪贴板历史默认关闭，启用后原子级识别并跳过密码管理器敏感标记（macOS `ConcealedType`/`TransientType`、Windows 排除格式与真实进程名过滤）；
-  - L2 JS 插件运行于独立 `dotools-plugin-worker`（QuickJS）子进程，硬限 **32 MiB QuickJS 运行时堆内存**与 **3 秒执行超时**。
-- **社区友好插件生态**：内置 `dotools plugin init | validate | dev | pack` 开发者 CLI、1:1 协议对齐的 [TypeScript SDK](./sdk/dotools.d.ts) 与官方 L1/L2 [示例插件](./examples/plugins/)（M1 完整支持 L1 声明式端到端安装激活，L2 JS Bundle 端到端安装与代码审批见 [ROADMAP.md](./ROADMAP.md) M2）。
+> **当前版本说明（v0.1.0 Developer Preview）**：目前提供未签名的开发预览版二进制与源码构建；原生界面当前以中文为主。macOS 与 Windows 均已通过自动化双端 CI 与三目标打包验证，欢迎在真实桌面环境中提交体验反馈。
 
-## 性能与内存实测对比（vs ZTools / uTools）
+---
 
-以下数据均在同一台 macOS (`Darwin 25.6.0 x86_64`) 机器上通过 [`benchmarks/benchmark.py`](./benchmarks/benchmark.py) 采集完整进程树得到（详见口径说明 [benchmarks/README.md](./benchmarks/README.md)）：
+## 30 秒上手体验
 
-| 实测维度（同机 macOS `x86_64`） | **DoTools GUI** (Rust + GPUI 0.3) | **DoTools Headless** | **ZTools v3.3.0** (Electron 冷启动) | **uTools** (Electron 本机常驻) |
-|---|---:|---:|---:|---:|
-| 发行压缩包体积 | **7.9 MiB** (`.tar.gz`) | 同左 | 97.35 MiB (`.zip`) | 官方安装包 |
-| 本地应用体积 (`.app`) | **21 MiB** | 19.41 MiB 双二进制 | 228 MiB | 279.09 MiB |
-| 活跃进程数（完整进程树） | **1** | **1** | 4 | 7 |
-| 进程树总 RSS | **40.69 MiB** | **8.19 MiB** | 336.35 MiB | 274.37 MiB |
-| 进程树总 `phys_footprint` | **25.24 MiB** | **3.78 MiB** | 180.00 MiB | 448.20 MiB |
-| 10,000 中文/拼音文件名搜索 P95 | **1.02–2.10 ms** | **1.02–2.10 ms** | — | — |
-| 原生本地权威 MCP | ✅ 23 Tools / 4 Resources | ✅ 23 Tools / 4 Resources | 未对比测试 | 未对比测试 |
+### 1. 获取并启动 DoTools
 
-## 架构总览
-
-```mermaid
-flowchart LR
-    AI["AI Agents (Codex / Claude / Cursor)"] -->|stdio MCP| MCP["dotools mcp (dotools-mcp)"]
-    MCP -->|Verified Local IPC (UDS / Named Pipe)| HOST["Single Authoritative Host (dotools-core)"]
-    UI["GPUI 0.3 Native UI (dotools-ui)"] --> HOST
-    CLI["Developer CLI (dotools-cli)"] -->|dev dry-run| MCP
-    HOST --> SEARCH["dotools-search (Pinyin / Tier-1)"]
-    HOST --> PLUGIN["dotools-plugin (L1 Workflows)"]
-    HOST --> WORKER["dotools-plugin-worker (Isolated QuickJS)"]
-    HOST --> STORAGE["dotools-storage (SQLite WAL + Snapshots)"]
-    HOST --> PLATFORM["dotools-platform (macOS / Windows)"]
-```
-
-- 详细文档：[产品需求大纲 PRD](./docs/PRD.md) · [系统架构契约](./docs/ARCHITECTURE.md) · [演进路线图](./ROADMAP.md)
-
-## 平台能力矩阵（v0.1.0）
-
-| 能力模块 | macOS | Windows | 说明 |
-|---|:---:|:---:|---|
-| GPUI 0.3 原生窗口、托盘与事件驱动热键 | ✅ 已验证 | ✅ CI 编译通过 | Windows 桌面交互欢迎实机反馈 |
-| 中文全拼/声母搜索、历史/置顶、即时工具 | ✅ | ✅ | 10k 文件名搜索 P95 < 2.2 ms |
-| 本地权威 MCP (`4 Resources + 23 Tools`) | ✅ | ✅ | 11 项跨平台 MCP 测试覆盖双端 |
-| 本地安全 IPC（对端身份验证） | ✅ UDS UID/PID | ✅ Pipe DACL + SID/PID | 双端自动隔离同机其他用户 |
-| 剪贴板敏感过滤与磁盘空间保护 | ✅ 原子快照 + `statvfs` | ✅ Win32 排除格式 + `GetDiskFreeSpaceExW` | 默认关闭，显式启用 |
-| L1 快捷指令/工作流 & L2 QuickJS Worker | ✅ | ✅ | L1 全链路可用；L2 独立 Worker（32 MiB JS 堆 / 3s 超时）已交付，Bundle 端到端安装规划在 M2 |
-| 提醒三维度状态机 & `jiff` IANA 时区/DST | ✅ | ✅ | 原生 OS 定时调度回调规划在 M2 |
-
-## 快速开始
-
-### 从源码编译与运行
+- **预编译开发预览包（未签名）**：前往 [GitHub Actions Release 流水线](https://github.com/liangmang-ai/dotools/actions/workflows/release.yml) 或 Releases 页面下载对应平台压缩包：
+  - **macOS Apple Silicon**：`dotools-0.1.0-macos-arm64.tar.gz`（解压后运行 `DoTools.app`，首次打开未签名预览包需在系统设置 → 隐私与安全性中放行）
+  - **macOS Intel**：`dotools-0.1.0-macos-x64.tar.gz`
+  - **Windows x64（便携版）**：`dotools-0.1.0-windows-x64.zip`（解压到任意目录，保持 `dotools.exe` 与 `dotools-plugin-worker.exe` 位于同一文件夹，双击 `dotools.exe` 启动）
+- **从源码构建**：
 
 ```bash
 git clone https://github.com/liangmang-ai/dotools.git
 cd dotools
-
-# 全工作区验证（格式化、101 项单测、Clippy 零警告、架构/示例/SDK 自检）
-cargo fmt --all -- --check
-cargo test --workspace --locked
-cargo clippy --workspace --all-targets --locked -- -D warnings
-./scripts/ci-check.sh
-
-# 构建 Release 二进制
 cargo build --release --locked
-
-# 启动原生 GPUI 悬浮启动器（默认快捷键 Alt+Space，托盘驻留）
 ./target/release/dotools
-
-# 或启动无界面后台宿主 / 安全模式 / 查看诊断
-./target/release/dotools --headless
-./target/release/dotools --safe-mode
-./target/release/dotools diag
 ```
 
-### 打包发行包
+### 2. 不用 AI，先体验原生启动器
 
-```bash
-# macOS (.app + .tar.gz + sha256)
-./scripts/package-macos.sh dist
+1. 按下 **`Alt + Space`**（若热键与其他软件冲突，可直接点击系统托盘中的 DoTools 图标打开）；
+2. 输入 `=12*34`，即时得出 `408`，按 `Enter` 复制结果；
+3. 输入应用或桌面文件的中文、全拼或拼音首字母（如 `xm` → 项目）快速打开；
+4. 点击界面右上角「+ 快捷指令」，创建你的第一个本地网页直达指令。
 
-# Windows (便携 .zip + sha256)
-pwsh ./scripts/package-windows.ps1 -OutDir dist -Arch x64
-```
-
-### 接入 AI Agent（Codex / Claude Desktop / Cursor）
+### 3. 连接 AI 助手，用一句话创建永久本地工具（可选）
 
 **Codex（`~/.codex/config.toml`）**：
 
 ```toml
 [mcp_servers.dotools]
-command = "/path/to/dotools"
+command = "/path/to/dotools"   # macOS .app 内为 /Applications/DoTools.app/Contents/MacOS/dotools
 args = ["mcp", "--client-name", "codex", "--auto-wake"]
 ```
 
-**Claude Desktop / Cursor（JSON MCP 配置，建议为不同客户端设置独立 `--client-name`）**：
+**Claude Desktop / Cursor（JSON 配置，建议为不同客户端设置独立 `--client-name`）**：
 
 ```json
 {
@@ -137,9 +81,38 @@ args = ["mcp", "--client-name", "codex", "--auto-wake"]
 }
 ```
 
-> 开启 `--auto-wake` 后，若宿主尚未启动，MCP 代理会自动以 `--hidden` 托盘模式唤醒原生 GUI 宿主，确保任何高危插件变更都可立即在原生审批中心确认。
+> 开启 `--auto-wake` 后，如果 DoTools 尚未启动，MCP 代理会自动以 `--hidden` 托盘模式唤醒原生宿主，确保所有高危变更都可立即在原生审批中心确认。
 
-### 社区插件开发 CLI
+---
+
+## 三个一看就懂的典型场景
+
+### 场景 1：绑定 `dt` 打开开源仓库（关闭 AI 后永久生效）
+
+直接对你的 AI 助手说：
+
+> 「帮我在 DoTools 创建一个永久快捷指令：绑定关键词 `dt`，标题叫 DoTools GitHub 仓库，打开 `https://github.com/liangmang-ai/dotools`。」
+
+AI 会通过本地 MCP 先执行零副作用试运行（`test_plugin`），再调用 `create_plugin` 写入本地永久配置。
+
+随后**直接关闭 AI 客户端**，随时按下 `Alt + Space`：
+- 输入 **`dt`** 回车（精确关键词匹配），或输入 **`dotools`** 选择「DoTools · GitHub 开源仓库」回车，立刻在默认浏览器打开仓库页面！
+  （说明：`dotools` 本身作为系统保留关键词，用于防止第三方插件劫持内置系统命令；使用 `dt` 作为短触发词，同时支持按标题搜索 `dotools` 直达。）
+
+对应官方示例清单见 [`examples/plugins/dotools-repo/plugin.json`](./examples/plugins/dotools-repo/plugin.json)。
+
+### 场景 2：对话创建本地定时提醒
+
+对 AI 助手说：
+
+> 「10 分钟后提醒我起身活动一下，顺便把每天 18:00 的日报提醒也加上（时区 `Asia/Shanghai`）。」
+
+DoTools 本地宿主会持久化提醒定义与触发记录（支持 `jiff` 完整 IANA 时区与夏令时），到点由本地宿主触发通知；你也可以随时在原生 UI 的「提醒」面板查看与管理。
+
+### 场景 3：声明式多步工作流 & 社区插件开发
+
+- **L1 声明式工作流**（[`examples/plugins/review-issues`](./examples/plugins/review-issues/plugin.json)）：输入 `issues` 自动打开项目 Issues 页面并弹出人工接管提示（DoTools 严禁模拟键鼠与自动绕过登录）。
+- **L2 隔离 QuickJS 离线插件示例**（[`examples/plugins/temperature-converter`](./examples/plugins/temperature-converter/)）：纯离线确定性温度换算（°C / °F / K），运行于独立 `dotools-plugin-worker` 子进程（32 MiB QuickJS 运行时堆上限 + 3 秒超时）。
 
 ```bash
 dotools plugin init ./my-shortcut --kind shortcut   # shortcut | workflow | js
@@ -148,10 +121,73 @@ dotools plugin dev ./my-shortcut                    # 监听改动并在宿主�
 dotools plugin pack ./my-shortcut --out ./my-shortcut.bundle.json
 ```
 
-## 参与贡献与安全反馈
+---
 
-- 贡献指南：[CONTRIBUTING.md](./CONTRIBUTING.md)
-- 行为准则：[CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md)
-- 安全漏洞私密报告：[SECURITY.md](./SECURITY.md)
-- 变更日志：[CHANGELOG.md](./CHANGELOG.md)
-- 开源协议：[Apache-2.0](./LICENSE)（第三方依赖声明见 [NOTICE](./NOTICE) 与 [docs/THIRD_PARTY_LICENSES.md](./docs/THIRD_PARTY_LICENSES.md)）
+## 安全与隐私边界（如实披露）
+
+- **单宿主架构与编译期隔离**：`dotools-mcp` 在编译期严禁依赖 `dotools-core` 或 `dotools-storage`（由 CI 检查 `cargo tree` 强制保证），所有请求经 OS 验证的本地 IPC（macOS `0700`/`0600` UDS UID/PID 校验、Windows Named Pipe 当前用户 DACL + 双向 SID/PID 校验）转发至唯一权威宿主。
+- **当前信任边界**：v0.1.0 以**本机操作系统登录账户**为 IPC 信任边界；`--client-name` 由调用方自报，用于审计归属与默认隔离（独立的客户端配对令牌机制规划于 M2）。
+- **外部 AI 服务商提示**：DoTools 本身无任何云端服务；但当你将外部云端 AI 客户端接入 `dotools mcp` 时，该客户端读取到的授权结果可能会被发送到其自身的远端模型服务商。
+- **默认最小披露**：
+  - 剪贴板历史默认**关闭**；手动开启后自动过滤密码管理器敏感标记，重复轮询相同内容不会延长过期时间；
+  - 默认 MCP 客户端无法读取剪贴板历史、最近启动历史或**其他客户端创建的提醒标题与正文**；
+  - 任何高危权限（启动应用、打开本地路径、读写剪贴板等）与删除/更新变更均须在原生审批中心手动批准；AI 严禁启用 `shell_exec` 或任意外部程序权限；
+  - 为防止未绑定源码哈希的脚本执行，v0.1.0 已在宿主侧主动关闭 L2 JS 插件激活与运行（离线 `validate` / `pack` 与独立 Worker 测试仍可用），待 M2 完整代码级审批上线后开放。
+
+---
+
+## 功能可用性矩阵（v0.1.0）
+
+| 能力模块 | 状态 | macOS | Windows | 说明 |
+|---|:---:|:---:|:---:|---|
+| 原生 GPUI 悬浮窗、托盘、事件驱动热键与中文 IME | Available | 已验证 | CI 编译通过，待实机桌面反馈 | Windows 使用 Win32 `ShowWindow` 隐藏/恢复 |
+| 应用与桌面文件搜索（中文/全拼/首字母）、历史与即时计算 | Available | ✅ | ✅ | Tier-2 Spotlight / Windows Search 规划在 M2 |
+| 本地权威 MCP（4 Resources + 23 Tools）与 `--auto-wake` | Available | ✅ | ✅ | 11 项跨平台 MCP 测试覆盖双端 |
+| L1 声明式快捷指令、多步工作流与原生审批中心 | Available | ✅ | ✅ | 支持零副作用 `test_plugin` 与版本回滚 |
+| 提醒调度（`jiff` IANA 时区/DST） | Available | ✅ | ✅ | 宿主运行期间每 5 秒轮询触发；OS 原生离线定时规划在 M2 |
+| 剪贴板历史（显式开启 + 敏感标记过滤 + 定时清理） | Available | ✅ | ✅ | 来源应用识别为尽力而为（best-effort） |
+| L2 隔离 QuickJS 插件开发工具链（`validate` / `pack` / Worker） | Experimental | ✅ | ✅ | 宿主端到端 Bundle 安装与代码审批规划在 M2 |
+
+---
+
+## 架构总览与性能参考
+
+```mermaid
+flowchart LR
+    AI["AI Agents (Codex / Claude / Cursor)"] -->|stdio MCP| MCP["dotools mcp (dotools-mcp)"]
+    MCP -->|Verified Local IPC (UDS / Named Pipe)| HOST["Single Authoritative Host (dotools-core)"]
+    UI["GPUI 0.3 Native UI (dotools-ui)"] --> HOST
+    CLI["Developer CLI (dotools-cli)"] -->|dev dry-run| MCP
+    HOST --> SEARCH["dotools-search (Pinyin / Tier-1)"]
+    HOST --> PLUGIN["dotools-plugin (L1 Engine & Approvals)"]
+    HOST --> STORAGE["dotools-storage (SQLite WAL + Snapshots)"]
+    HOST --> PLATFORM["dotools-platform (macOS / Windows)"]
+```
+
+在单台 macOS `x86_64` 宿主机通过 [`benchmarks/benchmark.py`](./benchmarks/benchmark.py) 实测的独立指标如下（完整测试口径、与 ZTools/uTools 的条件差异说明及一键复现步骤详见 **[benchmarks/README.md](./benchmarks/README.md)**）：
+
+- **DoTools GUI（`--hidden` 托盘常驻，32 秒缓存修剪后）**：单进程、**25.24 MiB `phys_footprint`**（40.69 MiB RSS）、冷启动到 IPC 就绪 **75.92 ms**、MCP `search_items` 端到端 P50/P95 **3.01 / 3.78 ms**；
+- **DoTools Headless（无界面宿主，2 秒采样）**：单进程、**3.78 MiB `phys_footprint`**（8.19 MiB RSS）；
+- **发行压缩包体积（GitHub Actions 实测产物）**：macOS ARM64 **7.70 MiB** / macOS x64 **7.87 MiB**（`.tar.gz`）/ Windows x64 **8.59 MiB**（`.zip`）；
+- **合成基准参考**：10,000 中文/拼音文件名搜索 P95 **1.02–2.10 ms**；热键进程内事件转发 P95 **0.118 ms**。
+
+> 注意：接入 MCP 代理或运行独立 QuickJS Worker 时会按需拉起额外子进程；完整竞品对比（注意 DoTools `--hidden` 静置、ZTools 干净冷启动、uTools 本机常驻三者条件存在差异）请查看 [benchmarks/README.md](./benchmarks/README.md)。
+
+---
+
+## 数据存储、排障与卸载
+
+- **本地数据目录**：默认位于 `~/.dotools`（Windows 为 `%APPDATA%\DoTools` 或 `%USERPROFILE%\.dotools`，可通过 `--data-dir` 或 `DOTOOLS_DATA_DIR` 覆盖）。
+- **常用诊断命令**：
+  - `./dotools --safe-mode`：以安全模式启动（禁用所有第三方插件）；
+  - `./dotools diag`：输出本地宿主诊断 JSON。
+- **彻底卸载**：退出 DoTools 后删除应用程序（`DoTools.app` 或便携目录）及本地数据目录即可，不残留任何后台守护服务。
+
+---
+
+## 文档、贡献与开源协议
+
+- 架构设计与安全边界：[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) · 产品需求：[docs/PRD.md](./docs/PRD.md) · 路线图：[ROADMAP.md](./ROADMAP.md)
+- 开发者构建、测试与贡献指南：[CONTRIBUTING.md](./CONTRIBUTING.md)
+- 行为准则：[CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) · 安全漏洞私密报告：[SECURITY.md](./SECURITY.md) · 变更日志：[CHANGELOG.md](./CHANGELOG.md)
+- 开源协议：[Apache-2.0](./LICENSE)（第三方依赖与完整版权声明见 [NOTICE](./NOTICE) 与 [docs/THIRD_PARTY_LICENSES.md](./docs/THIRD_PARTY_LICENSES.md)）

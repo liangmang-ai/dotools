@@ -849,10 +849,16 @@ impl LauncherWindow {
                 0,
                 "指令名称",
                 &f.name,
-                "例如：小鸡网页游戏",
+                "例如：DoTools GitHub 仓库",
             ))
-            .child(field_row("sc-kw", 1, "触发关键词", &f.keyword, "例如：xj"))
-            .child(field_row("sc-url", 2, "目标网址", &f.url, "https://..."))
+            .child(field_row("sc-kw", 1, "触发关键词", &f.keyword, "例如：dt"))
+            .child(field_row(
+                "sc-url",
+                2,
+                "目标网址",
+                &f.url,
+                "https://github.com/liangmang-ai/dotools",
+            ))
             .child(
                 div()
                     .id("sc-submit")

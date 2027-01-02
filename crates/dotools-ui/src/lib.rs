@@ -366,11 +366,11 @@ mod tests {
     #[test]
     fn ime_composition_blocks_enter_and_esc_clears_composition_first() {
         let mut st = LauncherState::default();
-        st.set_results(vec![sample_item("1", "小鸡游戏")]);
+        st.set_results(vec![sample_item("1", "项目仓库")]);
 
-        // Start Chinese pinyin IME composition ("xiaoji")
+        // Start Chinese pinyin IME composition ("xiangmu")
         st.ime
-            .replace_and_mark_text_in_utf16_range(None, "xiaoji", None);
+            .replace_and_mark_text_in_utf16_range(None, "xiangmu", None);
         assert!(st.ime.is_composing());
         assert_eq!(st.handle_enter(), EnterOutcome::IgnoredWhileComposing);
 
@@ -380,8 +380,8 @@ mod tests {
         assert_eq!(st.handle_enter(), EnterOutcome::ActivateSelected);
 
         // Commit Chinese characters
-        st.ime.replace_text_in_utf16_range(Some(0..6), "小鸡");
-        assert_eq!(st.ime.text(), "小鸡");
+        st.ime.replace_text_in_utf16_range(Some(0..7), "项目");
+        assert_eq!(st.ime.text(), "项目");
         assert_eq!(st.ime.text_length_utf16(), 2);
     }
 
@@ -438,26 +438,26 @@ mod tests {
     #[test]
     fn shortcut_form_validates_https_and_emits_strict_manifest() {
         let mut form = ShortcutFormState {
-            name: "小鸡网页游戏".into(),
-            keyword: "xj".into(),
+            name: "DoTools 开源仓库".into(),
+            keyword: "dt".into(),
             url: "http://insecure.example.com".into(),
             active_field: 0,
         };
         assert!(form.build_manifest_json().is_err());
 
-        form.url = "https://xiaoji.example.com".into();
+        form.url = "https://github.com/liangmang-ai/dotools".into();
         let json = form.build_manifest_json().unwrap();
-        assert!(json.contains("\"xj\""));
-        assert!(json.contains("https://xiaoji.example.com"));
+        assert!(json.contains("\"dt\""));
+        assert!(json.contains("https://github.com/liangmang-ai/dotools"));
     }
 
     #[test]
     fn ime_buffer_utf16_handles_multibyte_chinese_and_emoji_backspace() {
         let mut buf = ImeBuffer::default();
-        buf.set_text("小鸡🚀");
+        buf.set_text("项目🚀");
         assert_eq!(buf.text_length_utf16(), 4); // 1 + 1 + 2 (surrogate pair)
         buf.backspace();
-        assert_eq!(buf.text(), "小鸡");
+        assert_eq!(buf.text(), "项目");
         assert_eq!(buf.text_length_utf16(), 2);
     }
 }

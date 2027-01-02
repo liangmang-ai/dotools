@@ -66,9 +66,9 @@ impl PluginManager {
             issue(&mut result, conflict());
         }
         if m.runtime != PluginRuntime::Declarative {
-            result
-                .warnings
-                .push("Only the manifest was checked. No plugin code was loaded.".into());
+            result.warnings.push(
+                "Only the manifest was checked. L2 JS activation and execution are disabled in v0.1.0 until source-bound code approval ships in M2.".into(),
+            );
             return Ok(result);
         }
         let platform = PlatformTarget::current().unwrap_or(m.platforms[0]);

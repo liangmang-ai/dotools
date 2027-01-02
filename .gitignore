@@ -1,5 +1,6 @@
 /target/
 /dist/
+/local-data/
 **/*.rs.bk
 *.pdb
 .DS_Store
@@ -7,3 +8,13 @@
 .vscode/
 *.log
 .env
+.env.*
+!.env.example
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.p12
+*.pfx
+*.pem
+*.key

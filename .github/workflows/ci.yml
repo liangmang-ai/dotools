@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    # Weekly supply-chain & RustSec advisory scan
+    - cron: "0 2 * * 1"
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -13,10 +19,12 @@ jobs:
   license-and-policy:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          command: check licenses bans sources
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          command: check advisories licenses bans sources
 
   check-and-test:
     strategy:
@@ -25,8 +33,10 @@ jobs:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
       - name: Check formatting
@@ -40,6 +50,11 @@ jobs:
         run: ./scripts/ci-check.sh
       - name: Run benchmark script unit tests
         shell: bash
-        run: python3 -m unittest benchmarks/test_benchmark.py || python -m unittest benchmarks/test_benchmark.py
+        run: |
+          if command -v python3 >/dev/null 2>&1; then
+            python3 -m unittest benchmarks/test_benchmark.py
+          else
+            python -m unittest benchmarks/test_benchmark.py
+          fi
       - name: Build release binaries
         run: cargo build --release --locked

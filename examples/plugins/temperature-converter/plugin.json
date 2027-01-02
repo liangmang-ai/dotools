@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "api_version": 1,
-  "id": "exchange-rate",
-  "name": "离线汇率快速换算",
+  "id": "temperature-converter",
+  "name": "温度单位换算 (C / F / K)",
   "version": "1.0.0",
   "kind": "plugin",
   "runtime": "js",
@@ -10,7 +10,8 @@
   "triggers": [
     {
       "type": "prefix",
-      "keywords": ["hl", "rate", "汇率"]
+      "keywords": ["temp", "wd"],
+      "placeholder": "输入摄氏度数值，例如 25"
     }
   ],
   "permissions": []

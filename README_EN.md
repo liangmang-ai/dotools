@@ -1,7 +1,11 @@
-# DoTools
+<p align="center">
+  <img src="./docs/assets/dotools-banner.png" alt="DoTools — Rust Desktop Launcher & Local MCP Host" width="840">
+</p>
+
+<h1 align="center">DoTools</h1>
 
 <p align="center">
-  <strong>Pure-Rust, Zero-Server, Local-First Desktop Launcher & Authoritative Local MCP Host (macOS & Windows)</strong>
+  <strong>A local desktop launcher that lets your AI assistant create lasting shortcuts.</strong>
 </p>
 
 <p align="center">
@@ -9,6 +13,7 @@
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License"></a>
   <img src="https://img.shields.io/badge/rust-Edition%202024-orange.svg" alt="Rust">
   <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows-lightgrey.svg" alt="Platforms">
+  <img src="https://img.shields.io/badge/release-v0.1.0%20Developer%20Preview-blueviolet.svg" alt="Developer Preview">
 </p>
 
 <p align="center">
@@ -17,44 +22,49 @@
 
 ---
 
-**DoTools** is an open-source (Apache-2.0), local-first, zero-server desktop launcher and AI-native automation platform written in pure Rust with **GPUI 0.3**.
+Press **`Alt + Space`** (`Option + Space` on macOS) to search apps and files, run instant calculations, create reminders, and launch personal shortcuts.
 
-Unlike Electron-based launchers, DoTools ships as a single native GPU-rendered process with **~25 MiB macOS Physical Footprint** when tray-resident (`--hidden`, and a **7.9 MiB** compressed macOS release tarball), while exposing a **single-host local MCP server (`dotools mcp`)** so AI coding agents (Codex, Claude Desktop, Cursor) can safely create persistent local shortcuts, OS reminders, and declarative multi-step workflows — with mandatory human-in-the-loop approval inside the native UI for high-risk actions.
+Connect any MCP-compatible assistant (Codex, Claude Desktop, Cursor) to create local shortcuts and workflows in plain language. **Close your AI client — your shortcuts keep working locally.**
 
-## Key Capabilities
+- **Built with Rust and GPUI 0.3**: No Electron, Chromium, or Node.js runtime. ~**25 MiB** idle physical footprint in a macOS Intel tray-resident benchmark, with **7.7–8.6 MiB** compressed archives (core app in Rust with bundled SQLite and an isolated QuickJS worker).
+- **Zero-Server Local First**: All shortcuts, indexes, reminders, and audit logs live strictly on your machine.
+- **Conservative Privacy Defaults**: Clipboard history is disabled by default; high-risk permissions and plugin mutations require human approval in the native UI.
 
-- **Native Low-Footprint Performance**: Pure Rust + GPUI 0.3 (`font-kit`), 1 process, sub-millisecond event-driven hotkey forwarding (**0.118 ms P95**), and **1.02–2.10 ms P95** Chinese/Pinyin search across 10,000 filenames.
-- **Authoritative Local MCP (`4 Resources + 23 Tools`)**: Strict compile-time isolation (`dotools-mcp` has zero dependency on `dotools-core` or `dotools-storage`); communicates strictly over OS-verified local IPC (macOS UDS UID/PID, Windows Named Pipe current-user DACL + SID/PID).
-- **L1 Declarative & L2 QuickJS Worker Foundations**: Strict JSON Schema 2020-12 validation, full end-to-end L1 shortcut/workflow lifecycle with zero-side-effect `test_plugin` dry runs, isolated `dotools-plugin-worker` QuickJS subprocess (32 MiB JS runtime heap cap / 3s timeout), 1:1 [TypeScript SDK](./sdk/dotools.d.ts), and `dotools plugin init | validate | dev | pack` (end-to-end L2 bundle installation and code-level approval are planned for M2; see [ROADMAP.md](./ROADMAP.md)).
-- **Conservative Privacy Defaults**: Clipboard history disabled by default with fail-closed sensitive marker filtering; history-isolated search for unauthorized MCP clients.
+> **Developer Preview Notice (`v0.1.0`)**: Prebuilt archives are currently unsigned developer previews and the native launcher UI is primarily in Chinese (English UI localization is planned for M2). Automated dual-platform CI and three-target packaging pass on macOS ARM64, macOS Intel, and Windows x64; desktop feedback on clean machines is welcome.
 
-## Same-Machine Benchmark (macOS `x86_64`)
+---
 
-Measured on the same macOS `x86_64` host using [`benchmarks/benchmark.py`](./benchmarks/benchmark.py) across full process trees (see methodology in [benchmarks/README.md](./benchmarks/README.md)):
+## 30-Second Quick Start
 
-| Metric | **DoTools GUI** (Rust + GPUI 0.3) | **DoTools Headless** | **ZTools v3.3.0** (Electron, cold start) | **uTools** (Electron, resident) |
-|---|---:|---:|---:|---:|
-| Compressed Archive | **7.9 MiB** (`.tar.gz`) | same | 97.35 MiB (`.zip`) | Official installer |
-| Installed `.app` Size | **21 MiB** | 19.41 MiB raw bins | 228 MiB | 279.09 MiB |
-| Active Processes | **1** | **1** | 4 | 7 |
-| Total Process Tree RSS | **40.69 MiB** | **8.19 MiB** | 336.35 MiB | 274.37 MiB |
-| Total `phys_footprint` | **25.24 MiB** | **3.78 MiB** | 180.00 MiB | 448.20 MiB |
+### 1. Download or Build
 
-## Quick Start
+- **Prebuilt Unsigned Preview Archives**: Download from the [Release workflow](https://github.com/liangmang-ai/dotools/actions/workflows/release.yml) or Releases page:
+  - **macOS Apple Silicon**: `dotools-0.1.0-macos-arm64.tar.gz` (extract `DoTools.app`; on first launch allow unsigned app in macOS Privacy & Security)
+  - **macOS Intel**: `dotools-0.1.0-macos-x64.tar.gz`
+  - **Windows x64 (Portable)**: `dotools-0.1.0-windows-x64.zip` (extract anywhere, keep `dotools.exe` and `dotools-plugin-worker.exe` together, launch `dotools.exe`)
+- **Build from Source**:
 
 ```bash
-cargo test --workspace --locked
-cargo clippy --workspace --all-targets --locked -- -D warnings
-./scripts/ci-check.sh
+git clone https://github.com/liangmang-ai/dotools.git
+cd dotools
 cargo build --release --locked
 ./target/release/dotools
 ```
 
-MCP client configuration — **Codex (`~/.codex/config.toml`)**:
+### 2. First Action Without AI
+
+1. Press **`Alt + Space`** (or click the DoTools tray icon if the hotkey conflicts).
+2. Type `=12*34` to see `408`, then press `Enter` to copy.
+3. Search apps and Desktop files with keywords or Chinese/pinyin initials.
+4. Click `+ 快捷指令` to create your first persistent HTTPS shortcut.
+
+### 3. Connect Your AI Assistant via Local MCP (Optional)
+
+**Codex (`~/.codex/config.toml`)**:
 
 ```toml
 [mcp_servers.dotools]
-command = "/path/to/dotools"
+command = "/path/to/dotools"   # Inside macOS .app: /Applications/DoTools.app/Contents/MacOS/dotools
 args = ["mcp", "--client-name", "codex", "--auto-wake"]
 ```
 
@@ -71,7 +81,72 @@ args = ["mcp", "--client-name", "codex", "--auto-wake"]
 }
 ```
 
-## Community & License
+> With `--auto-wake`, `dotools mcp` automatically starts the native GUI host in `--hidden` tray mode if it is not already running, keeping the native Approval Center reachable.
 
-- [CONTRIBUTING.md](./CONTRIBUTING.md) · [SECURITY.md](./SECURITY.md) · [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) · [CHANGELOG.md](./CHANGELOG.md) · [ROADMAP.md](./ROADMAP.md)
-- Licensed under [Apache-2.0](./LICENSE) (third-party notices in [NOTICE](./NOTICE) and [docs/THIRD_PARTY_LICENSES.md](./docs/THIRD_PARTY_LICENSES.md)).
+---
+
+## Three Everyday Examples
+
+1. **Create a Persistent Shortcut (`dt` → GitHub Repo)**  
+   Ask your assistant:
+   > *"Create a persistent DoTools shortcut with keyword `dt` named `DoTools GitHub` that opens `https://github.com/liangmang-ai/dotools`."*  
+   Close your AI client, press `Alt + Space`, type **`dt`** (or search **`dotools`** by title) and press `Enter` to open the repository in your browser. (`dotools` itself is reserved as a system keyword to prevent third-party hijacking.) See [`examples/plugins/dotools-repo/plugin.json`](./examples/plugins/dotools-repo/plugin.json).
+
+2. **Create a Scheduled Local Reminder**  
+   Ask your assistant:
+   > *"Remind me in 10 minutes to take a short break, and add a daily 18:00 standup reminder in `America/Los_Angeles`."*  
+   Powered by `jiff` full IANA TZDB/DST tracking and persisted locally.
+
+3. **Declarative Workflows & Plugin CLI**  
+   - [`examples/plugins/review-issues`](./examples/plugins/review-issues/plugin.json): Opens project issues and requests manual handover (DoTools never simulates mouse/keyboard input or bypasses login gates).
+   - [`examples/plugins/temperature-converter`](./examples/plugins/temperature-converter/): Deterministic offline QuickJS worker example (°C / °F / K).
+
+```bash
+dotools plugin init ./my-shortcut --kind shortcut   # shortcut | workflow | js
+dotools plugin validate ./my-shortcut
+dotools plugin dev ./my-shortcut
+dotools plugin pack ./my-shortcut --out ./my-shortcut.bundle.json
+```
+
+---
+
+## Security & Privacy Boundaries
+
+- **Compile-Time Isolation & Verified Local IPC**: `dotools-mcp` has zero dependency on `dotools-core` or `dotools-storage` (enforced in CI). All commands flow over OS-authenticated local IPC (macOS `0700`/`0600` UDS UID/PID checks; Windows Named Pipe current-user DACL + bidirectional SID/PID verification).
+- **Current Trust Boundary**: The local OS user account is the current IPC trust boundary (`--client-name` is caller-provided; managed per-client pairing tokens are planned for M2).
+- **External AI Provider Note**: DoTools itself runs zero cloud servers. However, an external cloud AI client connected over MCP may transmit authorized tool results to its own remote model provider.
+- **Fail-Closed Defaults**: Clipboard history is disabled by default; unauthorized MCP clients cannot read clipboard history, recent launch history, or other clients' reminders; high-risk permissions require native UI approval; L2 JS host activation/execution is intentionally disabled in `v0.1.0` until source-bound code approval ships in M2.
+
+---
+
+## Platform & Feature Matrix (`v0.1.0`)
+
+| Capability | Status | macOS | Windows | Notes |
+|---|:---:|:---:|:---:|---|
+| Native GPUI launcher, tray, event-driven hotkey & CJK IME | Available | Verified | CI builds; desktop feedback welcome | Win32 `ShowWindow` hide/restore on Windows |
+| App & Desktop file search, recent history & instant calculator | Available | ✅ | ✅ | Spotlight / Windows Search bridges planned in M2 |
+| Local authoritative MCP (`4 Resources + 23 Tools`) | Available | ✅ | ✅ | 11 portable MCP tests run on both OSes |
+| L1 shortcuts, declarative workflows & native approval UI | Available | ✅ | ✅ | Zero-side-effect `test_plugin` + immutable snapshots |
+| Local reminders (`jiff` IANA TZDB/DST) | Available | ✅ | ✅ | Polled every 5s while host runs; OS offline schedule in M2 |
+| Clipboard history (opt-in, sensitive marker filtering) | Available | ✅ | ✅ | Source-app attribution is best-effort |
+| L2 QuickJS worker & developer CLI (`validate` / `pack`) | Experimental | ✅ | ✅ | End-to-end JS bundle install & code approval in M2 |
+
+---
+
+## Performance & Footprint Highlights
+
+Measured on a single macOS `x86_64` host with [`benchmarks/benchmark.py`](./benchmarks/benchmark.py) (full methodology, competitor state differences, and reproduction steps in **[benchmarks/README.md](./benchmarks/README.md)**):
+
+- **DoTools GUI (`--hidden` tray-resident, 32s after launch)**: 1 process, **25.24 MiB `phys_footprint`** (40.69 MiB RSS), **75.92 ms** cold start to IPC ready, **3.01 / 3.78 ms** MCP `search_items` P50/P95.
+- **DoTools Headless (2s idle)**: 1 process, **3.78 MiB `phys_footprint`** (8.19 MiB RSS).
+- **Release Archives (GitHub Actions)**: macOS ARM64 **7.70 MiB** / macOS x64 **7.87 MiB** (`.tar.gz`) / Windows x64 **8.59 MiB** (`.zip`).
+- **Synthetic Microbenchmarks**: 10,000 Chinese/pinyin filenames search P95 **1.02–2.10 ms**; in-process hotkey event forwarding P95 **0.118 ms**.
+
+---
+
+## Data Location, Uninstall & Community
+
+- **Data directory**: `~/.dotools` by default (override with `--data-dir` or `DOTOOLS_DATA_DIR`). Run `./dotools --safe-mode` to disable third-party plugins, or `./dotools diag` for diagnostics.
+- **Uninstall**: Quit DoTools and delete the app bundle / portable folder and local data directory.
+- **Docs & Governance**: [ARCHITECTURE.md](./docs/ARCHITECTURE.md) · [CONTRIBUTING.md](./CONTRIBUTING.md) · [SECURITY.md](./SECURITY.md) · [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) · [CHANGELOG.md](./CHANGELOG.md) · [ROADMAP.md](./ROADMAP.md)
+- **License**: [Apache-2.0](./LICENSE) (third-party notices in [NOTICE](./NOTICE) and [docs/THIRD_PARTY_LICENSES.md](./docs/THIRD_PARTY_LICENSES.md)).

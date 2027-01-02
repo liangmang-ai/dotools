@@ -6,7 +6,7 @@ body:
     id: plugin_id
     attributes:
       label: Plugin ID & Name
-      placeholder: "e.g., exchange-rate — Offline Currency Converter"
+      placeholder: "e.g., temperature-converter — Offline Temperature Converter"
     validations:
       required: true
   - type: dropdown

@@ -26,6 +26,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
+#[cfg(test)]
 const WORKER_REQUEST_ID: &str = "host-js-1";
 
 /// Single authoritative DoTools host service (PRD §11.1 & §13.1).
@@ -42,6 +43,7 @@ pub struct AppService {
     pub notifier: Arc<dyn NotificationBackend>,
     pub clipboard: Arc<dyn ClipboardBackend>,
     clipboard_policy: RwLock<ClipboardPolicy>,
+    last_clipboard_hash: Mutex<Option<String>>,
     active_cancellations: Mutex<HashMap<String, watch::Sender<bool>>>,
     plugin_logs: Mutex<HashMap<String, Vec<String>>>,
     hotkey_registered: RwLock<bool>,
@@ -77,8 +79,15 @@ impl AppService {
         reserved.reserve_keyword("reminders");
 
         let plugins = PluginManager::new(store_arc).with_bindings(reserved);
-        let _ = plugins.reconcile_approvals_internal();
-        let _ = storage.recover_interrupted_operations();
+        if let Err(err) = plugins.reconcile_approvals_internal() {
+            tracing::warn!("startup approval reconciliation failed: {err}");
+        }
+        if let Err(err) = storage.recover_interrupted_operations() {
+            tracing::warn!("startup interrupted-operation recovery failed: {err}");
+        }
+        if let Err(err) = storage.prune_expired_clipboard(&ClipboardPolicy::default()) {
+            tracing::warn!("startup clipboard retention sweep failed: {err}");
+        }
 
         let sink = Arc::new(PlatformActionSink::new(
             platform_actions.clone(),
@@ -103,6 +112,7 @@ impl AppService {
             notifier,
             clipboard,
             clipboard_policy: RwLock::new(ClipboardPolicy::default()),
+            last_clipboard_hash: Mutex::new(None),
             active_cancellations: Mutex::new(HashMap::new()),
             plugin_logs: Mutex::new(HashMap::new()),
             hotkey_registered: RwLock::new(false),
@@ -352,8 +362,16 @@ impl AppService {
         if let Ok(mut guard) = self.clipboard_policy.write() {
             *guard = policy.clone();
         }
-        let _ = self.storage.prune_expired_clipboard(&policy);
+        if let Err(err) = self.storage.prune_expired_clipboard(&policy) {
+            tracing::warn!("clipboard retention sweep on policy change failed: {err}");
+        }
         Ok(())
+    }
+
+    /// Runs clipboard expiration sweep independent of new captures.
+    pub fn prune_expired_clipboard_now(&self) -> DomainResult<usize> {
+        let policy = self.clipboard_policy();
+        self.storage.prune_expired_clipboard(&policy)
     }
 
     pub fn poll_clipboard_once(&self) -> DomainResult<Option<ClipboardEntry>> {
@@ -371,7 +389,16 @@ impl AppService {
         let Some(text) = self.clipboard.read_text()? else {
             return Ok(None);
         };
-        // P0-01: Re-check policy right before committing in case user disabled/paused during OS read
+        // Skip unchanged clipboard generations so repeated polling never extends retention TTL
+        // or overwrites the original source application with a later focused window.
+        let content_hash = sha256_hex(text.as_bytes());
+        if let Ok(mut last) = self.last_clipboard_hash.lock() {
+            if last.as_deref() == Some(content_hash.as_str()) {
+                return Ok(None);
+            }
+            *last = Some(content_hash);
+        }
+        // Re-check policy right before committing in case user disabled/paused during OS read.
         let fresh_policy = self.clipboard_policy();
         if !fresh_policy.enabled || fresh_policy.paused {
             return Ok(None);
@@ -412,7 +439,9 @@ impl AppService {
         let op = self
             .plugins
             .decide_approval_internal(operation_id, approve)?;
-        let _ = self.refresh_index_from_storage();
+        if let Err(err) = self.refresh_index_from_storage() {
+            tracing::warn!("search index refresh after approval decision failed: {err}");
+        }
         Ok(op)
     }
 
@@ -432,7 +461,9 @@ impl AppService {
     /// (refuses overwriting existing plugin IDs and enforces reserved/active keyword conflict checks).
     pub fn create_local_shortcut_ui(&self, manifest_json: &str) -> DomainResult<PluginRecord> {
         let record = self.plugins.create_local_shortcut_internal(manifest_json)?;
-        let _ = self.refresh_index_from_storage();
+        if let Err(err) = self.refresh_index_from_storage() {
+            tracing::warn!("search index refresh after local shortcut creation failed: {err}");
+        }
         Ok(record)
     }
 
@@ -450,8 +481,14 @@ impl AppService {
                 "third-party plugins are disabled in Safe Mode",
             ));
         }
-        // P0-03: Bind ONE immutable `(record, manifest)` snapshot before risk check and execution (eliminates TOCTOU).
-        let (record, manifest) = self.plugins.execution_snapshot(plugin_id)?;
+        // Bind one immutable `(record, manifest)` snapshot before risk check and execution.
+        let (_record, manifest) = self.plugins.execution_snapshot(plugin_id)?;
+        if manifest.runtime == dotools_protocol::PluginRuntime::Js {
+            return Err(DomainError::new(
+                ErrorCode::PlatformUnsupported,
+                "L2 JS plugin execution is disabled in v0.1.0 until source-bound code approval ships in M2",
+            ));
+        }
         if actor_client_id != "host_ui"
             && manifest
                 .permissions
@@ -466,7 +503,7 @@ impl AppService {
 
         let op_id = Uuid::new_v4().to_string();
         let now = Utc::now();
-        // P1-06: Register cancellation channel BEFORE persisting Running status so immediate cancel works.
+        // Register cancellation channel before persisting Running status so immediate cancel works.
         let (cancel_tx, cancel_rx) = watch::channel(false);
         if let Ok(mut map) = self.active_cancellations.lock() {
             map.insert(op_id.clone(), cancel_tx);
@@ -488,51 +525,6 @@ impl AppService {
                 map.remove(&op_id);
             }
             return Err(e);
-        }
-
-        // P1-07 & P0-03: Execute L2 QuickJS strictly on the bound `active_revision` inside isolated worker subprocess.
-        if manifest.runtime == dotools_protocol::PluginRuntime::Js {
-            let js_res = self
-                .execute_js_plugin(&manifest, record.active_revision, input, cancel_rx)
-                .await;
-            if let Ok(mut map) = self.active_cancellations.lock() {
-                map.remove(&op_id);
-            }
-            return match js_res {
-                Ok(view) => {
-                    let msg = match &view {
-                        dotools_protocol::ViewSpec::Detail { title, body, .. } => {
-                            format!("{title}: {body}")
-                        }
-                        dotools_protocol::ViewSpec::List { title, items, .. } => format!(
-                            "{} ({} items)",
-                            title.as_deref().unwrap_or(&manifest.name),
-                            items.len()
-                        ),
-                        _ => format!("rendered view for `{}`", manifest.id),
-                    };
-                    let finished = OperationRecord {
-                        status: OperationStatus::Succeeded,
-                        summary: Some(msg.clone()),
-                        result_json: serde_json::to_string(&view).ok(),
-                        updated_at: Utc::now(),
-                        ..running_op
-                    };
-                    let _ = self.storage.upsert_operation(&finished);
-                    Ok((op_id, ExecutionOutcome::Succeeded, msg))
-                }
-                Err(err) => {
-                    let finished = OperationRecord {
-                        status: OperationStatus::Failed,
-                        summary: Some(err.message.clone()),
-                        error: Some(err.clone()),
-                        updated_at: Utc::now(),
-                        ..running_op
-                    };
-                    let _ = self.storage.upsert_operation(&finished);
-                    Err(err)
-                }
-            };
         }
 
         let exec_res = self
@@ -585,7 +577,20 @@ impl AppService {
                     updated_at: Utc::now(),
                     ..running_op
                 };
-                let _ = self.storage.upsert_operation(&finished);
+                if let Err(persist_err) = self.storage.upsert_operation(&finished) {
+                    tracing::error!(
+                        operation_id = %op_id,
+                        plugin_id = %plugin_id,
+                        "failed to persist final plugin execution status: {persist_err}"
+                    );
+                    return Ok((
+                        op_id,
+                        ExecutionOutcome::OutcomeUnknown,
+                        format!(
+                            "{summary_msg} (warning: failed to persist terminal operation status)"
+                        ),
+                    ));
+                }
                 Ok((op_id, report.outcome, summary_msg))
             }
             Err(err) => {
@@ -600,7 +605,13 @@ impl AppService {
                     updated_at: Utc::now(),
                     ..running_op
                 };
-                let _ = self.storage.upsert_operation(&failed);
+                if let Err(persist_err) = self.storage.upsert_operation(&failed) {
+                    tracing::error!(
+                        operation_id = %op_id,
+                        plugin_id = %plugin_id,
+                        "failed to persist failed plugin operation status: {persist_err}"
+                    );
+                }
                 Err(err)
             }
         }
@@ -796,10 +807,19 @@ impl AppService {
                 Ok(IpcPayload::Operations { operations })
             }
             IpcCommand::CancelOperation { operation_id } => {
-                // P0-02: Atomically cancel operation AND any pending approval in one IMMEDIATE transaction.
+                // Atomically cancel operation and any pending approval in one IMMEDIATE transaction.
                 let updated = self
                     .storage
                     .cancel_operation_and_approval(&operation_id, authenticated_client_id)?;
+                let candidate = self.storage.paths().candidate_file(&operation_id);
+                if candidate.is_file()
+                    && let Err(err) = std::fs::remove_file(&candidate)
+                {
+                    tracing::warn!(
+                        operation_id = %operation_id,
+                        "failed removing cancelled candidate file: {err}"
+                    );
+                }
                 if let Ok(mut map) = self.active_cancellations.lock()
                     && let Some(tx) = map.remove(&operation_id)
                 {
@@ -814,12 +834,18 @@ impl AppService {
                         "client is not authorized to read reminders",
                     ));
                 }
-                let (mut reminders, occurrences, permission_status) =
+                let (mut reminders, mut occurrences, permission_status) =
                     self.reminders.list_reminders(include_inactive).await?;
                 if !grants.allow_reminders_body_read {
+                    reminders.retain(|r| {
+                        r.created_by_client.as_deref() == Some(authenticated_client_id)
+                    });
                     for r in &mut reminders {
                         r.body = None;
                     }
+                    let allowed_ids: std::collections::HashSet<&str> =
+                        reminders.iter().map(|r| r.id.as_str()).collect();
+                    occurrences.retain(|o| allowed_ids.contains(o.reminder_id.as_str()));
                 }
                 Ok(IpcPayload::Reminders {
                     reminders,
@@ -1029,7 +1055,37 @@ impl AppService {
                         "client is not authorized to read clipboard history",
                     ));
                 }
-                let entries = self.storage.list_clipboard(None, limit.unwrap_or(20))?;
+                const MAX_IPC_CLIPBOARD_LIMIT: usize = 50;
+                const MAX_IPC_CLIPBOARD_BYTES: usize = 512 * 1024;
+                const MAX_ENTRY_PREVIEW_BYTES: usize = 16 * 1024;
+                let bounded_limit = limit.unwrap_or(20).min(MAX_IPC_CLIPBOARD_LIMIT);
+                let raw_entries = self.storage.list_clipboard(None, bounded_limit)?;
+                let mut total_bytes = 0usize;
+                let mut entries = Vec::with_capacity(raw_entries.len());
+                for mut entry in raw_entries {
+                    if let Some(ref mut text) = entry.text_content
+                        && text.len() > MAX_ENTRY_PREVIEW_BYTES
+                    {
+                        let mut cut = MAX_ENTRY_PREVIEW_BYTES;
+                        while !text.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        text.truncate(cut);
+                        text.push('…');
+                    }
+                    let entry_bytes = entry
+                        .text_content
+                        .as_ref()
+                        .map_or(0, String::len)
+                        .saturating_add(128);
+                    if !entries.is_empty()
+                        && total_bytes.saturating_add(entry_bytes) > MAX_IPC_CLIPBOARD_BYTES
+                    {
+                        break;
+                    }
+                    total_bytes = total_bytes.saturating_add(entry_bytes);
+                    entries.push(entry);
+                }
                 Ok(IpcPayload::ClipboardEntries { entries })
             }
             IpcCommand::ClipboardWrite { text } => {
@@ -1098,147 +1154,9 @@ impl AppService {
         let rec = self.plugins.get_plugin(plugin_id)?;
         self.plugins.current_manifest(&rec)
     }
-
-    async fn execute_js_plugin(
-        &self,
-        manifest: &PluginManifest,
-        bound_revision: u64,
-        input: &str,
-        mut cancel_rx: watch::Receiver<bool>,
-    ) -> DomainResult<dotools_protocol::ViewSpec> {
-        let entry = manifest.entry.as_deref().ok_or_else(|| {
-            DomainError::new(ErrorCode::ValidationFailed, "JS plugin missing `entry`")
-        })?;
-        // P0-03: Use the exact bound_revision from `execution_snapshot` — never re-query active_revision.
-        let rev_dir = self
-            .storage
-            .paths()
-            .revision_file(&manifest.id, bound_revision)
-            .parent()
-            .map(Path::to_path_buf)
-            .ok_or_else(|| DomainError::new(ErrorCode::StorageError, "missing revision dir"))?;
-        let script_path = rev_dir.join(entry);
-        let source = std::fs::read_to_string(&script_path).map_err(|e| {
-            DomainError::new(
-                ErrorCode::NotFound,
-                format!(
-                    "JS entry `{}` not found in bound revision {bound_revision}: {e}",
-                    entry
-                ),
-            )
-        })?;
-
-        // Strict subprocess isolation (PRD §9.2): NEVER execute plugin JS in-process inside the host.
-        let worker_path = std::env::var_os("DOTOOLS_WORKER_BIN")
-            .map(std::path::PathBuf::from)
-            .filter(|p| p.is_file())
-            .or_else(|| {
-                let exe = std::env::current_exe().ok()?;
-                let dir = exe.parent()?;
-                let name = if cfg!(windows) {
-                    "dotools-plugin-worker.exe"
-                } else {
-                    "dotools-plugin-worker"
-                };
-                let candidate = dir.join(name);
-                candidate.is_file().then_some(candidate)
-            })
-            .ok_or_else(|| {
-                DomainError::new(
-                    ErrorCode::Internal,
-                    "isolated `dotools-plugin-worker` binary not found; refusing in-process JS execution",
-                )
-            })?;
-
-        let req = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": WORKER_REQUEST_ID,
-            "method": "render",
-            "params": { "source": source, "input": input }
-        })
-        .to_string();
-        let mut child = tokio::process::Command::new(worker_path)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| {
-                DomainError::new(
-                    ErrorCode::Internal,
-                    format!("failed spawning dotools-plugin-worker: {e}"),
-                )
-            })?;
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| DomainError::new(ErrorCode::Internal, "missing worker stdin pipe"))?;
-        let mut stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| DomainError::new(ErrorCode::Internal, "missing worker stdout pipe"))?;
-        let max_bytes = dotools_protocol::MAX_PLUGIN_JSON_BYTES;
-        let io_fut = async {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            stdin
-                .write_all(format!("{req}\n").as_bytes())
-                .await
-                .map_err(|e| {
-                    DomainError::new(
-                        ErrorCode::Internal,
-                        format!("worker stdin write failed: {e}"),
-                    )
-                })?;
-            stdin.shutdown().await.map_err(|e| {
-                DomainError::new(
-                    ErrorCode::Internal,
-                    format!("worker stdin shutdown failed: {e}"),
-                )
-            })?;
-            let mut buf = Vec::new();
-            let mut limited = (&mut stdout).take(max_bytes as u64 + 1);
-            limited.read_to_end(&mut buf).await.map_err(|e| {
-                DomainError::new(ErrorCode::Internal, format!("worker read failed: {e}"))
-            })?;
-            if buf.len() > max_bytes {
-                return Err(DomainError::new(
-                    ErrorCode::PayloadTooLarge,
-                    "JS plugin worker output exceeded 256 KiB limit",
-                ));
-            }
-            let status = child.wait().await.map_err(|e| {
-                DomainError::new(ErrorCode::Internal, format!("worker wait failed: {e}"))
-            })?;
-            if !status.success() {
-                return Err(DomainError::new(
-                    ErrorCode::Internal,
-                    format!("worker exited with status {status}"),
-                ));
-            }
-            Ok(buf)
-        };
-
-        let raw_stdout = tokio::select! {
-            biased;
-            _ = cancel_rx.changed() => {
-                let _ = child.kill().await;
-                return Err(DomainError::new(ErrorCode::OperationCancelled, "JS plugin execution cancelled"));
-            }
-            res = tokio::time::timeout(std::time::Duration::from_secs(3), io_fut) => {
-                match res {
-                    Ok(inner) => inner?,
-                    Err(_) => {
-                        let _ = child.kill().await;
-                        return Err(DomainError::new(ErrorCode::Timeout, "JS plugin worker timed out (3s)"));
-                    }
-                }
-            }
-        };
-
-        parse_worker_response(&raw_stdout)
-    }
 }
 
+#[cfg(test)]
 fn parse_worker_response(raw: &[u8]) -> DomainResult<dotools_protocol::ViewSpec> {
     #[derive(serde::Deserialize)]
     struct WorkerError {
@@ -1290,10 +1208,20 @@ fn parse_worker_response(raw: &[u8]) -> DomainResult<dotools_protocol::ViewSpec>
 
 fn redact_log_line(line: &str) -> String {
     let mut out = line.to_string();
-    for secret_marker in ["api_key=", "token=", "Bearer ", "secret="] {
-        if let Some(pos) = out.find(secret_marker) {
-            let prefix = &out[..pos + secret_marker.len()];
-            out = format!("{prefix}[REDACTED]");
+    for secret_marker in [
+        "api_key=",
+        "token=",
+        "bearer ",
+        "secret=",
+        "password=",
+        "authorization:",
+    ] {
+        let lower = out.to_ascii_lowercase();
+        if let Some(pos) = lower.find(secret_marker) {
+            let cut = pos + secret_marker.len();
+            if out.is_char_boundary(cut) {
+                out = format!("{}[REDACTED]", &out[..cut]);
+            }
         }
     }
     out

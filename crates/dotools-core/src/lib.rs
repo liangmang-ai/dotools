@@ -207,25 +207,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn end_to_end_xiaoji_creation_search_execution_and_privacy_gates() {
+    async fn end_to_end_shortcut_creation_search_execution_and_privacy_gates() {
         let (svc, actions, _notifier) = make_service(false);
 
-        let xiaoji_json = r#"{
+        let repo_shortcut_json = r#"{
           "schema_version": 1,
           "api_version": 1,
-          "id": "xiaoji-game",
-          "name": "小鸡网页游戏",
+          "id": "dotools-repo",
+          "name": "项目开源仓库",
           "version": "1.0.0",
           "kind": "shortcut",
           "runtime": "declarative",
-          "triggers": [{ "type": "keyword", "keywords": ["小鸡", "xj"] }],
+          "triggers": [{ "type": "keyword", "keywords": ["项目", "dt"] }],
           "permissions": [{ "kind": "open_url", "schemes": ["https"] }],
-          "action": { "type": "open_url", "url": "https://example.com/xiaoji" }
+          "action": { "type": "open_url", "url": "https://github.com/liangmang-ai/dotools" }
         }"#;
 
         let meta = RequestMeta {
             request_id: "r1".into(),
-            idempotency_key: Some("create-xj-1".into()),
+            idempotency_key: Some("create-dt-1".into()),
             timeout_ms: None,
         };
         let payload = svc
@@ -233,7 +233,7 @@ mod tests {
                 "client-codex",
                 &meta,
                 IpcCommand::CreatePlugin {
-                    manifest_json: xiaoji_json.into(),
+                    manifest_json: repo_shortcut_json.into(),
                     as_draft: false,
                 },
             )
@@ -241,17 +241,19 @@ mod tests {
             .unwrap();
         assert!(matches!(payload, IpcPayload::PluginMutated { .. }));
 
-        // Local search by pinyin initial `xj` finds the shortcut immediately after hot reload
-        let hits = svc.search_local("xj", 10).unwrap();
+        // Local search by keyword `dt` and Chinese pinyin initial `xm` both find the shortcut
+        let hits = svc.search_local("dt", 10).unwrap();
         assert!(!hits.is_empty());
-        assert_eq!(hits[0].title, "小鸡网页游戏");
+        assert_eq!(hits[0].title, "项目开源仓库");
+        let pinyin_hits = svc.search_local("xm", 10).unwrap();
+        assert_eq!(pinyin_hits[0].title, "项目开源仓库");
 
         // Activating the item launches the URL and records recent history
         let res = svc.activate_ui_item(&hits[0], "", false).await.unwrap();
         assert_eq!(res.outcome, dotools_protocol::ExecutionOutcome::Succeeded);
         assert_eq!(
             actions.opened_urls.lock().unwrap().as_slice(),
-            ["https://example.com/xiaoji"]
+            ["https://github.com/liangmang-ai/dotools"]
         );
         assert_eq!(svc.list_recent_history_ui(10).unwrap().len(), 1);
 
@@ -397,7 +399,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn regressions_codex_p0_and_p1_fixes() {
+    async fn security_and_consistency_regression_suite() {
         use chrono::TimeZone;
         use dotools_protocol::{ReminderDefinitionStatus, ScheduleSpec};
 
@@ -725,9 +727,9 @@ mod tests {
                         {
                             id: "item-plugin",
                             kind: "plugin",
-                            target: { target_kind: "plugin", plugin_id: "xiaoji-game" },
-                            title: "xiaoji",
-                            primary_action: { type: "run_plugin", plugin_id: "xiaoji-game" }
+                            target: { target_kind: "plugin", plugin_id: "dotools-repo" },
+                            title: "dotools-repo",
+                            primary_action: { type: "run_plugin", plugin_id: "dotools-repo" }
                         },
                         {
                             id: "item-url",
@@ -770,5 +772,137 @@ mod tests {
         );
         drop(reopened);
         std::fs::remove_dir_all(&moved_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn prelaunch_security_boundaries_enforced() {
+        let (svc, _actions, _notifier) = make_service(false);
+
+        // SEC-01: L2 JS activation is disabled in v0.1.0 until source-bound code approval ships in M2.
+        let js_manifest = r#"{
+          "schema_version": 1,
+          "api_version": 1,
+          "id": "temp-conv",
+          "name": "Temperature Converter",
+          "version": "1.0.0",
+          "kind": "plugin",
+          "runtime": "js",
+          "entry": "main.js",
+          "triggers": [{ "type": "prefix", "keywords": ["temp"] }],
+          "permissions": []
+        }"#;
+        let js_err = svc
+            .dispatch_ipc_command(
+                "client-codex",
+                &RequestMeta {
+                    request_id: "sec-01".into(),
+                    idempotency_key: None,
+                    timeout_ms: None,
+                },
+                IpcCommand::CreatePlugin {
+                    manifest_json: js_manifest.into(),
+                    as_draft: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            js_err.code,
+            dotools_protocol::ErrorCode::PlatformUnsupported
+        );
+
+        // SEC-03: Default MCP clients only see reminders they created, not other clients' titles.
+        let _ = svc
+            .dispatch_ipc_command(
+                "client-a",
+                &RequestMeta {
+                    request_id: "sec-03-a".into(),
+                    idempotency_key: Some("rem-a".into()),
+                    timeout_ms: None,
+                },
+                IpcCommand::CreateReminder {
+                    title: "Private client A title".into(),
+                    body: Some("Secret body".into()),
+                    schedule: dotools_protocol::ScheduleSpec::RelativeSeconds {
+                        delay_seconds: 600,
+                    },
+                    on_click_url: None,
+                },
+            )
+            .await
+            .unwrap();
+        let b_list = svc
+            .dispatch_ipc_command(
+                "client-b",
+                &RequestMeta {
+                    request_id: "sec-03-b".into(),
+                    idempotency_key: None,
+                    timeout_ms: None,
+                },
+                IpcCommand::ListReminders {
+                    include_inactive: true,
+                },
+            )
+            .await
+            .unwrap();
+        if let IpcPayload::Reminders { reminders, .. } = b_list {
+            assert!(
+                reminders.is_empty(),
+                "client-b must not read client-a reminder titles without explicit grant"
+            );
+        } else {
+            panic!("expected Reminders payload");
+        }
+
+        // SEC-11: Cancelling a pending approval removes its candidate file from disk.
+        let high_risk = r#"{
+          "schema_version": 1,
+          "api_version": 1,
+          "id": "clip-writer",
+          "name": "Clipboard Writer",
+          "version": "1.0.0",
+          "kind": "shortcut",
+          "runtime": "declarative",
+          "triggers": [{ "type": "keyword", "keywords": ["cw"] }],
+          "permissions": [{ "kind": "clipboard_write" }],
+          "action": { "type": "clipboard_set", "text": "hello" }
+        }"#;
+        let pending = svc
+            .dispatch_ipc_command(
+                "client-a",
+                &RequestMeta {
+                    request_id: "sec-11-create".into(),
+                    idempotency_key: None,
+                    timeout_ms: None,
+                },
+                IpcCommand::CreatePlugin {
+                    manifest_json: high_risk.into(),
+                    as_draft: false,
+                },
+            )
+            .await
+            .unwrap();
+        let op_id = match pending {
+            IpcPayload::ApprovalPending { approval, .. } => approval.operation_id,
+            other => panic!("expected ApprovalPending, got {other:?}"),
+        };
+        assert!(svc.storage.paths().candidate_file(&op_id).is_file());
+        svc.dispatch_ipc_command(
+            "client-a",
+            &RequestMeta {
+                request_id: "sec-11-cancel".into(),
+                idempotency_key: None,
+                timeout_ms: None,
+            },
+            IpcCommand::CancelOperation {
+                operation_id: op_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !svc.storage.paths().candidate_file(&op_id).exists(),
+            "cancelled approval candidate file must be removed immediately"
+        );
     }
 }

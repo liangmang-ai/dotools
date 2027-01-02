@@ -157,7 +157,12 @@ pub fn record_text_clipboard(
             params![now_str, source_app, id],
         )
         .map_err(storage_err)?;
-        let entry = get_clipboard_entry(&tx, &id)?.expect("existing clipboard entry");
+        let entry = get_clipboard_entry(&tx, &id)?.ok_or_else(|| {
+            DomainError::new(
+                ErrorCode::StorageError,
+                "existing clipboard entry disappeared during update",
+            )
+        })?;
         tx.commit().map_err(storage_err)?;
         delete_pending_images(paths, images_to_delete);
         return Ok(Some(entry));
@@ -185,14 +190,19 @@ pub fn record_text_clipboard(
     )
     .map_err(storage_err)?;
 
-    let entry = get_clipboard_entry(&tx, &id)?.expect("inserted clipboard entry");
+    let entry = get_clipboard_entry(&tx, &id)?.ok_or_else(|| {
+        DomainError::new(
+            ErrorCode::StorageError,
+            "newly inserted clipboard entry disappeared before commit",
+        )
+    })?;
     tx.commit().map_err(storage_err)?;
-    // ST-14: Delete image files strictly after SQLite transaction commits
+    // Delete image files strictly after SQLite transaction commits so failed commits never orphan records.
     delete_pending_images(paths, images_to_delete);
     Ok(Some(entry))
 }
 
-/// Periodic retention sweep callable on startup or policy change (fixes ST-13).
+/// Periodic retention sweep callable on startup or policy change.
 pub fn prune_expired_clipboard(
     conn: &mut Connection,
     paths: &DataPaths,
@@ -301,16 +311,17 @@ fn enforce_size_quota_tx(
     Ok(imgs)
 }
 
-/// Filters matching clipboard records BEFORE applying `limit` (fixes ST-15).
+/// Filters matching clipboard records before applying `limit`, capping queries to bound memory use.
 pub fn list_clipboard(
     conn: &Connection,
     query: Option<&str>,
     limit: usize,
 ) -> DomainResult<Vec<ClipboardEntry>> {
+    const MAX_CLIPBOARD_LIST_LIMIT: usize = 200;
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let clamped_limit = limit.min(i64::MAX as usize);
+    let clamped_limit = limit.min(MAX_CLIPBOARD_LIST_LIMIT);
     let q_trimmed = query.map(str::trim).filter(|q| !q.is_empty());
     if let Some(q) = q_trimmed {
         let q_lower = q.to_ascii_lowercase();

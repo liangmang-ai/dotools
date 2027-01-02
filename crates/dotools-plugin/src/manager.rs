@@ -233,8 +233,8 @@ impl PluginManager {
     }
 
     /// Atomically returns the bound `(PluginRecord, PluginManifest)` execution snapshot so
-    /// both L1 and L2 executors operate strictly on the exact same `active_revision` and
-    /// `content_hash` verified during authorization (P0-03).
+    /// executors operate strictly on the exact `active_revision` and `content_hash` verified
+    /// during authorization.
     pub fn execution_snapshot(&self, id: &str) -> DomainResult<(PluginRecord, PluginManifest)> {
         let record = self.get_plugin(id)?;
         let manifest = self.current_manifest(&record)?;
@@ -247,6 +247,7 @@ impl PluginManager {
             ));
         }
         allowed(&manifest)?;
+        runnable_runtime(&manifest)?;
         Ok((record, manifest))
     }
 
@@ -570,6 +571,7 @@ impl PluginManager {
         draft: Option<&DraftRecord>,
     ) -> DomainResult<IpcPayload> {
         allowed(&m)?;
+        runnable_runtime(&m)?;
         if status != PluginStatus::Deleted && !self.conflicts(&m)?.is_empty() {
             return Err(conflict());
         }
@@ -913,6 +915,27 @@ impl PluginManager {
             {
                 self.decide(&a.operation_id, false)?;
                 count += 1;
+            }
+        }
+        // Sweep any orphan candidate files whose operation is no longer Pending.
+        let pending_ids: std::collections::HashSet<String> = self
+            .store
+            .list_pending_approvals()?
+            .into_iter()
+            .map(|a| a.operation_id)
+            .collect();
+        if let Ok(entries) = fs::read_dir(&self.store.data_paths().candidates_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_symlink() || !path.is_file() {
+                    continue;
+                }
+                if let Some(fname) = path.file_name().and_then(|s| s.to_str())
+                    && let Some(op_id) = fname.strip_suffix(".plugin.json")
+                    && !pending_ids.contains(op_id)
+                {
+                    let _ = fs::remove_file(&path);
+                }
             }
         }
         Ok(count)
