@@ -101,7 +101,7 @@ impl PluginManager {
                     if manifest.permissions != current.approved_permissions {
                         return Err(invalid("unapproved shortcut permissions"));
                     }
-                    self.check_trigger_conflicts(&manifest)?;
+                    self.check_native_bindings(&manifest, current.origin)?;
                     PluginStatus::Active
                 } else {
                     PluginStatus::Disabled
@@ -127,7 +127,7 @@ impl PluginManager {
         };
         allowed(&manifest)?;
         runnable_runtime(&manifest)?;
-        self.check_trigger_conflicts(&manifest)?;
+        self.check_native_bindings(&manifest, current.origin)?;
         let (record, _) = self.store.activate_plugin(&ActivationPlan {
             approved_permissions: manifest.permissions.clone(),
             manifest,

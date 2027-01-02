@@ -100,6 +100,44 @@ fn multiword_queries_require_every_word_across_chinese_pinyin_and_initials() {
 }
 
 #[test]
+fn only_manual_keyword_triggers_can_outrank_exact_application_names() {
+    let mut index = SearchIndex::default();
+    index.index_app(&DiscoveredApp {
+        app_id: "app:notes".into(),
+        name: "Notes".into(),
+        localized_name: Some("笔记本".into()),
+        path: "/apps/Notes.app".into(),
+        icon: None,
+    });
+    let shortcut = parse_strict_plugin_str(r#"{
+        "schema_version":1,"api_version":1,"version":"1","id":"team-notes","name":"团队笔记",
+        "runtime":"declarative","kind":"shortcut",
+        "triggers":[{"type":"keyword","keywords":["notes"]},{"type":"prefix","keywords":["笔记本"]}],
+        "metadata":{"aliases":"备忘录","origin":"user_manual"},
+        "action":{"type":"open_url","url":"https://example.com"},
+        "permissions":[{"kind":"open_url","schemes":["https"]}]}"#).unwrap();
+    for origin in [
+        PluginOrigin::UserManual,
+        PluginOrigin::AiCreated,
+        PluginOrigin::Community,
+    ] {
+        index.index_plugin_with_origin(&shortcut, origin);
+        let item = index.search("团队笔记", 1).pop().unwrap();
+        index.set_pinned(&item, Some(0));
+        index.record_execution(&item, ExecutionOutcome::Succeeded, false);
+        for q in ["notes", "笔记本", "备忘录"] {
+            let expected = if origin == PluginOrigin::UserManual && q == "notes" {
+                ItemKind::Shortcut
+            } else {
+                ItemKind::Application
+            };
+            assert_eq!(index.search(q, 1)[0].kind, expected, "{origin:?} {q}");
+            assert_eq!(index.search_without_history(q, 1)[0].kind, expected);
+        }
+    }
+}
+
+#[test]
 fn shortcuts_aliases_prefixes_win_over_pins_and_frecency() {
     let mut index = SearchIndex::default();
     let mut m = parse_strict_plugin_str(r#"{
