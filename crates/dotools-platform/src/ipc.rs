@@ -20,7 +20,25 @@ impl Drop for SingleInstanceLock {
         // Clear the startup hint while still holding the exclusive lock.
         // Never unlink the file: concurrent opens must observe the same inode.
         let _ = self._file.set_len(0);
+        // A concurrent process spawn can retain our open file description
+        // between fork and exec. Do not wait for the last descriptor to close.
+        let _ = self._file.unlock();
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn releasing_host_lock_does_not_wait_for_inherited_descriptors() {
+    let root = std::env::temp_dir().join(format!("lock-inherit-{}", uuid::Uuid::new_v4()));
+    let guard = SingleInstanceLock::try_acquire(&root).unwrap();
+    let inherited = guard._file.try_clone().unwrap();
+    assert!(SingleInstanceLock::try_acquire(&root).is_err());
+    drop(guard);
+    let replacement = SingleInstanceLock::try_acquire(&root).unwrap();
+    drop(inherited);
+    assert!(SingleInstanceLock::try_acquire(&root).is_err());
+    drop(replacement);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 impl SingleInstanceLock {
