@@ -814,6 +814,9 @@ pub enum IpcPayload {
         manifest: Option<PluginManifest>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         raw_manifest_json: Option<String>,
+        /// A source reader can still use the revision to repair a legacy manifest.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compatibility_error: Option<ErrorCode>,
     },
     DraftCreated {
         draft: DraftRecord,

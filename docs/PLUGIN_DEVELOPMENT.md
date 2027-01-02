@@ -122,3 +122,7 @@ SDK 中的 `{"type":"run_plugin","plugin_id":"example.docs"}` 仅供宿主界面
 仓库提供 [API v1 类型声明](../sdk/dotools.d.ts)，没有单独发布的 npm 包或安装命令。把同版本的文件复制到项目 `types/dotools.d.ts`，用 `import type { ViewSpec } from "./types/dotools"` 引用。编译后提供同步 `function main(input)`，返回可序列化的 `ViewSpec`，不要依赖模块加载器或系统 API。参见[温度转换器](../examples/plugins/temperature-converter/)。
 
 `dotools plugin init ./demo --kind js` 可生成离线项目。`dotools-plugin-worker` 每次处理一行 JSON-RPC `render` 请求，参数为 `source` 和 `input`。QuickJS 堆上限 32 MiB，脚本执行上限 3 秒，超时返回 `-32051`。进程看门狗从启动起计时 3.5 秒，覆盖输入、执行和输出。原生调用或管道阻塞触发看门狗时退出码为 124，可能没有响应帧。调用方也应设置进程超时并回收子进程。宿主当前不激活 JS 或 stdio 插件。
+
+### 修正不兼容的旧版本
+
+有权读取源码的客户端调用 `get_plugin` 时，如果旧版本未通过现行校验，响应保留 `record.active_revision` 并返回 `compatibility_error: "validation_failed"`。此时不返回源码。使用该修订号提交符合当前规则的新版本或删除旧指令。历史版本摘要不一致等存储错误仍会使请求失败。
