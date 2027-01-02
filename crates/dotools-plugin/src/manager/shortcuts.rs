@@ -17,11 +17,7 @@ impl PluginManager {
         id: &str,
         revision: u64,
     ) -> DomainResult<PluginRevisionRecord> {
-        let r = self.revision(id, revision)?;
-        if r.manifest.kind != PluginKind::Shortcut {
-            return Err(invalid("not a shortcut"));
-        }
-        Ok(r)
+        self.revision(id, revision)
     }
 
     /// Guard the exact record (including its lock) shown at confirmation time.
@@ -39,10 +35,7 @@ impl PluginManager {
                 current.active_revision,
             ));
         }
-        if current != *reviewed
-            || current.kind != PluginKind::Shortcut
-            || current.origin == PluginOrigin::Builtin
-        {
+        if current != *reviewed || current.origin == PluginOrigin::Builtin {
             return Err(invalid(
                 "shortcut changed or protected; refresh before editing",
             ));
@@ -65,7 +58,7 @@ impl PluginManager {
                 // Editing never grants additional capabilities or changes the runtime.
                 if before.permissions != m.permissions
                     || before.runtime != m.runtime
-                    || m.kind != PluginKind::Shortcut
+                    || before.kind != m.kind
                 {
                     return Err(invalid("cannot change shortcut capabilities"));
                 }
@@ -98,6 +91,7 @@ impl PluginManager {
                 let status = if enabled {
                     let manifest = self.current_manifest(&current)?;
                     manifest.require_current_platform()?;
+                    self.apps.validate(&manifest)?;
                     allowed(&manifest)?;
                     runnable_runtime(&manifest)?;
                     if manifest.permissions != current.approved_permissions {
@@ -133,6 +127,7 @@ impl PluginManager {
         runnable_runtime(&manifest)?;
         if status == PluginStatus::Active {
             manifest.require_current_platform()?;
+            self.apps.validate(&manifest)?;
         }
         self.check_native_bindings(&manifest, current.origin)?;
         let (record, _) = self.store.activate_plugin(&ActivationPlan {

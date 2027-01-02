@@ -325,3 +325,73 @@ fn legacy_edit_must_pass_current_validation_and_mismatched_hash_blocks_cleanup(
     );
     assert_eq!(current().active_revision, 2);
 }
+
+#[gpui::test]
+async fn list_and_manage_ai_workflows_and_default_kind_plugins(cx: &mut TestAppContext) {
+    use dotools_protocol::{IpcCommand, PluginKind, RequestMeta};
+    let (view, cx) = setup(cx);
+    let service = view.read_with(cx, |v, _| v.service.clone());
+    for (id, kind) in [
+        ("helper", None),
+        ("flow", Some("workflow")),
+        ("quick", Some("shortcut")),
+    ] {
+        let mut input = serde_json::json!({
+            "schema_version":1, "api_version":1, "id":id, "name":id, "version":"1",
+            "runtime":"declarative", "triggers":[{"type":"keyword","keywords":[id]}],
+        });
+        if let Some(kind) = kind {
+            input["kind"] = kind.into();
+        }
+        if kind == Some("workflow") {
+            input["workflow"] = serde_json::json!({"steps":[{"id":"wait","action":{"type":"delay","duration_ms":100}}]});
+        } else {
+            input["action"] = serde_json::json!({"type":"delay","duration_ms":100});
+        }
+        service
+            .dispatch_ipc_command(
+                "creator",
+                &RequestMeta {
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    idempotency_key: None,
+                    timeout_ms: None,
+                },
+                IpcCommand::CreatePlugin {
+                    manifest_json: input.to_string(),
+                    as_draft: false,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let records = service.list_shortcuts_ui(false).unwrap();
+    assert_eq!(records.len(), 3);
+    click(cx, "tab-shortcut");
+    click(cx, "manage-shortcuts");
+    for (id, kind) in [
+        ("helper", PluginKind::Plugin),
+        ("flow", PluginKind::Workflow),
+    ] {
+        let current = || service.plugin_record_ui(id).unwrap();
+        assert_eq!(current().kind, kind);
+        assert_eq!(current().created_by_client.as_deref(), Some("creator"));
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input(id);
+        click(cx, "toggle-0");
+        confirm(&view, cx);
+        assert_eq!(current().status, PluginStatus::Disabled);
+        click(cx, "delete-0");
+        confirm(&view, cx);
+        assert_eq!(current().status, PluginStatus::Deleted);
+        click(cx, "manage-trash");
+        click(cx, "history-0");
+        click(cx, "restore-3");
+        confirm(&view, cx);
+        assert_eq!(current().status, PluginStatus::Disabled);
+        click(cx, "manage-trash");
+        click(cx, "toggle-0");
+        confirm(&view, cx);
+        assert_eq!(current().status, PluginStatus::Active);
+        assert_eq!(current().kind, kind);
+    }
+}

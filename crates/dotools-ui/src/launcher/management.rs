@@ -6,8 +6,8 @@ use super::{
 };
 use dotools_core::ShortcutChange;
 use dotools_protocol::{
-    ActionSpec, DomainError, DomainResult, ErrorCode, PluginManifest, PluginOrigin, PluginRecord,
-    PluginRevisionRecord, PluginStatus, TriggerSpec,
+    ActionSpec, DomainError, DomainResult, ErrorCode, PluginKind, PluginManifest, PluginOrigin,
+    PluginRecord, PluginRevisionRecord, PluginStatus, TriggerSpec,
 };
 use gpui::{Context, InteractiveElement, ParentElement, Styled, div, px, rgb};
 
@@ -504,6 +504,11 @@ impl LauncherWindow {
     }
 
     fn shortcut_row(&self, record: &PluginRecord, idx: usize, cx: &mut Context<Self>) -> gpui::Div {
+        let kind = match record.kind {
+            PluginKind::Shortcut => "快捷指令",
+            PluginKind::Workflow => "工作流",
+            PluginKind::Plugin => "插件",
+        };
         let source = match record.origin {
             PluginOrigin::Builtin => "内置",
             PluginOrigin::AiCreated => "AI 创建",
@@ -520,7 +525,7 @@ impl LauncherWindow {
             PluginStatus::Quarantined => "已隔离",
         };
         let mut controls = bar().child(label(format!(
-            "{source} · {status} · 修订 {}",
+            "{kind} · {source} · {status} · 修订 {}",
             record.active_revision
         )));
         let change = |id: &str, label, change: ShortcutChange, cx: &mut Context<Self>| {
@@ -593,6 +598,18 @@ impl LauncherWindow {
                 quote(&record.name),
                 quote(&record.id)
             ))))
+            .children(
+                record
+                    .created_by_client
+                    .as_ref()
+                    .filter(|_| record.origin == PluginOrigin::AiCreated)
+                    .map(|client| {
+                        div()
+                            .text_xs()
+                            .text_color(rgb(self.theme.secondary))
+                            .child(format!("来源客户端 {}", quote(client)))
+                    }),
+            )
             .children(issue.map(|reason| {
                 div()
                     .debug_selector(|| format!("incompatible-{idx}"))
