@@ -193,6 +193,32 @@ fn tied_files_cannot_displace_application_and_command_titles() {
 }
 
 #[test]
+fn longest_prefix_supplies_only_its_argument_even_when_empty() {
+    let mut index = SearchIndex::default();
+    let shortcut = parse_strict_plugin_str(r#"{
+        "schema_version":1,"api_version":1,"version":"1","id":"lookup","name":"Lookup",
+        "runtime":"declarative","kind":"shortcut","triggers":[{"type":"prefix","keywords":["gh","my","my search"]}],
+        "action":{"type":"open_url","url":"https://example.com"},
+        "permissions":[{"kind":"open_url","schemes":["https"]}]}"#).unwrap();
+    index.index_plugin(&shortcut);
+    for (q, expected) in [
+        ("gh", ""),
+        ("GH  ", ""),
+        ("my search", ""),
+        ("MY Search Rust", "Rust"),
+        ("my\tsearch　Rust 中文", "Rust 中文"),
+        ("my searching", "searching"),
+    ] {
+        for hits in [index.search(q, 1), index.search_without_history(q, 1)] {
+            assert!(
+                matches!(&hits[0].primary_action, ActionSpec::RunPlugin { input: Some(s), .. } if s == expected),
+                "{q}"
+            );
+        }
+    }
+}
+
+#[test]
 fn shortcuts_aliases_prefixes_win_over_pins_and_frecency() {
     let mut index = SearchIndex::default();
     let mut m = parse_strict_plugin_str(r#"{

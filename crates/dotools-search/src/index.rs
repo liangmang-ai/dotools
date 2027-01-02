@@ -87,12 +87,7 @@ impl Entry {
                 0,
             ));
         }
-        if self.prefixes.iter().any(|key| {
-            query
-                .text
-                .strip_prefix(key)
-                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
-        }) {
+        if self.prefix_input(&query.text).is_some() {
             return Some((2, 0));
         }
         let mut best = query.score(&self.title);
@@ -102,16 +97,30 @@ impl Entry {
         Some((1, best?))
     }
 
+    // Match whole words in the original query so case folding cannot change
+    // slice offsets. The longest matching prefix leaves the shortest suffix.
+    fn prefix_input<'a>(&self, query: &'a str) -> Option<&'a str> {
+        self.prefixes
+            .iter()
+            .filter(|key| !key.is_empty())
+            .filter_map(|key| {
+                let mut rest = query.trim();
+                for part in key.split_whitespace() {
+                    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                    if rest[..end].to_lowercase() != part {
+                        return None;
+                    }
+                    rest = rest[end..].trim_start();
+                }
+                Some(rest)
+            })
+            .min_by_key(|s| s.len())
+    }
+
     fn render_without_history(&self, query: &str) -> SearchItem {
-        let mut item = self.item.clone();
+        let mut item = self.render(query);
         item.pinned = false;
         item.stale = false;
-        if let ActionSpec::RunPlugin { input, .. } = &mut item.primary_action
-            && let Some((key, rest)) = query.trim().split_once(char::is_whitespace)
-            && self.prefixes.contains(&key.to_lowercase())
-        {
-            *input = Some(rest.trim_start().to_owned());
-        }
         item
     }
 
@@ -120,10 +129,9 @@ impl Entry {
         item.pinned = self.pin_order.is_some();
         item.stale |= self.history.is_some_and(|(_, _, stale)| stale);
         if let ActionSpec::RunPlugin { input, .. } = &mut item.primary_action
-            && let Some((key, rest)) = query.trim().split_once(char::is_whitespace)
-            && self.prefixes.contains(&key.to_lowercase())
+            && let Some(rest) = self.prefix_input(query)
         {
-            *input = Some(rest.trim_start().to_owned());
+            *input = Some(rest.to_owned());
         }
         item
     }
