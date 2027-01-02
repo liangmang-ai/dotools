@@ -45,7 +45,7 @@ pub(super) fn mcp_client_heading(client: &McpClientAccess) -> (String, String) {
                 .into_iter()
                 .find(|target| target.client_name() == name)
                 .map_or(name, |target| target.display_name());
-            format!("客户端自报名称 {}", approval_details::quote(display))
+            format!("客户端自报名称 {}", plugin_details::quote(display))
         }
         None => "客户端名称未知（等待重新连接）".into(),
     };
@@ -78,47 +78,48 @@ impl LauncherWindow {
             self.mcp.guard = self.service.mcp_write_guard();
         }
         let svc = self.service.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.tokio.spawn_blocking(move || {
-            let clients = svc.detect_mcp_clients_ui();
-            let grants = svc.list_mcp_client_access_ui();
-            let guard = svc.mcp_write_guard();
-            let _ = tx.send((clients, grants, guard));
-        });
         cx.spawn(async move |this, cx| {
-            if let Ok((clients, grants, guard)) = rx.await {
-                let _ = this.update(cx, |this, cx| {
-                    if this.mcp.refresh_epoch != req_refresh_epoch {
-                        return;
+            let (clients, grants, guard) = cx
+                .background_executor()
+                .spawn(async move {
+                    (
+                        svc.detect_mcp_clients_ui(),
+                        svc.list_mcp_client_access_ui(),
+                        svc.mcp_write_guard(),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.mcp.refresh_epoch != req_refresh_epoch {
+                    return;
+                }
+                if guard_was_idle
+                    && this.mcp.guard_in_flight == 0
+                    && this.mcp.guard_epoch == req_guard_epoch
+                {
+                    this.mcp.guard = guard;
+                }
+                match clients {
+                    Ok(list) => this.mcp.clients = list,
+                    Err(e) => {
+                        this.state.status_message =
+                            Some(format!("检测 AI 客户端失败: {}", labels::error(&e)));
                     }
-                    if guard_was_idle
-                        && this.mcp.guard_in_flight == 0
-                        && this.mcp.guard_epoch == req_guard_epoch
-                    {
-                        this.mcp.guard = guard;
-                    }
-                    match clients {
-                        Ok(list) => this.mcp.clients = list,
+                }
+                if grants_were_idle
+                    && this.mcp.grant_in_flight == 0
+                    && this.mcp.grant_mutation_epoch == req_grant_mutation_epoch
+                {
+                    match grants {
+                        Ok(list) => this.mcp.grants = list,
                         Err(e) => {
                             this.state.status_message =
-                                Some(format!("检测 AI 客户端失败: {}", labels::error(&e)));
+                                Some(format!("读取 MCP 权限失败: {}", labels::error(&e)));
                         }
                     }
-                    if grants_were_idle
-                        && this.mcp.grant_in_flight == 0
-                        && this.mcp.grant_mutation_epoch == req_grant_mutation_epoch
-                    {
-                        match grants {
-                            Ok(list) => this.mcp.grants = list,
-                            Err(e) => {
-                                this.state.status_message =
-                                    Some(format!("读取 MCP 权限失败: {}", labels::error(&e)));
-                            }
-                        }
-                    }
-                    cx.notify();
-                });
-            }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -160,7 +161,7 @@ impl LauncherWindow {
                                 "已开启 MCP 全局只读保护：暂停所有 AI 写入/执行工具，仅允许只读查询与试运行"
                                     .into()
                             } else {
-                                "已恢复 MCP 写入通道（高危操作仍需在原生审批中心逐一确认）".into()
+                                "已恢复 MCP 写入".into()
                             });
                         }
                         Err(e) => {
@@ -370,10 +371,10 @@ impl LauncherWindow {
         } else if guard.read_only {
             "全局只读保护已开启：阻止所有 AI 写入/创建/修改/执行，仅保留只读查询与试运行"
         } else {
-            "MCP 写入通道已开放：低风险快捷指令可创建，高危权限与修改仍须人工审批"
+            "允许 AI 创建、修改和运行本地指令，变更可在版本历史中回滚"
         };
 
-        let mut container = controls::scroll("mcp-scroll").p(px(12.0)).gap(px(8.0));
+        let mut container = div().flex().flex_col().flex_shrink_0().gap(px(8.0));
 
         // 1. Global MCP read-only master switch
         container = container.child(
@@ -439,7 +440,7 @@ impl LauncherWindow {
                         .bg(if guard.enforced_by_env {
                             rgb(crate::theme::NEUTRAL_BUTTON)
                         } else if guard.read_only {
-                            rgb(crate::theme::APPROVE)
+                            rgb(crate::theme::ENABLE_BUTTON)
                         } else {
                             rgb(crate::theme::WARNING_BUTTON)
                         })

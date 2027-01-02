@@ -29,7 +29,7 @@ impl LauncherWindow {
                             this.audit_entries = entries;
                         }
                         Err(e) => {
-                            if this.state.view == LauncherView::Diagnostics {
+                            if this.state.view == LauncherView::Settings {
                                 this.state.status_message =
                                     Some(format!("读取诊断失败: {}", labels::error(&e)));
                             }
@@ -139,7 +139,7 @@ impl LauncherWindow {
     pub(super) fn submit_hotkey(&mut self, cx: &mut Context<Self>) {
         let key = self
             .tab_inputs
-            .get(&LauncherView::Diagnostics)
+            .get(&LauncherView::Settings)
             .cloned()
             .unwrap_or_default();
         self.save_hotkey(&key, cx);
@@ -162,7 +162,7 @@ impl LauncherWindow {
                 Ok(name) => {
                     cx.dismiss_system_notification(HOTKEY_NOTIFICATION_TAG)
                         .detach();
-                    self.tab_inputs.remove(&LauncherView::Diagnostics);
+                    self.tab_inputs.remove(&LauncherView::Settings);
                     self.restore_tab_input(cx);
                     format!("已保存启动热键 {name}")
                 }
@@ -173,7 +173,7 @@ impl LauncherWindow {
         cx.notify();
     }
 
-    pub(super) fn render_diagnostics_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_settings_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let key = cx
             .try_global::<crate::ShellGlobal>()
             .and_then(|shell| shell.0.active_name());
@@ -181,41 +181,107 @@ impl LauncherWindow {
             .as_ref()
             .map(|name| format!("启动热键 {name}"))
             .unwrap_or_else(|| "启动热键未注册 · 请换键".into());
-        let mut container = controls::scroll("diagnostics-scroll").p(px(14.0)).child(
-            div()
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .gap(px(8.))
-                .px(px(10.))
-                .py(px(6.))
-                .rounded(px(6.))
-                .bg(rgb(self.theme.card))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(if key.is_some() {
-                            rgb(self.theme.accent)
-                        } else {
-                            rgb(self.theme.warning)
-                        })
-                        .child(status),
+        let mut container = controls::scroll("settings-scroll")
+            .p(px(12.0))
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .bg(rgb(self.theme.card))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if key.is_some() {
+                                rgb(self.theme.accent)
+                            } else {
+                                rgb(self.theme.warning)
+                            })
+                            .child(status),
+                    )
+                    .child(self.render_field("hotkey-input", 0, cx).flex_1().min_w_0())
+                    .child(controls::button(
+                        "hotkey-save",
+                        "保存热键",
+                        cx,
+                        Self::submit_hotkey,
+                    ))
+                    .child(controls::button(
+                        "hotkey-reset",
+                        "恢复默认",
+                        cx,
+                        |this, cx| this.save_hotkey(crate::tray::DEFAULT_HOTKEY, cx),
+                    )),
+            );
+        container = container
+            .child(self.login_controls(cx))
+            .child(self.appearance_controls(cx))
+            .child(self.render_mcp_body(cx))
+            .child(
+                controls::button(
+                    "toggle-status",
+                    if self.status_expanded {
+                        "收起高级状态"
+                    } else {
+                        "高级 / 状态"
+                    },
+                    cx,
+                    |this, cx| {
+                        this.status_expanded = !this.status_expanded;
+                        if this.status_expanded {
+                            this.refresh_diagnostics_async(cx);
+                        }
+                        cx.notify();
+                    },
                 )
-                .child(self.render_field("hotkey-input", 0, cx).flex_1().min_w_0())
-                .child(controls::button(
-                    "hotkey-save",
-                    "保存热键",
+                .aria_expanded(self.status_expanded),
+            );
+        if self.status_expanded {
+            container = container.child(self.render_status());
+        }
+        container
+    }
+
+    fn appearance_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .gap(px(8.))
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(px(6.))
+            .bg(rgb(self.theme.card))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(self.theme.secondary))
+                    .child("外观主题"),
+            )
+            .child(
+                controls::button(
+                    "theme-toggle",
+                    self.theme_mode.label(),
                     cx,
-                    Self::submit_hotkey,
-                ))
-                .child(controls::button(
-                    "hotkey-reset",
-                    "恢复默认",
-                    cx,
-                    |this, cx| this.save_hotkey(crate::tray::DEFAULT_HOTKEY, cx),
-                )),
-        );
-        container = container.child(self.login_controls(cx));
+                    Self::cycle_theme_mode,
+                )
+                .aria_label(format!("切换外观主题 · {}", self.theme_mode.label())),
+            )
+    }
+
+    fn render_status(&self) -> impl IntoElement {
+        let mut container = div()
+            .debug_selector(|| "settings-status".into())
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap(px(6.))
+            .text_color(rgb(self.theme.primary));
         if let Some(ref d) = self.diagnostics {
             let rows = [
                 (
@@ -258,10 +324,10 @@ impl LauncherWindow {
                     ),
                 ),
                 (
-                    "插件 / 审批 / 提醒",
+                    "插件 / 提醒",
                     format!(
-                        "{} 活跃插件 · {} 待审批 · {} 活跃提醒",
-                        d.active_plugins, d.pending_approvals, d.active_reminders
+                        "{} 活跃插件 · {} 活跃提醒",
+                        d.active_plugins, d.active_reminders
                     ),
                 ),
                 (

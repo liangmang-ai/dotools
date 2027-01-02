@@ -123,7 +123,7 @@ impl LauncherWindow {
                     self.tab_inputs.insert(self.state.view, value.to_owned());
                 }
             }
-            LauncherView::Diagnostics => {
+            LauncherView::Settings => {
                 self.tab_inputs.insert(self.state.view, value.to_owned());
             }
             _ => return,
@@ -181,7 +181,7 @@ impl LauncherWindow {
                     .collect(),
                 None => vec![Field::new(0, "提醒标题", "站起来喝水休息", draft, cx)],
             },
-            LauncherView::Diagnostics => vec![Field::new(0, "启动热键", "Ctrl+Shift+K", draft, cx)],
+            LauncherView::Settings => vec![Field::new(0, "启动热键", "Ctrl+Shift+K", draft, cx)],
             _ => Vec::new(),
         };
     }

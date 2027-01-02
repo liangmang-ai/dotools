@@ -196,14 +196,10 @@ fn shortcut_ids_preserve_mixed_and_non_ascii_keywords_and_report_duplicates(
 fn only_search_and_filter_views_show_the_top_input(cx: &mut TestAppContext) {
     let (launcher, cx) = setup(cx);
     cx.simulate_input("query");
-    for tab in ["tab-shortcut", "tab-reminders", "tab-diag", "tab-approvals"] {
+    for tab in ["tab-shortcut", "tab-reminders", "tab-settings"] {
         click(cx, tab);
         assert!(cx.debug_bounds("launcher-input").is_none(), "{tab}");
-        if tab == "tab-approvals" {
-            assert!(cx.debug_bounds("inline-input-0").is_none());
-        } else {
-            assert!(cx.debug_bounds("inline-input-0").is_some());
-        }
+        assert!(cx.debug_bounds("inline-input-0").is_some());
     }
     cx.simulate_keystrokes("escape");
     assert!(cx.debug_bounds("launcher-input").is_some());

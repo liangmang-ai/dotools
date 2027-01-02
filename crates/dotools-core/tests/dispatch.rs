@@ -45,7 +45,7 @@ async fn write_guard_and_per_client_read_limits_survive_domain_dispatch() {
             ErrorCode::PermissionDenied
         );
     }
-    assert!(service.list_pending_approvals_ui().unwrap().is_empty());
+    assert!(service.list_shortcuts_ui(false).unwrap().is_empty());
     service
         .update_client_grant_field_ui("example-a", ClientGrantField::HistoryRead, true)
         .unwrap();

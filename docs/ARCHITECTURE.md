@@ -25,7 +25,7 @@ dotools/
 │   ├── dotools-storage/               # 2. SQLite WAL, migrations, atomic revision activation, clipboard/reminders/audit
 │   ├── dotools-platform/              # 3. macOS & Windows OS backends (apps, notifications, clipboard, verified IPC)
 │   ├── dotools-search/                # 4. Tier-1 search, Chinese/pinyin fuzzy matching (nucleo + pinyin), frecency
-│   ├── dotools-plugin/                # 5. L1 declarative engine, policy/approvals, dry-run simulation, L2 QuickJS worker
+│   ├── dotools-plugin/                # 5. L1 declarative engine, policy/revisions, dry-run simulation, L2 QuickJS worker
 │   ├── dotools-core/                  # 6. Single authoritative host `AppService`, reminders, built-ins, IPC server
 │   ├── dotools-mcp/                   # 7. `rmcp` stdio proxy forwarding strictly over verified local IPC
 │   ├── dotools-ui/                    # 8. GPUI 0.3 native floating launcher, CJK IME, tray & event-driven hotkey
@@ -56,7 +56,7 @@ dotools/
 - Every MCP request is forwarded over OS-authenticated local IPC to the single running `dotools` host:
   - **macOS**: Unix Domain Socket inside a `0700` owner-verified directory (`0600` socket) with OS peer UID/PID checks.
   - **Windows**: Named Pipe with an explicit current-user DACL and bidirectional peer PID + process-token SID verification.
-- The local OS user account remains the outer trust boundary. The proxy generates a fresh in-memory capability for each launch and shares it across its IPC connections. A client ID derives from this capability, the local user identity, PID and label. Only the derived ID is persisted. A label alone cannot restore a credential. This also applies to one-shot CLI clients.
+- The local OS user account remains the outer trust boundary. Installed configurations use a separate OS credential slot. The client ID binds the credential, user and label across restarts. The transport verifies each peer PID. Without a slot, each launch uses a fresh in-memory credential. Only the derived ID is persisted. A label alone cannot restore a credential. This also applies to one-shot CLI clients.
 - Before granting access, compare the ID in the target client's `get_diagnostics` result with the native permissions panel. A recently connected proxy can be associated with an existing same-label identity only by explicit confirmation in that panel. The audited link grants the previous identity's authorization and data access on subsequent requests. Removing it invalidates existing sessions at their next request. The global read-only guard remains independent. This protects IPC isolation, while processes with direct access to host memory or the SQLite store remain outside the threat model.
 
 #### IPC compatibility and upgrades
@@ -73,12 +73,12 @@ Increment `IPC_PROTOCOL_VERSION` for a new required field, incompatible wire sha
 - Startup expires terminal operations and retry keys after 30 days and audit entries after 180 days. Expired drafts protected by a lock, takeover or pending review are retained. Each plugin keeps the latest 20 revision rows and 20 distinct snapshot files, plus active, review and draft references. Rollback can cross gaps left by retention. Clipboard size and age limits apply at startup, on policy changes and every five minutes. Pinned entries remain even if they exceed the limit.
 - SQLite runs in WAL mode with `IMMEDIATE` write transactions, mandatory optimistic concurrency (`expected_revision`) on updates, and paired `(client_id, idempotency_key)` deduplication with `IdempotencyConflict` detection.
 - Immutable revision snapshots are written exclusively (`create_new(true)`) and `fsync`'d under `store/revisions/<plugin_id>/rev_<n>/plugin.json` before SQLite activation; rollback guards clean up partial files if persistence fails.
-- Cancelled/expired/rejected approval candidate files are removed immediately and orphan candidates are swept at startup.
+- Startup retires legacy pending requests without executing them and sweeps orphaned candidates.
 
 ### 2.4 Plugin Security & Runtime Scope (`dotools-plugin`, `dotools-core`)
-- **L1 Declarative Shortcuts & Workflows (Active in v0.1.0)**: Low-risk HTTPS `open_url` shortcuts can activate directly; high-risk permissions (`launch_app`, `open_path`, `clipboard_*`, `window_inspect`, etc.) and any updates/deletes require explicit human approval inside the native UI. Shell execution and arbitrary external program permissions (`shell_exec`, `local_program`) cannot be enabled by AI.
-- **Zero-Side-Effect Dry Run (`test_plugin`)**: Simulates actions against a fresh `MockActionSink` without persisting operations, approvals, or side effects.
-- **L2 Isolated QuickJS Worker (`dotools-plugin-worker`)**: Runs in a separate child process with a 32 MiB QuickJS runtime heap cap, 512 KiB stack cap, 3-second interrupt deadline, and bounded JSON-RPC stdio frames. In v0.1.0, L2 JS host activation and execution are intentionally disabled until source-bound code approval ships in M2; offline `dotools plugin validate|pack` and direct worker testing remain available.
+- **L1 declarative shortcuts and workflows**. Permitted local actions apply immediately after schema, binding, lock, permission and revision checks. The global read-only switch blocks MCP mutations and execution. Use `get_activity` for scoped runs, audit events and retained revision metadata. `restore_plugin` restores a configuration, without reversing external effects. AI cannot enable `shell_exec` or `local_program`.
+- **Zero-Side-Effect Dry Run (`test_plugin`)**: Simulates actions against a fresh `MockActionSink` without persisting operations or side effects.
+- **L2 Isolated QuickJS Worker (`dotools-plugin-worker`)**: Runs in a separate child process with a 32 MiB QuickJS runtime heap cap, 512 KiB stack cap, 3-second interrupt deadline, and bounded JSON-RPC stdio frames. In v0.1.0, L2 JS host activation and execution are intentionally disabled; offline `dotools plugin validate|pack` and direct worker testing remain available.
 
 ### 2.5 Conservative Privacy Defaults
 - **Clipboard History**: Disabled by default. When explicitly enabled by the user, sensitive password-manager markers are excluded fail-closed, unchanged clipboard generations are deduplicated without extending retention TTL, and expiration sweeps run independently on startup and periodic intervals.
@@ -90,7 +90,7 @@ The table records the current host behavior. M2 review items are design decision
 
 | Area | Current path | Remaining work |
 | --- | --- | --- |
-| Shortcut locks | The launcher confirms `ShortcutChange::Lock` against the reviewed revision through `manage_shortcut_ui`. Approval rechecks the lock. | Broader plugin management would need its own reviewed UI. The old ID-only lock setters have been removed. |
+| Shortcut locks | The launcher confirms `ShortcutChange::Lock` against the reviewed revision through `manage_shortcut_ui`. Mutations recheck the lock. | Broader plugin management would need its own reviewed UI. The old ID-only lock setters have been removed. |
 | Clipboard | Selecting an entry copies its text and asks the user to paste. Native `verify_and_paste` also only copies, even for a matching target. | Automatic input injection is disabled. M2 review should cover target identity and explicit authorization before any change. |
 | Search | The launcher and MCP use the in-memory index. The default provider is `NoopPlatformSearch` and the host leaves `disk_cache_dir` unset. | `SearchSession` and disk spill are tested library facilities. M2 review should cover provider permissions, cache retention and cancellation before UI integration. |
 | History | Users can remove individual entries. Failed launches of confirmed missing files and directories mark existing history stale. A successful retry clears that flag. Private launches leave history unchanged. | `clear_history` is tested in storage and search only. A future bulk action needs explicit confirmation and must preserve pins. |

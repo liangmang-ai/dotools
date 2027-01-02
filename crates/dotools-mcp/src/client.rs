@@ -421,31 +421,25 @@ fn accepts(command: &IpcCommand, payload: &IpcPayload, meta: &RequestMeta, clien
         C::CreatePlugin { as_draft: true, .. } => matches!(payload, P::DraftCreated { .. }),
         C::UpdatePlugin {
             draft_id: Some(_), ..
-        } => replay || matches!(payload, P::DraftCreated { .. } | P::ApprovalPending { .. }),
+        } => replay || matches!(payload, P::DraftCreated { .. }),
         C::CreatePlugin { .. }
         | C::UpdatePlugin { .. }
         | C::CommitDraft { .. }
         | C::TogglePlugin { .. }
         | C::DeletePlugin { .. }
-        | C::RestorePlugin { .. } => {
-            replay || matches!(payload, P::PluginMutated { .. } | P::ApprovalPending { .. })
-        }
+        | C::RestorePlugin { .. } => replay || matches!(payload, P::PluginMutated { .. }),
         C::TestPlugin { .. } => matches!(payload, P::TestResult { result } if result.dry_run),
-        C::RunPlugin { .. } => matches!(payload, P::RunResult { .. } | P::ApprovalPending { .. }),
+        C::RunPlugin { .. } => matches!(payload, P::RunResult { .. }),
         C::GetPluginLogs { .. } => matches!(payload, P::Logs { .. }),
         C::GetOperation { .. } | C::CancelOperation { .. } => {
             matches!(payload, P::Operation { .. })
         }
         C::ListPendingOperations => matches!(payload, P::Operations { .. }),
         C::ListReminders { .. } => matches!(payload, P::Reminders { .. }),
-        C::CreateReminder { .. } | C::UpdateReminder { .. } => matches!(
-            payload,
-            P::ReminderMutated { .. } | P::ApprovalPending { .. }
-        ),
-        C::DeleteReminder { .. } => matches!(
-            payload,
-            P::ReminderDeleted { .. } | P::ApprovalPending { .. }
-        ),
+        C::CreateReminder { .. } | C::UpdateReminder { .. } => {
+            matches!(payload, P::ReminderMutated { .. })
+        }
+        C::DeleteReminder { .. } => matches!(payload, P::ReminderDeleted { .. }),
         C::SendNotification { .. } => matches!(payload, P::NotificationSent { .. }),
         C::SearchItems { .. } => matches!(payload, P::SearchResults { .. }),
         C::ListRecentHistory { .. } => matches!(payload, P::History { .. }),
@@ -453,6 +447,7 @@ fn accepts(command: &IpcCommand, payload: &IpcPayload, meta: &RequestMeta, clien
         C::ClipboardRead { .. } => matches!(payload, P::ClipboardEntries { .. }),
         C::ClipboardWrite { .. } => matches!(payload, P::ClipboardWritten),
         C::GetDiagnostics => matches!(payload, P::Diagnostics { .. }),
+        C::GetActivity { .. } => matches!(payload, P::Activity { .. }),
     }
 }
 

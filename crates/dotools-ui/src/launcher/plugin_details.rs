@@ -1,84 +1,10 @@
 //! Render only host-verified manifests. Every untrusted value stays inside a single
 //! quoted field so it cannot insert a new heading or reorder the surrounding text.
-use super::{AppService, ApprovalRecord};
 use dotools_protocol::{
-    ActionSpec, ApprovalAction, ConcurrencyPolicy, IfRunningPolicy, MAX_STEP_TIMEOUT_MS,
-    MAX_WORKFLOW_DURATION_MS, Permission, PlatformTarget, PluginKind, PluginManifest,
-    PluginRuntime, PluginStatus, StepCondition, StepErrorPolicy, TriggerSpec, WorkflowStep,
+    ActionSpec, ConcurrencyPolicy, IfRunningPolicy, MAX_STEP_TIMEOUT_MS, MAX_WORKFLOW_DURATION_MS,
+    Permission, PlatformTarget, PluginKind, PluginManifest, PluginRuntime, StepCondition,
+    StepErrorPolicy, TriggerSpec, WorkflowStep,
 };
-
-pub(super) struct ApprovalDisplayItem {
-    pub(super) record: ApprovalRecord,
-    pub(super) headline: String,
-    pub(super) preview_summary: String,
-    pub(super) permissions_label: String,
-    pub(super) verified: bool,
-}
-
-impl ApprovalDisplayItem {
-    pub(super) fn load(service: &AppService, record: ApprovalRecord) -> Self {
-        let source = format!("客户端 {}", quote(&record.client_id));
-        let Ok(preview) = service.preview_approval_ui(&record.operation_id) else {
-            return Self {
-                headline: format!("{} · {source}", quote(&record.plugin_id)),
-                permissions_label: "无法核验本次变更，已停用批准按钮。".into(),
-                preview_summary: "请刷新审批列表或拒绝这项申请。".into(),
-                verified: false,
-                record,
-            };
-        };
-        let before = preview.before.as_ref();
-        let after = &preview.candidate;
-        let operation = match record.action {
-            ApprovalAction::CreatePlugin => "新建",
-            ApprovalAction::CommitDraft => "发布草稿",
-            ApprovalAction::UpdatePlugin => "修改",
-            ApprovalAction::TogglePlugin => "切换状态",
-            ApprovalAction::DeletePlugin => "删除",
-            ApprovalAction::RestorePlugin => "恢复版本",
-            ApprovalAction::ExecuteHighRiskWorkflow => "执行工作流",
-            ApprovalAction::AuthorizeUrlRun => {
-                "授权该客户端运行此版本的网址指令（批准不会立即打开网址）"
-            }
-        };
-        let status = match preview.target_status {
-            _ if record.action == ApprovalAction::AuthorizeUrlRun => "仅限当前修订",
-            Some(PluginStatus::Active) => "批准后启用",
-            Some(PluginStatus::Disabled) => "批准后停用",
-            Some(PluginStatus::Deleted) => "批准后删除",
-            Some(PluginStatus::PendingApproval) => "待审批",
-            Some(PluginStatus::Quarantined) => "批准后隔离",
-            None => "只修改草稿",
-        };
-        let headline = format!(
-            "{operation} {} · {status} · 修订 {} · {source}",
-            quote(&record.plugin_id),
-            record.target_revision
-        );
-        let mut preview_summary = describe(before, after);
-        for permission in &after.permissions {
-            if let Permission::LaunchApp { allowed_apps, .. } = permission {
-                for id in allowed_apps {
-                    if let Ok(app) = service.lookup_app_ui(id) {
-                        preview_summary.push_str(&format!(
-                            "\n本机应用 {} · {} · {}",
-                            quote(id),
-                            quote(&app.name),
-                            quote(&app.path)
-                        ));
-                    }
-                }
-            }
-        }
-        Self {
-            record,
-            headline,
-            permissions_label: field("权限", before, after, permissions),
-            preview_summary,
-            verified: true,
-        }
-    }
-}
 
 pub(super) fn quote(value: &str) -> String {
     let mut text = String::from("「");
@@ -364,7 +290,7 @@ pub(super) fn describe(before: Option<&PluginManifest>, after: &PluginManifest) 
         }
     }
     // Preference defaults and arbitrary metadata may hold secrets. Flag these
-    // changes without copying their values into an approval window.
+    // changes without copying their values into the preview.
     for (label, changed) in [
         (
             "偏好设置（暂不生效）",

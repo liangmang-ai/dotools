@@ -18,17 +18,17 @@
 | R02 | `daily_successor_is_durable_before_the_notification_returns` `legacy_claim_without_a_daily_successor_recovers_once` `timezone_changes_retime_followers_only_and_preserve_overdue_on_restart` <a id="r02"></a> | 真机睡眠唤醒、跨时区和权限拒绝提示 |
 | A01 | `a01_low_risk_persists_and_client_scoped_idempotency_is_checked_first` `end_to_end_shortcut_creation_search_execution_and_privacy_gates` <a id="a01"></a> | AI 客户端退出后，桌面打开指定网页 |
 | A02 | `reminder_creation_idempotency_body_privacy_and_due_delivery` `reminder_replays_are_private_and_concurrent_retries_create_once` <a id="a02"></a> | — |
-| A03 | `a03_only_live_original_low_risk_draft_is_editable_and_commit_revokes_it` `a03_keyword_prefix_alias_and_hotkey_protection_rechecked_on_approval` <a id="a03"></a> | — |
+| A03 | `a03_only_live_original_draft_is_editable_and_commit_revokes_it` `a03_keyword_prefix_alias_and_hotkey_protection_checked_on_update` <a id="a03"></a> | — |
 | A04 | `a04_two_clients_competing_for_same_revision_cannot_overwrite` `a04_concurrent_draft_edits_allow_exactly_one_writer` <a id="a04"></a> | — |
-| A05 | `a05_rejection_preserves_exact_version_and_grants_and_is_terminal` `a05_rejects_tampering_expiration_and_cancelled_operations` <a id="a05"></a> | — |
+| A05 | `a05_lock_applies_to_all_mutations_and_builtins_are_protected` `direct_creation_and_undo_bind_revision_and_permissions_without_pending_files` <a id="a05"></a> | — |
 | A06 | `a06_toggle_delete_restore_and_rollback_rebind_permissions_monotonically` <a id="a06"></a> | — |
-| A07 | `disabled_missing_binary_and_startup_deadline_never_write_host_data` `running_host_lock_avoids_a_second_launch` `real_listener_rejects_bad_hello_serves_concurrent_peers_and_restarts` <a id="a07"></a> | 打包客户端在真实桌面自动唤醒隐藏宿主、托盘与审批窗口 |
+| A07 | `disabled_missing_binary_and_startup_deadline_never_write_host_data` `running_host_lock_avoids_a_second_launch` `real_listener_rejects_bad_hello_serves_concurrent_peers_and_restarts` <a id="a07"></a> | 打包客户端在真实桌面自动唤醒隐藏宿主、托盘与设置窗口 |
 | A08 | `a08_three_dry_run_targets_and_invalid_candidates_have_no_effects` `notify_dry_run_warns_that_os_permission_and_delivery_are_unchecked` <a id="a08"></a> | — |
 | W01 | `w01_platform_adapter_orders_two_launches_waits_for_readiness_then_hands_over` <a id="w01"></a> | 真机确认应用窗口就绪检测 |
 | W02 | `w02_irreversible_and_unknown_effects_never_repeat_or_continue` `w02_timeout_total_budget_explicit_handover_and_cancellation` `handover_stays_visible_in_operation_status_without_private_details` <a id="w02"></a> | — |
 | P01 | — <a id="p01"></a> | 24 小时、至少 100 次唤出的内存、句柄、GPU 和唤醒趋势 |
 | P02 | `real_listener_rejects_bad_hello_serves_concurrent_peers_and_restarts` `offline_discovery_and_validation_never_dispatch_unlisted_commands` <a id="p02"></a> | 实际断网后的本地全链路 |
-| P03 | `malformed_reminders_cannot_block_due_or_history_queries_after_restart` `native_preview_and_interrupted_approval_recovery_do_not_apply_twice` <a id="p03"></a> | 损坏索引、插件崩溃与安全模式恢复 |
+| P03 | `malformed_reminders_cannot_block_due_or_history_queries_after_restart` `cached_legacy_request_replays_only_the_terminal_operation` <a id="p03"></a> | 损坏索引、插件崩溃与安全模式恢复 |
 
 ## 失焦检查 <a id="blur"></a>
 
@@ -38,6 +38,6 @@
 
 ## 打包冒烟
 
-`python scripts/smoke-package.py <打包后的可执行文件>` 接受 Windows 暂存目录中的 `dotools.exe` 或 macOS 的 `DoTools.app/Contents/MacOS/dotools`，同目录应有配套 worker。脚本用临时配置目录启动无界面宿主，禁用应用扫描和桌面索引。通过真实 IPC 读取诊断，通过 MCP 创建并检索临时快捷指令、执行 1 毫秒延迟，再以 `test_plugin` 模拟通知，最后检查代理与宿主正常退出及 worker 渲染。脚本不会投递系统通知、启动外部应用或读取系统剪贴板。
+`python scripts/smoke-package.py <打包后的可执行文件>` 接受 Windows 暂存目录中的 `dotools.exe` 或 macOS 的 `DoTools.app/Contents/MacOS/dotools`，同目录应有配套 worker。脚本用临时配置目录启动无界面宿主，禁用应用扫描和桌面索引。通过真实 IPC 读取诊断，通过 MCP 创建并检索临时快捷指令、执行 1 毫秒延迟，修改后还原并检查运行、审计与修订记录，再以 `test_plugin` 模拟通知，最后检查代理与宿主正常退出及 worker 渲染。脚本不会投递系统通知、启动外部应用或读取系统剪贴板。
 
 在独立测试账户的 macOS 和 Windows 桌面上，仍需从实际安装位置启动，验证热键前台唤出、失焦后重新唤出、输入和搜索、托盘入口、退出和再次启动。通知送达与点击回调需要在获得明确授权的测试环境中另行验收。

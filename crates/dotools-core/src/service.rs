@@ -8,14 +8,12 @@ use dotools_platform::{
     discover_installed_apps, install_client_config, resolve_custom_profile_data_dir,
     resolve_dotools_binary, uninstall_client_config,
 };
-use dotools_plugin::{
-    ApprovalPreview, PlatformActionSink, PluginManager, TriggerBindings, WorkflowExecutor,
-};
+use dotools_plugin::{PlatformActionSink, PluginManager, TriggerBindings, WorkflowExecutor};
 use dotools_protocol::{
-    ActionExecutionResult, ActionSpec, ApprovalRecord, ClientPrivacyGrants, DiagnosticReport,
-    DomainError, DomainResult, ErrorCode, ExecutionOutcome, HistoryEntry, ItemKind, ItemTarget,
-    OperationRecord, OperationStatus, PinnedItem, PlatformTarget, PluginManifest, PluginRecord,
-    PluginStatus, SearchItem,
+    ActionExecutionResult, ActionSpec, ClientPrivacyGrants, DiagnosticReport, DomainError,
+    DomainResult, ErrorCode, ExecutionOutcome, HistoryEntry, ItemKind, ItemTarget, OperationRecord,
+    OperationStatus, PinnedItem, PlatformTarget, PluginManifest, PluginRecord, PluginStatus,
+    SearchItem,
 };
 use dotools_search::{IndexConfig, SearchIndex, SearchSession};
 use dotools_storage::{PluginStore, Storage};
@@ -204,9 +202,6 @@ impl AppService {
         reserved.reserve_keyword("reminders");
 
         let plugins = PluginManager::new(store_arc).with_bindings(reserved);
-        if let Err(err) = plugins.reconcile_approvals_internal() {
-            tracing::warn!("startup approval reconciliation failed: {err}");
-        }
         if let Err(err) = storage.recover_interrupted_operations() {
             tracing::warn!("startup interrupted-operation recovery failed: {err}");
         }
@@ -558,43 +553,9 @@ impl AppService {
         Ok(entry.text_content)
     }
 
-    // --- Host-UI-only Approval & Governance APIs (NEVER exposed to public IPC) ---
-
-    /// Change signal only. Approval details must be reloaded by the native host.
-    pub fn subscribe_approval_changes_ui(&self) -> watch::Receiver<()> {
-        self.plugins.subscribe_approval_changes()
-    }
-
-    /// Expires overdue requests before returning approvals awaiting a user decision.
-    pub fn list_pending_approvals_ui(&self) -> DomainResult<Vec<ApprovalRecord>> {
-        self.expire_approvals()?;
-        self.storage.list_pending_approvals()
-    }
-
-    /// Processes elapsed approval deadlines without requiring a launcher refresh.
-    pub fn expire_approvals(&self) -> DomainResult<()> {
-        self.plugins.expire_approvals_internal()
-    }
-
-    /// Loads the proposed change for review without deciding it.
-    pub fn preview_approval_ui(&self, operation_id: &str) -> DomainResult<ApprovalPreview> {
-        self.plugins.approval_preview_internal(operation_id)
-    }
-
-    /// Applies the local decision and attempts to refresh search. Inspect the returned
-    /// operation status because the approval may have expired during review.
-    pub fn decide_approval_ui(
-        &self,
-        operation_id: &str,
-        approve: bool,
-    ) -> DomainResult<OperationRecord> {
-        let op = self
-            .plugins
-            .decide_approval_internal(operation_id, approve)?;
-        if let Err(err) = self.refresh_index_from_storage() {
-            tracing::warn!("search index refresh after approval decision failed: {err}");
-        }
-        Ok(op)
+    /// Signals committed plugin changes and new shortcut undo notifications.
+    pub fn subscribe_plugin_changes_ui(&self) -> watch::Receiver<()> {
+        self.plugins.subscribe_plugin_changes()
     }
 
     /// Applies only an explicitly reviewed native change. Locked records and
@@ -797,22 +758,6 @@ impl AppService {
             ));
         }
         if actor_client_id != "host_ui"
-            && !self
-                .plugins
-                .run_authorized(actor_client_id, &record, &manifest)?
-        {
-            return Err(DomainError::new(
-                ErrorCode::PermissionDenied,
-                "this revision requires native URL approval",
-            ));
-        }
-        if manifest.runtime == dotools_protocol::PluginRuntime::Js {
-            return Err(DomainError::new(
-                ErrorCode::PlatformUnsupported,
-                "L2 JS plugin execution is disabled in v0.1.0 until source-bound code approval ships in M2",
-            ));
-        }
-        if actor_client_id != "host_ui"
             && manifest
                 .permissions
                 .iter()
@@ -820,7 +765,7 @@ impl AppService {
         {
             return Err(DomainError::new(
                 ErrorCode::PermissionDenied,
-                "high-risk plugin execution via MCP requires interactive host UI confirmation",
+                "run high-risk actions from the local launcher",
             ));
         }
 
@@ -1045,7 +990,6 @@ impl AppService {
             .plugins
             .list_plugins(None, Some(PluginStatus::Active), None)?
             .len();
-        let pending_approvals = self.list_pending_approvals_ui()?.len();
         let active_reminders = self.storage.list_reminders(false)?.len();
         let connected_mcp_clients = self.storage.list_mcp_clients()?;
         let notification_permission = self.notifier.permission_status().await;
@@ -1069,7 +1013,7 @@ impl AppService {
             indexed_files,
             file_index_truncated,
             active_plugins,
-            pending_approvals,
+            pending_approvals: 0, // Compatibility with older diagnostics clients.
             active_reminders,
             clipboard_stats,
             data_dir_bytes: self.storage.paths().total_bytes(),

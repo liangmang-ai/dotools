@@ -41,9 +41,9 @@ async fn refresh_grant_and_revoke_enforce_history_for_only_one_client(cx: &mut T
     let service = launcher.read_with(cx, |view, _| view.service.clone());
     let denied = ErrorCode::PermissionDenied;
     assert_eq!(history(&service, "first").await.unwrap_err().code, denied);
-    click(cx, "tab-mcp");
+    click(cx, "tab-settings");
     assert!(cx.debug_bounds("launcher-input").is_none());
-    assert!(cx.debug_bounds("inline-input-0").is_none());
+    assert!(cx.debug_bounds("hotkey-input").is_some());
     wait_for(&launcher, cx, |view| view.mcp.grants.len() == 1);
     assert_eq!(history(&service, "second").await.unwrap_err().code, denied);
     assert!(cx.debug_bounds("mcp-grant-second-HistoryRead").is_none());
@@ -74,7 +74,7 @@ async fn clipboard_and_file_grants_are_independent_and_reversible(cx: &mut TestA
     cx.simulate_resize(size(px(900.), px(1200.)));
     let service = launcher.read_with(cx, |view, _| view.service.clone());
     history(&service, "client").await.unwrap_err();
-    click(cx, "tab-mcp");
+    click(cx, "tab-settings");
     wait_for(&launcher, cx, |view| view.mcp.grants.len() == 1);
     let mut expected = dotools_protocol::ClientPrivacyGrants::conservative_default("client");
     for enabled in [true, false] {
@@ -121,7 +121,7 @@ fn self_reported_names_keep_host_ids_and_connection_times_separate(cx: &mut Test
     super::window_tests::fixture_storage(cx)
         .get_or_create_client_grants("mcp-04")
         .unwrap();
-    click(cx, "tab-mcp");
+    click(cx, "tab-settings");
     wait_for(&launcher, cx, |view| view.mcp.grants.len() == 4);
     launcher.read_with(cx, |view, _| {
         for (row, expected) in
@@ -160,7 +160,8 @@ fn long_config_paths_and_many_clients_keep_mcp_controls_reachable(cx: &mut TestA
     cx.simulate_resize(size(px(720.), px(480.)));
     launcher.update(cx, |view, cx| {
         // Synthetic paths only. Never modify any installed AI client.
-        view.state.view = LauncherView::Mcp;
+        view.state.view = LauncherView::Settings;
+        view.restore_tab_input(cx);
         view.mcp.guard.enforced_by_env = true;
         view.mcp.clients = vec![McpClientStatus {
             target: McpClientTarget::ClaudeDesktop,
@@ -186,7 +187,7 @@ fn long_config_paths_and_many_clients_keep_mcp_controls_reachable(cx: &mut TestA
         cx.notify();
     });
     cx.run_until_parked();
-    let viewport = cx.debug_bounds("mcp-scroll").unwrap();
+    let viewport = cx.debug_bounds("settings-scroll").unwrap();
     let footer = cx.debug_bounds("status-bar").unwrap();
     assert!(viewport.bottom() <= footer.top() && footer.bottom() <= px(480.));
     let path = cx.debug_bounds("mcp-path-0").unwrap();
@@ -238,7 +239,7 @@ fn pairing_requires_confirmation_and_can_be_revoked(cx: &mut TestAppContext) {
     for id in ["mcp-old", "mcp-new"] {
         storage.record_mcp_connection(id, "codex").unwrap();
     }
-    click(cx, "tab-mcp");
+    click(cx, "tab-settings");
     wait_for(&launcher, cx, |view| view.mcp.grants.len() == 2);
     click(cx, "mcp-pair-mcp-new");
     cx.run_until_parked();

@@ -54,7 +54,7 @@ pub struct DataPaths {
     pub db_path: PathBuf,
     /// Immutable plugin revision snapshots.
     pub revisions_dir: PathBuf,
-    /// Proposed plugin manifests awaiting review.
+    /// Legacy candidate directory, retained only for cleanup.
     pub candidates_dir: PathBuf,
     /// Local image files referenced by clipboard entries.
     pub clipboard_images_dir: PathBuf,
@@ -128,6 +128,37 @@ impl DataPaths {
     pub fn candidate_file(&self, operation_id: &str) -> PathBuf {
         self.candidates_dir
             .join(format!("{operation_id}.plugin.json"))
+    }
+
+    /// Only remove old UUID-named candidate files in the host-owned directory.
+    /// Never use the candidate path or operation ID stored in the database.
+    pub(crate) fn cleanup_legacy_candidates(&self) {
+        if [self.root.join("store"), self.candidates_dir.clone()]
+            .iter()
+            .any(|dir| {
+                !fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir() && !meta.is_symlink())
+            })
+        {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(&self.candidates_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(id) = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".plugin.json"))
+            else {
+                continue;
+            };
+            if uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+                && let Err(error) = fs::remove_file(entry.path())
+            {
+                tracing::warn!("legacy candidate cleanup deferred: {error}");
+            }
+        }
     }
 
     /// Recursively sums readable file sizes under the data root, skipping symlinks.

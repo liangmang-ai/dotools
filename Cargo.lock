@@ -1695,6 +1695,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-service-management",
  "raw-window-handle",
+ "rusqlite",
  "serde_json",
  "tempfile",
  "tokio",

@@ -616,6 +616,7 @@ fn cases() -> Vec<(&'static str, Value)> {
         ("clipboard_read", json!({"limit":2})),
         ("clipboard_write", json!({"text":"中文\nnew line"})),
         ("get_diagnostics", json!({})),
+        ("get_activity", json!({"plugin_id":"xj"})),
     ]
 }
 
@@ -708,7 +709,7 @@ async fn every_tool_routes_over_rmcp_and_local_ipc_with_lossless_errors() {
     let mut io = start_server(root.client()).await;
     let list = rpc(&mut io, 2, "tools/list", json!({})).await;
     let listed = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(listed.len(), 24);
+    assert_eq!(listed.len(), 25);
     assert_eq!(
         listed
             .iter()
@@ -763,8 +764,11 @@ async fn every_tool_routes_over_rmcp_and_local_ipc_with_lossless_errors() {
             .unwrap();
         let result = &frame["result"];
         assert_eq!(result["isError"], true, "{name}: {frame}");
-        assert_eq!(result["structuredContent"], json!(error));
-        assert_eq!(result["content"][0]["text"], json!(error).to_string());
+        let mut expected = json!(error);
+        expected["suggestion"] = json!(error.recovery_hint());
+        assert!(error.recovery_hint().contains("expected_revision"));
+        assert_eq!(result["structuredContent"], expected);
+        assert_eq!(result["content"][0]["text"], expected.to_string());
     }
 }
 
@@ -928,7 +932,7 @@ async fn stateless_mcp_without_initialize_returns_structured_tool_success() {
         "io.modelcontextprotocol/clientCapabilities":{}
     });
     let list = rpc(&mut io, 1, "tools/list", json!({"_meta":meta})).await;
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 24);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 25);
     let serve = async {
         let (mut stream, meta, command) = receive(&listener).await;
         assert_eq!(

@@ -1,28 +1,23 @@
-use super::{LauncherView, LauncherWindow, Removal, approval_details};
-use gpui::{Context, KeyDownEvent, ScrollHandle, px};
+use super::{LauncherView, LauncherWindow, Removal, plugin_details};
+use gpui::{Context, KeyDownEvent, ScrollHandle};
 
-const TABS: [LauncherView; 7] = [
+const TABS: [LauncherView; 5] = [
     LauncherView::Search,
     LauncherView::Clipboard,
     LauncherView::Reminders,
-    LauncherView::Approvals,
-    LauncherView::Mcp,
     LauncherView::QuickShortcutForm,
-    LauncherView::Diagnostics,
+    LauncherView::Settings,
 ];
 
 #[derive(Default)]
 pub(super) struct ListNavigation {
     selected: Option<String>,
-    pub(super) review: Option<String>,
     pub(super) reminders: ScrollHandle,
-    pub(super) approvals: ScrollHandle,
 }
 
 impl ListNavigation {
     pub(super) fn clear(&mut self) {
         self.selected = None;
-        self.review = None;
     }
 
     pub(super) fn is_selected(&self, id: &str) -> bool {
@@ -77,39 +72,9 @@ impl LauncherWindow {
             match view {
                 LauncherView::QuickShortcutForm => return self.submit_quick_shortcut(cx),
                 LauncherView::Shortcuts => return self.preview_edit(cx),
-                LauncherView::Diagnostics => return self.submit_hotkey(cx),
+                LauncherView::Settings => return self.submit_hotkey(cx),
                 _ => {}
             }
-        }
-        if view == LauncherView::Approvals
-            && let Some(id) = self.navigation.review.clone()
-        {
-            if key == "enter" && mods.control {
-                let approve = !mods.shift;
-                if self
-                    .approvals
-                    .iter()
-                    .any(|item| item.record.operation_id == id && (!approve || item.verified))
-                {
-                    self.decide_approval(id, approve, cx);
-                }
-            } else if matches!(key, "up" | "down" | "pageup" | "pagedown") {
-                let handle = &self.navigation.approvals;
-                let mut offset = handle.offset();
-                let step = if key.starts_with("page") {
-                    handle.bounds().size.height * 0.8
-                } else {
-                    px(40.)
-                };
-                offset.y += if matches!(key, "up" | "pageup") {
-                    step
-                } else {
-                    -step
-                };
-                handle.set_offset(offset);
-                cx.notify();
-            }
-            return;
         }
         if view == LauncherView::Clipboard && matches!(key, "pageup" | "pagedown") {
             let offset = if key == "pageup" {
@@ -157,13 +122,6 @@ impl LauncherWindow {
                     .collect(),
                 &self.navigation.reminders,
             ),
-            LauncherView::Approvals => (
-                self.approvals
-                    .iter()
-                    .map(|r| r.record.operation_id.as_str())
-                    .collect(),
-                &self.navigation.approvals,
-            ),
             _ => return,
         };
         if ids.is_empty() {
@@ -178,11 +136,7 @@ impl LauncherWindow {
         };
         let id = ids[index].to_owned();
         self.navigation.selected = Some(id.clone());
-        if view == LauncherView::Approvals {
-            scroll.scroll_to_top_of_item(index);
-        } else {
-            scroll.scroll_to_item(index);
-        }
+        scroll.scroll_to_item(index);
         if key == "enter" && current.is_some() {
             match view {
                 LauncherView::Clipboard => self.copy_history_item(&id, cx),
@@ -198,15 +152,11 @@ impl LauncherWindow {
                     self.request_removal(
                         Removal::Reminder {
                             id,
-                            title: approval_details::quote(&rem.title),
+                            title: plugin_details::quote(&rem.title),
                             revision: rem.revision,
                         },
                         cx,
                     );
-                }
-                LauncherView::Approvals => {
-                    self.navigation.review = Some(id);
-                    self.navigation.approvals.scroll_to_top_of_item(0);
                 }
                 _ => {}
             }

@@ -13,7 +13,6 @@ pub(crate) fn footer(view: LauncherView) -> String {
         LauncherView::QuickShortcutForm => "Tab 切换字段 · 回车创建 · Ctrl+Tab 切页".into(),
         LauncherView::Clipboard => "↑↓ 选择 · 回车复制 · PgUp/PgDn 翻页 · Ctrl+Tab 切页".into(),
         LauncherView::Reminders => "↑↓ 选择 · 回车操作 · Ctrl+Tab 切页".into(),
-        LauncherView::Approvals => "↑↓ 选择 · 回车查看 · Ctrl+Tab 切页".into(),
         _ => "Ctrl+Tab 切页 · Esc 返回".into(),
     }
 }
@@ -62,7 +61,7 @@ pub(crate) fn error(error: &DomainError) -> &str {
         PayloadTooLarge | DepthExceeded => "输入内容过长或嵌套过深",
         RevisionConflict | IdempotencyConflict => "记录已更新，请刷新后重试",
         PermissionDenied => "权限不足，请检查授权设置",
-        ApprovalRequired => "请前往审批页确认",
+        ApprovalRequired => "此旧版操作已失效，请重试",
         DraftExpired | DraftRevoked | DraftTakenOver => "草稿已过期、被撤销或已接管",
         KeywordConflict => "关键词已存在，请更换关键词",
         PluginLocked => "指令已锁定，请先在管理页解锁",
@@ -76,6 +75,6 @@ pub(crate) fn error(error: &DomainError) -> &str {
         PlatformUnsupported => "当前系统不支持此操作",
         QuotaExceeded => "存储空间不足，请清理后重试",
         StorageError => "本地数据读写失败，请检查磁盘和目录权限",
-        Internal => "内部错误，请查看诊断信息",
+        Internal => "内部错误，请在设置中查看状态",
     }
 }

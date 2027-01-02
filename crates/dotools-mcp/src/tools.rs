@@ -76,7 +76,7 @@ pub(crate) static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     add(
         "create_plugin",
         &format!(
-            "Create a low-risk plugin, request approval, or create an editable draft. Call get_plugin_schema for all fields. Example manifest_json: {EXAMPLE_MANIFEST}"
+            "Create a plugin immediately or save an editable draft. Call get_plugin_schema for all fields. Example manifest_json: {EXAMPLE_MANIFEST}"
         ),
         json!({
             "manifest_json":manifest, "as_draft":{"type":"boolean","default":false}, "idempotency_key":key
@@ -93,7 +93,7 @@ pub(crate) static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     );
     add(
         "commit_draft",
-        "Commit a draft or request native approval. Activation revokes its edit grant.",
+        "Commit a draft immediately. Activation revokes its edit grant.",
         json!({
             "draft_id":id, "expected_draft_revision":rev, "idempotency_key":key
         }),
@@ -117,7 +117,7 @@ pub(crate) static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     );
     add(
         "restore_plugin",
-        "Restore a snapshot subject to current host policy and approval.",
+        "Restore a snapshot from get_activity using the current active_revision.",
         json!({
             "plugin_id":id, "expected_revision":rev, "target_revision":rev, "idempotency_key":key
         }),
@@ -157,7 +157,7 @@ pub(crate) static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     );
     add(
         "list_pending_operations",
-        "List your running operations and pending approvals.",
+        "List your running operations.",
         json!({}),
         &[],
     );
@@ -235,6 +235,12 @@ pub(crate) static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
         "get_diagnostics",
         "Read host diagnostics. Restricted counters may be reported as zero.",
         json!({}),
+        &[],
+    );
+    add(
+        "get_activity",
+        "Read your last 20 runs and 50 audit events. Supply plugin_id for the last 20 retained revisions and restore_plugin targets. No source or raw logs.",
+        json!({"plugin_id":id}),
         &[],
     );
     tools
