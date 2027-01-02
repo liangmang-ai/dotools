@@ -1,10 +1,11 @@
 use dotools_protocol::{DomainError, DomainResult, ErrorCode};
 use std::path::Path;
 
+#[cfg(any(windows, target_os = "macos"))]
 fn denied() -> DomainError {
     DomainError::new(
         ErrorCode::PermissionDenied,
-        "unsafe application or document target",
+        "cannot verify the executable or shortcut arguments",
     )
 }
 
@@ -21,7 +22,8 @@ fn is_interpreter(path: &str) -> bool {
         .strip_suffix(".app")
         .or_else(|| label.strip_suffix(".exe"))
         .unwrap_or(&label);
-    let executable = executable.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    let executable =
+        executable.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.' || c.is_whitespace());
     matches!(
         executable,
         "cmd"
@@ -31,6 +33,16 @@ fn is_interpreter(path: &str) -> bool {
             | "pwsh"
             | "windows powershell"
             | "windows terminal"
+            | "windowsterminal"
+            | "ghostty"
+            | "alacritty"
+            | "kitty"
+            | "wezterm"
+            | "wezterm-gui"
+            | "warp"
+            | "warp-terminal"
+            | "hyper"
+            | "tabby"
             | "terminal"
             | "iterm"
             | "wt"
@@ -122,6 +134,11 @@ pub fn validate_document_path(path: &str) -> DomainResult<()> {
             | "rb"
             | "pkg"
             | "desktop"
+            | "terminal"
+            | "msc"
+            | "chm"
+            | "appref-ms"
+            | "inetloc"
     ) {
         return Err(DomainError::new(
             ErrorCode::PermissionDenied,
@@ -184,14 +201,20 @@ fn validate_unix_file(path: &Path, mode: u32) -> DomainResult<()> {
     Ok(())
 }
 
-/// Resolve a host-discovered target, rejecting implicit shortcut arguments
-/// and command interpreters before preview, approval and dispatch.
-pub fn plugin_launch_path(path: &str) -> DomainResult<String> {
-    // Package IDs may point to an interpreter and cannot be checked as
-    // executable paths. Only the native launcher can activate these targets.
+/// Resolve host-discovered targets for validation and dispatch. A plain
+/// launch is distinct from supplying parameters to an interpreter. Embedded
+/// shortcut arguments are never accepted, including for a plain launch.
+pub fn plugin_launch_path(path: &str, args: &[String]) -> DomainResult<String> {
     #[cfg(windows)]
-    if path.starts_with(super::store_apps::PREFIX) {
-        return Err(denied());
+    if let Some(id) = path.strip_prefix(super::store_apps::PREFIX) {
+        return if args.is_empty() && super::store_apps::package_name(id).is_some() {
+            Ok(path.to_owned())
+        } else {
+            Err(DomainError::new(
+                ErrorCode::PermissionDenied,
+                "packaged applications require a valid ID and no arguments",
+            ))
+        };
     }
     #[cfg(windows)]
     let path = if path.to_ascii_lowercase().ends_with(".lnk") {
@@ -202,9 +225,20 @@ pub fn plugin_launch_path(path: &str) -> DomainResult<String> {
     #[cfg(not(windows))]
     let path = path.to_owned();
     let target = Path::new(&path);
-    let resolved = target.canonicalize().unwrap_or_else(|_| target.to_owned());
-    if is_interpreter(&path) || is_interpreter(&resolved.to_string_lossy()) {
-        return Err(denied());
+    let check = |name: &str| {
+        if !args.is_empty() && is_interpreter(name) {
+            return Err(DomainError::new(
+                ErrorCode::PermissionDenied,
+                "terminals and interpreters cannot receive launch arguments",
+            ));
+        }
+        Ok(())
+    };
+    check(&path)?;
+    if !args.is_empty()
+        && let Ok(resolved) = target.canonicalize()
+    {
+        check(&resolved.to_string_lossy())?;
     }
     #[cfg(target_os = "macos")]
     if target.is_dir() {
@@ -212,9 +246,7 @@ pub fn plugin_launch_path(path: &str) -> DomainResult<String> {
         let executable = NSBundle::bundleWithPath(&NSString::from_str(&path))
             .and_then(|b| b.executablePath())
             .ok_or_else(denied)?;
-        if is_interpreter(&executable.to_string()) {
-            return Err(denied());
-        }
+        check(&executable.to_string())?;
     }
     Ok(path)
 }
@@ -253,7 +285,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn interpreters_and_script_documents_are_not_launch_targets() {
+    fn interpreters_reject_arguments_and_scripts_are_not_documents() {
         for target in [
             "cmd.exe",
             "rundll32.exe",
@@ -264,12 +296,65 @@ mod tests {
             "Script Editor.app",
         ] {
             assert!(is_interpreter(target), "{target}");
-            assert!(plugin_launch_path(target).is_err(), "{target}");
+            assert!(
+                plugin_launch_path(target, &["arg".into()]).is_err(),
+                "{target}"
+            );
         }
         for path in ["auto.COMMAND", "test.js. ", "foo.PS1", "program.lnk"] {
             assert!(validate_document_path(path).is_err());
         }
         assert!(validate_document_path("meeting notes.docx").is_ok());
+    }
+
+    #[test]
+    fn common_terminals_and_versioned_names_are_recognized() {
+        for path in [
+            "Ghostty.app",
+            "Alacritty.exe",
+            "kitty.app",
+            "WezTerm.app",
+            "wezterm-gui.exe",
+            "Warp.app",
+            "Hyper.exe",
+            "Tabby.app",
+            "iTerm 2.app",
+            "Python 3.12.exe",
+        ] {
+            assert!(is_interpreter(path), "{path}");
+            assert!(plugin_launch_path(path, &["arg".into()]).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn plain_launches_do_not_depend_on_the_app_name() {
+        for name in [
+            "Dash",
+            "Fish",
+            "Command",
+            "Open",
+            "Node",
+            "Terminal",
+            "iTerm",
+            "Automator",
+        ] {
+            let path = format!("{name}.app");
+            assert_eq!(plugin_launch_path(&path, &[]).unwrap(), path);
+        }
+        for path in ["Notes.app", "notepad.exe"] {
+            assert_eq!(
+                plugin_launch_path(path, &["two words".into()]).unwrap(),
+                path
+            );
+        }
+    }
+
+    #[test]
+    fn platform_launch_files_cannot_be_opened_as_documents() {
+        for ext in ["terminal", "MsC", "chm", "appref-ms", "inetloc"] {
+            let name = format!("example.{ext}");
+            assert!(validate_document_path(&name).is_err(), "{name}");
+        }
     }
 
     #[test]
@@ -364,7 +449,7 @@ mod tests {
             path: source.into(),
             icon: None,
         };
-        assert_eq!(app.plugin_target().unwrap(), exe.to_string_lossy());
+        assert_eq!(app.plugin_target(&[]).unwrap(), exe.to_string_lossy());
         let args = vec!["--list".to_owned(), "argument with spaces".to_owned()];
         let mut command = super::super::windows_app_command(source, &args).unwrap();
         assert_eq!(command.get_program(), exe);
@@ -375,11 +460,11 @@ mod tests {
         // Run only this test binary's listing mode, without executing tests.
         assert!(command.output().unwrap().status.success());
         write("extra");
-        assert!(app.plugin_target().is_err());
+        assert!(app.plugin_target(&[]).is_err());
         assert!(super::super::launch_app_native(source, &args).is_err());
         write("");
         app.app_id = super::super::link_id(source, "another target");
-        assert!(app.plugin_target().is_err());
+        assert!(app.plugin_target(&[]).is_err());
         std::fs::remove_file(path).unwrap();
     }
 }

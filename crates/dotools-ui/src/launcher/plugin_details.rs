@@ -48,7 +48,10 @@ pub(super) fn permissions(m: &PluginManifest) -> String {
                 let args = if allowed_args.is_empty() {
                     "无".into()
                 } else {
-                    list(allowed_args)
+                    format!(
+                        "{}。启动参数可能改变应用行为，请核对每项内容",
+                        list(allowed_args)
+                    )
                 };
                 format!(
                     "启动应用 {}，仅允许以下启动参数：{args}",

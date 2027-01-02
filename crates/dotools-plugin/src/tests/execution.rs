@@ -503,6 +503,66 @@ async fn notify_dry_run_warns_that_os_permission_and_delivery_are_unchecked() {
 }
 
 #[tokio::test]
+async fn catalog_and_dispatch_apply_argument_checks_to_the_current_target() {
+    let desktop = Arc::new(Desktop::default());
+    let apps = crate::AppCatalog::default();
+    let install = |name: &str| {
+        apps.replace(&[dotools_platform::DiscoveredApp {
+            app_id: "app:desktop".into(),
+            name: name.into(),
+            path: format!("{name}.app"),
+            localized_name: None,
+            icon: None,
+        }])
+        .unwrap();
+    };
+    let sink = PlatformActionSink::new(desktop.clone(), desktop.clone(), desktop.clone())
+        .with_app_catalog(apps.clone());
+    let request = |args| {
+        workflow(vec![step(
+            "launch",
+            ActionSpec::LaunchApp {
+                app_id: "app:desktop".into(),
+                args,
+                if_running: IfRunningPolicy::LaunchNew,
+            },
+        )])
+    };
+    let granted = request(vec!["two words".into()]);
+    let plain = request(vec![]);
+    let launch =
+        |manifest: &PluginManifest| manifest.workflow.as_ref().unwrap().steps[0].action.clone();
+    install("Notes");
+    apps.validate(&granted).unwrap();
+    sink.perform(&launch(&granted), &granted.permissions)
+        .await
+        .unwrap();
+    // A changed catalog must be checked again at dispatch, even for a grant
+    // whose argument list exactly matches the action.
+    install("Ghostty");
+    assert_eq!(
+        apps.validate(&granted).unwrap_err().code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        sink.perform(&launch(&granted), &granted.permissions)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    install("Terminal");
+    apps.validate(&plain).unwrap();
+    sink.perform(&launch(&plain), &plain.permissions)
+        .await
+        .unwrap();
+    assert_eq!(
+        *desktop.actions.lock().unwrap(),
+        ["Notes.app", "Terminal.app"]
+    );
+}
+
+#[tokio::test]
 async fn w01_platform_adapter_orders_two_launches_waits_for_readiness_then_hands_over() {
     let h = host();
     let desktop = Arc::new(Desktop::default());

@@ -41,6 +41,14 @@ impl AppCatalog {
     }
 
     pub fn lookup(&self, id: &str) -> DomainResult<DiscoveredApp> {
+        self.lookup_for_launch(id, &[])
+    }
+
+    pub(crate) fn lookup_for_launch(
+        &self,
+        id: &str,
+        args: &[String],
+    ) -> DomainResult<DiscoveredApp> {
         let mut app = self
             .0
             .read()
@@ -53,21 +61,25 @@ impl AppCatalog {
                     "unknown application ID, search for the installed app again",
                 )
             })?;
-        app.path = app.plugin_target()?;
+        app.path = app.plugin_target(args)?;
         Ok(app)
     }
 
     pub(crate) fn validate(&self, manifest: &PluginManifest) -> DomainResult<()> {
         for grant in &manifest.permissions {
-            if let dotools_protocol::Permission::LaunchApp { allowed_apps, .. } = grant {
+            if let dotools_protocol::Permission::LaunchApp {
+                allowed_apps,
+                allowed_args,
+            } = grant
+            {
                 for id in allowed_apps {
-                    self.lookup(id)?;
+                    self.lookup_for_launch(id, allowed_args)?;
                 }
             }
         }
         for action in crate::policy::actions(manifest) {
-            if let ActionSpec::LaunchApp { app_id, .. } = action {
-                self.lookup(app_id)?;
+            if let ActionSpec::LaunchApp { app_id, args, .. } = action {
+                self.lookup_for_launch(app_id, args)?;
             }
         }
         Ok(())

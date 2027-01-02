@@ -29,7 +29,7 @@ pub(super) fn auxiliary(name: &str) -> bool {
         })
 }
 
-fn package_name(id: &str) -> Option<&str> {
+pub(super) fn package_name(id: &str) -> Option<&str> {
     // A packaged AUMID is a package family plus an application ID.
     // Ignore desktop links, paths and standalone shell commands.
     let (family, app) = id.split_once('!')?;
@@ -151,7 +151,10 @@ mod tests {
             assert!(package_name(invalid).is_none());
         }
         assert!(activate(id, &["--extra".into()]).is_err());
-        assert!(super::super::plugin_launch_path(&format!("{PREFIX}{id}")).is_err());
+        let path = format!("{PREFIX}{id}");
+        assert_eq!(super::super::plugin_launch_path(&path, &[]).unwrap(), path);
+        assert!(super::super::plugin_launch_path(&path, &["--extra".into()]).is_err());
+        assert!(super::super::plugin_launch_path(&format!("{PREFIX}invalid"), &[]).is_err());
         for name in ["Uninstall Demo", "产品卸载", "Demo Help", "README"] {
             assert!(auxiliary(name));
         }

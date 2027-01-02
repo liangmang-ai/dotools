@@ -45,6 +45,9 @@ impl crate::RunningAppControl for crate::OsPlatformActions {
         {
             // The workflow passes the catalog-resolved executable. Windows
             // applications may enforce their own single-instance policy.
+            if let Some(id) = path.strip_prefix(store_apps::PREFIX) {
+                return store_apps::activate(id, args);
+            }
             windows_app_command(path, args)?
                 .spawn()
                 .map(|_| ())
@@ -58,7 +61,7 @@ impl crate::RunningAppControl for crate::OsPlatformActions {
         #[cfg(target_os = "macos")]
         {
             let mut open = std::process::Command::new("/usr/bin/open");
-            open.arg("-n").arg(path);
+            open.arg("-n").arg(plugin_launch_path(path, args)?);
             if !args.is_empty() {
                 open.arg("--args").args(args);
             }
@@ -96,7 +99,7 @@ fn discovery_id(path: &str) -> String {
     // IDs must also work for clients without permission to see file paths.
     #[cfg(windows)]
     if path.to_ascii_lowercase().ends_with(".lnk")
-        && let Ok(target) = plugin_launch_path(path)
+        && let Ok(target) = plugin_launch_path(path, &[])
     {
         // Bind approval to the resolved executable even if a shortcut is edited
         // in place. Never store the resolved path in the public ID.
@@ -137,8 +140,8 @@ impl DiscoveredApp {
     }
 
     /// Resolve the approved launch target again, without following an edited shortcut.
-    pub fn plugin_target(&self) -> DomainResult<String> {
-        let target = plugin_launch_path(&self.path)?;
+    pub fn plugin_target(&self, args: &[String]) -> DomainResult<String> {
+        let target = plugin_launch_path(&self.path, args)?;
         #[cfg(windows)]
         if self.path.to_ascii_lowercase().ends_with(".lnk")
             && self.app_id != link_id(&self.path, &target)
@@ -329,12 +332,8 @@ pub fn open_path_native(path: &str) -> DomainResult<()> {
 fn windows_app_command(path: &str, args: &[String]) -> DomainResult<std::process::Command> {
     // Workflow targets have already passed the catalog and argument grant
     // checks. Direct native calls can still supply a raw shortcut. Reuse the
-    // same resolver, which rejects shell interpreters and embedded arguments.
-    let mut command = if path.to_ascii_lowercase().ends_with(".lnk") {
-        std::process::Command::new(plugin_launch_path(path)?)
-    } else {
-        std::process::Command::new(path)
-    };
+    // same resolver so arguments cannot be sent to a terminal via either path.
+    let mut command = std::process::Command::new(plugin_launch_path(path, args)?);
     command.args(args);
     Ok(command)
 }
@@ -342,6 +341,9 @@ fn windows_app_command(path: &str, args: &[String]) -> DomainResult<std::process
 pub fn launch_app_native(app_id_or_path: &str, args: &[String]) -> DomainResult<()> {
     #[cfg(target_os = "macos")]
     {
+        if !args.is_empty() {
+            plugin_launch_path(app_id_or_path, args)?;
+        }
         let mut cmd = std::process::Command::new("open");
         if Path::new(app_id_or_path).exists() {
             cmd.arg(app_id_or_path);
