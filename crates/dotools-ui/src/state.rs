@@ -324,18 +324,16 @@ impl ShortcutFormState {
                 "quick shortcuts only allow https:// URLs",
             ));
         }
+        // Keep the complete normalized keyword in the digest, including CJK,
+        // punctuation and anything beyond the readable prefix. IDs are capped at 64 bytes.
         let slug: String = keyword
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .take(38)
             .collect();
-        let id = if slug.len() >= 2 {
-            format!("shortcut-{slug}")
-        } else {
-            format!(
-                "shortcut-{}",
-                &dotools_protocol::sha256_hex(name.as_bytes())[..8]
-            )
-        };
+        let slug = if slug.is_empty() { "kw" } else { &slug };
+        let hash = dotools_protocol::sha256_hex(keyword.as_bytes());
+        let id = format!("shortcut-{slug}-{}", &hash[..16]);
         let manifest = serde_json::json!({
             "schema_version": CURRENT_SCHEMA_VERSION,
             "api_version": CURRENT_API_VERSION,

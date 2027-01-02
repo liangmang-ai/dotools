@@ -1090,7 +1090,18 @@ impl LauncherWindow {
                         }
                     }
                     Ok(Err(e)) => {
-                        this.state.status_message = Some(format!("创建快捷指令失败: {}", e.message))
+                        use dotools_protocol::ErrorCode;
+                        this.state.status_message = Some(
+                            if matches!(
+                                e.code,
+                                ErrorCode::RevisionConflict | ErrorCode::KeywordConflict
+                            ) || e.message.starts_with("trigger keyword conflict:")
+                            {
+                                "关键词或指令已存在，请更换关键词或查看管理指令".into()
+                            } else {
+                                format!("创建快捷指令失败: {}", e.message)
+                            },
+                        )
                     }
                     Err(_) => this.state.status_message = Some("创建快捷指令任务已中断".into()),
                 }
