@@ -464,8 +464,15 @@ impl AppService {
         query: Option<&str>,
         offset: usize,
         limit: usize,
-    ) -> DomainResult<(Vec<ClipboardEntry>, usize)> {
+    ) -> DomainResult<(Vec<crate::ClipboardPreview>, usize)> {
         self.storage.clipboard_page(query, offset, limit)
+    }
+
+    pub fn clipboard_text_ui(&self, id: &str) -> DomainResult<Option<String>> {
+        let entry = self.storage.clipboard_entry(id)?.ok_or_else(|| {
+            DomainError::new(ErrorCode::NotFound, "clipboard item no longer exists")
+        })?;
+        Ok(entry.text_content)
     }
 
     pub fn paste_clipboard_entry_safely(

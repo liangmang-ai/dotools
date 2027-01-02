@@ -471,6 +471,7 @@ async fn screen_reader_sees_the_selected_result_and_individual_decisions(cx: &mu
     let (view, cx) = setup(cx);
     cx.simulate_accessibility_activation();
     cx.simulate_input("=1+2");
+    super::window_tests::settle_query(cx);
     let nodes = accessibility_nodes(cx);
     assert!(
         nodes

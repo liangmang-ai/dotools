@@ -1,4 +1,4 @@
-use super::{LauncherView, LauncherWindow, Removal, approval_details, labels};
+use super::{LauncherView, LauncherWindow, Removal, approval_details};
 use gpui::{Context, KeyDownEvent, ScrollHandle, px};
 
 const TABS: [LauncherView; 7] = [
@@ -55,20 +55,6 @@ impl LauncherWindow {
         };
         let index = TABS.iter().position(|v| *v == view).unwrap_or_default();
         self.switch_view(TABS[next_index(index, TABS.len(), backward)], cx);
-    }
-
-    pub(super) fn copy_history_item(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(item) = self.clipboard_items.iter().find(|item| item.id == id) else {
-            return;
-        };
-        self.state.status_message = Some(match &item.text_content {
-            Some(text) => match self.service.copy_text_to_clipboard_ui(text) {
-                Ok(()) => "已复制，请在目标应用手动粘贴".into(),
-                Err(e) => format!("复制失败 · {}", labels::error(&e)),
-            },
-            None => "暂不支持复制图片".into(),
-        });
-        cx.notify();
     }
 
     /// Keep selection by ID across refreshes. No action is inferred from a row
@@ -145,8 +131,7 @@ impl LauncherWindow {
             };
             if offset != self.clipboard_offset && offset < self.clipboard_total {
                 self.navigation.clear();
-                let query = self.search_input.read(cx).text().to_owned();
-                self.load_clipboard_page(Some(&query), offset);
+                self.load_clipboard_page(offset, cx);
                 cx.notify();
             }
             return;

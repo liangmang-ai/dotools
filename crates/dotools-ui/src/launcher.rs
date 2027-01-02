@@ -3,12 +3,12 @@ use crate::labels;
 use crate::login::LoginState;
 use crate::state::{EscOutcome, LauncherState, LauncherView, LifecycleTier};
 use dotools_core::{
-    AppService, ClientGrantField, McpClientAccess, McpClientInstallState, McpClientStatus,
-    McpClientTarget, McpWriteGuardStatus,
+    AppService, ClientGrantField, ClipboardPreview, McpClientAccess, McpClientInstallState,
+    McpClientStatus, McpClientTarget, McpWriteGuardStatus,
 };
 use dotools_protocol::{
-    ApprovalRecord, ClipboardEntry, DiagnosticReport, ItemKind, NotificationPermissionStatus,
-    OperationStatus, ReminderDefinition, ReminderDefinitionStatus, ScheduleSpec, SearchItem,
+    ApprovalRecord, DiagnosticReport, ItemKind, NotificationPermissionStatus, OperationStatus,
+    ReminderDefinition, ReminderDefinitionStatus, ScheduleSpec, SearchItem,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -43,6 +43,7 @@ mod list_tests;
 mod approval_details;
 mod management;
 mod navigation;
+mod queries;
 mod reminder_details;
 mod removals;
 use approval_details::ApprovalDisplayItem;
@@ -94,7 +95,9 @@ pub struct LauncherWindow {
     trim_task: Option<gpui::Task<()>>,
     navigation: navigation::ListNavigation,
     pending_removal: Option<Removal>,
-    clipboard_items: Vec<ClipboardEntry>,
+    queries: queries::Queries,
+    clipboard_items: Vec<ClipboardPreview>,
+    clipboard_enabled: bool,
     clipboard_offset: usize,
     clipboard_total: usize,
     reminders: Vec<ReminderDefinition>,
@@ -179,6 +182,7 @@ impl LauncherWindow {
         }
         let mcp_guard = service.mcp_write_guard();
         let mut this = Self {
+            clipboard_enabled: service.clipboard_policy().enabled,
             new_shortcut: service.take_new_shortcut_ui(),
             service,
             tokio,
@@ -198,6 +202,7 @@ impl LauncherWindow {
             trim_task: None,
             navigation: Default::default(),
             pending_removal: None,
+            queries: Default::default(),
             clipboard_items: Vec::new(),
             clipboard_offset: 0,
             clipboard_total: 0,
@@ -226,7 +231,7 @@ impl LauncherWindow {
             recent_runs: Vec::new(),
             audit_entries: Vec::new(),
         };
-        this.refresh_search("");
+        this.refresh_search(cx);
         this.refresh_approvals();
         this.update_approval_badge(cx);
         if cx
@@ -271,6 +276,7 @@ impl LauncherWindow {
     }
 
     pub fn on_window_hidden(&mut self, cx: &mut Context<Self>) {
+        self.queries.cancel();
         self.navigation.clear();
         self.pending_removal = None;
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
@@ -322,8 +328,9 @@ impl LauncherWindow {
             self.tab_inputs.insert(self.state.view, query.to_owned());
         }
         match self.state.view {
-            LauncherView::Search => self.refresh_search(query),
-            LauncherView::Clipboard => self.load_clipboard_page(Some(query), 0),
+            LauncherView::Search | LauncherView::Clipboard => {
+                self.request_results(query.to_owned(), 0, true, cx)
+            }
             LauncherView::QuickShortcutForm => match self.state.shortcut_form.active_field {
                 0 => self.state.shortcut_form.name = query.to_string(),
                 1 => self.state.shortcut_form.keyword = query.to_string(),
@@ -332,42 +339,6 @@ impl LauncherWindow {
             _ => {}
         }
         cx.notify();
-    }
-
-    fn refresh_search(&mut self, query: &str) {
-        match self.service.search_local(query, MAX_VISIBLE_SEARCH_ITEMS) {
-            Ok(items) => {
-                self.state.set_results(items);
-                self.search_scroll.scroll_to_item(self.state.selected_index);
-            }
-            Err(e) => self.state.status_message = Some(format!("搜索失败: {}", labels::error(&e))),
-        }
-    }
-
-    fn refresh_clipboard(&mut self, cx: &App) {
-        let query = self.search_input.read(cx).text().to_owned();
-        self.load_clipboard_page(Some(&query), self.clipboard_offset);
-    }
-
-    fn load_clipboard_page(&mut self, query: Option<&str>, offset: usize) {
-        match self
-            .service
-            .clipboard_page_ui(query, offset, CLIPBOARD_PAGE_SIZE)
-        {
-            Ok((items, total)) => {
-                if offset > 0 && offset >= total {
-                    self.load_clipboard_page(query, 0);
-                    return;
-                }
-                self.clipboard_items = items;
-                self.clipboard_offset = offset;
-                self.clipboard_total = total;
-                self.clipboard_scroll.scroll_to_top_of_item(0);
-            }
-            Err(e) => {
-                self.state.status_message = Some(format!("读取剪贴板失败: {}", labels::error(&e)))
-            }
-        }
     }
 
     /// Non-blocking async refresh via Tokio + GPUI `cx.spawn` (fixes P1-04).
@@ -442,8 +413,7 @@ impl LauncherWindow {
             self.new_shortcut = self.service.take_new_shortcut_ui();
         }
         if self.new_shortcut.is_some() && self.state.view == LauncherView::Search {
-            let query = self.search_input.read(cx).text().to_owned();
-            self.refresh_search(&query);
+            self.refresh_search(cx);
         }
         let previous: HashMap<_, _> = self
             .approvals
@@ -874,6 +844,7 @@ impl LauncherWindow {
     }
 
     pub fn switch_view(&mut self, view: LauncherView, cx: &mut Context<Self>) {
+        self.queries.cancel();
         self.navigation.clear();
         self.pending_removal = None;
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
@@ -907,8 +878,7 @@ impl LauncherWindow {
         }
         match self.state.view {
             LauncherView::Search => {
-                let q = self.search_input.read(cx).text().to_string();
-                self.refresh_search(&q);
+                self.refresh_search(cx);
             }
             LauncherView::Clipboard => self.refresh_clipboard(cx),
             LauncherView::Reminders => self.refresh_reminders_async(cx),
@@ -922,7 +892,11 @@ impl LauncherWindow {
     /// Non-blocking item activation off GPUI UI thread (fixes P1-04).
     fn activate_item(&mut self, item: SearchItem, cx: &mut Context<Self>) {
         let id = item.id.clone();
-        if !self.is_visible() || !self.activating.insert(id.clone()) {
+        if !self.is_visible()
+            || self.state.view != LauncherView::Search
+            || self.queries.pending
+            || !self.activating.insert(id.clone())
+        {
             return;
         }
         // A late completion must not dismiss a new query or a reopened window.
@@ -951,8 +925,7 @@ impl LauncherWindow {
                     Ok(Ok(res)) => {
                         this.state.status_message =
                             Some(labels::activation(kind, &title, res.outcome, &res.message));
-                        let q = this.search_input.read(cx).text().to_string();
-                        this.refresh_search(&q);
+                        this.refresh_search(cx);
                         if res.outcome == dotools_protocol::ExecutionOutcome::Succeeded {
                             this.auto_hide(window, cx);
                         }
@@ -975,8 +948,7 @@ impl LauncherWindow {
         };
         match self.service.set_item_pinned_ui(&item, !item.pinned) {
             Ok(()) => {
-                let q = self.search_input.read(cx).text().to_string();
-                self.refresh_search(&q);
+                self.refresh_search(cx);
                 self.state.actions_panel_open = false;
                 self.state.status_message = Some(if item.pinned {
                     format!("已取消置顶: {}", item.title)
@@ -997,8 +969,7 @@ impl LauncherWindow {
         };
         match self.service.remove_history_ui(&item.id.0) {
             Ok(_) => {
-                let q = self.search_input.read(cx).text().to_string();
-                self.refresh_search(&q);
+                self.refresh_search(cx);
                 self.state.actions_panel_open = false;
                 self.state.status_message = Some(format!("已从最近历史移除: {}", item.title));
             }
@@ -1049,8 +1020,7 @@ impl LauncherWindow {
                     OperationStatus::OutcomeUnknown => "结果未确认，请先检查执行状态再重试".into(),
                 });
                 self.refresh_approvals();
-                let q = self.search_input.read(cx).text().to_string();
-                self.refresh_search(&q);
+                self.refresh_search(cx);
             }
             Err(e) => {
                 self.state.status_message = Some(format!("审批操作失败: {}", labels::error(&e)));
@@ -1064,6 +1034,7 @@ impl LauncherWindow {
         policy.enabled = !policy.enabled;
         match self.service.set_clipboard_policy(policy.clone()) {
             Ok(()) => {
+                self.clipboard_enabled = policy.enabled;
                 self.state.status_message = Some(if policy.enabled {
                     "剪贴板历史已启用（本地存储，OS 账号隔离，自动跳过敏感密码标记）".into()
                 } else {
@@ -1471,7 +1442,7 @@ impl LauncherWindow {
                     .p(px(24.0))
                     .text_sm()
                     .text_color(rgb(labels::SECONDARY))
-                    .child("暂无匹配结果 — 试试输入应用名/拼音首字母、=1+2*3、uuid 或让 AI 通过 MCP 创建快捷指令。"),
+                    .child(if self.queries.pending {"正在搜索…"}else{"暂无匹配结果 — 试试输入应用名/拼音首字母、=1+2*3、uuid 或让 AI 通过 MCP 创建快捷指令。"}),
             );
         } else {
             for (idx, item) in self
@@ -1776,7 +1747,6 @@ impl LauncherWindow {
     }
 
     fn render_clipboard_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let policy = self.service.clipboard_policy();
         let mut container = div()
             .flex()
             .flex_col()
@@ -1799,7 +1769,7 @@ impl LauncherWindow {
                         .text_color(rgb(0xd1d5db))
                         .flex_1()
                         .min_w_0()
-                        .child(if policy.enabled {
+                        .child(if self.clipboard_enabled {
                             "剪贴板历史已启用。点击记录复制，再到目标应用手动粘贴。"
                         } else {
                             "剪贴板历史默认关闭（保护隐私），点击右侧按钮显式开启"
@@ -1832,7 +1802,7 @@ impl LauncherWindow {
                             div()
                                 .id("cb-toggle")
                                 .role(gpui::Role::Button)
-                                .aria_label(if policy.enabled {
+                                .aria_label(if self.clipboard_enabled {
                                     "暂停采集"
                                 } else {
                                     "启用剪贴板历史"
@@ -1842,7 +1812,7 @@ impl LauncherWindow {
                                 .py(px(4.0))
                                 .rounded(px(6.0))
                                 .cursor_pointer()
-                                .bg(if policy.enabled {
+                                .bg(if self.clipboard_enabled {
                                     rgb(0x374151)
                                 } else {
                                     rgb(0x2563eb)
@@ -1852,7 +1822,7 @@ impl LauncherWindow {
                                 .on_click(cx.listener(|this, _, _window, cx| {
                                     this.toggle_clipboard_enabled(cx);
                                 }))
-                                .child(if policy.enabled {
+                                .child(if self.clipboard_enabled {
                                     "暂停采集"
                                 } else {
                                     "启用剪贴板历史"
@@ -1870,7 +1840,9 @@ impl LauncherWindow {
             .gap(px(12.0))
             .text_xs()
             .text_color(rgb(labels::SECONDARY))
-            .child(if self.clipboard_total == 0 {
+            .child(if self.queries.pending {
+                "正在筛选…".to_owned()
+            } else if self.clipboard_total == 0 {
                 "暂无记录".to_owned()
             } else {
                 format!(
@@ -1885,7 +1857,7 @@ impl LauncherWindow {
                 "clipboard-prev",
                 "上一页",
                 start.saturating_sub(CLIPBOARD_PAGE_SIZE),
-                start > 0,
+                start > 0 && !self.queries.pending,
             ),
             ("clipboard-next", "下一页", end, end < self.clipboard_total),
         ] {
@@ -1900,8 +1872,7 @@ impl LauncherWindow {
                         .text_color(rgb(0x93c5fd))
                         .child(label)
                         .on_click(cx.listener(move |view, _, _, cx| {
-                            let query = view.search_input.read(cx).text().to_owned();
-                            view.load_clipboard_page(Some(&query), offset);
+                            view.load_clipboard_page(offset, cx);
                             cx.notify();
                         })),
                 );
@@ -1920,7 +1891,7 @@ impl LauncherWindow {
             .overflow_y_scroll();
         for (idx, entry) in self.clipboard_items.iter().enumerate() {
             let preview = entry
-                .text_content
+                .preview
                 .as_deref()
                 .unwrap_or("[图片条目]")
                 .chars()
@@ -3146,8 +3117,7 @@ impl Render for LauncherWindow {
                                     });
                                 view.new_shortcut = view.service.take_new_shortcut_ui();
                                 if view.state.view == LauncherView::Search {
-                                    let query = view.search_input.read(cx).text().to_owned();
-                                    view.refresh_search(&query);
+                                    view.refresh_search(cx);
                                 }
                                 cx.notify();
                             })),

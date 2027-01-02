@@ -137,6 +137,7 @@ fn duplicate_names_show_distinct_sources_and_long_paths_keep_the_parent(cx: &mut
             .unwrap();
     });
     cx.simulate_input("notes");
+    settle_query(cx);
     launcher.read_with(cx, |view, _| {
         let items = &view.state.items;
         assert_eq!(items.len(), 2);
@@ -181,6 +182,7 @@ fn keyboard_navigation_activates_the_selected_result_and_hides(cx: &mut TestAppC
             .unwrap();
     });
     cx.simulate_input("note");
+    settle_query(cx);
     launcher.read_with(cx, |view, _| {
         assert_eq!(view.state.items.len(), 2);
         assert_eq!(view.state.selected_index, 0);
@@ -230,6 +232,7 @@ pub(super) fn wait_for(
 fn backspace_then_escape_clears_the_query_before_hiding(cx: &mut TestAppContext) {
     let (launcher, cx) = setup(cx);
     cx.simulate_input("note");
+    settle_query(cx);
     cx.simulate_keystrokes("backspace");
     launcher.read_with(cx, |view, cx| {
         assert_eq!(view.search_input.read(cx).text(), "not")
@@ -294,6 +297,7 @@ fn toggle_raises_an_inactive_pinned_window_then_hides_it_once_active(cx: &mut Te
     assert!(launcher.read_with(cx, |view, _| view.is_visible()));
     assert!(cx.update(|window, _| window.is_window_active()));
     cx.simulate_input("note");
+    settle_query(cx);
     launcher.read_with(cx, |view, cx| {
         assert_eq!(view.search_input.read(cx).text(), "note")
     });
@@ -373,6 +377,7 @@ fn pinned_success_and_failed_activation_keep_the_window_open(cx: &mut TestAppCon
             .unwrap();
     });
     cx.simulate_input("edit");
+    settle_query(cx);
     let pin = cx.debug_bounds("pin-window").unwrap().center();
     cx.simulate_click(pin, Default::default());
     cx.simulate_keystrokes("enter");
@@ -434,11 +439,12 @@ fn long_hide_restores_filtered_clipboard(cx: &mut TestAppContext) {
         v.switch_view(LauncherView::Clipboard, cx);
     });
     cx.simulate_input("beta");
+    settle_query(cx);
     assert_eq!(view.read_with(cx, |v, _| v.clipboard_items.len()), 1);
     reopen_after_long_hide(&view, cx);
     view.read_with(cx, |v, _| {
         assert_eq!(v.clipboard_items.len(), 1);
-        assert_eq!(v.clipboard_items[0].text_content.as_deref(), Some("beta"));
+        assert_eq!(v.clipboard_items[0].preview.as_deref(), Some("beta"));
     });
 }
 
@@ -633,6 +639,7 @@ fn held_enter_repeated_submits_and_double_clicks_do_not_relaunch(cx: &mut TestAp
             .unwrap();
     });
     cx.simulate_input("note");
+    settle_query(cx);
     cx.simulate_event(gpui::KeyDownEvent {
         keystroke: gpui::Keystroke::parse("enter").unwrap(),
         is_held: true,
@@ -664,6 +671,7 @@ fn transient_results_never_offer_or_accept_pinning(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx);
     for query in ["=12*34", "uuid"] {
         cx.simulate_input(query);
+        settle_query(cx);
         cx.simulate_keystrokes("tab");
         assert!(cx.debug_bounds("act-pin").is_none());
         view.read_with(cx, |v, _| {
@@ -779,10 +787,11 @@ fn keyboard_copy_and_reminder_confirmation_do_not_launch_search_results(cx: &mut
             .record_text_clipboard(&policy, text, None)
             .unwrap();
     }
-    cx.simulate_keystrokes("ctrl-tab up enter");
-    let expected = view.read_with(cx, |v, _| {
-        v.clipboard_items.last().unwrap().text_content.clone()
-    });
+    cx.simulate_keystrokes("ctrl-tab");
+    // The new tab must be populated before navigation can target a visible row.
+    assert!(cx.debug_bounds("cb-copy-0").is_some());
+    cx.simulate_keystrokes("up enter");
+    let expected = view.read_with(cx, |v, _| v.clipboard_items.last().unwrap().preview.clone());
     cx.read(|app| {
         assert_eq!(
             app.global::<Fixture>().clipboard.read_text().unwrap(),
@@ -801,4 +810,83 @@ fn keyboard_copy_and_reminder_confirmation_do_not_launch_search_results(cx: &mut
     cx.simulate_keystrokes("ctrl-enter");
     wait_for(&view, cx, |v| v.reminders.is_empty());
     cx.read(|app| assert!(app.global::<Fixture>().launches.try_recv().is_err()));
+}
+
+pub(super) fn settle_query(cx: &mut VisualTestContext) {
+    cx.executor().advance_clock(Duration::from_millis(50));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn search_debounce_supersedes_prior_input_and_prevents_stale_activation(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    cx.simulate_input("=1+2");
+    assert!(view.read_with(cx, |v, _| v.state.items.is_empty()));
+    cx.executor().advance_clock(Duration::from_millis(15));
+    cx.simulate_input("0");
+    cx.executor().advance_clock(Duration::from_millis(15));
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |v, _| v.state.items.is_empty()));
+    cx.executor().advance_clock(Duration::from_millis(100));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert!(v.state.items[0].title.contains("21")));
+    cx.simulate_input("1");
+    cx.simulate_keystrokes("enter");
+    assert!(view.read_with(cx, |v, _| v.state.items.is_empty()
+        && v.activating.is_empty()));
+    cx.simulate_keystrokes("ctrl-tab");
+    cx.executor().advance_clock(Duration::from_millis(100));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(v.state.items.is_empty() && v.state.view == LauncherView::Clipboard)
+    });
+}
+
+#[gpui::test]
+fn clipboard_filters_the_full_body_but_only_copies_by_current_id(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let storage = fixture_storage(cx);
+    let policy = dotools_protocol::ClipboardPolicy {
+        enabled: true,
+        min_free_disk_bytes: 0,
+        ..Default::default()
+    };
+    let long = format!("{}tail-token", "界🙂".repeat(20000));
+    let id = storage
+        .record_text_clipboard(&policy, &long, None)
+        .unwrap()
+        .unwrap()
+        .id;
+    storage
+        .record_text_clipboard(&policy, "unrelated", None)
+        .unwrap();
+    cx.simulate_keystrokes("ctrl-tab");
+    cx.simulate_input("unrelated");
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("TAIL-token");
+    cx.executor().advance_clock(Duration::from_millis(100));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.clipboard_total, 1);
+        let item = &v.clipboard_items[0];
+        assert_eq!(item.id, id);
+        assert_eq!(item.preview.as_ref().unwrap().chars().count(), 128);
+    });
+    let row = cx.debug_bounds("cb-copy-0").unwrap().center();
+    cx.simulate_click(row, Default::default());
+    cx.read(|app| {
+        assert_eq!(
+            app.global::<Fixture>()
+                .clipboard
+                .read_text()
+                .unwrap()
+                .as_deref(),
+            Some(long.as_str())
+        )
+    });
+    storage.delete_clipboard_entry(&id).unwrap();
+    cx.simulate_click(row, Default::default());
+    view.read_with(cx, |v, _| {
+        assert!(v.state.status_message.as_ref().unwrap().contains("失败"))
+    });
 }

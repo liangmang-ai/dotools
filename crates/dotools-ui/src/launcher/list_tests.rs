@@ -31,6 +31,7 @@ fn keyboard_selection_and_actions_stay_visible_above_the_footer(cx: &mut TestApp
         view.service.index_discovered_apps(&apps).unwrap()
     });
     cx.simulate_input("notes");
+    super::window_tests::settle_query(cx);
     cx.simulate_keystrokes("up tab");
     view.read_with(cx, |view, _| assert_eq!(view.state.selected_index, 8));
     let last = cx.debug_bounds("search-row-8").unwrap();
@@ -116,6 +117,7 @@ fn clipboard_paging_preserves_the_query_and_reaches_older_matches(cx: &mut TestA
         .unwrap();
     view.update(cx, |view, cx| view.switch_view(LauncherView::Clipboard, cx));
     cx.simulate_input("entry");
+    super::window_tests::settle_query(cx);
     let first = view.read_with(cx, |v, _| {
         assert_eq!(v.clipboard_total, 35);
         assert_eq!(v.clipboard_items.len(), 30);
@@ -147,13 +149,14 @@ fn clipboard_pin_and_capture_toggle_keep_the_current_filter(cx: &mut TestAppCont
     }
     view.update(cx, |v, cx| v.switch_view(LauncherView::Clipboard, cx));
     cx.simulate_input("alpha");
+    super::window_tests::settle_query(cx);
     for (selector, pinned) in [("cb-pin-0", true), ("cb-toggle", true), ("cb-pin-0", false)] {
         let target = cx.debug_bounds(selector).unwrap().center();
         cx.simulate_click(target, Default::default());
         view.read_with(cx, |v, app| {
             assert_eq!(v.search_input.read(app).text(), "alpha");
             assert_eq!(v.clipboard_total, 1);
-            assert_eq!(v.clipboard_items[0].text_content.as_deref(), Some("alpha"));
+            assert_eq!(v.clipboard_items[0].preview.as_deref(), Some("alpha"));
             assert_eq!(v.clipboard_items[0].pinned, pinned);
         });
     }
@@ -180,6 +183,7 @@ fn clipboard_removal_requires_confirmation_and_preserves_unrelated_entries(
     }
     view.update(cx, |v, cx| v.switch_view(LauncherView::Clipboard, cx));
     cx.simulate_input("alpha");
+    super::window_tests::settle_query(cx);
     click(cx, "cb-pin-0");
     click(cx, "cb-clear");
     assert_eq!(storage.list_clipboard(None, 20).unwrap().len(), 3);

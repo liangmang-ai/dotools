@@ -8,7 +8,7 @@ pub use dotools_platform::{
     McpClientInstallState, McpClientStatus, McpClientTarget, McpInstallOutcome,
 };
 pub use dotools_plugin::ShortcutChange;
-pub use dotools_storage::McpClientAccess;
+pub use dotools_storage::{ClipboardPreview, McpClientAccess};
 pub use reminders::{ReminderService, compute_next_fire_time};
 pub use service::{AppService, ClientGrantField, HOST_VERSION, McpWriteGuardStatus};
 

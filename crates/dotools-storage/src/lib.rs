@@ -10,6 +10,7 @@ mod storage_error;
 #[cfg(test)]
 mod storage_error_tests;
 
+pub use clipboard::ClipboardPreview;
 pub use operations::McpClientAccess;
 pub use paths::DataPaths;
 pub use plugins::{ActivationPlan, IdempotencyLookup, IdempotencyRecord};
@@ -348,9 +349,14 @@ impl Storage {
         query: Option<&str>,
         offset: usize,
         limit: usize,
-    ) -> DomainResult<(Vec<ClipboardEntry>, usize)> {
+    ) -> DomainResult<(Vec<ClipboardPreview>, usize)> {
         let conn = self.lock_conn()?;
         clipboard::clipboard_page(&conn, query, offset, limit)
+    }
+
+    pub fn clipboard_entry(&self, id: &str) -> DomainResult<Option<ClipboardEntry>> {
+        let conn = self.lock_conn()?;
+        clipboard::get_clipboard_entry(&conn, id)
     }
 
     pub fn set_clipboard_pinned(&self, id: &str, pinned: bool) -> DomainResult<()> {
@@ -918,6 +924,50 @@ mod tests {
         assert_eq!(cleaned, 1);
         assert!(!orphan_path.exists());
         assert!(store.paths().revision_file("dotools-repo", 1).exists());
+    }
+
+    #[test]
+    fn clipboard_pages_bound_unicode_previews_without_losing_matches_or_totals() {
+        let store = temp_storage();
+        let policy = ClipboardPolicy {
+            enabled: true,
+            min_free_disk_bytes: 0,
+            ..Default::default()
+        };
+        let text = format!("{}N%_TOKEN", "🦀文".repeat(40000));
+        let item = store
+            .record_text_clipboard(&policy, &text, None)
+            .unwrap()
+            .unwrap();
+        store.set_clipboard_pinned(&item.id, true).unwrap();
+        store
+            .record_text_clipboard(&policy, "unrelated", None)
+            .unwrap();
+        let (items, total) = store.clipboard_page(Some(" n%_token "), 0, 1).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(items[0].preview, Some("🦀文".repeat(64)));
+        assert!(items[0].pinned);
+        assert_eq!(
+            store
+                .clipboard_entry(&items[0].id)
+                .unwrap()
+                .unwrap()
+                .text_content
+                .as_ref(),
+            Some(&text)
+        );
+        assert_eq!(
+            store.list_clipboard(Some("token"), 1).unwrap()[0]
+                .text_content
+                .as_ref(),
+            Some(&text)
+        );
+        assert_eq!(store.clipboard_page(None, 2, 10).unwrap(), (vec![], 2));
+        assert_eq!(store.clipboard_page(None, 0, 0).unwrap(), (vec![], 2));
+        assert_eq!(
+            store.clipboard_page(Some("missing"), 0, 10).unwrap(),
+            (vec![], 0)
+        );
     }
 
     #[test]
