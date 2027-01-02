@@ -14,6 +14,8 @@ pub const CRATE_NAME: &str = "dotools-core";
 
 #[cfg(test)]
 mod tests {
+    mod clipboard;
+
     use super::*;
     use async_trait::async_trait;
     use dotools_platform::{

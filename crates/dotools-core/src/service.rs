@@ -28,6 +28,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::watch;
 use uuid::Uuid;
 
+mod clipboard;
+
 pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
 const HOST_SETTING_MCP_READ_ONLY: &str = "mcp_read_only";
 #[cfg(test)]
@@ -133,8 +135,7 @@ pub struct AppService {
     pub platform_search: Arc<dyn PlatformSearch>,
     pub notifier: Arc<dyn NotificationBackend>,
     pub clipboard: Arc<dyn ClipboardBackend>,
-    clipboard_policy: RwLock<ClipboardPolicy>,
-    last_clipboard_hash: Mutex<Option<String>>,
+    clipboard_capture: Mutex<clipboard::Capture>,
     mcp_read_only: AtomicBool,
     active_cancellations: Mutex<HashMap<String, watch::Sender<bool>>>,
     plugin_logs: Mutex<HashMap<String, Vec<String>>>,
@@ -216,8 +217,7 @@ impl AppService {
             platform_search,
             notifier,
             clipboard,
-            clipboard_policy: RwLock::new(ClipboardPolicy::default()),
-            last_clipboard_hash: Mutex::new(None),
+            clipboard_capture: Mutex::default(),
             mcp_read_only: AtomicBool::new(persisted_read_only),
             active_cancellations: Mutex::new(HashMap::new()),
             plugin_logs: Mutex::new(HashMap::new()),
@@ -453,64 +453,6 @@ impl AppService {
         }
 
         Ok(result)
-    }
-
-    // --- Clipboard Policy & Safe Paste ---
-
-    pub fn clipboard_policy(&self) -> ClipboardPolicy {
-        self.clipboard_policy
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
-    }
-
-    pub fn set_clipboard_policy(&self, policy: ClipboardPolicy) -> DomainResult<()> {
-        if let Ok(mut guard) = self.clipboard_policy.write() {
-            *guard = policy.clone();
-        }
-        if let Err(err) = self.storage.prune_expired_clipboard(&policy) {
-            tracing::warn!("clipboard retention sweep on policy change failed: {err}");
-        }
-        Ok(())
-    }
-
-    /// Runs clipboard expiration sweep independent of new captures.
-    pub fn prune_expired_clipboard_now(&self) -> DomainResult<usize> {
-        let policy = self.clipboard_policy();
-        self.storage.prune_expired_clipboard(&policy)
-    }
-
-    pub fn poll_clipboard_once(&self) -> DomainResult<Option<ClipboardEntry>> {
-        let policy = self.clipboard_policy();
-        if !policy.enabled || policy.paused {
-            return Ok(None);
-        }
-        if self.clipboard.has_sensitive_exclusion_marker() {
-            return Ok(None);
-        }
-        let source_app = self
-            .clipboard
-            .capture_foreground_window()
-            .map(|f| f.app_name);
-        let Some(text) = self.clipboard.read_text()? else {
-            return Ok(None);
-        };
-        // Skip unchanged clipboard generations so repeated polling never extends retention TTL
-        // or overwrites the original source application with a later focused window.
-        let content_hash = sha256_hex(text.as_bytes());
-        if let Ok(mut last) = self.last_clipboard_hash.lock() {
-            if last.as_deref() == Some(content_hash.as_str()) {
-                return Ok(None);
-            }
-            *last = Some(content_hash);
-        }
-        // Re-check policy right before committing in case user disabled/paused during OS read.
-        let fresh_policy = self.clipboard_policy();
-        if !fresh_policy.enabled || fresh_policy.paused {
-            return Ok(None);
-        }
-        self.storage
-            .record_text_clipboard(&fresh_policy, &text, source_app)
     }
 
     pub fn paste_clipboard_entry_safely(
