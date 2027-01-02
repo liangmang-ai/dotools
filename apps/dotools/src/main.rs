@@ -40,6 +40,10 @@ struct Cli {
     #[arg(long)]
     headless: bool,
 
+    /// Index this directory in addition to the desktop. Repeat for multiple directories.
+    #[arg(long = "index-dir", value_name = "PATH")]
+    index_dirs: Vec<PathBuf>,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -121,6 +125,23 @@ fn init_stderr_logging() {
         .with_writer(std::io::stderr)
         .with_env_filter(filter)
         .try_init();
+}
+
+#[test]
+fn accepts_multiple_index_directories_for_the_host() {
+    let cli = Cli::try_parse_from([
+        "dotools",
+        "--headless",
+        "--index-dir",
+        "documents",
+        "--index-dir",
+        "project files",
+    ])
+    .unwrap();
+    assert_eq!(
+        cli.index_dirs,
+        [PathBuf::from("documents"), PathBuf::from("project files")]
+    );
 }
 
 fn resolve_data_dir(cli_dir: Option<PathBuf>) -> PathBuf {
@@ -295,7 +316,14 @@ fn main() -> ExitCode {
                 }
             }
         }
-        None => run_host(rt, data_dir, cli.safe_mode, cli.headless, cli.hidden),
+        None => run_host(
+            rt,
+            data_dir,
+            cli.safe_mode,
+            cli.headless,
+            cli.hidden,
+            cli.index_dirs,
+        ),
     }
 }
 
@@ -305,6 +333,7 @@ fn run_host(
     safe_mode: bool,
     headless: bool,
     start_hidden: bool,
+    mut index_dirs: Vec<PathBuf>,
 ) -> ExitCode {
     let _instance_lock = match SingleInstanceLock::try_acquire(&data_dir) {
         Ok(lock) => lock,
@@ -352,17 +381,9 @@ fn run_host(
     // Background OS application + common user directory Tier-1 indexing (never blocks startup/UI)
     let index_task = {
         let svc = service.clone();
-        rt.spawn_blocking(move || {
-            if let Err(e) = svc.scan_os_apps() {
-                tracing::warn!("OS app scan failed: {e}");
-            }
-            if let Some(desktop) = dirs::desktop_dir()
-                && desktop.is_dir()
-                && let Err(e) = svc.scan_user_directory(&desktop)
-            {
-                tracing::warn!("Desktop file scan failed: {e}");
-            }
-        })
+        let rx = shutdown_rx.clone();
+        index_dirs.extend(dirs::desktop_dir());
+        rt.spawn_blocking(move || svc.monitor_indexes(index_dirs, rx))
     };
 
     // Clipboard access can block on another app. Never delay reminder delivery.

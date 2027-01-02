@@ -67,6 +67,28 @@ async fn an_app_from_search_can_be_approved_and_launched_by_id() {
 }
 
 #[test]
+fn application_refresh_replaces_removed_apps_but_keeps_files() {
+    let (service, _, _) = make_service(false);
+    let dir = service.storage.paths().root.join("indexed");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("Budget.txt"), []).unwrap();
+    service.scan_user_directory(&dir).unwrap();
+    let app = |name: &str| DiscoveredApp {
+        app_id: format!("app:{name}"),
+        name: name.into(),
+        localized_name: None,
+        path: format!("/apps/{name}.app"),
+        icon: None,
+    };
+    service.index_discovered_apps(&[app("Notes")]).unwrap();
+    assert_eq!(service.search_local("Notes", 10).unwrap().len(), 1);
+    service.index_discovered_apps(&[app("Mail")]).unwrap();
+    assert!(service.search_local("Notes", 10).unwrap().is_empty());
+    assert_eq!(service.search_local("Mail", 10).unwrap().len(), 1);
+    assert_eq!(service.search_local("Budget", 10).unwrap().len(), 1);
+}
+
+#[test]
 fn unknown_app_never_reaches_the_approval_queue() {
     let (service, _, _) = make_service(false);
     assert!(

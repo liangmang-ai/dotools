@@ -76,11 +76,11 @@ pub struct ScanReport {
     pub truncated: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct FileIndex {
     pub config: IndexConfig,
     roots: HashSet<PathBuf>,
-    pub hot: HashMap<PathBuf, (Terms, bool)>,
+    pub hot: Arc<HashMap<PathBuf, (Terms, bool)>>,
     pub cold: Option<Arc<DiskIndex>>,
 }
 
@@ -224,8 +224,13 @@ impl FileIndex {
             None
         };
         report.indexed = fresh.len();
-        self.hot.retain(|p, _| !p.starts_with(subtree));
-        self.hot.extend(fresh);
+        if retained == 0 {
+            self.hot = Arc::new(fresh);
+        } else {
+            let hot = Arc::make_mut(&mut self.hot);
+            hot.retain(|p, _| !p.starts_with(subtree));
+            hot.extend(fresh);
+        }
         self.cold = cold;
         tracing::debug!(
             indexed = report.indexed,
@@ -297,6 +302,19 @@ fn ignored(path: &Path, metadata: &fs::Metadata) -> bool {
 }
 
 impl SearchIndex {
+    /// Cheap file-only snapshot for a background scan. The first partial update
+    /// copies the shared entries outside the host's search lock.
+    pub fn file_snapshot(&self) -> Self {
+        let mut snapshot = Self::default();
+        snapshot.files = self.files.clone();
+        snapshot
+    }
+
+    /// Publish file updates without reverting newer pins, history, apps or plugins.
+    pub fn swap_files(&mut self, snapshot: &mut Self) {
+        std::mem::swap(&mut self.files, &mut snapshot.files);
+    }
+
     pub fn indexed_files(&self) -> usize {
         self.files.hot.len()
     }
@@ -370,7 +388,21 @@ impl SearchIndex {
         if dirs.is_empty() && event.need_rescan() {
             dirs.insert(root);
         }
-        dirs.into_iter().map(|d| self.rescan_subtree(d)).collect()
+        let mut dirs: Vec<_> = dirs.into_iter().collect();
+        dirs.sort();
+        let mut reports = Vec::new();
+        let mut previous = None;
+        for dir in dirs {
+            if previous
+                .as_ref()
+                .is_some_and(|p: &PathBuf| dir.starts_with(p))
+            {
+                continue;
+            }
+            reports.push(self.rescan_subtree(&dir)?);
+            previous = Some(dir);
+        }
+        Ok(reports)
     }
 }
 
