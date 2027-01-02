@@ -3,6 +3,8 @@ use chrono::Utc;
 use dotools_protocol::{DomainError, DomainResult, ErrorCode};
 use rusqlite::Connection;
 
+pub(crate) mod snapshots;
+
 // Append only. Release versions start at 1 and cannot have gaps.
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, MIGRATION_V1),
@@ -102,23 +104,53 @@ fn migrate(conn: &mut Connection, paths: &DataPaths, plan: &[(i64, &str)]) -> Do
         0
     };
     if applied == plan.len() {
+        // Also retire copies from previous releases or interrupted upgrades.
+        if let Err(error) = snapshots::cleanup(conn, paths) {
+            tracing::warn!("migration snapshot cleanup deferred: {error}");
+        }
         return Ok(());
     }
     if applied > 0 {
-        // VACUUM INTO includes committed WAL frames. Each retry gets a new backup.
+        // Retry only after removing earlier snapshots of this profile.
+        snapshots::cleanup(conn, paths)?;
+        // VACUUM INTO includes committed WAL frames.
         let path = paths
             .backups_dir
             .join(format!("data_v{applied}_{}.db.bak", uuid::Uuid::new_v4()));
-        let path = path
+        let destination = path
             .to_str()
             .ok_or_else(|| DomainError::new(ErrorCode::StorageError, "invalid backup path"))?;
-        conn.execute("VACUUM INTO ?1", [path])
-            .map_err(|e| migration_error("back up database before migration", e))?;
+        // Reserve an empty file atomically so a failed VACUUM (e.g. disk full)
+        // can remove its own partial output without guessing from its contents.
+        std::fs::File::create_new(&path)
+            .map_err(|e| crate::storage_io_error("reserve migration snapshot", e))?;
+        if let Err(error) = conn.execute("VACUUM INTO ?1", [destination]) {
+            paths.check_backups_dir()?;
+            if let Err(error) = std::fs::remove_file(path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(crate::storage_io_error("remove incomplete snapshot", error));
+            }
+            return Err(migration_error("back up database before migration", error));
+        }
     }
+    let result = apply_pending(conn, &plan[applied..]);
+    // The transaction has committed or rolled back. Never delete the recovery
+    // copy while SQLite is still in a transaction or cannot verify the profile.
+    if applied > 0
+        && conn.is_autocommit()
+        && let Err(error) = snapshots::cleanup(conn, paths)
+    {
+        tracing::warn!("migration snapshot cleanup deferred: {error}");
+    }
+    result
+}
+
+fn apply_pending(conn: &mut Connection, pending: &[(i64, &str)]) -> DomainResult<()> {
     let tx = conn
         .transaction()
         .map_err(|e| migration_error("begin migration", e))?;
-    for &(version, sql) in &plan[applied..] {
+    for &(version, sql) in pending {
         tx.execute_batch(sql)
             .map_err(|e| migration_error(&format!("apply migration v{version}"), e))?;
         tx.execute(
@@ -156,17 +188,84 @@ mod tests {
     }
 
     #[test]
-    fn upgrades_v1_once_preserving_wal_data_and_backup() {
+    fn upgrades_v1_once_preserving_wal_data_without_retaining_a_private_copy() {
         with_v1(|db, paths| {
             run_migrations(db, paths).unwrap();
             run_migrations(db, paths).unwrap();
             assert_eq!(inspect(db), (LATEST_DB_VERSION, "Notes".into()));
             db.execute("INSERT INTO host_settings VALUES ('test','yes','2026')", [])
                 .unwrap();
-            let files: Vec<_> = std::fs::read_dir(&paths.backups_dir).unwrap().collect();
-            assert_eq!(files.len(), 1);
-            let backup = Connection::open(files[0].as_ref().unwrap().path()).unwrap();
+            assert_eq!(std::fs::read_dir(&paths.backups_dir).unwrap().count(), 0);
+        });
+    }
+
+    #[test]
+    fn upgrades_and_clipboard_clear_remove_only_matching_profile_snapshots() {
+        with_v1(|db, paths| {
+            let snapshot = paths
+                .backups_dir
+                .join(format!("data_v1_{}.db.bak", uuid::Uuid::new_v4()));
+            let legacy = paths.backups_dir.join("data_v1_20260101T120000Z.db.bak");
+            let user = paths.backups_dir.join("data_v1_manual.db.bak");
+            let other = paths
+                .backups_dir
+                .join(format!("data_v1_{}.db.bak", uuid::Uuid::new_v4()));
+            let foreign = paths
+                .backups_dir
+                .join(format!("data_v1_{}.db.bak", uuid::Uuid::new_v4()));
+            db.execute("VACUUM INTO ?1", [snapshot.to_str().unwrap()])
+                .unwrap();
+            let backup = Connection::open(&snapshot).unwrap();
             assert_eq!(inspect(&backup), (1, "Notes".into()));
+            drop(backup);
+            for target in [&legacy, &user, &other] {
+                std::fs::copy(&snapshot, target).unwrap();
+            }
+            Connection::open(&other)
+                .unwrap()
+                .execute(
+                    "UPDATE schema_migrations SET applied_at='another profile'",
+                    [],
+                )
+                .unwrap();
+            std::fs::write(&foreign, b"not a database").unwrap();
+            run_migrations(db, paths).unwrap();
+            assert!(!snapshot.exists() && !legacy.exists());
+            std::fs::copy(&user, &snapshot).unwrap();
+            run_migrations(db, paths).unwrap();
+            assert!(!snapshot.exists());
+            std::fs::copy(&user, &snapshot).unwrap();
+            crate::clipboard::clear_clipboard(db, paths, true).unwrap();
+            assert!(!snapshot.exists());
+            assert!(user.exists() && foreign.exists() && other.exists());
+        });
+    }
+
+    #[test]
+    fn never_remove_a_snapshot_outside_the_profiles_backup_directory() {
+        with_v1(|db, paths| {
+            let mut redirected = paths.clone();
+            redirected.backups_dir = paths.root.join("manual");
+            std::fs::create_dir(&redirected.backups_dir).unwrap();
+            let saved = redirected
+                .backups_dir
+                .join(format!("data_v1_{}.db.bak", uuid::Uuid::new_v4()));
+            db.execute("VACUUM INTO ?1", [saved.to_str().unwrap()])
+                .unwrap();
+            assert!(snapshots::cleanup(db, &redirected).is_err());
+            #[cfg(unix)]
+            {
+                let link = paths.backups_dir.join(saved.file_name().unwrap());
+                std::os::unix::fs::symlink(&saved, &link).unwrap();
+                snapshots::cleanup(db, paths).unwrap();
+                assert!(link.is_symlink());
+                std::fs::remove_file(link).unwrap();
+                std::fs::remove_dir(&paths.backups_dir).unwrap();
+                std::os::unix::fs::symlink(&redirected.backups_dir, &paths.backups_dir).unwrap();
+                assert!(snapshots::cleanup(db, paths).is_err());
+                assert!(paths.ensure_dirs().is_err());
+            }
+            assert!(saved.is_file());
         });
     }
 
@@ -282,6 +381,8 @@ mod tests {
                 ),
             ];
             assert!(migrate(db, paths, &plan).is_err());
+            assert!(migrate(db, paths, &plan).is_err());
+            assert_eq!(std::fs::read_dir(&paths.backups_dir).unwrap().count(), 0);
             assert_eq!(inspect(db), (1, "Notes".into()));
             assert!(db.prepare("SELECT * FROM host_settings").is_err());
             run_migrations(db, paths).unwrap();

@@ -450,6 +450,9 @@ pub fn clear_clipboard(
     paths: &DataPaths,
     include_pinned: bool,
 ) -> DomainResult<usize> {
+    // Refuse to report a successful clear if an identified private snapshot
+    // cannot be removed. Do this before committing any change to the live DB.
+    crate::migrations::snapshots::cleanup(conn, paths)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage_err)?;
