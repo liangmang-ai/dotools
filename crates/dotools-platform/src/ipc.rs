@@ -805,7 +805,11 @@ pub mod transport {
                 .create_tokio()
                 .map_err(|e| {
                     DomainError::new(
-                        ErrorCode::Internal,
+                        if e.kind() == std::io::ErrorKind::PermissionDenied {
+                            ErrorCode::PermissionDenied
+                        } else {
+                            ErrorCode::Internal
+                        },
                         format!("failed creating Windows Named Pipe listener: {e}"),
                     )
                 })?;
@@ -847,6 +851,32 @@ pub mod transport {
         let owner_sid = process_user_sid(std::process::id()).map_err(auth_error)?;
         verify_peer(&stream, &owner_sid)?;
         Ok(stream)
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    async fn restarting_host_waits_for_pipe_release_but_never_shares_a_live_pipe() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let old = LocalIpcListener::bind(&root).unwrap();
+        let restart = LocalIpcListener::bind_for_startup(&root);
+        tokio::pin!(restart);
+        // Hold a real first instance past the first bind, then release it.
+        let first =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(restart.as_mut().poll(cx))).await;
+        assert!(first.is_pending());
+        drop(old);
+        let replacement = tokio::time::timeout(Duration::from_secs(2), restart)
+            .await
+            .unwrap()
+            .unwrap();
+        let blocked = tokio::time::timeout(
+            Duration::from_secs(2),
+            LocalIpcListener::bind_for_startup(&root),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(blocked, Err(e) if e.code == ErrorCode::PermissionDenied));
+        drop(replacement);
     }
 
     #[cfg(test)]
@@ -895,5 +925,24 @@ pub mod transport {
                 .unwrap()
                 .success()
         );
+    }
+}
+
+impl transport::LocalIpcListener {
+    /// Bind after acquiring the profile lock, including during a fast restart.
+    pub async fn bind_for_startup(data_root: &Path) -> DomainResult<Self> {
+        // Windows may report access denied while overlapped I/O on a prior
+        // instance drains. Keep first-instance exclusivity and the same DACL
+        // on every attempt. Persistent conflicts must still fail startup.
+        #[cfg(target_os = "windows")]
+        for ms in [10, 20, 40, 80, 160] {
+            match Self::bind(data_root) {
+                Err(e) if e.code == ErrorCode::PermissionDenied => {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
+                result => return result,
+            }
+        }
+        Self::bind(data_root)
     }
 }
