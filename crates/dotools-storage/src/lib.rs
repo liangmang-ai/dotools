@@ -701,6 +701,49 @@ mod tests {
         Storage::open(dir).expect("open temp storage")
     }
 
+    #[test]
+    fn running_cancellation_leaves_final_status_to_the_executor_or_recovery() {
+        use dotools_protocol::OperationStatus as Status;
+        let store = temp_storage();
+        let dir = store.paths().root.clone();
+        for id in ["executor", "crash"] {
+            let mut op = OperationRecord {
+                operation_id: id.into(),
+                client_id: "client".into(),
+                kind: "run_plugin:test".into(),
+                status: Status::Running,
+                summary: None,
+                result_json: None,
+                error: None,
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+            };
+            store.upsert_operation(&op).unwrap();
+            for _ in 0..2 {
+                let requested = store.cancel_operation_and_approval(id, "client").unwrap();
+                assert!(!requested.status.is_terminal());
+                assert_eq!(requested.status, Status::Cancelling);
+                assert_eq!(
+                    store.list_pending_operations(Some("client")).unwrap(),
+                    vec![requested]
+                );
+            }
+            if id == "executor" {
+                op.status = Status::OutcomeUnknown;
+                store.upsert_operation(&op).unwrap();
+            } else {
+                assert_eq!(store.recover_interrupted_operations().unwrap(), 1);
+            }
+            assert_eq!(
+                store.get_operation(id).unwrap().unwrap().status,
+                Status::OutcomeUnknown
+            );
+            assert!(store.cancel_operation_and_approval(id, "client").is_err());
+        }
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[cfg(windows)]
     #[test]
     fn locked_orphan_is_retried_without_blocking_startup() {
