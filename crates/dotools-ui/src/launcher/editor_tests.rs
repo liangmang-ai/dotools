@@ -102,7 +102,7 @@ fn system_unmark_commits_once_and_updates_the_active_query(cx: &mut TestAppConte
     view.update(cx, |v, cx| {
         v.switch_view(super::LauncherView::QuickShortcutForm, cx)
     });
-    let input = view.read_with(cx, |v, _| v.search_input.clone());
+    let input = view.read_with(cx, |v, _| v.active_input().unwrap().clone());
     cx.update(|window, app| {
         input.update(app, |i, cx| {
             i.replace_and_mark_text_in_range(None, "xiang", None, window, cx);

@@ -2,8 +2,9 @@ use super::icons::fallback_icon_tile;
 use super::search::{kind_badge, search_subtitle};
 use super::{LauncherView, LauncherWindow, single_line};
 use crate::labels;
-use crate::state::{HOME_GRID_COLS, HOME_RECENT_COLLAPSED_LIMIT, is_pinnable_item};
+use crate::state::{HOME_GRID_COLS, HOME_RECENT_LIMIT, is_pinnable_item};
 use dotools_protocol::{ItemTarget, SearchItem};
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Context, Image, ImageSource, InteractiveElement, IntoElement, ParentElement, Point,
     StatefulInteractiveElement, Styled, StyledImage, div, img, px, rgb,
@@ -11,26 +12,10 @@ use gpui::{
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Compact badge label for 80px grid tiles (`⌘1` on macOS, `^1` on Windows/Linux).
-pub(super) fn grid_key_badge(one_based: usize) -> String {
-    if cfg!(target_os = "macos") {
-        format!("⌘{one_based}")
-    } else {
-        format!("^{one_based}")
-    }
-}
-
-/// Footer shortcut hint text adapted for the current OS and empty-state home grid.
-pub(super) fn footer_shortcut_hint(is_home_grid: bool) -> String {
-    if is_home_grid {
-        format!(
-            "↑↓←→ 导航 · 回车打开 · {} 快选 · Tab 操作 · Esc 隐藏",
-            labels::quick_key("1–9")
-        )
-    } else {
-        labels::footer(LauncherView::Search)
-    }
-}
+// Keep rendering and adaptive sizing in lockstep, including rows with subtitles.
+const RESULT_HEIGHT: f32 = 40.0;
+const RESULT_GAP: f32 = 2.0;
+const RESULT_PADDING: f32 = 6.0;
 
 impl LauncherWindow {
     /// Returns true when the launcher is displaying the empty-state home grid.
@@ -42,14 +27,7 @@ impl LauncherWindow {
 
     /// Number of currently visible items in the "最近使用" grid section.
     pub(super) fn visible_recent_count(&self) -> usize {
-        if !self.show_recent_on_home {
-            return 0;
-        }
-        if self.recent_expanded {
-            self.home_recent.len()
-        } else {
-            self.home_recent.len().min(HOME_RECENT_COLLAPSED_LIMIT)
-        }
+        self.home_recent.len().min(HOME_RECENT_LIMIT)
     }
 
     /// Populates `self.state.items` with the exact visible home grid items (`recent` + `pinned`)
@@ -250,47 +228,6 @@ impl LauncherWindow {
         .detach();
     }
 
-    pub(super) fn toggle_show_recent_on_home(&mut self, cx: &mut Context<Self>) {
-        self.show_recent_on_home = !self.show_recent_on_home;
-        if self.is_home_grid_active(cx) {
-            self.sync_home_grid_items();
-            self.schedule_icon_loads_for_visible_items(cx);
-        }
-        self.flush_recent_pref(cx);
-        cx.notify();
-    }
-
-    /// Serializes and coalesces `show_recent_on_home` SQLite writes so rapid toggles can never
-    /// commit out of order; at most one write is in flight and always converges to latest state.
-    fn flush_recent_pref(&mut self, cx: &mut Context<Self>) {
-        if self.recent_pref_writing {
-            return;
-        }
-        self.recent_pref_writing = true;
-        let show = self.show_recent_on_home;
-        let req_gen = self.view_generation;
-        let svc = self.service.clone();
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { svc.set_show_recent_on_home_ui(show) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.recent_pref_writing = false;
-                if this.show_recent_on_home != show {
-                    this.flush_recent_pref(cx);
-                } else if let Err(e) = res
-                    && this.view_generation == req_gen
-                {
-                    this.state.status_message =
-                        Some(format!("保存首页偏好失败: {}", labels::error(&e)));
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
     pub(super) fn cycle_theme_mode(&mut self, cx: &mut Context<Self>) {
         self.theme_mode = self.theme_mode.next();
         self.flush_theme_pref(cx);
@@ -335,6 +272,11 @@ impl LauncherWindow {
         if self.state.view != LauncherView::Search || self.pending_removal.is_some() {
             return 480.0;
         }
+        // The previous query is cleared immediately to prevent stale actions.
+        // Retain its geometry until the matching results or error arrive.
+        if self.queries.pending {
+            return self.last_applied_height;
+        }
         let chrome: f32 = 58.0
             + if self.nav_menu_open { 40.0 } else { 0.0 }
             + if self.new_shortcut.is_some() {
@@ -347,7 +289,11 @@ impl LauncherWindow {
             } else {
                 0.0
             }
-            + 30.0;
+            + if self.search_feedback.is_some() {
+                26.0
+            } else {
+                0.0
+            };
 
         if query_empty {
             let recent_count = self.visible_recent_count();
@@ -373,7 +319,7 @@ impl LauncherWindow {
             let body = if rows == 0 {
                 68.0
             } else {
-                16.0 + rows as f32 * 48.0
+                2.0 * RESULT_PADDING + rows as f32 * RESULT_HEIGHT + (rows - 1) as f32 * RESULT_GAP
             };
             (chrome + body).clamp(160.0, 480.0)
         }
@@ -462,41 +408,6 @@ impl LauncherWindow {
             })
             .child("⋮⋮");
 
-        let pin_btn = div()
-            .id("pin-window")
-            .role(gpui::Role::Button)
-            .aria_label(if self.window_pinned {
-                "取消固定"
-            } else {
-                "固定窗口"
-            })
-            .debug_selector(|| "pin-window".into())
-            .flex_shrink_0()
-            .px(px(7.0))
-            .py(px(4.0))
-            .rounded(px(6.0))
-            .cursor_pointer()
-            .text_xs()
-            .text_color(rgb(if self.window_pinned {
-                self.theme.accent
-            } else {
-                self.theme.secondary
-            }))
-            .bg(rgb(if self.window_pinned {
-                self.theme.tab
-            } else {
-                self.theme.panel
-            }))
-            .on_click(cx.listener(|view, _, _, cx| {
-                view.window_pinned = !view.window_pinned;
-                cx.notify();
-            }))
-            .child(if self.window_pinned {
-                "取消固定"
-            } else {
-                "固定窗口"
-            });
-
         let menu_badge = (approval_count > 0).then(|| {
             div()
                 .px(px(5.0))
@@ -546,9 +457,12 @@ impl LauncherWindow {
             .border_b_1()
             .border_color(rgb(self.theme.border))
             .child(drag_grip)
-            .child(self.search_input.clone())
+            .child(if self.shows_search_input() {
+                self.search_input.clone().into_any_element()
+            } else {
+                div().flex_1().h(px(34.)).into_any_element()
+            })
             .children(safe_badge)
-            .child(pin_btn)
             .child(menu_btn)
     }
 
@@ -669,28 +583,6 @@ impl LauncherWindow {
                     .gap(px(4.0))
                     .child(
                         div()
-                            .id("toggle-home-recent")
-                            .role(gpui::Role::Button)
-                            .aria_label("切换首页最近使用显示")
-                            .debug_selector(|| "toggle-home-recent".into())
-                            .px(px(7.0))
-                            .py(px(3.0))
-                            .rounded(px(5.0))
-                            .cursor_pointer()
-                            .bg(rgb(self.theme.chip))
-                            .text_xs()
-                            .text_color(rgb(self.theme.secondary))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_show_recent_on_home(cx);
-                            }))
-                            .child(if self.show_recent_on_home {
-                                "最近: 开"
-                            } else {
-                                "最近: 关"
-                            }),
-                    )
-                    .child(
-                        div()
                             .id("theme-toggle")
                             .role(gpui::Role::Button)
                             .aria_label("切换外观主题")
@@ -737,62 +629,13 @@ impl LauncherWindow {
             let has_pinned = !self.home_pinned.is_empty();
 
             if has_recent {
-                let total_recent = self.home_recent.len();
-                let mut header_actions = div().flex().items_center().gap(px(8.0));
-                if total_recent > HOME_RECENT_COLLAPSED_LIMIT {
-                    let expand_label = if self.recent_expanded {
-                        "收起".to_string()
-                    } else {
-                        format!("展开 ({total_recent})")
-                    };
-                    header_actions = header_actions.child(
-                        div()
-                            .id("home-recent-expand")
-                            .role(gpui::Role::Button)
-                            .aria_label(expand_label.clone())
-                            .debug_selector(|| "home-recent-expand".into())
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(rgb(self.theme.secondary))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.recent_expanded = !this.recent_expanded;
-                                this.sync_home_grid_items();
-                                this.schedule_icon_loads_for_visible_items(cx);
-                                cx.notify();
-                            }))
-                            .child(expand_label),
-                    );
-                }
-                header_actions = header_actions.child(
-                    div()
-                        .id("home-recent-hide")
-                        .role(gpui::Role::Button)
-                        .aria_label("隐藏最近使用")
-                        .debug_selector(|| "home-recent-hide".into())
-                        .cursor_pointer()
-                        .text_xs()
-                        .text_color(rgb(self.theme.secondary))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_show_recent_on_home(cx);
-                        }))
-                        .child("隐藏"),
-                );
-
-                // Direct scroll child 0: Recent header
                 scroll = scroll.child(
                     div()
-                        .flex()
                         .flex_shrink_0()
-                        .items_center()
-                        .justify_between()
                         .px(px(4.0))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(self.theme.secondary))
-                                .child("最近使用"),
-                        )
-                        .child(header_actions),
+                        .text_xs()
+                        .text_color(rgb(self.theme.secondary))
+                        .child("最近使用"),
                 );
 
                 // Direct scroll children 1..=recent_rows: each 8-column row is addressable by `scroll_to_item`
@@ -805,7 +648,6 @@ impl LauncherWindow {
                             item,
                             global_idx,
                             "home-recent-card",
-                            "home-pin",
                             cx,
                         ));
                     }
@@ -845,7 +687,6 @@ impl LauncherWindow {
                             item,
                             global_idx,
                             "home-pinned-card",
-                            "home-unpin",
                             cx,
                         ));
                     }
@@ -856,10 +697,8 @@ impl LauncherWindow {
             if !has_recent && !has_pinned {
                 let hint = if self.queries.pending {
                     "正在加载首页…"
-                } else if !self.show_recent_on_home {
-                    "最近使用已隐藏 — 直接输入关键词搜索，或点击右上角 DT 菜单重新开启"
                 } else {
-                    "直接输入应用名、中文拼音、算式 (=1+2*3) 或 uuid 开始使用；使用过的应用会自动出现在这里"
+                    "打开过的应用会出现在这里"
                 };
                 scroll = scroll.child(
                     div()
@@ -884,8 +723,8 @@ impl LauncherWindow {
                 .min_h_0()
                 .overflow_y_scroll()
                 .px(px(10.0))
-                .py(px(8.0))
-                .gap(px(4.0));
+                .py(px(RESULT_PADDING))
+                .gap(px(RESULT_GAP));
 
             if self.state.items.is_empty() {
                 scroll = scroll.child(
@@ -896,7 +735,7 @@ impl LauncherWindow {
                         .child(if self.queries.pending {
                             "正在搜索…"
                         } else {
-                            "暂无匹配结果 — 试试输入应用名/拼音首字母、=1+2*3、uuid 或点击右上角 DT 菜单打开管理功能。"
+                            "暂无匹配结果"
                         }),
                 );
             } else {
@@ -911,8 +750,6 @@ impl LauncherWindow {
                     let selected = idx == self.state.selected_index;
                     let badge = kind_badge(item.kind);
                     let item_clone = item.clone();
-                    let pin_item_clone = item.clone();
-                    let show_pin_control = item.pinned || is_pinnable_item(item);
                     let subtitle = single_line(&search_subtitle(item));
 
                     let mut text_col = div()
@@ -926,6 +763,7 @@ impl LauncherWindow {
                             div()
                                 .truncate()
                                 .text_sm()
+                                .line_height(px(18.0))
                                 .text_color(rgb(if item.stale {
                                     self.theme.secondary
                                 } else {
@@ -938,67 +776,25 @@ impl LauncherWindow {
                             div()
                                 .truncate()
                                 .text_xs()
+                                .line_height(px(16.0))
                                 .text_color(rgb(self.theme.secondary))
                                 .child(subtitle.clone()),
                         );
                     }
 
-                    let mut right_col = div().flex().items_center().flex_shrink_0().gap(px(6.0));
-                    if show_pin_control {
-                        let pin_id = format!("search-pin-{idx}");
-                        let pin_aria = if item.pinned {
-                            format!("取消固定 {}", single_line(&item.title))
+                    let right_col = div()
+                        .flex_shrink_0()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(self.theme.chip))
+                        .text_xs()
+                        .text_color(rgb(if item.stale {
+                            self.theme.secondary
                         } else {
-                            format!("固定 {}", single_line(&item.title))
-                        };
-                        right_col = right_col.child(
-                            div()
-                                .id(gpui::SharedString::from(format!(
-                                    "search-pin:{}",
-                                    item.id.0
-                                )))
-                                .role(gpui::Role::Button)
-                                .aria_label(pin_aria)
-                                .debug_selector(move || pin_id.clone())
-                                .block_mouse_except_scroll()
-                                .px(px(5.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .cursor_pointer()
-                                .text_xs()
-                                .text_color(rgb(if item.pinned {
-                                    self.theme.warning
-                                } else {
-                                    self.theme.secondary
-                                }))
-                                .on_click(cx.listener(move |this, _, _window, cx| {
-                                    cx.stop_propagation();
-                                    this.toggle_pin_item(pin_item_clone.clone(), cx);
-                                }))
-                                .child(if item.pinned { "★" } else { "☆" }),
-                        );
-                    }
-                    right_col = right_col
-                        .child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(rgb(self.theme.chip))
-                                .text_xs()
-                                .text_color(rgb(if item.stale {
-                                    self.theme.secondary
-                                } else {
-                                    self.theme.accent
-                                }))
-                                .child(badge),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(self.theme.secondary))
-                                .child(labels::quick_key(&(idx + 1).to_string())),
-                        );
+                            self.theme.accent
+                        }))
+                        .child(badge);
 
                     let row_selector = format!("search-row-{idx}");
                     let hover_bg = rgb(self.theme.card);
@@ -1025,7 +821,7 @@ impl LauncherWindow {
                             .justify_between()
                             .gap(px(10.0))
                             .px(px(10.0))
-                            .py(px(7.0))
+                            .h(px(RESULT_HEIGHT))
                             .rounded(px(8.0))
                             .cursor_pointer()
                             .bg(rgb(if selected {
@@ -1034,6 +830,12 @@ impl LauncherWindow {
                                 self.theme.canvas
                             }))
                             .hover(move |s| s.bg(hover_bg))
+                            .on_mouse_down(
+                                gpui::MouseButton::Right,
+                                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                                    this.open_item_menu(idx, event.position, cx);
+                                }),
+                            )
                             .on_click(cx.listener(
                                 move |this, event: &gpui::ClickEvent, _window, cx| {
                                     if event.click_count() == 1 {
@@ -1064,60 +866,6 @@ impl LauncherWindow {
             .flatten()
             .filter(|selected| selected.pinned || is_pinnable_item(selected))
             .map(|selected| {
-                let show_pin = selected.pinned || is_pinnable_item(&selected);
-                let pin_label = if selected.pinned {
-                    "取消固定"
-                } else {
-                    "固定到「已固定」"
-                };
-                let mut action_btns = div().flex().flex_shrink_0().gap(px(6.0));
-                if show_pin {
-                    let selected_for_pin = selected.clone();
-                    action_btns = action_btns.child(
-                        div()
-                            .id(gpui::SharedString::from(format!(
-                                "act-pin:{}",
-                                selected.id.0
-                            )))
-                            .role(gpui::Role::Button)
-                            .aria_label(pin_label)
-                            .debug_selector(|| "act-pin".into())
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(5.0))
-                            .cursor_pointer()
-                            .bg(rgb(crate::theme::BLUE))
-                            .text_xs()
-                            .text_color(rgb(crate::theme::ON_BUTTON))
-                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                this.toggle_pin_item(selected_for_pin.clone(), cx);
-                            }))
-                            .child(pin_label),
-                    );
-                }
-                let selected_for_rm = selected.clone();
-                action_btns = action_btns.child(
-                    div()
-                        .id(gpui::SharedString::from(format!(
-                            "act-rm-hist:{}",
-                            selected.id.0
-                        )))
-                        .role(gpui::Role::Button)
-                        .aria_label("移出最近使用")
-                        .debug_selector(|| "act-rm-hist".into())
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(5.0))
-                        .cursor_pointer()
-                        .bg(rgb(crate::theme::DANGER_BUTTON))
-                        .text_xs()
-                        .text_color(rgb(crate::theme::DANGER_TEXT))
-                        .on_click(cx.listener(move |this, _, _window, cx| {
-                            this.remove_history_item(selected_for_rm.clone(), cx);
-                        }))
-                        .child("移出最近使用"),
-                );
-
                 div()
                     .id(gpui::SharedString::from(format!(
                         "search-actions:{}",
@@ -1146,7 +894,7 @@ impl LauncherWindow {
                             .text_color(rgb(self.theme.accent))
                             .child(format!("操作面板 · {}", single_line(&selected.title))),
                     )
-                    .child(action_btns)
+                    .child(self.item_actions(&selected, false, cx))
             });
 
         div()
@@ -1156,6 +904,153 @@ impl LauncherWindow {
             .min_h_0()
             .child(scroll_content)
             .children(actions_panel)
+            .children(self.search_feedback.as_ref().map(|(message, _)| {
+                div()
+                    .debug_selector(|| "search-feedback".into())
+                    .flex_shrink_0()
+                    .px(px(14.0))
+                    .py(px(4.0))
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(self.theme.secondary))
+                    .child(single_line(message))
+            }))
+            .children(self.item_menu.as_ref().map(|(position, item)| {
+                gpui::anchored()
+                    .position(*position)
+                    .snap_to_window_with_margin(px(4.0))
+                    .child(
+                        div()
+                            .debug_selector(|| "item-context-menu".into())
+                            .occlude()
+                            .p(px(6.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(rgb(self.theme.border))
+                            .bg(rgb(self.theme.panel))
+                            .shadow_md()
+                            .on_mouse_down_out(cx.listener(
+                                |this, event: &gpui::MouseDownEvent, _, cx| {
+                                    this.item_menu = None;
+                                    if event.button == gpui::MouseButton::Left {
+                                        cx.stop_propagation();
+                                    }
+                                    cx.notify();
+                                },
+                            ))
+                            .child(self.item_actions(item, true, cx)),
+                    )
+            }))
+    }
+
+    fn open_item_menu(
+        &mut self,
+        index: usize,
+        position: Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self.state.items.get(index) else {
+            return;
+        };
+        if self.queries.pending || (!item.pinned && !is_pinnable_item(item)) {
+            return;
+        }
+        self.state.actions_panel_open = false;
+        self.state.selected_index = index;
+        self.state.locked_item_id = Some(item.id.clone());
+        self.state.locked_home_pinned = self
+            .is_home_grid_active(cx)
+            .then(|| index >= self.visible_recent_count());
+        self.item_menu = Some((position, item.clone()));
+        cx.notify();
+    }
+
+    /// Keyboard actions and the pointer menu use identical targets and rules.
+    fn item_actions(
+        &self,
+        item: &SearchItem,
+        vertical: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let pin_label = if item.pinned {
+            "取消固定"
+        } else {
+            "固定到「已固定」"
+        };
+        let pin_item = item.clone();
+        let remove_item = item.clone();
+        let action = |name: &'static str, label: &'static str| {
+            div()
+                .id(gpui::SharedString::from(format!("{name}:{}", item.id.0)))
+                .role(gpui::Role::Button)
+                .aria_label(label)
+                .debug_selector(move || name.into())
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(5.0))
+                .cursor_pointer()
+                .text_xs()
+                .child(label)
+        };
+        div()
+            .flex()
+            .when(vertical, |buttons| buttons.flex_col())
+            .flex_shrink_0()
+            .gap(px(6.0))
+            .child(
+                action("act-pin", pin_label)
+                    .bg(rgb(crate::theme::BLUE))
+                    .text_color(rgb(crate::theme::ON_BUTTON))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.item_menu = None;
+                        this.toggle_pin_item(pin_item.clone(), cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                action("act-rm-hist", "移出最近使用")
+                    .bg(rgb(crate::theme::DANGER_BUTTON))
+                    .text_color(rgb(crate::theme::DANGER_TEXT))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.item_menu = None;
+                        this.remove_history_item(remove_item.clone(), cx);
+                        cx.notify();
+                    })),
+            )
+    }
+
+    /// Start one timer per distinct search message, not per frame or icon refresh.
+    pub(super) fn update_search_feedback(&mut self, cx: &mut Context<Self>) {
+        let Some(message) = self
+            .state
+            .status_message
+            .as_ref()
+            .filter(|_| self.is_visible() && self.state.view == LauncherView::Search)
+        else {
+            self.search_feedback = None;
+            return;
+        };
+        if self
+            .search_feedback
+            .as_ref()
+            .is_some_and(|(shown, _)| shown == message)
+        {
+            return;
+        }
+        let timer = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(4))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some((shown, _)) = this.search_feedback.take()
+                    && this.state.status_message.as_ref() == Some(&shown)
+                {
+                    this.state.status_message = None;
+                    cx.notify();
+                }
+            });
+        });
+        self.search_feedback = Some((message.clone(), timer));
     }
 
     fn render_grid_card(
@@ -1163,59 +1058,11 @@ impl LauncherWindow {
         item: &SearchItem,
         global_idx: usize,
         card_prefix: &'static str,
-        pin_prefix: &'static str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let selected = global_idx == self.state.selected_index;
         let item_activate = item.clone();
-        let item_pin = item.clone();
-        let show_pin_control = item.pinned || is_pinnable_item(item);
         let card_selector = format!("{card_prefix}-{global_idx}");
-        let pin_selector = format!("{pin_prefix}-{global_idx}");
-
-        let shortcut_el = if global_idx < 9 {
-            div()
-                .text_size(px(10.0))
-                .text_color(rgb(self.theme.secondary))
-                .child(grid_key_badge(global_idx + 1))
-                .into_any_element()
-        } else {
-            div().w(px(1.0)).into_any_element()
-        };
-
-        let pin_el = if show_pin_control {
-            let pin_aria = if item.pinned {
-                format!("取消固定 {}", single_line(&item.title))
-            } else {
-                format!("固定 {}", single_line(&item.title))
-            };
-            div()
-                .id(gpui::SharedString::from(format!(
-                    "{pin_prefix}:{}",
-                    item.id.0
-                )))
-                .role(gpui::Role::Button)
-                .aria_label(pin_aria)
-                .debug_selector(move || pin_selector.clone())
-                .block_mouse_except_scroll()
-                .px(px(3.0))
-                .rounded(px(4.0))
-                .cursor_pointer()
-                .text_size(px(11.0))
-                .text_color(rgb(if item.pinned {
-                    self.theme.warning
-                } else {
-                    self.theme.secondary
-                }))
-                .on_click(cx.listener(move |this, _, _window, cx| {
-                    cx.stop_propagation();
-                    this.toggle_pin_item(item_pin.clone(), cx);
-                }))
-                .child(if item.pinned { "★" } else { "☆" })
-                .into_any_element()
-        } else {
-            div().w(px(1.0)).into_any_element()
-        };
 
         let hover_bg = rgb(self.theme.card);
         div()
@@ -1233,7 +1080,8 @@ impl LauncherWindow {
             .flex()
             .flex_col()
             .items_center()
-            .justify_between()
+            .justify_center()
+            .gap(px(6.0))
             .p(px(5.0))
             .rounded(px(10.0))
             .cursor_pointer()
@@ -1243,23 +1091,18 @@ impl LauncherWindow {
                 self.theme.canvas
             }))
             .hover(move |s| s.bg(hover_bg))
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    this.open_item_menu(global_idx, event.position, cx);
+                }),
+            )
             .on_click(
                 cx.listener(move |this, event: &gpui::ClickEvent, _window, cx| {
                     if event.click_count() == 1 {
                         this.activate_item(item_activate.clone(), cx);
                     }
                 }),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .h(px(15.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px(px(2.0))
-                    .child(shortcut_el)
-                    .child(pin_el),
             )
             .child(self.render_item_icon(item, 40.0, 10.0))
             .child(

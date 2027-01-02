@@ -63,34 +63,23 @@ impl LauncherWindow {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
         let view = self.state.view;
-        if view == LauncherView::Reminders
-            && let Some(editor) = self.reminder_page.editor.as_mut()
-        {
-            if key == "tab" {
-                editor.step(mods.shift);
-                self.restore_tab_input(cx);
-                cx.notify();
-            } else if key == "enter" && mods.control {
+        if key == "tab" {
+            self.step_field(mods.shift, cx);
+            return;
+        }
+        if view == LauncherView::Reminders && self.reminder_page.editor.is_some() {
+            if key == "enter" {
                 self.save_reminder(cx);
             }
             return;
         }
-        if key == "tab" {
+        if key == "enter" {
             match view {
-                LauncherView::QuickShortcutForm => {
-                    let field = &mut self.state.shortcut_form.active_field;
-                    *field = next_index(*field, 3, mods.shift);
-                }
-                LauncherView::Shortcuts if self.shortcuts.step_field(mods.shift) => {}
-                _ => return,
+                LauncherView::QuickShortcutForm => return self.submit_quick_shortcut(cx),
+                LauncherView::Shortcuts => return self.preview_edit(cx),
+                LauncherView::Diagnostics => return self.submit_hotkey(cx),
+                _ => {}
             }
-            self.restore_tab_input(cx);
-            cx.notify();
-            return;
-        }
-        if view == LauncherView::QuickShortcutForm && key == "enter" {
-            self.submit_quick_shortcut(cx);
-            return;
         }
         if view == LauncherView::Approvals
             && let Some(id) = self.navigation.review.clone()
@@ -143,7 +132,10 @@ impl LauncherWindow {
         if view == LauncherView::Reminders
             && key == "enter"
             && self.navigation.selected.is_none()
-            && !self.search_input.read(cx).text().trim().is_empty()
+            && self
+                .tab_inputs
+                .get(&view)
+                .is_some_and(|draft| !draft.trim().is_empty())
         {
             self.create_quick_reminder(cx);
             return;

@@ -7,22 +7,9 @@ use dotools_protocol::{
 pub(crate) const MISSING_FIELDS: &str = "请填写名称、关键词和网址";
 pub(crate) const HTTPS_ONLY: &str = "网址必须以 https:// 开头";
 
-pub(crate) fn quick_key(number: &str) -> String {
-    if cfg!(target_os = "macos") {
-        format!("⌘{number}")
-    } else {
-        format!("Ctrl+{number}")
-    }
-}
-
 pub(crate) fn footer(view: LauncherView) -> String {
     match view {
-        LauncherView::Search => {
-            format!(
-                "回车执行 · Tab 操作 · {} 快选 · Ctrl+Tab 切页",
-                quick_key("1–9")
-            )
-        }
+        LauncherView::Search => String::new(),
         LauncherView::QuickShortcutForm => "Tab 切换字段 · 回车创建 · Ctrl+Tab 切页".into(),
         LauncherView::Clipboard => "↑↓ 选择 · 回车复制 · PgUp/PgDn 翻页 · Ctrl+Tab 切页".into(),
         LauncherView::Reminders => "↑↓ 选择 · 回车操作 · Ctrl+Tab 切页".into(),

@@ -5,9 +5,7 @@ use super::{
 };
 use chrono::{DateTime, Timelike, Utc};
 use dotools_protocol::{OccurrenceStatus, ReminderOccurrence};
-use gpui::{
-    Context, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, div, px, rgb,
-};
+use gpui::{Context, ParentElement, Styled, div, px, rgb};
 use jiff::{Timestamp, tz::TimeZone};
 use std::collections::HashMap;
 
@@ -113,26 +111,17 @@ pub(super) fn descriptions(
         .collect()
 }
 
-const FIELDS: [&str; 3] = ["提醒标题", "触发时间", "时区"];
+pub(super) const FIELDS: [&str; 3] = ["提醒标题", "触发时间", "时区"];
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Editor {
     existing: Option<(String, u64)>,
     original: Option<[String; 2]>,
-    fields: [String; 3],
-    active: usize,
+    pub(super) fields: [String; 3],
+    pub(super) active: usize,
 }
 
 impl Editor {
-    pub(super) fn input(&self) -> (&'static str, &str) {
-        (FIELDS[self.active], &self.fields[self.active])
-    }
-    pub(super) fn change(&mut self, query: &str) {
-        self.fields[self.active] = query.into();
-    }
-    pub(super) fn step(&mut self, backward: bool) {
-        self.active = super::navigation::next_index(self.active, FIELDS.len(), backward);
-    }
     fn schedule(&self) -> Result<Option<ScheduleSpec>, &'static str> {
         let [_, time, name] = &self.fields;
         if self
@@ -188,14 +177,17 @@ impl LauncherWindow {
         def: Option<&ReminderDefinition>,
         cx: &mut Context<Self>,
     ) {
-        if self.search_input.read(cx).is_composing() {
+        if self.is_composing(cx) {
             return;
         }
         let mut editor = Editor {
             existing: None,
             original: None,
             fields: [
-                self.search_input.read(cx).text().to_owned(),
+                self.tab_inputs
+                    .get(&LauncherView::Reminders)
+                    .cloned()
+                    .unwrap_or_default(),
                 "30m".into(),
                 "Local".into(),
             ],
@@ -239,7 +231,7 @@ impl LauncherWindow {
         let Some(editor) = self.reminder_page.editor.clone() else {
             return;
         };
-        if self.reminder_page.busy || self.search_input.read(cx).is_composing() {
+        if self.reminder_page.busy || self.is_composing(cx) {
             return;
         }
         let title = editor.fields[0].trim().to_owned();
@@ -279,7 +271,8 @@ impl LauncherWindow {
                 match result {
                     Ok(Ok(def)) => {
                         if this.reminder_page.editor.as_ref() == Some(&editor)
-                            && !this.search_input.read(cx).is_composing()
+                            && !(this.state.view == LauncherView::Reminders
+                                && this.is_composing(cx))
                         {
                             if editor.existing.is_none() {
                                 this.tab_inputs.remove(&LauncherView::Reminders);
@@ -321,44 +314,13 @@ impl LauncherWindow {
             .child(if editor.existing.is_some() {
                 "编辑提醒 · 时间不变时保留原计划"
             } else {
-                "新建提醒 · 点击字段后在顶部输入"
+                "新建提醒 · Tab 切换字段，回车保存"
             })
             .child(div().text_xs().text_color(rgb(self.theme.secondary)).child(
                 "一次 YYYY-MM-DD HH:MM　每天 HH:MM　相对分钟 30m　时区 Local、UTC 或 Asia/Shanghai",
             ));
-        for (idx, label) in FIELDS.into_iter().enumerate() {
-            body = body.child(
-                div()
-                    .id(("rem-field", idx))
-                    .debug_selector(|| format!("rem-field-{idx}"))
-                    .role(gpui::Role::Button)
-                    .aria_label(format!("编辑{label} {}", editor.fields[idx]))
-                    .flex()
-                    .gap(px(12.))
-                    .p(px(8.))
-                    .rounded(px(5.))
-                    .cursor_pointer()
-                    .bg(rgb(if editor.active == idx {
-                        self.theme.highlight
-                    } else {
-                        self.theme.field
-                    }))
-                    .child(label)
-                    .child(
-                        div()
-                            .truncate()
-                            .min_w_0()
-                            .flex_1()
-                            .child(editor.fields[idx].clone()),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(editor) = this.reminder_page.editor.as_mut() {
-                            editor.active = idx;
-                            this.restore_tab_input(cx);
-                            cx.notify();
-                        }
-                    })),
-            );
+        for idx in 0..FIELDS.len() {
+            body = body.child(self.render_field(format!("rem-field-{idx}"), idx, cx));
         }
         let mut row = div().flex().gap(px(7.));
         for (label, time) in [
@@ -371,10 +333,14 @@ impl LauncherWindow {
                 label,
                 cx,
                 move |this, cx| {
-                    if let Some(editor) = this.reminder_page.editor.as_mut() {
+                    if !this.is_composing(cx)
+                        && let Some(editor) = this.reminder_page.editor.as_mut()
+                    {
                         editor.active = 1;
-                        editor.change(time);
-                        this.restore_tab_input(cx);
+                        editor.fields[1] = time.into();
+                        this.inline_fields[1]
+                            .input
+                            .update(cx, |input, cx| input.restore_draft(time.into(), cx));
                         cx.notify();
                     }
                 },

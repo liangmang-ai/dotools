@@ -6,8 +6,8 @@ use dotools_protocol::{
 /// Number of icon tiles per row in the empty-state launcher home grid (uTools / ZTools style).
 pub const HOME_GRID_COLS: usize = 8;
 
-/// Maximum number of "最近使用" tiles shown before clicking "展开".
-pub const HOME_RECENT_COLLAPSED_LIMIT: usize = 16;
+/// Recent launches occupy at most two rows. Pins are listed independently.
+pub const HOME_RECENT_LIMIT: usize = 2 * HOME_GRID_COLS;
 
 /// Returns whether an item can be newly pinned to the Home grid / top of search.
 /// Dynamic calculator results and built-in generator commands are excluded (#95).
@@ -581,7 +581,7 @@ impl LauncherState {
         self.lifecycle = LifecycleTier::Visible;
     }
 
-    /// Resets transient launcher state on reopen so users always land on a clean search bar.
+    /// Reset search state on reopen. Only explicit cancellation or submission clears a draft.
     pub fn reset_for_reopen(&mut self) {
         self.lifecycle = LifecycleTier::Visible;
         self.view = LauncherView::Search;
@@ -592,7 +592,6 @@ impl LauncherState {
         self.selected_index = 0;
         self.locked_item_id = None;
         self.locked_home_pinned = None;
-        self.shortcut_form = ShortcutFormState::default();
     }
 
     pub fn tick_lifecycle(&mut self, now: Instant) -> bool {

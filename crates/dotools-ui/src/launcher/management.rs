@@ -9,9 +9,7 @@ use dotools_protocol::{
     ActionSpec, DomainError, DomainResult, ErrorCode, PluginManifest, PluginOrigin, PluginRecord,
     PluginRevisionRecord, PluginStatus, TriggerSpec,
 };
-use gpui::{
-    Context, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, div, px, rgb,
-};
+use gpui::{Context, ParentElement, Styled, div, px, rgb};
 
 const PAGE_SIZE: u64 = 10;
 
@@ -19,7 +17,7 @@ const PAGE_SIZE: u64 = 10;
 pub(super) struct ShortcutManager {
     rows: Vec<PluginRecord>,
     trash: bool,
-    editor: Option<Editor>,
+    pub(super) editor: Option<Editor>,
     history: Option<History>,
     review: Option<Review>,
     pub(super) busy: bool,
@@ -31,11 +29,11 @@ struct History {
     newest: u64,
 }
 
-struct Editor {
+pub(super) struct Editor {
     row: PluginRecord,
     original: PluginManifest,
-    fields: Vec<(&'static str, String)>,
-    active: usize,
+    pub(super) fields: Vec<(&'static str, String)>,
+    pub(super) active: usize,
 }
 
 impl Editor {
@@ -115,35 +113,12 @@ struct Review {
 }
 
 impl ShortcutManager {
-    pub(super) fn step_field(&mut self, backward: bool) -> bool {
-        if self.review.is_some() {
-            return false;
-        }
-        let Some(editor) = &mut self.editor else {
-            return false;
-        };
-        editor.active = super::navigation::next_index(editor.active, editor.fields.len(), backward);
-        true
+    pub(super) fn showing_list(&self) -> bool {
+        self.editor.is_none() && self.review.is_none() && self.history.is_none()
     }
 
-    pub(super) fn input_value(&self) -> Option<String> {
-        if self.review.is_some() || self.history.is_some() {
-            return Some(String::new());
-        }
-        self.editor
-            .as_ref()
-            .map(|editor| editor.fields[editor.active].1.clone())
-    }
-
-    pub(super) fn set_field(&mut self, value: &str) -> bool {
-        if self.review.is_some() || self.history.is_some() {
-            return true;
-        }
-        if let Some(editor) = &mut self.editor {
-            editor.fields[editor.active].1 = value.to_owned();
-            return true;
-        }
-        false
+    pub(super) fn editing(&self) -> bool {
+        self.editor.is_some() && self.review.is_none()
     }
 }
 
@@ -184,7 +159,7 @@ impl LauncherWindow {
         }
     }
 
-    fn update_manager(&self, cx: &mut Context<Self>) {
+    fn update_manager(&mut self, cx: &mut Context<Self>) {
         if self.state.view == LauncherView::Shortcuts {
             self.restore_tab_input(cx);
         }
@@ -321,6 +296,25 @@ impl LauncherWindow {
         .detach();
     }
 
+    pub(super) fn preview_edit(&mut self, cx: &mut Context<Self>) {
+        if self.shortcuts.busy || !self.shortcuts.editing() || self.is_composing(cx) {
+            return;
+        }
+        if let Some(editor) = &self.shortcuts.editor {
+            match editor.candidate() {
+                Ok(candidate) => self.review_change(
+                    editor.row.clone(),
+                    ShortcutChange::Edit(Box::new(candidate)),
+                    cx,
+                ),
+                Err(e) => {
+                    self.state.status_message = Some(format!("检查输入 ({})", e.message));
+                    cx.notify();
+                }
+            }
+        }
+    }
+
     pub(super) fn render_shortcuts(&self, cx: &mut Context<Self>) -> gpui::Div {
         let view = div()
             .text_color(rgb(self.theme.primary))
@@ -367,60 +361,15 @@ impl LauncherWindow {
             let mut form = view.child(
                 bar()
                     .child(label(format!(
-                        "编辑 {} · 点击字段后在顶部修改",
+                        "编辑 {} · 回车检查修改",
                         quote(&editor.row.id)
                     )))
                     .child(back(cx)),
             );
-            for (idx, (name, value)) in editor.fields.iter().enumerate() {
-                form = form.child(
-                    bar()
-                        .id(("manage-field", idx))
-                        .role(gpui::Role::Button)
-                        .aria_label(format!("编辑{name}"))
-                        .debug_selector(|| format!("manage-field-{idx}"))
-                        .px(px(10.))
-                        .py(px(8.))
-                        .rounded(px(5.))
-                        .cursor_pointer()
-                        .bg(rgb(if idx == editor.active {
-                            self.theme.highlight
-                        } else {
-                            self.theme.field
-                        }))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(self.theme.accent))
-                                .child(*name),
-                        )
-                        .child(label(quote(value)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(editor) = &mut this.shortcuts.editor {
-                                editor.active = idx;
-                                this.update_manager(cx);
-                            }
-                        })),
-                );
+            for idx in 0..editor.fields.len() {
+                form = form.child(self.render_field(format!("manage-field-{idx}"), idx, cx));
             }
-            return form.child(button("preview-edit", "检查修改", cx, |this, cx| {
-                if this.search_input.read(cx).is_composing() {
-                    return;
-                }
-                if let Some(editor) = &this.shortcuts.editor {
-                    match editor.candidate() {
-                        Ok(candidate) => this.review_change(
-                            editor.row.clone(),
-                            ShortcutChange::Edit(Box::new(candidate)),
-                            cx,
-                        ),
-                        Err(e) => {
-                            this.state.status_message = Some(format!("检查输入 ({})", e.message));
-                            cx.notify();
-                        }
-                    }
-                }
-            }));
+            return form.child(button("preview-edit", "检查修改", cx, Self::preview_edit));
         }
         if let Some(history) = &self.shortcuts.history {
             let mut controls = bar()

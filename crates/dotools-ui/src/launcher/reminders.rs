@@ -85,14 +85,14 @@ impl LauncherWindow {
     }
 
     pub(super) fn create_quick_reminder(&mut self, cx: &mut Context<Self>) {
-        if self.reminder_page.busy || self.search_input.read(cx).is_composing() {
+        if self.reminder_page.busy || self.is_composing(cx) {
             return;
         }
         self.reminder_page.busy = true;
         let req_gen = self.view_generation;
         cx.notify();
         let submitted = self.tab_inputs.get(&LauncherView::Reminders).cloned();
-        let raw = self.search_input.read(cx).text().trim().to_string();
+        let raw = submitted.as_deref().unwrap_or_default().trim().to_owned();
         let title = if raw.is_empty() {
             "站起来喝水休息".to_string()
         } else {
@@ -122,7 +122,8 @@ impl LauncherWindow {
                         if this.tab_inputs.get(&LauncherView::Reminders) == submitted.as_ref() {
                             this.tab_inputs.remove(&LauncherView::Reminders);
                             if this.state.view == LauncherView::Reminders
-                                && !this.search_input.read(cx).is_composing()
+                                && this.reminder_page.editor.is_none()
+                                && !this.is_composing(cx)
                             {
                                 this.restore_tab_input(cx);
                             }
@@ -188,7 +189,19 @@ impl LauncherWindow {
                 )
                 .child(controls::button("rem-refresh", "刷新", cx, |this, cx| {
                     this.refresh_reminders_async(cx)
-                }))
+                })),
+        );
+        container = container.child(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    self.render_field("rem-quick-title", 0, cx)
+                        .flex_1()
+                        .min_w_0(),
+                )
                 .child(controls::button(
                     "rem-new",
                     "指定时间或周期",
@@ -256,7 +269,7 @@ impl LauncherWindow {
                     .p(px(16.0))
                     .text_sm()
                     .text_color(rgb(self.theme.secondary))
-                    .child("暂无活跃提醒 — 可在顶部输入标题点「+ 10分钟后提醒」，或直接对话 AI 通过 MCP 创建。"),
+                    .child("暂无活跃提醒。输入标题按回车可创建 10 分钟后提醒。"),
             );
         } else {
             let mut list = controls::scroll("reminder-scroll")

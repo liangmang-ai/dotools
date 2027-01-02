@@ -249,7 +249,7 @@ fn backspace_then_escape_clears_the_query_before_hiding(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
-fn blur_hides_the_window_except_during_composition_or_when_pinned(cx: &mut TestAppContext) {
+fn blur_hides_the_window_after_each_activation(cx: &mut TestAppContext) {
     let (launcher, cx) = setup(cx);
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
@@ -260,33 +260,61 @@ fn blur_hides_the_window_except_during_composition_or_when_pinned(cx: &mut TestA
         launcher.update(cx, |view, cx| view.on_window_shown(window, cx));
     });
     cx.run_until_parked();
-    let pin = cx.debug_bounds("pin-window").unwrap().center();
-    cx.simulate_click(pin, Default::default());
     cx.deactivate_window();
-    assert!(launcher.read_with(cx, |view, _| view.is_visible()));
-    cx.update(|window, _| window.activate_window());
-    cx.run_until_parked();
-    cx.simulate_click(pin, Default::default());
-    launcher.update(cx, |view, cx| {
-        view.search_input.update(cx, |input, _| {
-            input
-                .buffer
-                .replace_and_mark_text_in_utf16_range(None, "ni", None);
-        });
-    });
-    cx.deactivate_window();
-    assert!(launcher.read_with(cx, |view, _| view.is_visible()));
+    assert!(!launcher.read_with(cx, |view, _| view.is_visible()));
 }
 
 #[gpui::test]
-fn toggle_raises_an_inactive_pinned_window_then_hides_it_once_active(cx: &mut TestAppContext) {
+fn blur_cancels_preedit_and_hides_without_waiting_for_ime(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler;
+
     let (launcher, cx) = setup(cx);
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
-    let pin = cx.debug_bounds("pin-window").unwrap().center();
-    cx.simulate_click(pin, Default::default());
-    cx.deactivate_window();
+    cx.simulate_input("saved");
+    let input = launcher.read_with(cx, |view, _| view.search_input.clone());
+    cx.update(|window, cx| {
+        input.update(cx, |input, cx| {
+            input.replace_and_mark_text_in_range(None, "ni", None, window, cx)
+        })
+    });
+    cx.run_until_parked();
+    assert!(input.read_with(cx, |input, _| input.is_composing()));
     assert!(launcher.read_with(cx, |view, _| view.is_visible()));
+    cx.deactivate_window();
+    assert!(!launcher.read_with(cx, |view, _| view.is_visible()));
+    input.read_with(cx, |input, _| {
+        assert!(!input.is_composing());
+        assert_eq!(input.text(), "saved");
+    });
+    // A delayed unmark must not publish the discarded preedit as a new search.
+    let epoch = launcher.read_with(cx, |view, _| view.activation_epoch);
+    cx.update(|window, cx| {
+        input.update(cx, |input, cx| input.unmark_text(window, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        launcher.read_with(cx, |view, _| view.activation_epoch),
+        epoch
+    );
+    cx.update(|window, cx| {
+        window.activate_window();
+        launcher.update(cx, |view, cx| view.on_window_shown(window, cx));
+    });
+    cx.run_until_parked();
+    input.read_with(cx, |input, _| {
+        assert!(!input.is_composing());
+        assert_eq!(input.text(), "");
+    });
+}
+
+#[gpui::test]
+fn toggle_raises_a_hidden_window_then_hides_it_once_active(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.deactivate_window();
+    assert!(!launcher.read_with(cx, |view, _| view.is_visible()));
     assert!(!cx.update(|window, _| window.is_window_active()));
     let toggle = |cx: &mut VisualTestContext| {
         cx.update(|window, cx| {
@@ -368,7 +396,7 @@ fn a_matching_foreground_window_does_not_authorize_synthetic_input() {
 }
 
 #[gpui::test]
-fn pinned_success_and_failed_activation_keep_the_window_open(cx: &mut TestAppContext) {
+fn failed_activation_keeps_the_window_open(cx: &mut TestAppContext) {
     let (launcher, cx) = setup(cx);
     launcher.read_with(cx, |view, _| {
         view.service
@@ -383,20 +411,8 @@ fn pinned_success_and_failed_activation_keep_the_window_open(cx: &mut TestAppCon
     });
     cx.simulate_input("edit");
     settle_query(cx);
-    let pin = cx.debug_bounds("pin-window").unwrap().center();
-    cx.simulate_click(pin, Default::default());
-    cx.simulate_keystrokes("enter");
-    wait_for(&launcher, cx, |view| {
-        view.state
-            .status_message
-            .as_deref()
-            .is_some_and(|s| s.starts_with("已启动"))
-    });
-    assert!(launcher.read_with(cx, |view, _| view.is_visible()));
-
-    cx.simulate_click(pin, Default::default());
+    assert!(cx.debug_bounds("pin-window").is_none());
     launcher.update(cx, |view, _| {
-        assert!(!view.window_pinned);
         view.state.items[0].primary_action = dotools_protocol::ActionSpec::RunPlugin {
             plugin_id: "missing".into(),
             input: None,
@@ -537,6 +553,15 @@ fn hotkey_conflict_offers_a_replacement_in_diagnostics(cx: &mut TestAppContext) 
         view.read_with(cx, |v, _| v.state.view),
         LauncherView::Diagnostics
     );
+    assert!(cx.debug_bounds("launcher-input").is_none());
+    assert!(cx.debug_bounds("hotkey-input").is_some());
+    cx.simulate_input("K");
+    cx.simulate_keystrokes("enter");
+    view.read_with(cx, |v, app| {
+        assert_eq!(v.active_input().unwrap().read(app).text(), "K");
+        assert!(v.service.launcher_hotkey_ui().unwrap().is_none());
+    });
+    cx.simulate_keystrokes("ctrl-a");
     cx.simulate_input("Ctrl+Shift+K");
     let save = cx.debug_bounds("hotkey-save").unwrap().center();
     cx.simulate_click(save, Default::default());
@@ -652,7 +677,6 @@ async fn service_updates_pins_and_history_without_a_manual_refresh(cx: &mut Test
 fn held_enter_repeated_submits_and_double_clicks_do_not_relaunch(cx: &mut TestAppContext) {
     let (launcher, cx) = setup(cx);
     launcher.update(cx, |view, _| {
-        view.window_pinned = true;
         view.service
             .index_discovered_apps(&[DiscoveredApp {
                 app_id: "Note".into(),
@@ -674,6 +698,12 @@ fn held_enter_repeated_submits_and_double_clicks_do_not_relaunch(cx: &mut TestAp
     cx.simulate_keystrokes("enter enter enter");
     wait_for(&launcher, cx, |v| v.activating.is_empty());
     cx.read(|app| assert_eq!(app.global::<Fixture>().launches.try_iter().count(), 1));
+    assert!(!launcher.read_with(cx, |view, _| view.is_visible()));
+    cx.update(|window, cx| {
+        launcher.update(cx, |view, cx| view.on_window_shown(window, cx));
+    });
+    cx.simulate_input("note");
+    settle_query(cx);
     let position = cx.debug_bounds("search-row-0").unwrap().center();
     cx.simulate_click(position, Default::default());
     wait_for(&launcher, cx, |v| v.activating.is_empty());
@@ -736,7 +766,7 @@ fn old_calculator_pins_are_excluded_when_reloading_the_index(cx: &mut TestAppCon
 }
 
 #[gpui::test]
-fn invalid_form_and_long_status_keep_localized_keys_visible(cx: &mut TestAppContext) {
+fn invalid_form_and_long_search_feedback_fit_the_window(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx);
     view.update(cx, |v, cx| {
         v.switch_view(LauncherView::QuickShortcutForm, cx)
@@ -757,19 +787,10 @@ fn invalid_form_and_long_status_keep_localized_keys_visible(cx: &mut TestAppCont
         cx.notify();
     });
     cx.run_until_parked();
-    let footer = cx.debug_bounds("status-bar").unwrap();
-    let message = cx.debug_bounds("footer-message").unwrap();
-    let keys = cx.debug_bounds("footer-keys").unwrap();
-    assert!(message.right() <= keys.left());
-    assert!(keys.right() <= footer.right() && keys.bottom() <= footer.bottom());
-    assert!(footer.bottom() <= px(480.));
-    let expected = if cfg!(target_os = "macos") {
-        "⌘1"
-    } else {
-        "Ctrl+1"
-    };
-    assert_eq!(crate::labels::quick_key("1"), expected);
-    assert!(crate::labels::footer(LauncherView::Search).contains(expected));
+    assert!(cx.debug_bounds("status-bar").is_none());
+    assert!(cx.debug_bounds("footer-keys").is_none());
+    let message = cx.debug_bounds("search-feedback").unwrap();
+    assert!(message.right() <= px(720.) && message.bottom() <= px(480.));
 }
 
 #[gpui::test]
@@ -788,7 +809,8 @@ fn tab_shortcuts_walk_fields_and_restore_queries(cx: &mut TestAppContext) {
     cx.simulate_input("https://example.org");
     cx.simulate_keystrokes("shift-tab");
     view.read_with(cx, |v, app| {
-        assert_eq!(v.search_input.read(app).text(), "keyword");
+        assert_eq!(v.active_input().unwrap().read(app).text(), "keyword");
+        assert_eq!(v.search_input.read(app).text(), "query");
         assert_eq!(v.state.shortcut_form.name, "Name");
         assert_eq!(v.state.shortcut_form.url, "https://example.org");
     });
@@ -845,7 +867,7 @@ pub(super) fn settle_query(cx: &mut VisualTestContext) {
 }
 
 #[gpui::test]
-fn search_debounce_supersedes_prior_input_and_prevents_stale_activation(cx: &mut TestAppContext) {
+fn changing_tabs_cancels_enter_queued_during_search_debounce(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx);
     cx.simulate_input("=1+2");
     assert!(view.read_with(cx, |v, _| v.state.items.is_empty()));
@@ -865,8 +887,10 @@ fn search_debounce_supersedes_prior_input_and_prevents_stale_activation(cx: &mut
     cx.executor().advance_clock(Duration::from_millis(100));
     cx.run_until_parked();
     view.read_with(cx, |v, _| {
-        assert!(v.state.items.is_empty() && v.state.view == LauncherView::Clipboard)
+        assert!(v.state.items.is_empty() && v.state.view == LauncherView::Clipboard);
+        assert!(v.activating.is_empty());
     });
+    cx.read(|app| assert_eq!(app.global::<Fixture>().clipboard.read_text().unwrap(), None));
 }
 
 #[gpui::test]
@@ -939,4 +963,34 @@ fn reveal_resyncs_layout_after_the_platform_restores_initial_bounds(cx: &mut Tes
     });
     cx.run_until_parked();
     assert_eq!(cx.update(|win, _| win.viewport_size()), desired);
+}
+
+#[gpui::test]
+fn reopen_resumes_a_reminder_editor_until_explicit_cancellation(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    view.update(cx, |v, cx| v.switch_view(LauncherView::Reminders, cx));
+    cx.simulate_input("Dinner");
+    view.update(cx, |v, cx| v.open_reminder_editor(None, cx));
+    cx.simulate_keystrokes("tab ctrl-a");
+    cx.simulate_input("19:45");
+    reopen_after_long_hide(&view, cx);
+    view.read_with(cx, |v, app| {
+        assert_eq!(v.state.view, LauncherView::Reminders);
+        assert_eq!(v.active_input().unwrap().read(app).text(), "19:45");
+    });
+    cx.simulate_keystrokes("enter");
+    wait_for(&view, cx, |v| v.reminder_page.items.len() == 1);
+    cx.simulate_keystrokes("down ctrl-enter ctrl-a");
+    cx.simulate_input("Tea");
+    reopen_after_long_hide(&view, cx);
+    view.read_with(cx, |v, app| {
+        assert_eq!(v.state.view, LauncherView::Reminders);
+        assert_eq!(v.active_input().unwrap().read(app).text(), "Tea");
+    });
+    cx.simulate_keystrokes("escape");
+    reopen_after_long_hide(&view, cx);
+    view.read_with(cx, |v, _| {
+        assert!(v.reminder_page.editor.is_none());
+        assert_eq!(v.state.view, LauncherView::Search);
+    });
 }

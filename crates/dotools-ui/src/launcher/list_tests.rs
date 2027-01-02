@@ -16,7 +16,7 @@ fn scroll_to_end(cx: &mut VisualTestContext, panel: &'static str) {
 }
 
 #[gpui::test]
-fn keyboard_selection_and_actions_stay_visible_above_the_footer(cx: &mut TestAppContext) {
+fn keyboard_selection_and_actions_stay_visible_without_footer(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx);
     let apps: Vec<_> = (1..=9)
         .map(|i| DiscoveredApp {
@@ -36,17 +36,24 @@ fn keyboard_selection_and_actions_stay_visible_above_the_footer(cx: &mut TestApp
     view.read_with(cx, |view, _| assert_eq!(view.state.selected_index, 8));
     let last = cx.debug_bounds("search-row-8").unwrap();
     let actions = cx.debug_bounds("search-actions").unwrap();
-    let footer = cx.debug_bounds("status-bar").unwrap();
+    assert!(cx.debug_bounds("status-bar").is_none());
     assert!(
         last.bottom() <= actions.top(),
         "last {last:?} actions {actions:?}"
     );
-    assert!(actions.bottom() <= footer.top(), "{actions:?} {footer:?}");
-    assert!(footer.bottom() <= px(480.));
+    assert!(actions.bottom() <= px(480.));
     cx.simulate_keystrokes("escape down");
     let first = cx.debug_bounds("search-row-0").unwrap();
     assert!(first.top() >= cx.debug_bounds("search-scroll").unwrap().top());
+    // All nine results fit the normal search window. Restrict its viewport
+    // before testing the reveal-first guard for manual scrolling.
+    cx.simulate_resize(gpui::size(px(720.), px(260.)));
+    cx.run_until_parked();
     scroll_to_end(cx, "search-scroll");
+    assert!(
+        cx.debug_bounds("search-row-0").unwrap().top()
+            < cx.debug_bounds("search-scroll").unwrap().top()
+    );
     cx.simulate_keystrokes("enter");
     assert!(view.read_with(cx, |view, _| view.is_visible()));
     assert!(
@@ -445,6 +452,6 @@ fn absolute_reminder_uses_the_selected_zone_and_detects_revision_conflicts(
                 .unwrap()
                 .contains("记录已更新")
         );
-        assert_eq!(v.search_input.read(app).text(), "Stale edit");
+        assert_eq!(v.active_input().unwrap().read(app).text(), "Stale edit");
     });
 }
