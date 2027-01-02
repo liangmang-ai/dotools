@@ -883,3 +883,24 @@ fn continuous_phrases_rank_above_ordered_and_reversed_terms() {
         assert_eq!(names, [phrase, ordered, reversed], "{query}");
     }
 }
+
+#[test]
+fn disabled_triggers_do_not_displace_live_exact_matches_or_steal_partial_queries() {
+    let mut index = SearchIndex::default();
+    index.register_disabled_keywords(["dtqa8427".into()]);
+    let mut rows = vec![file_item(Path::new("DotoolsQA_notes_8427.txt"), false)];
+    assert!(index.guard_disabled_keyword(" DTQA8427 ", &mut rows));
+    assert!(!index.guard_disabled_keyword("dtqa842", &mut rows));
+    let exact = file_item(Path::new("dtqa8427"), false);
+    rows.push(exact.clone());
+    assert!(!index.guard_disabled_keyword("dtqa8427", &mut rows));
+    assert_eq!(rows[0], exact);
+    rows[0].stale = true;
+    assert!(index.guard_disabled_keyword("dtqa8427", &mut rows));
+    index.upsert(file_item(Path::new("manual"), false), &["dtqa8427".into()]);
+    let mut rows = index.search("dtqa8427", 8);
+    assert!(!index.guard_disabled_keyword("dtqa8427", &mut rows));
+    assert_eq!(rows[0].title, "manual");
+    index.clear_plugins();
+    assert!(!index.guard_disabled_keyword("dtqa8427", &mut []));
+}

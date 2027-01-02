@@ -263,6 +263,7 @@ fn launch_policy_shows_ai_workflow_targets_only_in_local_results() {
     };
     assert!(items[0].launch_preview.is_none());
     assert!(items[0].launch_manifest_digest.is_none());
+    assert!(items[0].shortcut_label.is_none());
     service.index_discovered_apps(&[]).unwrap();
     let refreshed = service.search_local("notebook", 1).unwrap().remove(0);
     assert!(

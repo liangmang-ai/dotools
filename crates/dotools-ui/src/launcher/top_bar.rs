@@ -192,7 +192,7 @@ impl LauncherWindow {
                     .child(tab(
                         "tab-shortcut",
                         crate::messages::shortcuts().into(),
-                        LauncherView::QuickShortcutForm,
+                        self.shortcuts.last_tab(),
                         matches!(
                             self.state.view,
                             LauncherView::QuickShortcutForm | LauncherView::Shortcuts

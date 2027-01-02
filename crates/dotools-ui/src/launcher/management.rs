@@ -21,6 +21,8 @@ pub(super) struct ShortcutManager {
     unreadable: Vec<String>,
     issues: std::collections::HashMap<String, String>,
     app_conflicts: std::collections::HashMap<String, String>,
+    labels: std::collections::HashMap<String, dotools_protocol::ShortcutLabel>,
+    last_management: bool,
     trash: bool,
     pub(super) editor: Option<Editor>,
     history: Option<History>,
@@ -32,6 +34,7 @@ struct History {
     row: PluginRecord,
     entries: Vec<(u64, DomainResult<PluginRevisionRecord>)>,
     newest: u64,
+    expanded: Option<u64>,
 }
 
 pub(super) struct Editor {
@@ -122,9 +125,36 @@ struct Review {
     change: LocalChange,
     title: String,
     details: String,
+    summary: Option<String>,
+    expanded: bool,
 }
 
 impl ShortcutManager {
+    pub(super) fn remember(&mut self, view: LauncherView) {
+        match view {
+            LauncherView::Shortcuts => self.last_management = true,
+            LauncherView::QuickShortcutForm => self.last_management = false,
+            _ => {}
+        }
+    }
+
+    pub(super) fn last_tab(&self) -> LauncherView {
+        if self.last_management {
+            LauncherView::Shortcuts
+        } else {
+            LauncherView::QuickShortcutForm
+        }
+    }
+
+    pub(super) fn open_list(&mut self) {
+        if !self.busy {
+            self.trash = false;
+            self.review = None;
+            self.history = None;
+            // Never discard unsaved editor text to reveal a disabled row.
+        }
+    }
+
     pub(super) fn relabel(&mut self) {
         if let Some(editor) = &mut self.editor {
             let original = Editor::new(editor.row.clone(), editor.original.clone());
@@ -145,6 +175,61 @@ impl ShortcutManager {
 
     pub(super) fn reviewing(&self) -> bool {
         self.review.is_some()
+    }
+}
+
+fn changes(
+    old: &PluginManifest,
+    new: &PluginManifest,
+    old_status: PluginStatus,
+    new_status: PluginStatus,
+) -> String {
+    let mut fields = Vec::new();
+    if old.name != new.name {
+        fields.push(field(crate::messages::name(), Some(old), new, |m| {
+            quote(&m.name)
+        }));
+    }
+    if old.triggers != new.triggers {
+        fields.push(field(crate::messages::triggers(), Some(old), new, |m| {
+            quote(&m.shortcut_label().keywords)
+        }));
+    }
+    if old.action != new.action || old.workflow != new.workflow || old.entry != new.entry {
+        let target = |m: &PluginManifest| m.shortcut_label().destination;
+        if let (Some(from), Some(to)) = (target(old), target(new))
+            && from != to
+        {
+            fields.push(crate::messages::field_change(
+                crate::messages::action(),
+                from,
+                to,
+            ));
+        } else {
+            fields.push(crate::messages::action().into());
+        }
+    }
+    if old.permissions != new.permissions {
+        fields.push(crate::messages::permissions().into());
+    }
+    if old_status != new_status {
+        let display = |status| {
+            if status == PluginStatus::Active {
+                crate::messages::shortcut_enabled_status()
+            } else {
+                crate::messages::shortcut_disabled_status()
+            }
+        };
+        fields.push(format!("{} → {}", display(old_status), display(new_status)));
+    }
+    if fields.is_empty() {
+        if old == new {
+            crate::messages::no_manifest_change().into()
+        } else {
+            crate::messages::other_changes().into()
+        }
+    } else {
+        fields.join(" · ")
     }
 }
 
@@ -176,6 +261,7 @@ fn label(text: impl Into<String>) -> gpui::Div {
 
 impl LauncherWindow {
     pub(super) fn refresh_shortcuts(&mut self) {
+        self.shortcuts.labels.clear();
         self.shortcuts.issues.clear();
         self.shortcuts.app_conflicts.clear();
         self.shortcuts.unreadable.clear();
@@ -183,6 +269,11 @@ impl LauncherWindow {
             Ok(records) => {
                 for record in &records {
                     let checked = self.service.current_manifest_ui(record);
+                    if let Ok(manifest) = &checked {
+                        self.shortcuts
+                            .labels
+                            .insert(record.id.clone(), manifest.shortcut_label());
+                    }
                     if record.origin == PluginOrigin::AiCreated
                         && let Ok(manifest) = &checked
                         && let Ok(Some(app)) = self.service.conflicting_app_ui(manifest)
@@ -230,6 +321,7 @@ impl LauncherWindow {
         if self.shortcuts.busy {
             return true;
         }
+        self.state.status_message = None;
         if self.shortcuts.review.take().is_none() {
             if self.shortcuts.editor.take().is_none() && self.shortcuts.history.take().is_none() {
                 return false;
@@ -241,7 +333,9 @@ impl LauncherWindow {
     }
 
     fn show_history(&mut self, row: PluginRecord, newest: u64, cx: &mut Context<Self>) {
-        let entries = (newest.saturating_sub(PAGE_SIZE - 1).max(1)..=newest)
+        self.state.status_message = None;
+        // Keep the preceding snapshot across page boundaries for comparison.
+        let entries = (newest.saturating_sub(PAGE_SIZE).max(1)..=newest)
             .rev()
             .map(|rev| (rev, self.service.shortcut_revision_ui(&row.id, rev)))
             .collect();
@@ -249,11 +343,13 @@ impl LauncherWindow {
             row,
             entries,
             newest,
+            expanded: None,
         });
         self.update_manager(cx);
     }
 
     fn review_change(&mut self, row: PluginRecord, change: ShortcutChange, cx: &mut Context<Self>) {
+        self.state.status_message = None;
         match self.prepare_review(row, change) {
             Ok(review) => self.shortcuts.review = Some(review),
             Err(e) => {
@@ -267,6 +363,7 @@ impl LauncherWindow {
     fn prepare_review(&self, row: PluginRecord, change: ShortcutChange) -> DomainResult<Review> {
         let before = self.service.inspect_manifest_ui(&row)?;
         let mut after = None;
+        let mut restoration = None;
         let title = match &change {
             ShortcutChange::Edit(m) => {
                 after = Some(m.as_ref().clone());
@@ -280,6 +377,21 @@ impl LauncherWindow {
             ShortcutChange::Restore { revision, .. } => {
                 let snapshot = self.service.shortcut_revision_ui(&row.id, *revision)?;
                 let enabled = snapshot.restore_status() == PluginStatus::Active;
+                // Expanded details stay visible by default if restoring a
+                // different action, platform or grant changes launch behavior.
+                restoration = Some(format!(
+                    "{} · {}",
+                    snapshot
+                        .created_at
+                        .with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d %H:%M"),
+                    changes(
+                        &before,
+                        &snapshot.manifest,
+                        row.status,
+                        snapshot.restore_status()
+                    )
+                ));
                 after = Some(snapshot.manifest);
                 let status = if enabled {
                     crate::messages::shortcut_enabled_status()
@@ -303,9 +415,17 @@ impl LauncherWindow {
             describe(Some(&before), candidate),
         );
         Ok(Review {
-            change: LocalChange::Shortcut(Box::new((row, change))),
             title,
             details,
+            expanded: restoration.is_some()
+                && (before.action != candidate.action
+                    || before.workflow != candidate.workflow
+                    || before.permissions != candidate.permissions
+                    || before.platforms != candidate.platforms
+                    || before.entry != candidate.entry
+                    || before.targets != candidate.targets),
+            summary: restoration,
+            change: LocalChange::Shortcut(Box::new((row, change))),
         })
     }
 
@@ -319,6 +439,7 @@ impl LauncherWindow {
         self.button_focus = None;
         let change = review.change.clone();
         self.shortcuts.busy = true;
+        let generation = self.view_generation;
         cx.notify();
         let svc = self.service.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -339,6 +460,9 @@ impl LauncherWindow {
             let _ = this.update(cx, |this, cx| {
                 this.shortcuts.busy = false;
                 this.shortcuts.review = None;
+                let same_view = this.state.view == LauncherView::Shortcuts
+                    && generation == this.view_generation;
+                let previous = this.state.status_message.clone();
                 match result {
                     Ok(Ok(Some(record))) => {
                         this.shortcuts.editor = None;
@@ -363,6 +487,9 @@ impl LauncherWindow {
                     }
                 }
                 this.refresh_shortcuts();
+                if !same_view {
+                    this.state.status_message = previous;
+                }
                 this.update_manager(cx);
             });
         })
@@ -411,11 +538,33 @@ impl LauncherWindow {
                 }
                 _ => crate::messages::confirm(),
             };
+            let display = match &review.summary {
+                Some(summary) if !review.expanded => summary.clone(),
+                Some(summary) => format!("{summary}\n{}", review.details),
+                None => review.details.clone(),
+            };
             let controls = if self.shortcuts.busy {
                 bar().child(label(crate::messages::updating()))
             } else {
                 bar()
                     .child(back(cx).tab_index(1))
+                    .children(review.summary.as_ref().map(|_| {
+                        button(
+                            "review-more",
+                            if review.expanded {
+                                crate::messages::hide_revision_details()
+                            } else {
+                                crate::messages::revision_details()
+                            },
+                            cx,
+                            |this, cx| {
+                                if let Some(review) = &mut this.shortcuts.review {
+                                    review.expanded = !review.expanded;
+                                    cx.notify();
+                                }
+                            },
+                        )
+                    }))
                     .child(
                         button("confirm-change", action, cx, Self::confirm_change)
                             .aria_keyshortcuts(super::keyboard::CONFIRM_KEYS),
@@ -441,11 +590,11 @@ impl LauncherWindow {
                         div()
                             .id("review-details")
                             .role(gpui::Role::Label)
-                            .aria_label(review.details.clone())
+                            .aria_label(display.clone())
                             .flex_shrink_0()
                             .text_xs()
                             .text_color(rgb(self.theme.secondary))
-                            .child(review.details.clone()),
+                            .child(display),
                     ),
                 )
                 .child(controls);
@@ -467,10 +616,26 @@ impl LauncherWindow {
             ));
         }
         if let Some(history) = &self.shortcuts.history {
+            let id = history.row.id.clone();
             let mut controls = bar()
                 .child(label(crate::messages::history_title(quote(
                     &history.row.name,
                 ))))
+                .child(button(
+                    "copy-shortcut-id",
+                    crate::messages::copy_shortcut_id(),
+                    cx,
+                    move |this, cx| {
+                        this.state.status_message =
+                            Some(match this.service.copy_text_to_clipboard_ui(&id) {
+                                Ok(()) => crate::messages::copied().into(),
+                                Err(error) => {
+                                    crate::messages::copy_error(crate::labels::error(&error))
+                                }
+                            });
+                        cx.notify();
+                    },
+                ))
                 .child(back(cx));
             for (label, newest) in [
                 (
@@ -490,7 +655,14 @@ impl LauncherWindow {
                 }
             }
             let mut list = scroll("shortcut-history").track_scroll(&self.shortcut_focus.scroll);
-            for (index, (rev, result)) in history.entries.iter().enumerate() {
+            list = list.child(
+                div()
+                    .text_xs()
+                    .child(format!("ID · {}", quote(&history.row.id))),
+            );
+            for (index, (rev, result)) in
+                history.entries.iter().take(PAGE_SIZE as usize).enumerate()
+            {
                 let rev = *rev;
                 let entry = match result {
                     Ok(entry) => entry,
@@ -539,10 +711,43 @@ impl LauncherWindow {
                         },
                     ));
                 }
-                let details = crate::messages::permission_preview(
-                    permissions(&entry.manifest),
-                    describe(None, &entry.manifest),
-                );
+                let expanded = history.expanded == Some(rev);
+                row = row.child(button(
+                    format!("revision-detail-{rev}"),
+                    if expanded {
+                        crate::messages::hide_revision_details()
+                    } else {
+                        crate::messages::revision_details()
+                    },
+                    cx,
+                    move |this, cx| {
+                        if let Some(history) = &mut this.shortcuts.history {
+                            history.expanded = (!expanded).then_some(rev);
+                            cx.notify();
+                        }
+                    },
+                ));
+                let previous = history
+                    .entries
+                    .get(index + 1)
+                    .and_then(|(_, r)| r.as_ref().ok());
+                let mut details = match previous {
+                    Some(old) => changes(
+                        &old.manifest,
+                        &entry.manifest,
+                        old.restore_status(),
+                        entry.restore_status(),
+                    ),
+                    None if rev == 1 => crate::messages::initial_revision().into(),
+                    None => crate::messages::revision_unavailable().into(),
+                };
+                if expanded {
+                    details.push('\n');
+                    details.push_str(&crate::messages::permission_preview(
+                        permissions(&entry.manifest),
+                        describe(None, &entry.manifest),
+                    ));
+                }
                 list = list.child(
                     div()
                         .track_focus(&self.shortcut_focus.row(index, cx))
@@ -582,9 +787,12 @@ impl LauncherWindow {
                         crate::messages::delete(),
                         cx,
                         move |this, cx| {
+                            this.state.status_message = None;
                             this.shortcuts.review = Some(Review {
                                 title: crate::messages::unreadable_shortcut(quote(&id)),
                                 details: crate::messages::discard_hint().into(),
+                                summary: None,
+                                expanded: false,
                                 change: LocalChange::Discard(id.clone()),
                             });
                             this.update_manager(cx);
@@ -596,6 +804,11 @@ impl LauncherWindow {
         for record in &self.shortcuts.rows {
             if !record.name.to_lowercase().contains(&filter)
                 && !record.id.to_lowercase().contains(&filter)
+                && !self
+                    .shortcuts
+                    .labels
+                    .get(&record.id)
+                    .is_some_and(|label| label.keywords.to_lowercase().contains(&filter))
             {
                 continue;
             }
@@ -619,6 +832,7 @@ impl LauncherWindow {
             bar()
                 .child(label(crate::messages::manage_filter(title, count)))
                 .child(button("manage-trash", toggle, cx, |this, cx| {
+                    this.state.status_message = None;
                     this.shortcuts.trash = !this.shortcuts.trash;
                     this.refresh_shortcuts();
                     cx.notify();
@@ -647,6 +861,13 @@ impl LauncherWindow {
             PluginOrigin::UserManual if record.modified_by_ai => crate::messages::ai_edited(),
             PluginOrigin::UserManual => crate::messages::manual_creation(),
             PluginOrigin::Community => crate::messages::community(),
+        };
+        let hint = self.shortcuts.labels.get(&record.id);
+        let title = match hint {
+            Some(hint) if !hint.keywords.is_empty() => {
+                format!("{} · {}", quote(&record.name), quote(&hint.keywords))
+            }
+            _ => quote(&record.name),
         };
         let issue = self.shortcuts.issues.get(&record.id);
         let status = match record.status {
@@ -690,6 +911,7 @@ impl LauncherWindow {
                     crate::messages::edit(),
                     cx,
                     move |this, cx| {
+                        this.state.status_message = None;
                         match this.service.inspect_manifest_ui(&r) {
                             Ok(manifest) => {
                                 this.shortcuts.editor = Some(Editor::new(r.clone(), manifest))
@@ -742,11 +964,17 @@ impl LauncherWindow {
             .gap(px(5.))
             .rounded(px(6.))
             .bg(rgb(self.theme.field))
-            .child(bar().child(label(format!(
-                "{} · {}",
-                quote(&record.name),
-                quote(&record.id)
-            ))))
+            .child(bar().child(label(title)))
+            .children(
+                hint.and_then(|hint| hint.destination.as_ref())
+                    .map(|target| {
+                        div()
+                            .text_xs()
+                            .truncate()
+                            .text_color(rgb(self.theme.secondary))
+                            .child(target.clone())
+                    }),
+            )
             .children(
                 record
                     .created_by_client

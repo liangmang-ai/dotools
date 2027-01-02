@@ -53,6 +53,7 @@ fn synthesize_home_item(
         secondary_actions: Vec::new(),
         launch_preview: None,
         launch_manifest_digest: None,
+        shortcut_label: None,
         source_hint: None,
         badge: None,
         pinned,
@@ -118,7 +119,7 @@ impl AppService {
             .collect();
 
         let active_plugin_ids: std::collections::HashSet<String> = self
-            .eligible_active_plugin_manifests()?
+            .eligible_active_plugin_manifests(None)?
             .into_iter()
             .map(|(manifest, _)| manifest.id)
             .collect();

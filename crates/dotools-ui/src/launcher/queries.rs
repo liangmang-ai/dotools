@@ -69,7 +69,7 @@ enum Results {
         recent: Vec<SearchItem>,
         pinned: Vec<SearchItem>,
     },
-    Search(Vec<SearchItem>),
+    Search((Vec<SearchItem>, bool)),
     Clipboard {
         page: ClipboardWindow,
         enabled: bool,
@@ -191,7 +191,7 @@ impl LauncherWindow {
                             return Ok(Results::HomeGrid { recent, pinned });
                         }
                         return service
-                            .search_local(&query, MAX_VISIBLE_SEARCH_ITEMS)
+                            .search_launcher_ui(&query, MAX_VISIBLE_SEARCH_ITEMS)
                             .map(Results::Search);
                     }
                     let load = |start| {
@@ -241,11 +241,16 @@ impl LauncherWindow {
                             view.reveal_selected_item(cx);
                         }
                     }
-                    Ok(Results::Search(items)) => {
+                    Ok(Results::Search((mut items, guard))) => {
                         if view.is_home_grid_active(cx) {
                             view.sync_home_grid_items();
                         } else {
-                            if keep_selection {
+                            if guard {
+                                items.insert(0, super::search::disabled_notice());
+                                items.truncate(MAX_VISIBLE_SEARCH_ITEMS);
+                                view.state.locked_item_id = None;
+                                view.state.selected_index = 0;
+                            } else if keep_selection {
                                 view.state.locked_item_id =
                                     view.state.selected_item().map(|item| item.id.clone());
                             }

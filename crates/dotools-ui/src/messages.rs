@@ -165,6 +165,16 @@ labels! {
     older => "较早", "Older";
     preview_restore => "预览恢复", "Preview restore";
     trash => "回收站", "Trash";
+    disabled_trigger => "此指令已停用", "This shortcut is disabled";
+    manage_trigger => "回车管理指令 · 下移选择其他结果", "Enter to manage · Down to select another result";
+    complete_https => "补全 https://", "Add https://";
+    copy_shortcut_id => "复制 ID", "Copy ID";
+    revision_unavailable => "无法比较上一修订", "Previous revision unavailable for comparison";
+    revision_details => "详情", "Details";
+    hide_revision_details => "收起", "Hide";
+    initial_revision => "初始修订", "Initial revision";
+    no_manifest_change => "内容未变", "Content unchanged";
+    other_changes => "其他属性已变更", "Other properties changed";
     manage => "管理指令", "Manage";
     all_shortcuts => "全部指令", "All shortcuts";
     new_shortcut => "新建指令", "New shortcut";
@@ -520,7 +530,7 @@ messages! {
     unreadable_shortcut(id) => "损坏的指令 · {id}", "Damaged item · {id}";
     history_error(rev, error) => "版本 {rev} 不兼容或不可用，无法恢复（{error}）", "Revision {rev} is incompatible or unavailable and cannot be restored ({error})";
     verify_error(arg1) => "无法核验变更 ({arg1})", "Cannot verify changes ({arg1})";
-    restore_hint(revision, status) => "恢复修订 {revision} 为新版本，恢复后{status}", "Restore revision {revision} as a new version · {status}";
+    restore_hint(revision, status) => "恢复修订 {revision} 将创建新修订，恢复后{status}", "Restore revision {revision} as a new revision · {status}";
     review_details(arg1, arg2, arg3, arg4, arg5) => "{arg1} · {arg2} · 修订 {arg3}\n{arg4}\n{arg5}", "{arg1} · {arg2} · Revision {arg3}\n{arg4}\n{arg5}";
     updated(arg1, arg2) => "已更新 {arg1} · 修订 {arg2}", "Updated {arg1} · Revision {arg2}";
     change_error(arg1) => "变更失败 ({arg1})", "Change failed ({arg1})";
@@ -529,7 +539,7 @@ messages! {
     history_title(arg1) => "历史版本 · {arg1}", "History · {arg1}";
     revision(rev, arg1, arg2) => "修订 {rev} · {arg1} · {arg2}", "Revision {rev} · {arg1} · {arg2}";
     permission_preview(arg1, arg2) => "权限 {arg1}\n{arg2}", "Permissions {arg1}\n{arg2}";
-    manage_filter(title, count) => "{title} · {count} 项 · 顶部可搜索名称或 ID", "{title} · {count} · Search by name or ID";
+    manage_filter(title, count) => "{title} · {count} 项 · 顶部可搜索名称、关键词或 ID", "{title} · {count} · Search name, keyword or ID";
     plugin_summary(kind, source, status, arg1) => "{kind} · {source} · {status} · 修订 {arg1}", "{kind} · {source} · {status} · Revision {arg1}";
     shortcut_error(arg1) => "读取指令失败 ({arg1})", "Cannot read shortcut ({arg1})";
     source_client(arg1) => "来源客户端 {arg1}", "Created by client {arg1}";
