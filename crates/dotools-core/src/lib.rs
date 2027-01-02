@@ -627,6 +627,66 @@ mod tests {
     }
 
     #[test]
+    fn compact_subtractions_are_fallbacks_behind_files_but_full_dates_and_phones_are_not() {
+        use dotools_protocol::ItemKind;
+        let (service, _, _) = make_service(false);
+        let docs = service.storage.paths().root.join("ranges");
+        std::fs::create_dir(&docs).unwrap();
+        let examples = [
+            ("500-1000", "-500"),
+            ("800-1200", "-400"),
+            ("100-2000", "-1900"),
+            ("2024-10", "2014"),
+            ("2000-12", "1988"),
+            ("555-1234", "-679"),
+            ("2024-01", "2023"),
+        ];
+        for (query, expected) in examples {
+            let rows = service.search_local(query, 1).unwrap();
+            assert_eq!(
+                rows.first().map(|r| r.title.as_str()),
+                Some(expected),
+                "{query}"
+            );
+            std::fs::write(docs.join(format!("{query}.txt")), []).unwrap();
+        }
+        service.scan_user_directory(&docs).unwrap();
+        for (query, expected) in examples {
+            assert_eq!(
+                service.search_local(query, 1).unwrap()[0].kind,
+                ItemKind::File
+            );
+            let rows = service.search_local(query, 8).unwrap();
+            assert_eq!(rows[0].kind, ItemKind::File, "{query}");
+            let last = rows.last().unwrap();
+            assert_eq!(last.kind, ItemKind::Calculator);
+            assert_eq!(last.title, expected);
+            assert_eq!(
+                service.search_local(&format!("={query}"), 1).unwrap()[0].kind,
+                ItemKind::Calculator
+            );
+        }
+        for query in [
+            "2024-10-01",
+            "01/15/2024",
+            "2024/10",
+            "+555-1234",
+            "010-12345678",
+            "138-1234-5678",
+            "555-123-4567",
+        ] {
+            assert!(
+                service
+                    .search_local(query, 8)
+                    .unwrap()
+                    .iter()
+                    .all(|r| r.kind != ItemKind::Calculator),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
     fn instant_calculator_and_timestamp_builtins_work() {
         assert_eq!(eval_arithmetic("1 + 2 * (3 + 4)"), Some(15.0));
         // Deep recursion must fail cleanly without stack overflow

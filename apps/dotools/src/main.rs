@@ -524,13 +524,10 @@ fn run_host(
     };
 
     // Background OS application + common user directory Tier-1 indexing (never blocks startup/UI)
-    let index_task = index_dirs.map(|mut index_dirs| {
+    let index_task = index_dirs.map(|index_dirs| {
         let svc = service.clone();
         let rx = shutdown_rx.clone();
-        if let Some(desktop) = dirs::desktop_dir() {
-            index_dirs.insert(0, desktop);
-        }
-        rt.spawn_blocking(move || svc.monitor_indexes(index_dirs, rx))
+        rt.spawn_blocking(move || svc.monitor_indexes(dirs::desktop_dir(), index_dirs, rx))
     });
 
     // Clipboard access can block on another app. Never delay reminder delivery.
