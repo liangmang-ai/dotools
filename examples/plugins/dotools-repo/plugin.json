@@ -1,4 +1,5 @@
 {
+  "$schema": "../../../schema/plugin.v1.json",
   "schema_version": 1,
   "api_version": 1,
   "id": "dotools-repo",

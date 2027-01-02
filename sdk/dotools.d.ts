@@ -137,6 +137,6 @@ export type ViewSpec =
  * Synchronous entrypoint invoked by `dotools-plugin-worker`.
  *
  * @param input User query text after the plugin trigger prefix/keyword.
- * @returns A typed `ViewSpec` rendered natively by DoTools GPUI.
+ * @returns A typed `ViewSpec` serialized in the worker response.
  */
 declare function main(input: string): ViewSpec;

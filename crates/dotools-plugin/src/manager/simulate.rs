@@ -44,9 +44,14 @@ impl PluginManager {
                             .issues
                             .iter()
                             .any(|i| i.code == "undeclared_permission")
-                            && let Ok(m) = serde_json::from_str::<PluginManifest>(&manifest_json)
+                            && let Ok(mut value) =
+                                serde_json::from_str::<serde_json::Value>(&manifest_json)
+                            && let Some(object) = value.as_object_mut()
                         {
-                            detect(&mut result, &m);
+                            object.remove("$schema");
+                            if let Ok(m) = serde_json::from_value::<PluginManifest>(value) {
+                                detect(&mut result, &m);
+                            }
                         }
                         issue(&mut result, error);
                         return Ok(result);

@@ -1,0 +1,112 @@
+# DoTools 插件开发指南
+
+本指南适用于 v1 清单和 API。宿主支持 `declarative` 快捷指令与工作流。先从[可运行的快捷指令](../examples/plugins/dotools-repo/plugin.json)或[工作流](../examples/plugins/review-issues/plugin.json)开始。
+
+## 创建和验证
+
+在仓库根目录执行以下命令。`validate` 和 `pack` 可离线使用，`dev` 需要已运行的宿主和相应客户端权限。
+
+```sh
+dotools plugin init ./my-plugin --kind shortcut
+dotools plugin validate ./my-plugin
+dotools plugin pack ./my-plugin --out ./my-plugin.bundle.json
+dotools plugin dev ./my-plugin
+```
+
+将下面的内容保存为 `my-plugin/plugin.json`。支持 JSON Schema Draft 2020-12 的编辑器可以通过相对路径加载[本地 schema](../schema/plugin.v1.json)。如果移动项目，请修改路径或省略 `$schema`。DoTools 只按内置版本校验，不访问这个地址，打包、快照和内容摘要都忽略这个编辑器提示。MCP 可通过 `dotools://schema/plugin` 或 `get_plugin_schema` 读取相同的 schema。
+
+```json
+{
+  "$schema": "../schema/plugin.v1.json",
+  "schema_version": 1,
+  "api_version": 1,
+  "id": "example.docs",
+  "name": "搜索 Rust 文档",
+  "version": "1.0.0",
+  "kind": "shortcut",
+  "runtime": "declarative",
+  "triggers": [{"type":"prefix","keywords":["rustdoc"],"placeholder":"输入搜索词"}],
+  "permissions": [{"kind":"open_url","schemes":["https"]}],
+  "action": {"type":"search_template","url_template":"https://doc.rust-lang.org/std/?search={query}"}
+}
+```
+
+检查 `validate` 返回的 `valid` 和 `warnings`。`dev` 监听清单修改并向宿主发起试运行。也可通过 MCP `test_plugin` 传入 `candidate_json` 检查冲突、所需权限和模拟步骤，确认后用 `create_plugin` 提交。试运行不派发系统动作，不保证目标存在、通知可送达或失败分支可达。打包只生成文件，不会安装或授权。
+
+## 字段与兼容性
+
+| 字段 | 写法和限制 |
+| --- | --- |
+| `schema_version`、`api_version` | 必填整数。当前都只接受 `1`。前者约束清单结构，后者约束宿主协议。 |
+| `id`、`name`、`version` | 必填。ID 长 2–64，首字符为小写字母或数字，可含 `_`、`-` 和不连续的内部点。更新保留 ID。名称长 1–120，禁止控制字符。版本为 1–32 字符的作者版本号，建议使用语义化版本。 |
+| `kind`、`runtime` | `kind` 为 `shortcut`、`workflow` 或默认的 `plugin`。`runtime` 必填。声明式清单在 `action` 和 `workflow` 中选一个。 |
+| `platforms`、`entry` | 默认支持 `windows` 和 `macos`，可列出适用平台。仅代码运行时需要项目内的相对入口路径，禁止目录穿越。 |
+| `triggers` | 必填 1–32 项。`keyword` 用关键词检索，例 `{"type":"keyword","keywords":["docs"]}`。`prefix` 把前缀后的文本作为输入，如 `rustdoc vec`。关键词、前缀与别名合计最多 16 个，每个最多 64 字符。 |
+| `permissions` | 最多 64 项，需覆盖所有步骤，包括条件分支。按下表声明最小范围。 |
+| `description`、`author`、`icon`、`metadata` | 可选说明、作者、图标与字符串键值。`metadata.alias`、`metadata.aliases` 可填写逗号分隔的别名。 |
+| `preferences`、`targets` | 各最多 32 项。当前没有设置界面或运行时设置值，自动化目标仅保留结构。请勿把密钥写入清单。 |
+
+`hotkey`、`regex`、`clipboard` 仅保留声明，当前不会注册快捷键、匹配正则或监听剪贴板。即使声明已通过校验，快捷键仍可能冲突，剪贴板触发器仍需 `clipboard_read`，请改用关键词或前缀。
+
+清单使用严格 UTF-8 JSON，禁止重复键、注释、尾随逗号和未知字段。最大 256 KiB，嵌套上限 32 层，单个字符串上限 16 KiB。发布时将清单和类型定义固定到目标宿主版本，使用该版本 CLI 重跑校验。旧宿主可能拒绝新增字段，遇到不支持的版本应先升级宿主或按对应 schema 修改清单。宿主修订号用于并发控制，独立于作者的 `version`。
+
+## 动作、权限与风险
+
+| 动作 | 最小权限 | 风险和执行条件 |
+| --- | --- | --- |
+| `open_url` | `open_url.schemes` | 仅 HTTPS 为低风险，HTTP 和允许的自定义协议为高风险。禁止内嵌凭据。 |
+| `search_template` | `open_url.schemes` | 与打开 URL 相同。模板包含 `{query}`，默认进行编码。 |
+| `open_path` | `open_path.allowed_roots` | 高。使用受权根目录下已存在的绝对文档路径，不展开 `~`，不能打开程序或脚本。 |
+| `launch_app` | `launch_app.allowed_apps`、`allowed_args` | 高。使用宿主目录中可启动的应用 ID，参数逐个按顺序授权，省略表示无参数。`if_running` 可取 `focus`、`skip` 或 `launch_new`。 |
+| `delay` | 无 | 低。时长为正整数毫秒，必须给步骤和工作流留出余量。 |
+| `wait_window` | `window_inspect` | 高。按应用或窗口标题等待，系统权限和可见性可能限制结果。 |
+| `notify` | `notify` | 低。实际送达需要系统允许。 |
+| `clipboard_set` | `clipboard_write` | 高。替换剪贴板文本。 |
+| `prompt_handover` | 无 | 低。暂停自动处理，交由用户继续。 |
+| `invoke_target` | `gui_automation.target_ids` | 高。保留格式，当前宿主拒绝激活。 |
+
+高风险权限、更新及删除需要本地审批。仅满足宿主策略的新低风险声明式插件可能自动激活，MCP 运行打开网址的插件还可能需要单独授权。`http`、`fs_read`、`fs_write` 等额外权限不会自动提供对应 API。AI 不能授权 `shell_exec` 或 `local_program`。
+
+下方每项都是独立的**清单片段**。替换上例中的 `permissions` 和 `action`，按需补充 `targets`。请将演示路径、应用 ID 换成本机值。最后一项只用于展示保留格式。
+
+```json
+[
+  {"action":{"type":"open_url","url":"https://example.org/"},"permissions":[{"kind":"open_url","schemes":["https"]}]},
+  {"action":{"type":"search_template","url_template":"https://example.org/?q={query}"},"permissions":[{"kind":"open_url","schemes":["https"]}]},
+  {"action":{"type":"open_path","path":"/Users/me/Documents/plan.txt"},"permissions":[{"kind":"open_path","allowed_roots":["/Users/me/Documents"]}]},
+  {"action":{"type":"launch_app","app_id":"editor","if_running":"focus"},"permissions":[{"kind":"launch_app","allowed_apps":["editor"]}]},
+  {"action":{"type":"delay","duration_ms":250},"permissions":[]},
+  {"action":{"type":"wait_window","app_or_title":"Editor","timeout_ms":5000},"permissions":[{"kind":"window_inspect"}]},
+  {"action":{"type":"notify","title":"完成","body":"文档已准备好"},"permissions":[{"kind":"notify"}]},
+  {"action":{"type":"clipboard_set","text":"已阅"},"permissions":[{"kind":"clipboard_write"}]},
+  {"action":{"type":"prompt_handover","message":"请检查文档"},"permissions":[]},
+  {"action":{"type":"invoke_target","target_id":"preview","action":"press"},"permissions":[{"kind":"gui_automation","target_ids":["preview"]}],"targets":[{"id":"preview","description":"预览","platforms":["macos"],"expected_kind":"semantic_control","allowed_actions":["press"]}]}
+]
+```
+
+SDK 中的 `{"type":"run_plugin","plugin_id":"example.docs"}` 仅供宿主界面使用，禁止写入插件清单。
+
+## 工作流
+
+`workflow.steps` 按顺序执行 1–32 个有唯一 `id` 和 `action` 的步骤。全程 `max_duration_ms` 默认和最大为 300000，单步 `timeout_ms` 默认和最大为 120000。所有重试共享同一步骤预算。`concurrency` 默认为 `reject`，也可选 `queue`。
+
+`when.kind` 可取 `platform` 加 `platform` 字段，或 `step_succeeded`、`step_failed`、`step_skipped` 加前序 `step_id`。`on_error` 默认为 `stop`，也可选 `skip`、`handover`。只有允许重试的等待或延迟步骤可配置 `{"retry":{"max_attempts":2}}`，总尝试次数最多 3。设置 `irreversible` 后禁用重试。试运行不模拟 `step_failed`。
+
+## 错误处理
+
+优先检查 `issues[].path`、`code` 和 `suggestion`，CLI 还提供 `json_path`。完整映射见[协议错误码](../crates/dotools-protocol/src/error.rs)。
+
+| 常见错误码 | 处理方式 |
+| --- | --- |
+| `validation_failed` −32602、`duplicate_key` −32001 | 检查字段名、重复键、权限范围与工作流引用。 |
+| `payload_too_large` −32002、`depth_exceeded` −32003、`invalid_utf8` −32004 | 缩小文件、减少嵌套或转为 UTF-8。 |
+| `revision_conflict` −32010、`idempotency_conflict` −32011 | 重新读取当前修订号，同一幂等键只用于原请求。 |
+| `permission_denied` −32020、`approval_required` −32021、`keyword_conflict` −32025 | 收窄权限、等待本地审批或修改冲突关键词。 |
+| `host_not_running` −32040、`platform_unsupported` −32060、`quota_exceeded` −32061 | 启动宿主，确认平台、运行时和配额。 |
+| `timeout` −32051、`outcome_unknown` −32052 | 先确认系统动作是否已发生，避免重复派发。 |
+
+## 离线 JavaScript 开发
+
+仓库提供 [API v1 类型声明](../sdk/dotools.d.ts)，没有单独发布的 npm 包或安装命令。把同版本的文件复制到项目 `types/dotools.d.ts`，用 `import type { ViewSpec } from "./types/dotools"` 引用。编译后提供同步 `function main(input)`，返回可序列化的 `ViewSpec`，不要依赖模块加载器或系统 API。参见[温度转换器](../examples/plugins/temperature-converter/)。
+
+`dotools plugin init ./demo --kind js` 可生成离线项目。`dotools-plugin-worker` 每次处理一行 JSON-RPC `render` 请求，参数为 `source` 和 `input`。QuickJS 堆上限 32 MiB，进程看门狗覆盖输入到输出共 3 秒，超时退出码为 124，可能没有响应帧。调用方也应设置进程超时并回收子进程。宿主当前不激活 JS 或 stdio 插件。
