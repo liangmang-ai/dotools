@@ -75,7 +75,7 @@ if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
 Compress-Archive -Path "$StageDir\*" -DestinationPath $ZipPath -CompressionLevel Optimal
 
 $Hash = (Get-FileHash -Algorithm SHA256 $ZipPath).Hash.ToLower()
-"$Hash  $(Split-Path -Leaf $ZipPath)" | Out-File -Encoding ascii "${ZipPath}.sha256"
+"$Hash  $(Split-Path -Leaf $ZipPath)`n" | Set-Content -Encoding ascii -NoNewline -LiteralPath "${ZipPath}.sha256"
 $ZipBytes = (Get-Item $ZipPath).Length
 $StageBytes = (Get-ChildItem -Recurse -File $StageDir | Measure-Object -Property Length -Sum).Sum
 Write-Host ("Packaged: {0} ({1:N2} MiB / {2} bytes)" -f $ZipPath, ($ZipBytes / 1MB), $ZipBytes)
