@@ -1164,16 +1164,11 @@ impl AppService {
                         "notification title cannot be empty",
                     ));
                 }
-                if let Some(ref u) = on_click_url {
-                    let parsed = url::Url::parse(u).map_err(|e| {
-                        DomainError::new(ErrorCode::ValidationFailed, format!("invalid URL: {e}"))
-                    })?;
-                    if parsed.scheme() != "https" {
-                        return Err(DomainError::new(
-                            ErrorCode::PermissionDenied,
-                            "notification on_click_url only allows https:// URLs",
-                        ));
-                    }
+                if on_click_url.is_some() {
+                    return Err(DomainError::new(
+                        ErrorCode::PlatformUnsupported,
+                        "notification on_click_url is unavailable",
+                    ));
                 }
                 let receipt = self
                     .notifier

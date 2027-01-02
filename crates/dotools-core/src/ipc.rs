@@ -887,6 +887,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unsupported_notification_links_have_no_side_effects() {
+        let f = Fixture::new();
+        let link = Some("https://example.org".to_string());
+        for cmd in [
+            IpcCommand::CreateReminder {
+                title: "tea".into(),
+                body: None,
+                on_click_url: link.clone(),
+                schedule: ScheduleSpec::RelativeSeconds { delay_seconds: 1 },
+            },
+            IpcCommand::SendNotification {
+                title: "tea".into(),
+                body: "hot".into(),
+                on_click_url: link,
+            },
+        ] {
+            assert_eq!(
+                f.command("owner", cmd).await.unwrap_err().code,
+                ErrorCode::PlatformUnsupported
+            );
+        }
+        assert!(f.0.service.storage.list_reminders(true).unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn reminder_replays_are_private_and_concurrent_retries_create_once() {
         let f = Fixture::new();
         let create = || {
@@ -899,7 +924,7 @@ mod tests {
                 IpcCommand::CreateReminder {
                     title: "tea".into(),
                     body: Some("private".into()),
-                    on_click_url: Some("https://example.com/private".into()),
+                    on_click_url: None,
                     schedule: ScheduleSpec::RelativeSeconds { delay_seconds: 60 },
                 },
                 slot(),

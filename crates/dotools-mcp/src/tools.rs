@@ -51,7 +51,6 @@ pub(crate) static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     let limit = json!({"type":"integer","minimum":1,"maximum":i64::MAX});
     let manifest = json!({"type":"string","description":"Raw UTF-8 plugin.json text. Call get_plugin_schema or read dotools://schema/plugin for field definitions. Preserve all keys, including duplicates, for strict host validation."});
     let key = json!({"type":"string","minLength":1,"description":"Reuse only for identical retries of one business intent."});
-    let url = json!({"type":"string","pattern":"^https://"});
     add(
         "get_plugin_schema",
         "Read the complete plugin.json schema (JSON Schema 2020-12, also at dotools://schema/plugin).",
@@ -180,7 +179,7 @@ pub(crate) static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
         "create_reminder",
         "Schedule a reminder. Supply an idempotency key for safe retries and inspect the returned schedule status.",
         json!({
-            "title":id, "body":text, "schedule":schedule(), "on_click_url":url, "idempotency_key":key
+            "title":id, "body":text, "schedule":schedule(), "idempotency_key":key
         }),
         &["title", "schedule"],
     );
@@ -204,7 +203,7 @@ pub(crate) static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
         "send_notification",
         "Submit a system notification and return the actual permission and submission status.",
         json!({
-            "title":id, "body":text, "on_click_url":url
+            "title":id, "body":text
         }),
         &["title", "body"],
     );
@@ -252,6 +251,13 @@ pub(crate) fn route(name: &str, mut args: JsonObject) -> DomainResult<(RequestMe
         .iter()
         .find(|tool| tool.name == name)
         .ok_or_else(|| DomainError::new(ErrorCode::NotFound, "Unknown DoTools tool"))?;
+    if matches!(name, "create_reminder" | "send_notification") && args.contains_key("on_click_url")
+    {
+        return Err(DomainError::new(
+            ErrorCode::PlatformUnsupported,
+            "on_click_url is unavailable; omit it to send a plain notification",
+        ));
+    }
     let props = &tool.input_schema["properties"];
     for (field, value) in &args {
         let Some(schema) = props.get(field) else {
@@ -265,8 +271,6 @@ pub(crate) fn route(name: &str, mut args: JsonObject) -> DomainResult<(RequestMe
                     n < schema["minimum"].as_u64().unwrap()
                         || n > schema["maximum"].as_u64().unwrap_or(u64::MAX)
                 }))
-            || (field == "on_click_url"
-                && value.as_str().is_none_or(|s| !s.starts_with("https://")))
         {
             return Err(invalid(&format!("/{field}")));
         }

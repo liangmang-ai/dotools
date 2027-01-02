@@ -84,20 +84,12 @@ impl ReminderService {
         let next_fire = compute_next_fire_time(&schedule, now)?;
         let perm = self.notifier.permission_status().await;
 
-        let on_click_action = if let Some(u) = on_click_url {
-            let parsed = url::Url::parse(&u).map_err(|e| {
-                DomainError::new(ErrorCode::ValidationFailed, format!("invalid URL: {e}"))
-            })?;
-            if parsed.scheme() != "https" {
-                return Err(DomainError::new(
-                    ErrorCode::PermissionDenied,
-                    "reminder on_click_url only allows https:// URLs",
-                ));
-            }
-            Some(ActionSpec::OpenUrl { url: u })
-        } else {
-            None
-        };
+        if on_click_url.is_some() {
+            return Err(DomainError::new(
+                ErrorCode::PlatformUnsupported,
+                "reminder on_click_url is unavailable",
+            ));
+        }
 
         let def = ReminderDefinition {
             id: Uuid::new_v4().to_string(),
@@ -106,7 +98,7 @@ impl ReminderService {
             schedule,
             status: ReminderDefinitionStatus::Enabled,
             missed_policy: MissedPolicy::DeliverOnWake,
-            on_click_action,
+            on_click_action: None,
             revision: 1,
             created_by_client: actor_client_id.clone(),
             created_at: now,
