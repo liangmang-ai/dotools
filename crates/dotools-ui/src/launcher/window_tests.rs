@@ -161,6 +161,13 @@ fn duplicate_names_show_distinct_sources_and_long_paths_keep_the_parent(cx: &mut
         assert_ne!(paths[0], paths[1]);
         file.subtitle = Some("自定义副标题".into());
         assert_eq!(super::search::search_subtitle(&file), "自定义副标题");
+        let mut shortcut = file.clone();
+        shortcut.kind = super::ItemKind::Shortcut;
+        shortcut.launch_preview = Some("AI · Editor (/Applications/Editor.app)".into());
+        assert_eq!(
+            super::search::search_subtitle(&shortcut),
+            "AI · Editor (/Applications/Editor.app)"
+        );
         file.stale = true;
         assert_eq!(
             super::search::search_subtitle(&file),

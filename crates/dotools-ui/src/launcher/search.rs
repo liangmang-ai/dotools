@@ -23,8 +23,9 @@ pub(super) fn search_subtitle(item: &SearchItem) -> String {
         return crate::messages::copy_uuid().into();
     }
     let subtitle = item
-        .subtitle
+        .launch_preview
         .as_deref()
+        .or(item.subtitle.as_deref())
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| {

@@ -138,6 +138,55 @@ impl Permission {
     }
 }
 
+/// Pure path check shared by offline validation and the native document opener.
+/// The host also rechecks the resolved path, file type and permission root.
+pub fn supported_document_type(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+    if crate::strict_json::windows_absolute(path) && name.contains(':') {
+        return false;
+    }
+    let Some((stem, extension)) = name.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && matches!(
+            extension.to_ascii_lowercase().as_str(),
+            "txt"
+                | "md"
+                | "csv"
+                | "tsv"
+                | "pdf"
+                | "rtf"
+                | "docx"
+                | "xlsx"
+                | "pptx"
+                | "odt"
+                | "ods"
+                | "odp"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "gif"
+                | "webp"
+                | "bmp"
+                | "heic"
+                | "tiff"
+                | "avif"
+                | "mp3"
+                | "wav"
+                | "m4a"
+                | "flac"
+                | "ogg"
+                | "aac"
+                | "mp4"
+                | "m4v"
+                | "mov"
+                | "mkv"
+                | "webm"
+                | "avi"
+        )
+}
+
 /// Restricted L1 declarative action primitives.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -405,6 +454,20 @@ impl PluginManifest {
                 .flat_map(|workflow| workflow.steps.iter().map(|step| &step.action)),
         );
         for action in actions {
+            let warning = match action {
+                ActionSpec::OpenPath { path } if !supported_document_type(path) => Some(
+                    "open_path uses a file type the host will refuse. Use a supported document, image, audio or video file.",
+                ),
+                ActionSpec::LaunchApp { args, .. } if !args.is_empty() => Some(
+                    "launch_app arguments are not permitted by the host. Remove args and allowed_args.",
+                ),
+                _ => None,
+            };
+            if let Some(warning) = warning
+                && !warnings.iter().any(|msg| msg == warning)
+            {
+                warnings.push(warning.to_owned());
+            }
             let ActionSpec::OpenPath { path } = action else {
                 continue;
             };

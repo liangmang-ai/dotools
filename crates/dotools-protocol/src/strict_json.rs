@@ -891,6 +891,23 @@ fn validate_actions(manifest: &PluginManifest, issues: &mut Vec<ValidationIssue>
 }
 
 fn validate_runtime_permissions(manifest: &PluginManifest, issues: &mut Vec<ValidationIssue>) {
+    for (index, grant) in manifest.permissions.iter().enumerate() {
+        if let Permission::OpenUrl { schemes } = grant {
+            for (i, scheme) in schemes.iter().enumerate() {
+                if !matches!(
+                    scheme.to_ascii_lowercase().as_str(),
+                    "https" | "http" | "notes"
+                ) {
+                    issues.push(ValidationIssue::new(
+                        format!("/permissions/{index}/schemes/{i}"),
+                        "forbidden_url_scheme",
+                        "unsupported URL scheme in open_url permission",
+                        Some("Declare only https, http or notes.".into()),
+                    ));
+                }
+            }
+        }
+    }
     if manifest.runtime == PluginRuntime::Stdio
         && !manifest
             .permissions
@@ -1099,22 +1116,18 @@ fn validate_url_syntax_and_scheme(path: &str, raw: &str, issues: &mut Vec<Valida
                 ));
             }
             let scheme = parsed.scheme().to_ascii_lowercase();
+            // A registered handler can run code. Support only web URLs and the
+            // established Notes search route, including after query expansion.
             let allowed_syntax = matches!(scheme.as_str(), "https" | "http")
-                || (scheme.len() >= 2
-                    && scheme.len() <= 32
-                    && scheme
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-                    && !matches!(
-                        scheme.as_str(),
-                        "javascript" | "data" | "vbscript" | "file" | "blob"
-                    ));
+                || (scheme == "notes"
+                    && parsed.host_str() == Some("search")
+                    && parsed.port().is_none());
             if !allowed_syntax {
                 issues.push(ValidationIssue::new(
                     path,
                     "forbidden_url_scheme",
                     format!("URL scheme `{scheme}:` is forbidden in `open_url`"),
-                    Some("Use `https://` or an explicit approved app URI scheme (use `open_path` for local files).".into()),
+                    Some("Use https://, http:// or notes://search/ (use open_path for local documents).".into()),
                 ));
             }
             if matches!(scheme.as_str(), "https" | "http") && parsed.host_str().is_none() {

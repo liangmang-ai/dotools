@@ -55,6 +55,21 @@ fn clap_mounts_under_plugin_and_requires_out() {
 }
 
 #[test]
+fn launch_policy_offline_validation_warns_without_reading_the_document() {
+    let project = Project::new();
+    let path = init(&project.0.join("files"), PluginKind::Shortcut).unwrap();
+    let mut m = json!(validate(&path).unwrap());
+    m["permissions"] = json!([{"kind":"open_path","allowed_roots":[project.0]}]);
+    for (name, blocked) in [("sample.docm", true), ("sample.pdf", false)] {
+        m["action"] = json!({"type":"open_path","path":project.0.join(name)});
+        fs::write(&path, m.to_string()).unwrap();
+        let warnings = validate(&path).unwrap().runtime_warnings();
+        assert_eq!(warnings.iter().any(|w| w.contains("file type")), blocked);
+        assert!(!warnings.join(" ").contains("sample"));
+    }
+}
+
+#[test]
 fn all_templates_pass_the_host_validator_and_round_trip() {
     let project = Project::new();
     for (kind, name) in [

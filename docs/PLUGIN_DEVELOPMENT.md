@@ -63,10 +63,10 @@ dotools plugin dev ./my-plugin
 
 | 动作 | 最小权限 | 风险和执行条件 |
 | --- | --- | --- |
-| `open_url` | `open_url.schemes` | 仅 HTTPS 为低风险，HTTP 和允许的自定义协议为高风险。禁止内嵌凭据。 |
+| `open_url` | `open_url.schemes` | 仅允许 HTTPS、HTTP 和 `notes://search/`，其中仅 HTTPS 为低风险。禁止内嵌凭据。 |
 | `search_template` | `open_url.schemes` | 与打开 URL 相同。模板包含 `{query}`，默认进行编码。 |
-| `open_path` | `open_path.allowed_roots` | 高。使用受权根目录下已存在的绝对文档路径，不展开 `~`，不能打开程序或脚本。 |
-| `launch_app` | `launch_app.allowed_apps`、`allowed_args` | 高。使用宿主目录中可启动的应用 ID，参数逐个按顺序授权，省略表示无参数。`if_running` 可取 `focus`、`skip` 或 `launch_new`。 |
+| `open_path` | `open_path.allowed_roots` | 高。使用授权根目录下普通文件的绝对路径，不展开 `~`。仅支持常见文档（如 PDF、DOCX、TXT）、图片和音视频。提交路径与解析后的目标均须符合允许名单。`plugin validate` 会警告不支持的文件类型。 |
+| `launch_app` | `launch_app.allowed_apps`、`allowed_args` | 高。使用宿主目录中可启动的应用 ID。插件只能无参启动，请省略 `args` 和 `allowed_args`。`if_running` 可取 `focus`、`skip` 或 `launch_new`。 |
 | `delay` | 无 | 低。时长为正整数毫秒，必须给步骤和工作流留出余量。 |
 | `wait_window` | `window_inspect` | 高。按应用或窗口标题等待，系统权限和可见性可能限制结果。 |
 | `notify` | `notify` | 低。实际送达需要系统允许。 |
