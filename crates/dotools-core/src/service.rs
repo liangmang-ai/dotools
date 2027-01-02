@@ -87,41 +87,6 @@ fn mcp_read_only_enforced_by_env() -> bool {
     ro || deny_writes
 }
 
-/// Exhaustive IPC command read-only classification shared between the IPC server (`ipc.rs`)
-/// and the authoritative command dispatcher (`service.rs`). No wildcard arm is permitted so
-/// any new `IpcCommand` variant must explicitly be classified at compile time.
-pub(crate) fn is_read_only_ipc_command(cmd: &IpcCommand) -> bool {
-    match cmd {
-        IpcCommand::Ping
-        | IpcCommand::GetPluginSchema
-        | IpcCommand::GetPlugin { .. }
-        | IpcCommand::ListPlugins { .. }
-        | IpcCommand::TestPlugin { .. }
-        | IpcCommand::GetPluginLogs { .. }
-        | IpcCommand::GetOperation { .. }
-        | IpcCommand::ListPendingOperations
-        | IpcCommand::ListReminders { .. }
-        | IpcCommand::SearchItems { .. }
-        | IpcCommand::ListRecentHistory { .. }
-        | IpcCommand::ListPinnedItems
-        | IpcCommand::ClipboardRead { .. }
-        | IpcCommand::GetDiagnostics => true,
-        IpcCommand::CreatePlugin { .. }
-        | IpcCommand::UpdatePlugin { .. }
-        | IpcCommand::CommitDraft { .. }
-        | IpcCommand::TogglePlugin { .. }
-        | IpcCommand::DeletePlugin { .. }
-        | IpcCommand::RestorePlugin { .. }
-        | IpcCommand::RunPlugin { .. }
-        | IpcCommand::CancelOperation { .. }
-        | IpcCommand::CreateReminder { .. }
-        | IpcCommand::UpdateReminder { .. }
-        | IpcCommand::DeleteReminder { .. }
-        | IpcCommand::SendNotification { .. }
-        | IpcCommand::ClipboardWrite { .. } => false,
-    }
-}
-
 /// Single authoritative DoTools host service (PRD §11.1 & §13.1).
 /// All UI, MCP IPC, and CLI state mutations go through `AppService`.
 pub struct AppService {
@@ -836,7 +801,7 @@ impl AppService {
         let grants = self
             .storage
             .get_or_create_client_grants(authenticated_client_id)?;
-        if !is_read_only_ipc_command(&command) && self.mcp_write_guard().read_only {
+        if !command.is_read_only() && self.mcp_write_guard().read_only {
             return Err(DomainError::new(
                 ErrorCode::PermissionDenied,
                 "MCP writes are paused by host global read-only mode",

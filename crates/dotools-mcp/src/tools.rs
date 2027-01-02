@@ -131,7 +131,7 @@ pub(crate) static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     );
     add(
         "run_plugin",
-        "Run an active plugin with real effects under host policy.",
+        "Run an active plugin with real effects. Omit timeout_ms to use the workflow time limit. If outcome_unknown, check list_pending_operations or get_operation before retrying.",
         json!({"plugin_id":id,"input":text}),
         &["plugin_id"],
     );

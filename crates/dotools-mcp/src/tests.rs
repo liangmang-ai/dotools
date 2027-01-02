@@ -374,7 +374,7 @@ async fn command_deadline_does_not_block_cancel_or_retry_a_write() {
         .await
         .unwrap();
         assert!(
-            timeout(Duration::from_millis(180), listener.accept())
+            timeout(Duration::from_millis(1350), listener.accept())
                 .await
                 .is_err()
         );
@@ -399,7 +399,9 @@ async fn command_deadline_does_not_block_cancel_or_retry_a_write() {
             .await
     };
     let ((), run, cancel) = tokio::join!(serve, run, cancel);
-    assert_eq!(run.unwrap_err().code, ErrorCode::Timeout);
+    let err = run.unwrap_err();
+    assert_eq!(err.code, ErrorCode::OutcomeUnknown);
+    assert!(err.message.contains("list_pending_operations"));
     assert_eq!(cancel.unwrap_err().code, ErrorCode::NotFound);
 }
 
@@ -924,4 +926,59 @@ async fn auto_wake_reports_early_host_failure_before_the_poll_deadline() {
     assert_eq!(failed.code, ErrorCode::HostNotRunning);
     assert!(failed.message.contains("exited"), "{failed:?}");
     assert!(!root.0.exists());
+}
+
+#[tokio::test]
+async fn host_timeout_details_survive_the_client_deadline() {
+    let root = Root::new();
+    let listener = root.listen();
+    let client = root.client();
+    let mut expected = DomainError::new(ErrorCode::OutcomeUnknown, "host is finalizing");
+    expected.operation_id = Some("op-42".into());
+    let serve = async {
+        let (mut stream, meta, cmd) = receive(&listener).await;
+        assert!(matches!(cmd, IpcCommand::RunPlugin { .. }));
+        assert_eq!(meta.timeout_ms, Some(40));
+        sleep(Duration::from_millis(90)).await;
+        let _ = write_jsonrpc_response(
+            &mut stream,
+            &JsonRpcResponse::err(meta.request_id, expected.clone()),
+        )
+        .await;
+    };
+    let run = client.send(
+        RequestMeta {
+            request_id: "run".into(),
+            idempotency_key: None,
+            timeout_ms: Some(40),
+        },
+        IpcCommand::RunPlugin {
+            plugin_id: "wf".into(),
+            input: None,
+        },
+    );
+    let ((), result) = tokio::join!(serve, run);
+    assert_eq!(result.unwrap_err(), expected);
+}
+
+#[tokio::test]
+async fn silent_read_only_command_still_reports_timeout() {
+    let root = Root::new();
+    let listener = root.listen();
+    let client = root.client();
+    let serve = async {
+        let (_stream, _, cmd) = receive(&listener).await;
+        assert_eq!(cmd, IpcCommand::Ping);
+        sleep(Duration::from_millis(1300)).await;
+    };
+    let ping = client.send(
+        RequestMeta {
+            request_id: "read".into(),
+            idempotency_key: None,
+            timeout_ms: Some(20),
+        },
+        IpcCommand::Ping,
+    );
+    let ((), result) = tokio::join!(serve, ping);
+    assert_eq!(result.unwrap_err().code, ErrorCode::Timeout);
 }

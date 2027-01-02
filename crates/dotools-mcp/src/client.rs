@@ -4,7 +4,7 @@ use dotools_platform::{
 use dotools_protocol::{
     DEFAULT_IPC_TIMEOUT_MS, DomainError, DomainResult, ErrorCode, HelloReply, HelloRequest,
     IPC_PROTOCOL_VERSION, IpcCommand, IpcParams, IpcPayload, IpcResult, JsonRpcRequest,
-    JsonRpcResponse, MAX_WORKFLOW_DURATION_MS, RequestMeta,
+    JsonRpcResponse, RequestMeta,
 };
 use std::{
     ffi::OsString, fs::File, io::ErrorKind, path::PathBuf, process::Stdio, sync::Arc,
@@ -327,21 +327,10 @@ impl HostSession {
         meta: RequestMeta,
         command: IpcCommand,
     ) -> DomainResult<IpcPayload> {
-        let ms = meta.timeout_ms.unwrap_or(DEFAULT_IPC_TIMEOUT_MS);
-        if !(1..=MAX_WORKFLOW_DURATION_MS).contains(&ms)
-            || meta.request_id.trim().is_empty()
-            || meta
-                .idempotency_key
-                .as_ref()
-                .is_some_and(|key| key.trim().is_empty())
-        {
-            return Err(DomainError::new(
-                ErrorCode::ValidationFailed,
-                "invalid IPC request ID or timeout",
-            ));
-        }
+        // Leave the host time to deliver a structured timeout or operation ID.
+        let budget = meta.command_budget(&command)? + Duration::from_secs(1);
         let req = JsonRpcRequest::command(meta, command);
-        match exchange(&mut self.stream, &req, Duration::from_millis(ms)).await? {
+        match exchange(&mut self.stream, &req, budget).await? {
             IpcResult::Payload(payload) if matches!(&req.params, IpcParams::Command {command,..} if accepts(command, &payload)) => {
                 Ok(*payload)
             }
@@ -406,20 +395,35 @@ async fn exchange(
     req: &JsonRpcRequest,
     budget: Duration,
 ) -> DomainResult<IpcResult> {
-    timeout(budget, async {
+    let response = timeout(budget, async {
         write_jsonrpc_request(stream.get_mut(), req).await?;
-        match read_jsonrpc_response_timeout(stream, budget).await? {
-            JsonRpcResponse::Ok { id, result, .. } if id == req.id => Ok(*result),
-            JsonRpcResponse::Err { id, error, .. }
-                if id == req.id && error.code == error.data.code.to_jsonrpc_code() =>
-            {
-                Err(error.data)
-            }
-            _ => Err(mismatch()),
-        }
+        read_jsonrpc_response_timeout(stream, budget).await
     })
     .await
-    .map_err(|_| timed_out())?
+    .unwrap_or_else(|_| Err(timed_out()))
+    .map_err(|err| {
+        // Only a transport failure is ambiguous. Preserve an explicit host
+        // response (including a definitive timeout before dispatch) intact.
+        if matches!(err.code, ErrorCode::Timeout | ErrorCode::HostNotRunning)
+            && matches!(&req.params, IpcParams::Command { command, .. } if !command.is_read_only())
+        {
+            DomainError::new(
+                ErrorCode::OutcomeUnknown,
+                "Write may have taken effect. Check list_pending_operations / get_operation before retrying.",
+            )
+        } else {
+            err
+        }
+    })?;
+    match response {
+        JsonRpcResponse::Ok { id, result, .. } if id == req.id => Ok(*result),
+        JsonRpcResponse::Err { id, error, .. }
+            if id == req.id && error.code == error.data.code.to_jsonrpc_code() =>
+        {
+            Err(error.data)
+        }
+        _ => Err(mismatch()),
+    }
 }
 
 #[test]
