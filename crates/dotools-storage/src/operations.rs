@@ -18,16 +18,7 @@ pub fn upsert_operation(conn: &Connection, op: &OperationRecord) -> DomainResult
         .map_err(storage_err)?;
     if let Some(st_s) = existing {
         let prev: OperationStatus = serde_json::from_str(&st_s).map_err(ser_err)?;
-        let is_terminal = matches!(
-            prev,
-            OperationStatus::Succeeded
-                | OperationStatus::Failed
-                | OperationStatus::Rejected
-                | OperationStatus::Cancelled
-                | OperationStatus::Expired
-                | OperationStatus::OutcomeUnknown
-        );
-        if is_terminal && prev != op.status {
+        if prev.is_terminal() && prev != op.status {
             return Err(DomainError::new(
                 ErrorCode::RevisionConflict,
                 format!(
@@ -93,16 +84,7 @@ pub fn cancel_operation_and_approval(
             "cannot cancel another client's operation",
         ));
     }
-    let is_terminal = matches!(
-        op.status,
-        OperationStatus::Succeeded
-            | OperationStatus::Failed
-            | OperationStatus::Rejected
-            | OperationStatus::Cancelled
-            | OperationStatus::Expired
-            | OperationStatus::OutcomeUnknown
-    );
-    if is_terminal && op.status != OperationStatus::Cancelled {
+    if op.status.is_terminal() && op.status != OperationStatus::Cancelled {
         return Err(DomainError::new(
             ErrorCode::RevisionConflict,
             format!(

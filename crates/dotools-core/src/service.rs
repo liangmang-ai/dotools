@@ -14,8 +14,8 @@ use dotools_plugin::{
 };
 use dotools_protocol::{
     ActionExecutionResult, ActionSpec, ApprovalRecord, ClientPrivacyGrants, ClipboardEntry,
-    ClipboardPolicy, DiagnosticReport, DomainError, DomainResult, ErrorCode, ExecutionOutcome,
-    HistoryEntry, IpcCommand, IpcPayload, ItemKind, ItemTarget, OperationRecord, OperationStatus,
+    DiagnosticReport, DomainError, DomainResult, ErrorCode, ExecutionOutcome, HistoryEntry,
+    IpcCommand, IpcPayload, ItemKind, ItemTarget, OperationRecord, OperationStatus,
     PLUGIN_JSON_SCHEMA_2020_12, PinnedItem, PlatformTarget, PluginManifest, PluginRecord,
     PluginStatus, RequestMeta, SearchItem, sha256_hex,
 };
@@ -27,6 +27,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::watch;
 use uuid::Uuid;
+
+mod clipboard;
 
 pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
 const HOST_SETTING_MCP_READ_ONLY: &str = "mcp_read_only";
@@ -133,8 +135,7 @@ pub struct AppService {
     pub platform_search: Arc<dyn PlatformSearch>,
     pub notifier: Arc<dyn NotificationBackend>,
     pub clipboard: Arc<dyn ClipboardBackend>,
-    clipboard_policy: RwLock<ClipboardPolicy>,
-    last_clipboard_hash: Mutex<Option<String>>,
+    clipboard_capture: Mutex<clipboard::Capture>,
     mcp_read_only: AtomicBool,
     active_cancellations: Mutex<HashMap<String, watch::Sender<bool>>>,
     plugin_logs: Mutex<HashMap<String, Vec<String>>>,
@@ -177,15 +178,16 @@ impl AppService {
         if let Err(err) = storage.recover_interrupted_operations() {
             tracing::warn!("startup interrupted-operation recovery failed: {err}");
         }
-        if let Err(err) = storage.prune_expired_clipboard(&ClipboardPolicy::default()) {
-            tracing::warn!("startup clipboard retention sweep failed: {err}");
-        }
+        let capture = clipboard::Capture::restore(&storage, clipboard.as_ref())?;
 
-        let sink = Arc::new(PlatformActionSink::new(
-            platform_actions.clone(),
-            notifier.clone(),
-            clipboard.clone(),
-        ));
+        let sink = Arc::new(
+            PlatformActionSink::new(
+                platform_actions.clone(),
+                notifier.clone(),
+                clipboard.clone(),
+            )
+            .with_app_catalog(plugins.app_catalog().clone()),
+        );
         let platform_target = PlatformTarget::current().unwrap_or(PlatformTarget::Macos);
         let executor = WorkflowExecutor::new(sink, platform_target);
         let reminders = ReminderService::new(storage.clone(), notifier.clone());
@@ -216,8 +218,7 @@ impl AppService {
             platform_search,
             notifier,
             clipboard,
-            clipboard_policy: RwLock::new(ClipboardPolicy::default()),
-            last_clipboard_hash: Mutex::new(None),
+            clipboard_capture: Mutex::new(capture),
             mcp_read_only: AtomicBool::new(persisted_read_only),
             active_cancellations: Mutex::new(HashMap::new()),
             plugin_logs: Mutex::new(HashMap::new()),
@@ -279,6 +280,7 @@ impl AppService {
 
     /// Indexes discovered OS applications into Tier-1 search index (run off UI thread).
     pub fn index_discovered_apps(&self, apps: &[DiscoveredApp]) -> DomainResult<usize> {
+        self.plugins.app_catalog().replace(apps)?;
         let mut idx = self
             .search_index
             .write()
@@ -455,64 +457,6 @@ impl AppService {
         Ok(result)
     }
 
-    // --- Clipboard Policy & Safe Paste ---
-
-    pub fn clipboard_policy(&self) -> ClipboardPolicy {
-        self.clipboard_policy
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
-    }
-
-    pub fn set_clipboard_policy(&self, policy: ClipboardPolicy) -> DomainResult<()> {
-        if let Ok(mut guard) = self.clipboard_policy.write() {
-            *guard = policy.clone();
-        }
-        if let Err(err) = self.storage.prune_expired_clipboard(&policy) {
-            tracing::warn!("clipboard retention sweep on policy change failed: {err}");
-        }
-        Ok(())
-    }
-
-    /// Runs clipboard expiration sweep independent of new captures.
-    pub fn prune_expired_clipboard_now(&self) -> DomainResult<usize> {
-        let policy = self.clipboard_policy();
-        self.storage.prune_expired_clipboard(&policy)
-    }
-
-    pub fn poll_clipboard_once(&self) -> DomainResult<Option<ClipboardEntry>> {
-        let policy = self.clipboard_policy();
-        if !policy.enabled || policy.paused {
-            return Ok(None);
-        }
-        if self.clipboard.has_sensitive_exclusion_marker() {
-            return Ok(None);
-        }
-        let source_app = self
-            .clipboard
-            .capture_foreground_window()
-            .map(|f| f.app_name);
-        let Some(text) = self.clipboard.read_text()? else {
-            return Ok(None);
-        };
-        // Skip unchanged clipboard generations so repeated polling never extends retention TTL
-        // or overwrites the original source application with a later focused window.
-        let content_hash = sha256_hex(text.as_bytes());
-        if let Ok(mut last) = self.last_clipboard_hash.lock() {
-            if last.as_deref() == Some(content_hash.as_str()) {
-                return Ok(None);
-            }
-            *last = Some(content_hash);
-        }
-        // Re-check policy right before committing in case user disabled/paused during OS read.
-        let fresh_policy = self.clipboard_policy();
-        if !fresh_policy.enabled || fresh_policy.paused {
-            return Ok(None);
-        }
-        self.storage
-            .record_text_clipboard(&fresh_policy, &text, source_app)
-    }
-
     pub fn paste_clipboard_entry_safely(
         &self,
         entry: &ClipboardEntry,
@@ -528,6 +472,11 @@ impl AppService {
     }
 
     // --- Host-UI-only Approval & Governance APIs (NEVER exposed to public IPC) ---
+
+    /// Change signal only. Approval details must be reloaded by the native host.
+    pub fn subscribe_approval_changes_ui(&self) -> watch::Receiver<()> {
+        self.plugins.subscribe_approval_changes()
+    }
 
     pub fn list_pending_approvals_ui(&self) -> DomainResult<Vec<ApprovalRecord>> {
         self.storage.list_pending_approvals()
@@ -766,9 +715,8 @@ impl AppService {
                     ),
                 );
                 let final_status = match report.outcome {
-                    ExecutionOutcome::Succeeded | ExecutionOutcome::HandoverRequired => {
-                        OperationStatus::Succeeded
-                    }
+                    ExecutionOutcome::Succeeded => OperationStatus::Succeeded,
+                    ExecutionOutcome::HandoverRequired => OperationStatus::HandoverRequired,
                     ExecutionOutcome::Cancelled => OperationStatus::Cancelled,
                     ExecutionOutcome::OutcomeUnknown => OperationStatus::OutcomeUnknown,
                     ExecutionOutcome::Failed => OperationStatus::Failed,
@@ -1027,6 +975,7 @@ impl AppService {
                 let updated = self
                     .storage
                     .cancel_operation_and_approval(&operation_id, authenticated_client_id)?;
+                self.plugins.notify_approval_change();
                 let candidate = self.storage.paths().candidate_file(&operation_id);
                 if candidate.is_file()
                     && let Err(err) = std::fs::remove_file(&candidate)

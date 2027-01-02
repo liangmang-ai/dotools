@@ -397,3 +397,34 @@ fn s04_dispatched_application_only_enters_recents_after_success() {
     index.remove_history(&id);
     assert!(index.search("", 1).is_empty());
 }
+
+#[test]
+#[cfg(any(target_os = "macos", windows))]
+fn s04_scan_to_search_uses_display_name_and_original_stem() {
+    let temp = Temp::new();
+    for stem in ["WeChat", "Notes", "System Settings"] {
+        #[cfg(target_os = "macos")]
+        fs::create_dir(temp.0.join(format!("{stem}.app"))).unwrap();
+        #[cfg(windows)]
+        temp.file(&format!("{stem}.exe"));
+    }
+    let apps = dotools_platform::apps::discover_apps_in(std::slice::from_ref(&temp.0));
+    assert_eq!(apps.len(), 3);
+    let mut index = SearchIndex::default();
+    for app in &apps {
+        index.index_app(app);
+    }
+    for q in [
+        "wx",
+        "微信",
+        "weixin",
+        "wechat",
+        "备忘录",
+        "notes",
+        "系统设置",
+        "system settings",
+    ] {
+        assert!(!index.search(q, 1).is_empty(), "{q}");
+    }
+    assert!(apps.iter().all(|app| app.localized_name.is_some()));
+}

@@ -334,6 +334,18 @@ fn redact_error(error: &mut DomainError) {
 }
 
 fn project_operation(op: &mut OperationRecord) {
+    // Older hosts collapsed handover into success. Recover only this known
+    // status from their stored result before stripping all private details.
+    if op.kind.starts_with("run_plugin:")
+        && op.status == dotools_protocol::OperationStatus::Succeeded
+        && op
+            .result_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .is_some_and(|result| result["outcome"] == "handover_required")
+    {
+        op.status = dotools_protocol::OperationStatus::HandoverRequired;
+    }
     // result_json is an internal snapshot, not a second, trusted IPC envelope.
     op.result_json = None;
     if op.kind.starts_with("run_plugin:") {
@@ -447,7 +459,7 @@ fn project_target(
 }
 
 /// Final IPC projection also applies to cached mutations and nested DTOs.
-fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) -> DomainResult<()> {
+pub(crate) fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) -> DomainResult<()> {
     // Permission may have been revoked while an asynchronous command ran.
     let authorized = match payload {
         IpcPayload::History { .. } | IpcPayload::Pinned { .. } => grants.allow_history_read,
@@ -912,6 +924,86 @@ mod tests {
                 .candidate_snapshot_path
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn handover_stays_visible_in_operation_status_without_private_details() {
+        let f = Fixture::new();
+        let mut candidate: serde_json::Value = serde_json::from_str(&manifest()).unwrap();
+        candidate["action"] = json!({"type":"prompt_handover", "message":"private handover note"});
+        f.command(
+            "owner",
+            IpcCommand::CreatePlugin {
+                manifest_json: candidate.to_string(),
+                as_draft: false,
+            },
+        )
+        .await
+        .unwrap();
+        let IpcPayload::RunResult {
+            operation_id,
+            outcome,
+            ..
+        } = f
+            .command(
+                "owner",
+                IpcCommand::RunPlugin {
+                    plugin_id: "test-plugin".into(),
+                    input: None,
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("run result expected")
+        };
+        assert_eq!(
+            outcome,
+            dotools_protocol::ExecutionOutcome::HandoverRequired
+        );
+        let IpcPayload::Operation { operation } = f
+            .command(
+                "owner",
+                IpcCommand::GetOperation {
+                    operation_id: operation_id.clone(),
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("operation expected")
+        };
+        assert_eq!(json!(operation.status), "handover_required");
+        assert_eq!(
+            f.0.service
+                .storage
+                .get_operation(&operation_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            OperationStatus::HandoverRequired
+        );
+        assert!(operation.summary.is_none() && operation.result_json.is_none());
+        let mut legacy = operation;
+        legacy.status = OperationStatus::Succeeded;
+        legacy.result_json = Some(
+            json!({"outcome":"handover_required","handover_message":"local only"}).to_string(),
+        );
+        project_operation(&mut legacy);
+        assert_eq!(legacy.status, OperationStatus::HandoverRequired);
+        assert!(legacy.result_json.is_none());
+        assert!(
+            f.0.service
+                .storage
+                .list_pending_operations(Some("owner"))
+                .unwrap()
+                .is_empty()
+        );
+        let err = f
+            .command("owner", IpcCommand::CancelOperation { operation_id })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::RevisionConflict);
     }
 
     #[tokio::test]

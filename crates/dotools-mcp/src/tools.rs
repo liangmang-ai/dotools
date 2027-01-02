@@ -27,7 +27,8 @@ fn schedule() -> Value {
         object(json!({
             "kind":{"const":"daily"}, "hour":{"type":"integer","minimum":0,"maximum":23},
             "minute":{"type":"integer","minimum":0,"maximum":59}, "timezone":timezone,
-            "follow_current_timezone":{"type":"boolean","default":true}
+            "follow_current_timezone":{"type":"boolean","default":false,
+                "description":"Set true to follow the system time zone. Otherwise timezone is honored. Local always follows the system."}
         }), &["kind","hour","minute","timezone"])
     ]})
 }

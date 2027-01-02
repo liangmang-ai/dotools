@@ -420,16 +420,7 @@ pub fn activate_plugin(
             .map_err(storage_err)?;
         if let Some(op_st_s) = existing_op {
             let prev_op: OperationStatus = serde_json::from_str(&op_st_s).map_err(ser_err)?;
-            let is_terminal = matches!(
-                prev_op,
-                OperationStatus::Succeeded
-                    | OperationStatus::Failed
-                    | OperationStatus::Rejected
-                    | OperationStatus::Cancelled
-                    | OperationStatus::Expired
-                    | OperationStatus::OutcomeUnknown
-            );
-            if is_terminal {
+            if prev_op.is_terminal() {
                 return Err(DomainError::new(
                     ErrorCode::RevisionConflict,
                     format!(

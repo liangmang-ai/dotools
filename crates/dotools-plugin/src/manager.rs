@@ -45,6 +45,8 @@ struct Intent<'a> {
 pub struct PluginManager {
     store: Arc<dyn PluginStore>,
     reserved: TriggerBindings,
+    apps: crate::AppCatalog,
+    approval_changes: tokio::sync::watch::Sender<()>,
 }
 
 /// Native approval UI data. Contains source and host-only metadata, not an IPC payload.
@@ -104,12 +106,29 @@ impl PluginManager {
         Self {
             store,
             reserved: TriggerBindings::default(),
+            apps: crate::AppCatalog::default(),
+            approval_changes: tokio::sync::watch::Sender::new(()),
         }
+    }
+
+    /// Invalidate pending approval lists only after a committed change. Subscribers
+    /// reload the latest snapshot, so a burst of writes can coalesce into one event.
+    pub fn subscribe_approval_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.approval_changes.subscribe()
+    }
+
+    /// Also used after atomic cancellation via the host's operation store.
+    pub fn notify_approval_change(&self) {
+        self.approval_changes.send_replace(());
     }
 
     pub fn with_bindings(mut self, reserved: TriggerBindings) -> Self {
         self.reserved = reserved;
         self
+    }
+
+    pub fn app_catalog(&self) -> &crate::AppCatalog {
+        &self.apps
     }
 
     pub fn list_plugins(
@@ -365,6 +384,7 @@ impl PluginManager {
     ) -> DomainResult<IpcPayload> {
         self.write(ctx, ("create_plugin", json, as_draft), |intent| {
             let m = parse_candidate(json)?;
+            self.apps.validate(&m)?;
             self.unclaimed(&m.id)?;
             if as_draft {
                 let (manifest_json, content_hash) = canonical_manifest_json_and_hash(&m)?;
@@ -413,6 +433,7 @@ impl PluginManager {
             ("update_plugin", id, json, expected, draft_id),
             |intent| {
                 let m = parse_candidate(json)?;
+                self.apps.validate(&m)?;
                 verify_id(&m, id)?;
                 if let Some(draft_id) = draft_id {
                     let (draft, previous) = self.draft(draft_id, ctx.client_id, Some(expected))?;
@@ -572,6 +593,9 @@ impl PluginManager {
     ) -> DomainResult<IpcPayload> {
         allowed(&m)?;
         runnable_runtime(&m)?;
+        if status == PluginStatus::Active {
+            self.apps.validate(&m)?;
+        }
         if status != PluginStatus::Deleted && !self.conflicts(&m)?.is_empty() {
             return Err(conflict());
         }
@@ -666,6 +690,7 @@ impl PluginManager {
             let _ = fs::remove_file(path);
             return Err(error);
         }
+        self.notify_approval_change();
         Ok(IpcPayload::ApprovalPending {
             operation,
             approval,
@@ -798,6 +823,9 @@ impl PluginManager {
         let m = self.candidate(&a)?;
         runnable_runtime(&m)?;
         let change: Change = serde_json::from_str(&a.diff_summary).map_err(|_| corrupt())?;
+        if change.after == PluginStatus::Active {
+            self.apps.validate(&m)?;
+        }
         let draft = if let Some((draft_id, revision)) = &change.draft {
             let (draft, previous) = self.draft(draft_id, &a.client_id, Some(*revision))?;
             verify_id(&previous, &m.id)?;
@@ -894,6 +922,7 @@ impl PluginManager {
         };
         op.updated_at = now;
         self.store.save_approval_and_operation(&a, &op)?;
+        self.notify_approval_change();
         let _ = fs::remove_file(self.store.data_paths().candidate_file(&a.operation_id));
         Ok(op)
     }

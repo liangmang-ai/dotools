@@ -46,6 +46,46 @@ pub struct ClipboardPolicy {
     pub excluded_apps: Vec<String>,
 }
 
+// Keep the canonical names as policy entries so existing saved preferences
+// gain localized name and bundle identifier matching without being overwritten.
+const PASSWORD_MANAGERS: &[(&str, &[&str])] = &[
+    (
+        "1Password",
+        &["com.1password.1password", "com.agilebits.onepassword7"],
+    ),
+    ("Bitwarden", &["com.bitwarden.desktop"]),
+    ("KeePassXC", &["org.keepassxc.keepassxc"]),
+    ("Passwords", &["com.apple.Passwords", "密码", "密碼"]),
+    (
+        "Keychain Access",
+        &["com.apple.keychainaccess", "钥匙串访问", "鑰匙圈存取"],
+    ),
+];
+
+impl ClipboardPolicy {
+    /// Match a display name, executable basename or macOS bundle identifier.
+    pub fn excludes_app(&self, app: &str) -> bool {
+        let base = app
+            .rsplit_once('.')
+            .filter(|(_, ext)| ext.eq_ignore_ascii_case("exe"))
+            .map_or(app, |(name, _)| name);
+        let canonical = PASSWORD_MANAGERS
+            .iter()
+            .find_map(|(name, aliases)| {
+                aliases
+                    .iter()
+                    .any(|alias| alias.eq_ignore_ascii_case(base))
+                    .then_some(*name)
+            })
+            .unwrap_or(base);
+        self.excluded_apps.iter().any(|entry| {
+            entry.eq_ignore_ascii_case(app)
+                || entry.eq_ignore_ascii_case(base)
+                || entry.eq_ignore_ascii_case(canonical)
+        })
+    }
+}
+
 impl Default for ClipboardPolicy {
     fn default() -> Self {
         Self {
@@ -55,13 +95,10 @@ impl Default for ClipboardPolicy {
             max_storage_bytes: 1024 * 1024 * 1024,
             max_single_item_bytes: 32 * 1024 * 1024,
             min_free_disk_bytes: 512 * 1024 * 1024,
-            excluded_apps: vec![
-                "1Password".into(),
-                "Bitwarden".into(),
-                "KeePassXC".into(),
-                "Passwords".into(),
-                "Keychain Access".into(),
-            ],
+            excluded_apps: PASSWORD_MANAGERS
+                .iter()
+                .map(|(name, _)| (*name).to_owned())
+                .collect(),
         }
     }
 }

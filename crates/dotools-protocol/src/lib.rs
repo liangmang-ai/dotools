@@ -63,6 +63,28 @@ mod tests {
     }
 
     #[test]
+    fn approval_names_reject_layout_and_direction_controls() {
+        let mut json: serde_json::Value = serde_json::from_str(sample_shortcut_json()).unwrap();
+        for name in [
+            " ",
+            "ok\n动作",
+            "a\u{2028}b",
+            "\u{202e}abc",
+            "a\u{2066}b",
+            "a\u{200f}b",
+            "\u{061c}",
+        ] {
+            json["name"] = name.into();
+            let err = parse_strict_plugin_str(&json.to_string()).unwrap_err();
+            assert!(err.issues.iter().any(|issue| issue.path == "/name"));
+        }
+        json["name"] = "字".repeat(120).into();
+        assert!(parse_strict_plugin_str(&json.to_string()).is_ok());
+        json["name"] = "字".repeat(121).into();
+        assert!(parse_strict_plugin_str(&json.to_string()).is_err());
+    }
+
+    #[test]
     fn rejects_duplicate_json_keys() {
         let dup = r#"{
           "schema_version": 1,
@@ -382,6 +404,22 @@ mod tests {
             err_val["error"]["code"].as_i64(),
             Some(ErrorCode::RevisionConflict.to_jsonrpc_code() as i64)
         );
+    }
+
+    #[test]
+    fn absolute_reminders_reject_extended_years_and_out_of_range_dates() {
+        let now = "2027-03-01T12:00:00Z".parse().unwrap();
+        for (fire_at, valid) in [
+            ("2037-03-01T12:00:00Z", true),
+            ("2037-03-01T12:00:01Z", false),
+            ("+10000-01-01T00:00:00Z", false),
+        ] {
+            let schedule = ScheduleSpec::Absolute {
+                fire_at: fire_at.parse().unwrap(),
+                timezone: "UTC".into(),
+            };
+            assert_eq!(schedule.validate(now).is_ok(), valid, "{fire_at}");
+        }
     }
 
     #[test]

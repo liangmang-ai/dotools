@@ -37,6 +37,7 @@ pub trait RunningAppControl: Send + Sync {
 }
 
 pub struct PlatformActionSink {
+    apps: crate::AppCatalog,
     actions: Arc<dyn PlatformActions>,
     notifications: Arc<dyn NotificationBackend>,
     clipboard: Arc<dyn ClipboardBackend>,
@@ -50,11 +51,17 @@ impl PlatformActionSink {
         clipboard: Arc<dyn ClipboardBackend>,
     ) -> Self {
         Self {
+            apps: crate::AppCatalog::default(),
             actions,
             notifications,
             clipboard,
             running: None,
         }
+    }
+
+    pub fn with_app_catalog(mut self, apps: crate::AppCatalog) -> Self {
+        self.apps = apps;
+        self
     }
 
     pub fn with_running_app_control(mut self, running: Arc<dyn RunningAppControl>) -> Self {
@@ -141,8 +148,9 @@ impl ActionSink for PlatformActionSink {
                 args,
                 if_running,
             } => {
-                let (id, args, policy) = (app_id.clone(), args.clone(), *if_running);
-                let (probe, key) = (platform.clone(), id.clone());
+                let app = self.apps.lookup(app_id)?;
+                let (id, args, policy) = (app.path, args.clone(), *if_running);
+                let (probe, key) = (platform.clone(), app.name);
                 if !blocking(move || probe.is_window_running(&key)).await? {
                     blocking(move || platform.launch_app(&id, &args)).await?;
                 } else if policy == IfRunningPolicy::Skip {

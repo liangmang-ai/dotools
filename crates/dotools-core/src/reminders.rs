@@ -6,18 +6,32 @@ use dotools_protocol::{
     ReminderOccurrence, ScheduleSpec,
 };
 use dotools_storage::{IdempotencyLookup, PluginStore, Storage};
-use std::sync::Arc;
+use jiff::tz::TimeZone;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
+
+#[cfg(test)]
+mod tests;
 
 /// Three-dimensional reminder scheduler & wake/restart reconciler (PRD §8).
 pub struct ReminderService {
     storage: Storage,
     notifier: Arc<dyn NotificationBackend>,
+    last_zone: Mutex<Option<TimeZone>>,
 }
 
 impl ReminderService {
     pub fn new(storage: Storage, notifier: Arc<dyn NotificationBackend>) -> Self {
-        Self { storage, notifier }
+        if let Err(error) = storage.restore_daily_schedules(|def, anchor| {
+            daily_successor(def, anchor, NotificationPermissionStatus::NotDetermined)
+        }) {
+            tracing::warn!("daily reminder recovery failed: {error}");
+        }
+        Self {
+            storage,
+            notifier,
+            last_zone: Mutex::new(None),
+        }
     }
 
     pub async fn permission_status(&self) -> NotificationPermissionStatus {
@@ -248,16 +262,50 @@ impl ReminderService {
         Ok((defs, occs, perm))
     }
 
-    /// Reconciles and delivers due occurrences ONE AT A TIME (P1-01):
-    /// 1. Atomically claims a single due occurrence into `OutcomeUnknown` so crashes mid-loop
-    ///    never poison unrelated due occurrences.
-    /// 2. Atomically records final delivery receipt AND completes one-shot / inserts next Daily
-    ///    occurrence in ONE `IMMEDIATE` transaction.
+    fn refresh_local_schedules(&self, now: DateTime<Utc>, zone: TimeZone) -> DomainResult<()> {
+        let mut previous = self.last_zone.lock().map_err(|_| {
+            DomainError::new(ErrorCode::Internal, "reminder time zone lock poisoned")
+        })?;
+        if previous.as_ref() == Some(&zone) {
+            return Ok(());
+        }
+        self.storage.retime_pending_reminders(|schedule, old| {
+            let ScheduleSpec::Daily {
+                hour,
+                minute,
+                timezone,
+                follow_current_timezone,
+            } = schedule
+            else {
+                return Ok(None);
+            };
+            if !follow_current_timezone && !timezone.trim().eq_ignore_ascii_case("local") {
+                return Ok(None);
+            }
+            // On restart a legitimate missed occurrence still belongs to the
+            // configured wall time. Keep it for the normal missed policy.
+            let before = old - Duration::nanoseconds(1);
+            if next_daily_fire_time(*hour, *minute, &zone, before)? == old {
+                return Ok(None);
+            }
+            next_daily_fire_time(*hour, *minute, &zone, now - Duration::nanoseconds(1)).map(Some)
+        })?;
+        *previous = Some(zone);
+        Ok(())
+    }
+
+    /// Claim one occurrence and persist its daily successor before dispatch.
+    /// An interrupted send stays unknown and is never replayed.
     pub async fn reconcile_due(&self, now: DateTime<Utc>) -> DomainResult<usize> {
+        self.refresh_local_schedules(now, system_timezone())?;
         let mut processed = 0usize;
         let mut summary_items: Vec<(ReminderDefinition, ReminderOccurrence)> = Vec::new();
 
-        while let Some((def, mut occ)) = self.storage.claim_next_due_occurrence(now)? {
+        while let Some((def, mut occ)) = self.storage.claim_and_reschedule(now, |def, occ| {
+            matches!(def.schedule, ScheduleSpec::Daily { .. })
+                .then(|| daily_successor(def, now, occ.permission_status))
+                .transpose()
+        })? {
             let overdue_secs = (now - occ.scheduled_for).num_seconds();
             if overdue_secs > 300 {
                 match def.missed_policy {
@@ -265,13 +313,7 @@ impl ReminderService {
                         occ.status = OccurrenceStatus::Missed;
                         occ.error_message = Some("missed during sleep or shutdown".into());
                         occ.updated_at = now;
-                        let (next_occ, complete_rev) =
-                            build_followup(&def, now, occ.permission_status)?;
-                        self.storage.finalize_occurrence_and_schedule_next(
-                            &occ,
-                            next_occ.as_ref(),
-                            complete_rev,
-                        )?;
+                        self.finalize(&def, &occ, now)?;
                         processed += 1;
                         continue;
                     }
@@ -294,12 +336,7 @@ impl ReminderService {
             occ.os_notification_id = receipt.os_notification_id;
             occ.error_message = receipt.detail;
             occ.updated_at = Utc::now();
-            let (next_occ, complete_rev) = build_followup(&def, now, receipt.permission_status)?;
-            self.storage.finalize_occurrence_and_schedule_next(
-                &occ,
-                next_occ.as_ref(),
-                complete_rev,
-            )?;
+            self.finalize(&def, &occ, now)?;
             processed += 1;
         }
 
@@ -320,48 +357,76 @@ impl ReminderService {
                 occ.os_notification_id = receipt.os_notification_id.clone();
                 occ.error_message = receipt.detail.clone();
                 occ.updated_at = Utc::now();
-                let (next_occ, complete_rev) =
-                    build_followup(&def, now, receipt.permission_status)?;
-                self.storage.finalize_occurrence_and_schedule_next(
-                    &occ,
-                    next_occ.as_ref(),
-                    complete_rev,
-                )?;
+                self.finalize(&def, &occ, now)?;
                 processed += 1;
             }
         }
 
         Ok(processed)
     }
+
+    fn finalize(
+        &self,
+        def: &ReminderDefinition,
+        occ: &ReminderOccurrence,
+        now: DateTime<Utc>,
+    ) -> DomainResult<()> {
+        if matches!(def.schedule, ScheduleSpec::Daily { .. }) {
+            return self
+                .storage
+                .finalize_occurrence_and_schedule_next(occ, None, None);
+        }
+        // Only a definite failure is safe to retry. Count persisted attempts
+        // for this revision so a restart cannot reset the backoff budget.
+        if occ.status == OccurrenceStatus::Failed {
+            const RETRY_DELAYS_SECONDS: [i64; 2] = [10, 60];
+            let prior = self
+                .storage
+                .list_occurrences(Some(&def.id))?
+                .into_iter()
+                .filter(|old| {
+                    old.definition_revision == def.revision
+                        && old.status == OccurrenceStatus::Failed
+                })
+                .count();
+            if let Some(delay) = RETRY_DELAYS_SECONDS.get(prior) {
+                let retry = ReminderOccurrence {
+                    occurrence_id: Uuid::new_v4().to_string(),
+                    reminder_id: def.id.clone(),
+                    definition_revision: def.revision,
+                    scheduled_for: now + Duration::seconds(*delay),
+                    status: occurrence_status_for_permission(occ.permission_status),
+                    permission_status: occ.permission_status,
+                    os_notification_id: None,
+                    error_message: None,
+                    updated_at: now,
+                };
+                return self
+                    .storage
+                    .finalize_occurrence_and_schedule_next(occ, Some(&retry), None);
+            }
+        }
+        self.storage
+            .finalize_occurrence_and_schedule_next(occ, None, Some(def.revision))
+    }
 }
 
-fn build_followup(
+fn daily_successor(
     def: &ReminderDefinition,
     now: DateTime<Utc>,
     perm: NotificationPermissionStatus,
-) -> DomainResult<(Option<ReminderOccurrence>, Option<u64>)> {
-    match &def.schedule {
-        ScheduleSpec::Daily { .. } => {
-            // P1-02: Step strictly after `now` (1s) rather than 61s so reconciling a yesterday
-            // missed reminder at 09:59:30 never skips today's 10:00 occurrence.
-            let next_fire = compute_next_fire_time(&def.schedule, now + Duration::seconds(1))?;
-            let next_occ = ReminderOccurrence {
-                occurrence_id: Uuid::new_v4().to_string(),
-                reminder_id: def.id.clone(),
-                definition_revision: def.revision,
-                scheduled_for: next_fire,
-                status: occurrence_status_for_permission(perm),
-                permission_status: perm,
-                os_notification_id: None,
-                error_message: None,
-                updated_at: Utc::now(),
-            };
-            Ok((Some(next_occ), None))
-        }
-        ScheduleSpec::RelativeSeconds { .. } | ScheduleSpec::Absolute { .. } => {
-            Ok((None, Some(def.revision)))
-        }
-    }
+) -> DomainResult<ReminderOccurrence> {
+    Ok(ReminderOccurrence {
+        occurrence_id: Uuid::new_v4().to_string(),
+        reminder_id: def.id.clone(),
+        definition_revision: def.revision,
+        scheduled_for: compute_next_fire_time(&def.schedule, now)?,
+        status: occurrence_status_for_permission(perm),
+        permission_status: perm,
+        os_notification_id: None,
+        error_message: None,
+        updated_at: now,
+    })
 }
 
 fn occurrence_status_for_permission(perm: NotificationPermissionStatus) -> OccurrenceStatus {
@@ -391,45 +456,57 @@ pub fn compute_next_fire_time(
             timezone,
             follow_current_timezone,
         } => {
-            if *hour > 23 || *minute > 59 {
-                return Err(DomainError::new(
-                    ErrorCode::ValidationFailed,
-                    "invalid daily hour/minute",
-                ));
-            }
             let tz = resolve_jiff_timezone(timezone, *follow_current_timezone)?;
-            let now_ts = jiff::Timestamp::new(now.timestamp(), now.timestamp_subsec_nanos() as i32)
-                .map_err(|e| {
-                    DomainError::new(
-                        ErrorCode::ValidationFailed,
-                        format!("invalid timestamp: {e}"),
-                    )
-                })?;
-            let zoned_now = tz.to_datetime(now_ts);
-            let target_time = jiff::civil::time(*hour as i8, *minute as i8, 0, 0);
-
-            let today_dt = zoned_now.date().to_datetime(target_time);
-            let today_zoned = tz.to_zoned_datetime(today_dt).map_err(|e| {
-                DomainError::new(ErrorCode::ValidationFailed, format!("tz error: {e}"))
-            })?;
-            let chosen = if today_zoned.timestamp() > now_ts {
-                today_zoned
-            } else {
-                let tomorrow = zoned_now.date().tomorrow().map_err(|e| {
-                    DomainError::new(ErrorCode::ValidationFailed, format!("date overflow: {e}"))
-                })?;
-                tz.to_zoned_datetime(tomorrow.to_datetime(target_time))
-                    .map_err(|e| {
-                        DomainError::new(ErrorCode::ValidationFailed, format!("tz error: {e}"))
-                    })?
-            };
-            let ts = chosen.timestamp();
-            DateTime::<Utc>::from_timestamp(ts.as_second(), ts.subsec_nanosecond() as u32)
-                .ok_or_else(|| {
-                    DomainError::new(ErrorCode::ValidationFailed, "timestamp conversion failed")
-                })
+            next_daily_fire_time(*hour, *minute, &tz, now)
         }
     }
+}
+
+fn next_daily_fire_time(
+    hour: u8,
+    minute: u8,
+    tz: &TimeZone,
+    now: DateTime<Utc>,
+) -> DomainResult<DateTime<Utc>> {
+    if hour > 23 || minute > 59 {
+        return Err(DomainError::new(
+            ErrorCode::ValidationFailed,
+            "invalid daily hour/minute",
+        ));
+    }
+    let now_ts = jiff::Timestamp::new(now.timestamp(), now.timestamp_subsec_nanos() as i32)
+        .map_err(|e| {
+            DomainError::new(
+                ErrorCode::ValidationFailed,
+                format!("invalid timestamp: {e}"),
+            )
+        })?;
+    let zoned_now = tz.to_datetime(now_ts);
+    let target_time = jiff::civil::time(hour as i8, minute as i8, 0, 0);
+
+    let today_dt = zoned_now.date().to_datetime(target_time);
+    let today_zoned = tz
+        .to_zoned_datetime(today_dt)
+        .map_err(|e| DomainError::new(ErrorCode::ValidationFailed, format!("tz error: {e}")))?;
+    let chosen = if today_zoned.timestamp() > now_ts {
+        today_zoned
+    } else {
+        let tomorrow = zoned_now.date().tomorrow().map_err(|e| {
+            DomainError::new(ErrorCode::ValidationFailed, format!("date overflow: {e}"))
+        })?;
+        tz.to_zoned_datetime(tomorrow.to_datetime(target_time))
+            .map_err(|e| DomainError::new(ErrorCode::ValidationFailed, format!("tz error: {e}")))?
+    };
+    let ts = chosen.timestamp();
+    DateTime::<Utc>::from_timestamp(ts.as_second(), ts.subsec_nanosecond() as u32)
+        .ok_or_else(|| DomainError::new(ErrorCode::ValidationFailed, "timestamp conversion failed"))
+}
+
+fn system_timezone() -> TimeZone {
+    // Jiff's standard system zone cache can retain a stale zone for five minutes.
+    let tz = std::env::var_os("TZ");
+    TimeZone::try_system_with_tz_env(tz.as_ref().map(|v| v.as_encoded_bytes()))
+        .unwrap_or_else(|_| TimeZone::system())
 }
 
 fn resolve_jiff_timezone(
@@ -438,7 +515,7 @@ fn resolve_jiff_timezone(
 ) -> DomainResult<jiff::tz::TimeZone> {
     let trimmed = timezone.trim();
     if follow_current_timezone || trimmed.eq_ignore_ascii_case("local") {
-        return Ok(jiff::tz::TimeZone::system());
+        return Ok(system_timezone());
     }
     if trimmed.eq_ignore_ascii_case("UTC")
         || trimmed.eq_ignore_ascii_case("Etc/UTC")

@@ -262,11 +262,20 @@ pub enum OperationStatus {
     PendingApproval,
     Running,
     Succeeded,
+    /// Execution stopped and further action is required from the user.
+    HandoverRequired,
     Failed,
     Rejected,
     Cancelled,
     Expired,
     OutcomeUnknown,
+}
+
+impl OperationStatus {
+    /// A terminal operation cannot be cancelled, restarted or approved again.
+    pub fn is_terminal(self) -> bool {
+        !matches!(self, Self::PendingApproval | Self::Running)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

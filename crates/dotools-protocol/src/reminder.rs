@@ -1,9 +1,10 @@
 use crate::error::{DomainError, DomainResult, ValidationIssue};
 use crate::plugin::ActionSpec;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Months, Utc};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_RELATIVE_REMINDER_SECONDS: u64 = 365 * 24 * 3600;
+pub const MAX_ABSOLUTE_REMINDER_YEARS: u32 = 10;
 
 /// Dimension 1: Reminder definition lifecycle status (PRD §8.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -12,6 +13,8 @@ pub enum ReminderDefinitionStatus {
     Enabled,
     Paused,
     Completed,
+    /// A one-shot reminder exhausted its bounded notification retries.
+    Failed,
     Cancelled,
 }
 
@@ -65,13 +68,10 @@ pub enum ScheduleSpec {
         hour: u8,
         minute: u8,
         timezone: String,
-        #[serde(default = "default_true")]
+        /// Use the system time zone instead of the named zone only when requested.
+        #[serde(default)]
         follow_current_timezone: bool,
     },
-}
-
-fn default_true() -> bool {
-    true
 }
 
 impl ScheduleSpec {
@@ -97,6 +97,19 @@ impl ScheduleSpec {
                         "fire_at_in_past",
                         "absolute reminder `fire_at` must be in the future",
                         Some("Provide a future UTC timestamp.".into()),
+                    ));
+                } else if fire_at.year() > 9999
+                    || now
+                        .checked_add_months(Months::new(12 * MAX_ABSOLUTE_REMINDER_YEARS))
+                        .is_none_or(|limit| *fire_at > limit)
+                {
+                    issues.push(ValidationIssue::new(
+                        "/schedule/fire_at",
+                        "fire_at_out_of_range",
+                        format!(
+                            "absolute reminders must be within {MAX_ABSOLUTE_REMINDER_YEARS} years"
+                        ),
+                        Some("Use a four-digit year within the supported range.".into()),
                     ));
                 }
                 validate_timezone("/schedule/timezone", timezone, &mut issues);

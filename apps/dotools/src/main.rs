@@ -335,29 +335,18 @@ fn run_host(
         })
     };
 
-    // Supervised reminder reconciliation, clipboard poll & periodic retention sweep loop
+    // Clipboard access can block on another app. Never delay reminder delivery.
+    let clipboard_task = rt.spawn(service.clone().monitor_clipboard(shutdown_rx.clone()));
     let bg_task = {
         let svc = service.clone();
         rt.spawn(async move {
             let mut rem_tick = tokio::time::interval(Duration::from_secs(5));
-            let mut cb_tick = tokio::time::interval(Duration::from_millis(1500));
-            let mut prune_tick = tokio::time::interval(Duration::from_secs(300));
             loop {
                 tokio::select! {
                     _ = shutdown_rx.changed() => break,
                     _ = rem_tick.tick() => {
                         if let Err(e) = svc.reminders.reconcile_due(chrono::Utc::now()).await {
                             tracing::warn!("reminder reconcile error: {e}");
-                        }
-                    }
-                    _ = cb_tick.tick() => {
-                        if let Err(e) = svc.poll_clipboard_once() {
-                            tracing::warn!("clipboard poll error: {e}");
-                        }
-                    }
-                    _ = prune_tick.tick() => {
-                        if let Err(e) = svc.prune_expired_clipboard_now() {
-                            tracing::warn!("clipboard retention sweep error: {e}");
                         }
                     }
                 }
@@ -389,6 +378,7 @@ fn run_host(
         let _ = tokio::time::timeout(Duration::from_secs(2), async {
             let _ = ipc_task.await;
             let _ = bg_task.await;
+            let _ = clipboard_task.await;
             let _ = index_task.await;
         })
         .await;

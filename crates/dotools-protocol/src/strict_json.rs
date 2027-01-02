@@ -828,9 +828,27 @@ fn path_within_root(path: &str, root: &str) -> bool {
     norm_p == r || norm_p.starts_with(&format!("{r}/"))
 }
 
+/// Characters which can split a UI label or reorder adjacent approval fields.
+pub fn is_unsafe_display_char(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 /// Independent business-layer & permission consistency validation beyond JSON Schema syntax.
 pub fn validate_manifest(manifest: &PluginManifest) -> DomainResult<()> {
     let mut issues = Vec::new();
+
+    if manifest.name.trim().is_empty()
+        || manifest.name.chars().count() > 120
+        || manifest.name.chars().any(is_unsafe_display_char)
+    {
+        issues.push(ValidationIssue::new(
+            "/name",
+            "unsafe_display_name",
+            "plugin names must contain 1–120 characters without line breaks, controls or bidi formatting",
+            None,
+        ));
+    }
 
     if manifest.schema_version != CURRENT_SCHEMA_VERSION {
         issues.push(ValidationIssue::new(

@@ -6,7 +6,8 @@ use dotools_core::{
 };
 use dotools_protocol::{
     ApprovalRecord, ClientPrivacyGrants, ClipboardEntry, DiagnosticReport, ItemKind,
-    NotificationPermissionStatus, OperationStatus, ReminderDefinition, ScheduleSpec, SearchItem,
+    NotificationPermissionStatus, OperationStatus, ReminderDefinition, ReminderDefinitionStatus,
+    ScheduleSpec, SearchItem,
 };
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
@@ -22,27 +23,30 @@ use tokio::runtime::Handle as TokioHandle;
 mod click_tests;
 
 const MAX_VISIBLE_SEARCH_ITEMS: usize = 9;
+const APPROVAL_NOTIFICATION_TAG: &str = "approvals";
 
 #[cfg(all(test, debug_assertions))]
 mod approval_tests;
 
-struct ApprovalDisplayItem {
-    record: ApprovalRecord,
-    preview_summary: String,
-    permissions_label: String,
-}
+mod approval_details;
+use approval_details::ApprovalDisplayItem;
 
 pub struct LauncherWindow {
     service: Arc<AppService>,
     tokio: TokioHandle,
     search_input: Entity<SearchInputView>,
     _input_sub: Subscription,
+    _activation_sub: Subscription,
+    window_pinned: bool,
+    activation_epoch: u64,
     state: LauncherState,
     trim_task: Option<gpui::Task<()>>,
     clipboard_items: Vec<ClipboardEntry>,
     reminders: Vec<ReminderDefinition>,
     reminder_perm: NotificationPermissionStatus,
     approvals: Vec<ApprovalDisplayItem>,
+    approval_cooldown: bool,
+    _approval_watcher: gpui::Task<()>,
     mcp_clients: Vec<McpClientStatus>,
     mcp_grants: Vec<ClientPrivacyGrants>,
     mcp_guard: McpWriteGuardStatus,
@@ -77,18 +81,51 @@ impl LauncherWindow {
         let input_focus = search_input.read(cx).focus_handle(cx);
         window.focus(&input_focus, cx);
 
+        let activation_sub = cx.observe_window_activation(window, |view, window, cx| {
+            if !window.is_window_active() {
+                view.auto_hide(window, cx);
+            }
+        });
+        let mut changes = service.subscribe_approval_changes_ui();
+        let approval_watcher = cx.spawn(async move |this, cx| {
+            while changes.changed().await.is_ok() {
+                if this
+                    .update(cx, |view, cx| view.on_approval_change(cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        cx.set_app_identity("ai.liangmang.dotools", "DoTools");
+        if let Some(handle) = window.window_handle().downcast::<Self>() {
+            cx.on_system_notification_response(move |response, cx| {
+                if response.tag == APPROVAL_NOTIFICATION_TAG {
+                    let _ = handle.update(cx, |view, window, cx| {
+                        crate::show_native_window(window, cx);
+                        view.on_window_shown(window, cx);
+                        view.switch_view(LauncherView::Approvals, cx);
+                    });
+                }
+            });
+        }
         let mcp_guard = service.mcp_write_guard();
         let mut this = Self {
             service,
             tokio,
             search_input,
             _input_sub: input_sub,
+            _activation_sub: activation_sub,
+            window_pinned: false,
+            activation_epoch: 0,
             state: LauncherState::default(),
             trim_task: None,
             clipboard_items: Vec::new(),
             reminders: Vec::new(),
             reminder_perm: NotificationPermissionStatus::NotDetermined,
             approvals: Vec::new(),
+            approval_cooldown: false,
+            _approval_watcher: approval_watcher,
             mcp_clients: Vec::new(),
             mcp_grants: Vec::new(),
             mcp_guard,
@@ -104,6 +141,7 @@ impl LauncherWindow {
         };
         this.refresh_search("");
         this.refresh_approvals();
+        this.update_approval_badge(cx);
         this
     }
 
@@ -119,6 +157,7 @@ impl LauncherWindow {
         let q = self.search_input.read(cx).text().to_string();
         self.refresh_search(&q);
         self.refresh_approvals();
+        self.update_approval_badge(cx);
         self.mcp_guard = self.service.mcp_write_guard();
         if self.state.view == LauncherView::Mcp {
             self.refresh_mcp_state_async(cx);
@@ -126,7 +165,15 @@ impl LauncherWindow {
         cx.notify();
     }
 
+    fn auto_hide(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.is_visible() && !self.window_pinned && !self.search_input.read(cx).is_composing() {
+            self.on_window_hidden(cx);
+            crate::hide_native_window(window, cx);
+        }
+    }
+
     pub fn on_window_hidden(&mut self, cx: &mut Context<Self>) {
+        self.activation_epoch = self.activation_epoch.wrapping_add(1);
         self.state.on_hide(Instant::now());
         // Arm one timer per hide, including Escape. Showing the window drops
         // the task and cancels it. Long-hidden windows need no periodic wakeup.
@@ -152,6 +199,7 @@ impl LauncherWindow {
     }
 
     fn on_query_updated(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.activation_epoch = self.activation_epoch.wrapping_add(1);
         self.state.on_query_changed();
         match self.state.view {
             LauncherView::Search => self.refresh_search(query),
@@ -185,14 +233,21 @@ impl LauncherWindow {
         let svc = self.service.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio.spawn(async move {
-            let res = svc.reminders.list_reminders(false).await;
+            let res = svc.reminders.list_reminders(true).await;
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
             if let Ok(result) = rx.await {
                 let _ = this.update(cx, |this, cx| {
                     match result {
-                        Ok((defs, _, perm)) => {
+                        Ok((mut defs, _, perm)) => {
+                            defs.retain(|rem| {
+                                matches!(
+                                    rem.status,
+                                    ReminderDefinitionStatus::Enabled
+                                        | ReminderDefinitionStatus::Failed
+                                )
+                            });
                             this.reminders = defs;
                             this.reminder_perm = perm;
                         }
@@ -207,62 +262,62 @@ impl LauncherWindow {
         .detach();
     }
 
-    /// Loads pending approvals WITH full `ApprovalPreview` permissions & diff details (fixes P0-06).
+    fn update_approval_badge(&self, cx: &App) {
+        if let Some(shell) = cx.try_global::<crate::ShellGlobal>() {
+            shell.0.update_approval_count(self.approvals.len());
+        }
+        if self.approvals.is_empty()
+            || (self.is_visible() && self.state.view == LauncherView::Approvals)
+        {
+            cx.dismiss_system_notification(APPROVAL_NOTIFICATION_TAG)
+                .detach();
+        }
+    }
+
+    fn on_approval_change(&mut self, cx: &mut Context<Self>) {
+        let previous: HashMap<_, _> = self
+            .approvals
+            .iter()
+            .enumerate()
+            .map(|(i, item)| (item.record.operation_id.clone(), i))
+            .collect();
+        self.refresh_approvals();
+        self.update_approval_badge(cx);
+        if self.is_visible() && self.state.view == LauncherView::Approvals {
+            // New arrivals must not replace an existing item under the pointer.
+            self.approvals.sort_by_key(|item| {
+                previous
+                    .get(&item.record.operation_id)
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            });
+        } else if self
+            .approvals
+            .iter()
+            .any(|item| !previous.contains_key(&item.record.operation_id))
+        {
+            cx.show_system_notification(gpui::SystemNotification {
+                tag: APPROVAL_NOTIFICATION_TAG.into(),
+                title: "DoTools · 新的审批申请".into(),
+                body: "有操作等待审批，点击查看变更。".into(),
+                actions: Vec::new(),
+            });
+        }
+        cx.notify();
+    }
+
     fn refresh_approvals(&mut self) {
         match self.service.list_pending_approvals_ui() {
             Ok(list) => {
                 self.approvals = list
                     .into_iter()
-                    .map(|record| {
-                        let perms = if record.requested_permissions.is_empty() {
-                            "无额外权限".to_string()
-                        } else {
-                            record
-                                .requested_permissions
-                                .iter()
-                                .map(|p| format!("{p:?}"))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        };
-                        let preview_summary = match self
-                            .service
-                            .preview_approval_ui(&record.operation_id)
-                        {
-                            Ok(preview) => {
-                                let m = &preview.candidate;
-                                let before_ver = preview
-                                    .before
-                                    .as_ref()
-                                    .map(|b| format!("v{} -> ", b.version))
-                                    .unwrap_or_default();
-                                let action_detail = if let Some(ref act) = m.action {
-                                    format!("动作: {act:?}")
-                                } else if let Some(ref wf) = m.workflow {
-                                    let steps = wf
-                                        .steps
-                                        .iter()
-                                        .map(|s| format!("{}:{:?}", s.id, s.action))
-                                        .collect::<Vec<_>>()
-                                        .join(" -> ");
-                                    format!("工作流({}步): {steps}", wf.steps.len())
-                                } else if let Some(ref entry) = m.entry {
-                                    format!("JS入口: {entry}")
-                                } else {
-                                    record.action_summary.clone()
-                                };
-                                format!("{} ({before_ver}v{}) · {action_detail}", m.name, m.version)
-                            }
-                            Err(_) => record.diff_summary.clone(),
-                        };
-                        ApprovalDisplayItem {
-                            record,
-                            preview_summary,
-                            permissions_label: perms,
-                        }
-                    })
+                    .map(|record| ApprovalDisplayItem::load(&self.service, record))
                     .collect();
             }
-            Err(e) => self.state.status_message = Some(format!("读取审批列表失败: {}", e.message)),
+            Err(e) => {
+                self.approvals.clear();
+                self.state.status_message = Some(format!("读取审批列表失败: {}", e.message));
+            }
         }
     }
 
@@ -580,6 +635,7 @@ impl LauncherWindow {
     }
 
     pub fn switch_view(&mut self, view: LauncherView, cx: &mut Context<Self>) {
+        self.activation_epoch = self.activation_epoch.wrapping_add(1);
         self.state.view = view;
         self.state.actions_panel_open = false;
         match view {
@@ -589,7 +645,10 @@ impl LauncherWindow {
             }
             LauncherView::Clipboard => self.refresh_clipboard(None),
             LauncherView::Reminders => self.refresh_reminders_async(cx),
-            LauncherView::Approvals => self.refresh_approvals(),
+            LauncherView::Approvals => {
+                self.refresh_approvals();
+                self.update_approval_badge(cx);
+            }
             LauncherView::Mcp => self.refresh_mcp_state_async(cx),
             LauncherView::Diagnostics => self.refresh_diagnostics_async(cx),
             LauncherView::QuickShortcutForm => {
@@ -602,25 +661,33 @@ impl LauncherWindow {
 
     /// Non-blocking item activation off GPUI UI thread (fixes P1-04).
     fn activate_item(&mut self, item: SearchItem, cx: &mut Context<Self>) {
+        // A late completion must not dismiss a new query or a reopened window.
+        self.activation_epoch = self.activation_epoch.wrapping_add(1);
+        let epoch = self.activation_epoch;
         let input = self.search_input.read(cx).text().to_string();
         let svc = self.service.clone();
         self.state.status_message = Some(format!("正在执行 {}…", item.title));
         cx.notify();
 
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let input_clone = input.clone();
         self.tokio.spawn(async move {
-            let res = svc.activate_ui_item(&item, &input_clone, false).await;
+            let res = svc.activate_ui_item(&item, &input, false).await;
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
             if let Ok(result) = rx.await {
-                let _ = this.update(cx, |this, cx| {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if this.activation_epoch != epoch {
+                        return;
+                    }
                     match result {
                         Ok(res) => {
                             this.state.status_message = Some(res.message);
                             let q = this.search_input.read(cx).text().to_string();
                             this.refresh_search(&q);
+                            if res.outcome == dotools_protocol::ExecutionOutcome::Succeeded {
+                                this.auto_hide(window, cx);
+                            }
                         }
                         Err(e) => {
                             this.state.status_message = Some(format!("执行失败: {}", e.message));
@@ -686,8 +753,29 @@ impl LauncherWindow {
     }
 
     fn decide_approval(&mut self, operation_id: String, approve: bool, cx: &mut Context<Self>) {
+        if self.approval_cooldown
+            || !self
+                .approvals
+                .iter()
+                .any(|item| item.record.operation_id == operation_id && (!approve || item.verified))
+        {
+            return;
+        }
         match self.service.decide_approval_ui(&operation_id, approve) {
             Ok(rec) => {
+                // A different operation can move under the pointer after refresh.
+                // Some devices send separate single clicks for a double click.
+                self.approval_cooldown = true;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(500))
+                        .await;
+                    let _ = this.update(cx, |view, cx| {
+                        view.approval_cooldown = false;
+                        cx.notify();
+                    });
+                })
+                .detach();
                 // P0-06: Always report the authoritative returned OperationStatus (never claim Approved on Expired!)
                 self.state.status_message = Some(match rec.status {
                     OperationStatus::Succeeded => format!("已批准并生效: {}", rec.operation_id),
@@ -1444,12 +1532,13 @@ impl LauncherWindow {
                                         .text_color(rgb(0xf3f4f6))
                                         .child(rem.title.clone()),
                                 )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(0x9ca3af))
-                                        .child(format!("rev {} · {:?}", rem.revision, rem.status)),
-                                ),
+                                .child(div().text_xs().text_color(rgb(0x9ca3af)).child(
+                                    if rem.status == ReminderDefinitionStatus::Failed {
+                                        "通知发送失败，已停止重试".to_string()
+                                    } else {
+                                        format!("版本 {} · 已启用", rem.revision)
+                                    },
+                                )),
                         )
                         .child(
                             div()
@@ -1474,6 +1563,41 @@ impl LauncherWindow {
         container
     }
 
+    fn approval_button(
+        &self,
+        item: &ApprovalDisplayItem,
+        idx: usize,
+        approve: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (kind, label, color) = if approve {
+            ("accept", "批准", 0x15803d)
+        } else {
+            ("reject", "拒绝", 0x991b1b)
+        };
+        let operation_id = item.record.operation_id.clone();
+        let button = div()
+            .id(kind)
+            .debug_selector(|| format!("approval-{kind}-{idx}"))
+            .px(px(10.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(rgb(color))
+            .text_xs()
+            .text_color(rgb(0xffffff))
+            .child(label);
+        if self.approval_cooldown || (approve && !item.verified) {
+            return button.opacity(0.45);
+        }
+        button.cursor_pointer().on_click(cx.listener(
+            move |this, event: &gpui::ClickEvent, _window, cx| {
+                if event.click_count() == 1 {
+                    this.decide_approval(operation_id.clone(), approve, cx);
+                }
+            },
+        ))
+    }
+
     fn render_approvals_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut container = div()
             .id("approval-scroll")
@@ -1492,11 +1616,9 @@ impl LauncherWindow {
                 ));
         } else {
             for (idx, item) in self.approvals.iter().enumerate() {
-                let op_approve = item.record.operation_id.clone();
-                let op_reject = item.record.operation_id.clone();
                 container = container.child(
                     div()
-                        .id(("app-row", idx))
+                        .id(format!("approval-{}", item.record.operation_id))
                         .flex()
                         .flex_shrink_0()
                         .items_start()
@@ -1512,17 +1634,17 @@ impl LauncherWindow {
                                 .min_w_0()
                                 .whitespace_normal()
                                 .gap(px(2.0))
-                                .child(div().text_sm().text_color(rgb(0xfef3c7)).child(format!(
-                                    "{} · {:?} (rev {})",
-                                    item.record.plugin_id,
-                                    item.record.action,
-                                    item.record.target_revision
-                                )))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(rgb(0xfef3c7))
+                                        .child(item.headline.clone()),
+                                )
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(rgb(0xfca5a5))
-                                        .child(format!("申请权限: {}", item.permissions_label)),
+                                        .child(item.permissions_label.clone()),
                                 )
                                 .child(
                                     div()
@@ -1538,38 +1660,8 @@ impl LauncherWindow {
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
                                 .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .id(("app-ok", idx))
-                                        .debug_selector(|| format!("approval-accept-{idx}"))
-                                        .px(px(10.0))
-                                        .py(px(4.0))
-                                        .rounded(px(6.0))
-                                        .cursor_pointer()
-                                        .bg(rgb(0x15803d))
-                                        .text_xs()
-                                        .text_color(rgb(0xffffff))
-                                        .on_click(cx.listener(move |this, _, _window, cx| {
-                                            this.decide_approval(op_approve.clone(), true, cx);
-                                        }))
-                                        .child("批准"),
-                                )
-                                .child(
-                                    div()
-                                        .id(("app-no", idx))
-                                        .debug_selector(|| format!("approval-reject-{idx}"))
-                                        .px(px(10.0))
-                                        .py(px(4.0))
-                                        .rounded(px(6.0))
-                                        .cursor_pointer()
-                                        .bg(rgb(0x991b1b))
-                                        .text_xs()
-                                        .text_color(rgb(0xffffff))
-                                        .on_click(cx.listener(move |this, _, _window, cx| {
-                                            this.decide_approval(op_reject.clone(), false, cx);
-                                        }))
-                                        .child("拒绝"),
-                                ),
+                                .child(self.approval_button(item, idx, true, cx))
+                                .child(self.approval_button(item, idx, false, cx)),
                         ),
                 );
             }
@@ -2020,7 +2112,37 @@ impl Render for LauncherWindow {
                             .child("DT"),
                     )
                     .child(self.search_input.clone())
-                    .children(safe_badge),
+                    .children(safe_badge)
+                    .child(
+                        div()
+                            .id("pin-window")
+                            .debug_selector(|| "pin-window".into())
+                            .flex_shrink_0()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(if self.window_pinned {
+                                rgb(0x93c5fd)
+                            } else {
+                                rgb(0x9ca3af)
+                            })
+                            .bg(if self.window_pinned {
+                                rgb(0x263145)
+                            } else {
+                                rgb(0x1f2430)
+                            })
+                            .child(if self.window_pinned {
+                                "取消固定"
+                            } else {
+                                "固定窗口"
+                            })
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.window_pinned = !view.window_pinned;
+                                cx.notify();
+                            })),
+                    ),
             )
             .child(self.render_nav_tabs(cx))
             .child(match self.state.view {
