@@ -2010,9 +2010,11 @@ impl LauncherWindow {
 
         let mut container = div()
             .id("mcp-scroll")
+            .debug_selector(|| "mcp-scroll".into())
             .flex()
             .flex_col()
             .flex_1()
+            .min_h_0()
             .overflow_y_scroll()
             .p(px(12.0))
             .gap(px(8.0));
@@ -2037,6 +2039,8 @@ impl LauncherWindow {
                     div()
                         .flex()
                         .flex_col()
+                        .flex_1()
+                        .min_w_0()
                         .gap(px(2.0))
                         .child(
                             div()
@@ -2057,6 +2061,8 @@ impl LauncherWindow {
                 .child(
                     div()
                         .id("mcp-ro-toggle")
+                        .flex_shrink_0()
+                        .debug_selector(|| "mcp-ro-toggle".into())
                         .px(px(10.0))
                         .py(px(4.0))
                         .rounded(px(6.0))
@@ -2118,11 +2124,13 @@ impl LauncherWindow {
 
                 let mut actions_row = div()
                     .flex()
+                    .flex_shrink_0()
                     .items_center()
                     .gap(px(5.0))
                     .child(
                         div()
                             .id(("mcp-install", idx))
+                            .debug_selector(|| format!("mcp-install-{idx}"))
                             .px(px(8.0))
                             .py(px(3.0))
                             .rounded(px(5.0))
@@ -2138,6 +2146,7 @@ impl LauncherWindow {
                     .child(
                         div()
                             .id(("mcp-copy", idx))
+                            .debug_selector(|| format!("mcp-copy-{idx}"))
                             .px(px(8.0))
                             .py(px(3.0))
                             .rounded(px(5.0))
@@ -2155,6 +2164,7 @@ impl LauncherWindow {
                     actions_row = actions_row.child(
                         div()
                             .id(("mcp-remove", idx))
+                            .debug_selector(|| format!("mcp-remove-{idx}"))
                             .px(px(7.0))
                             .py(px(3.0))
                             .rounded(px(5.0))
@@ -2172,6 +2182,7 @@ impl LauncherWindow {
                 container = container.child(
                     div()
                         .id(("mcp-client-row", idx))
+                        .flex_shrink_0()
                         .flex()
                         .items_center()
                         .justify_between()
@@ -2184,6 +2195,8 @@ impl LauncherWindow {
                             div()
                                 .flex()
                                 .flex_col()
+                                .flex_1()
+                                .min_w_0()
                                 .gap(px(2.0))
                                 .child(
                                     div()
@@ -2206,6 +2219,9 @@ impl LauncherWindow {
                                 .child(
                                     div()
                                         .text_xs()
+                                        .debug_selector(|| format!("mcp-path-{idx}"))
+                                        .truncate()
+                                        .text_ellipsis_middle()
                                         .text_color(rgb(0x6b7280))
                                         .child(client.config_path.clone()),
                                 ),
@@ -2216,33 +2232,40 @@ impl LauncherWindow {
         }
 
         // 3. Per-client privacy grants management
-        container =
-            container.child(
-                div()
-                    .mt(px(4.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_xs().text_color(rgb(0x93c5fd)).child(
-                        "已接入客户端隐私权限（默认最小披露，点击标签按字段原子切换并审计）",
-                    ))
-                    .child(
-                        div()
-                            .id("mcp-refresh")
-                            .debug_selector(|| "mcp-refresh".into())
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .cursor_pointer()
-                            .bg(rgb(0x272d38))
-                            .text_xs()
-                            .text_color(rgb(0xd1d5db))
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.refresh_mcp_state_async(cx);
-                            }))
-                            .child("刷新"),
-                    ),
-            );
+        container = container.child(
+            div()
+                .mt(px(4.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(rgb(0x93c5fd))
+                        .child(
+                            "已接入客户端隐私权限（默认最小披露，点击标签按字段原子切换并审计）",
+                        ),
+                )
+                .child(
+                    div()
+                        .id("mcp-refresh")
+                        .flex_shrink_0()
+                        .debug_selector(|| "mcp-refresh".into())
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .bg(rgb(0x272d38))
+                        .text_xs()
+                        .text_color(rgb(0xd1d5db))
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.refresh_mcp_state_async(cx);
+                        }))
+                        .child("刷新"),
+                ),
+        );
 
         if self.mcp_grants.is_empty() {
             container = container.child(
@@ -2315,6 +2338,7 @@ impl LauncherWindow {
                 container = container.child(
                     div()
                         .id(("mcp-grant-row", idx))
+                        .flex_shrink_0()
                         .flex()
                         .flex_col()
                         .gap(px(5.0))

@@ -36,6 +36,8 @@ impl TrayMenuIds {
             Some(ShellEvent::Open(None))
         } else if id == self.approvals_id {
             Some(ShellEvent::Open(Some(LauncherView::Approvals)))
+        } else if id == self.mcp_id {
+            Some(ShellEvent::Open(Some(LauncherView::Mcp)))
         } else if id == self.diagnostics_id {
             Some(ShellEvent::Open(Some(LauncherView::Diagnostics)))
         } else if id == self.quit_id {
@@ -297,6 +299,7 @@ mod tests {
         let ids = TrayMenuIds {
             open_id: "show".into(),
             approvals_id: "approvals".into(),
+            mcp_id: "mcp".into(),
             diagnostics_id: "diagnostics".into(),
             quit_id: "quit".into(),
         };
@@ -322,6 +325,7 @@ mod tests {
             .unwrap();
         for (id, expected) in [
             ("show", ShellEvent::Open(None)),
+            ("mcp", ShellEvent::Open(Some(LauncherView::Mcp))),
             ("approvals", ShellEvent::Open(Some(LauncherView::Approvals))),
             (
                 "diagnostics",
