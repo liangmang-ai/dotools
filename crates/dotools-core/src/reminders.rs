@@ -217,13 +217,36 @@ impl ReminderService {
         Option<ReminderOccurrence>,
         NotificationPermissionStatus,
     )> {
+        self.update_reminder_as(
+            dotools_storage::reminders::ReminderMutation {
+                actor: "host_ui",
+                id: reminder_id,
+                expected_revision,
+            },
+            title,
+            body,
+            schedule,
+        )
+        .await
+    }
+
+    pub(crate) async fn update_reminder_as(
+        &self,
+        change: dotools_storage::reminders::ReminderMutation<'_>,
+        title: Option<String>,
+        body: Option<String>,
+        schedule: Option<ScheduleSpec>,
+    ) -> DomainResult<(
+        ReminderDefinition,
+        Option<ReminderOccurrence>,
+        NotificationPermissionStatus,
+    )> {
         let perm = self.notifier.permission_status().await;
         let now = Utc::now();
         validate_text(title.as_deref(), body.as_deref())?;
         let reschedule = schedule.is_some();
         let (updated, occ) = self.storage.update_reminder_cas_with_occurrence(
-            reminder_id,
-            expected_revision,
+            change,
             title,
             body,
             schedule,

@@ -111,6 +111,7 @@ pub struct LauncherWindow {
     login_prompt: bool,
     diagnostics: Option<DiagnosticReport>,
     recent_runs: Vec<String>,
+    audit_entries: Vec<String>,
 }
 
 impl LauncherWindow {
@@ -207,6 +208,7 @@ impl LauncherWindow {
             login_prompt: false,
             diagnostics: None,
             recent_runs: Vec::new(),
+            audit_entries: Vec::new(),
         };
         this.refresh_search("");
         this.refresh_approvals();
@@ -275,6 +277,7 @@ impl LauncherWindow {
             self.mcp_grants.clear();
             self.diagnostics = None;
             self.recent_runs.clear();
+            self.audit_entries.clear();
             cx.notify();
         }
     }
@@ -448,19 +451,23 @@ impl LauncherWindow {
         let svc = self.service.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio.spawn(async move {
-            let res = svc
-                .diagnostics_report()
-                .await
-                .and_then(|d| Ok((d, svc.recent_plugin_runs_ui()?)));
+            let res = svc.diagnostics_report().await.and_then(|d| {
+                Ok((
+                    d,
+                    svc.recent_plugin_runs_ui()?,
+                    svc.recent_audit_entries_ui()?,
+                ))
+            });
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
             if let Ok(result) = rx.await {
                 let _ = this.update(cx, |this, cx| {
                     match result {
-                        Ok((rep, runs)) => {
+                        Ok((rep, runs, entries)) => {
                             this.diagnostics = Some(rep);
                             this.recent_runs = runs;
+                            this.audit_entries = entries;
                         }
                         Err(e) => {
                             this.state.status_message = Some(format!("读取诊断失败: {}", e.message))
@@ -2690,6 +2697,14 @@ impl LauncherWindow {
             for run in &self.recent_runs {
                 container =
                     container.child(div().flex_shrink_0().p_2().text_xs().child(run.clone()));
+            }
+            container = container.child(div().text_sm().child("最近 50 条审计记录"));
+            if self.audit_entries.is_empty() {
+                container = container.child(div().text_xs().child("暂无审计记录"));
+            }
+            for entry in &self.audit_entries {
+                container =
+                    container.child(div().flex_shrink_0().p_2().text_xs().child(entry.clone()));
             }
         } else {
             container = container.child(

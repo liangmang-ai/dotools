@@ -537,14 +537,24 @@ impl AppService {
     }
 
     pub fn set_client_grants_ui(&self, grants: &ClientPrivacyGrants) -> DomainResult<()> {
-        self.storage.save_client_grants(grants)?;
-        self.storage.append_audit_log(
-            "host_ui",
-            "set_client_grants",
-            Some(&grants.client_id),
-            &serde_json::to_value(grants).unwrap_or_default(),
-        )?;
-        Ok(())
+        self.storage.save_client_grants(grants)
+    }
+
+    pub fn recent_audit_entries_ui(&self) -> DomainResult<Vec<String>> {
+        self.storage.recent_audit_entries()
+    }
+
+    // The OS cannot participate in SQLite transactions. Record intent before the
+    // call, then preserve the actual outcome even if recording the receipt fails.
+    fn audit_receipt(&self, actor: &str, action: &str, id: &str, status: &str) {
+        if let Err(err) = self.storage.append_audit_log(
+            actor,
+            action,
+            Some(id),
+            &serde_json::json!({"status":status}),
+        ) {
+            tracing::warn!(request_id = id, "audit receipt unavailable: {err}");
+        }
     }
 
     /// Atomically updates a single privacy grant field for a registered MCP client and records
@@ -1231,7 +1241,16 @@ impl AppService {
                 self.require_reminder_owner(&reminder_id, authenticated_client_id)?;
                 let (mut reminder, occurrence, permission_status) = self
                     .reminders
-                    .update_reminder(&reminder_id, expected_revision, title, body, schedule)
+                    .update_reminder_as(
+                        dotools_storage::reminders::ReminderMutation {
+                            actor: authenticated_client_id,
+                            id: &reminder_id,
+                            expected_revision,
+                        },
+                        title,
+                        body,
+                        schedule,
+                    )
                     .await?;
                 if !grants.allow_reminders_body_read {
                     reminder.body = None;
@@ -1253,8 +1272,12 @@ impl AppService {
                     ));
                 }
                 self.require_reminder_owner(&reminder_id, authenticated_client_id)?;
-                self.reminders
-                    .delete_reminder(&reminder_id, expected_revision)?;
+                self.storage
+                    .cancel_reminder_as(dotools_storage::reminders::ReminderMutation {
+                        actor: authenticated_client_id,
+                        id: &reminder_id,
+                        expected_revision,
+                    })?;
                 Ok(IpcPayload::ReminderDeleted { reminder_id })
             }
             IpcCommand::SendNotification {
@@ -1280,10 +1303,23 @@ impl AppService {
                         "notification on_click_url is unavailable",
                     ));
                 }
-                let receipt = self
+                let id = Uuid::new_v4().to_string();
+                self.storage.append_audit_log(
+                    authenticated_client_id,
+                    "send_notification",
+                    Some(&id),
+                    &serde_json::json!({}),
+                )?;
+                let result = self
                     .notifier
                     .send_now(&title, &body, on_click_url.as_deref())
-                    .await?;
+                    .await;
+                let status = match &result {
+                    Ok(receipt) => format!("{:?}", receipt.status),
+                    Err(err) => format!("{:?}", err.code),
+                };
+                self.audit_receipt(authenticated_client_id, "notification_result", &id, &status);
+                let receipt = result?;
                 Ok(IpcPayload::NotificationSent {
                     status: receipt.status,
                     permission_status: receipt.permission_status,
@@ -1376,7 +1412,21 @@ impl AppService {
                         "client is not authorized to write clipboard",
                     ));
                 }
-                self.clipboard.write_text(&text)?;
+                let id = Uuid::new_v4().to_string();
+                self.storage.append_audit_log(
+                    authenticated_client_id,
+                    "clipboard_write",
+                    Some(&id),
+                    &serde_json::json!({}),
+                )?;
+                let written = self.clipboard.write_text(&text);
+                self.audit_receipt(
+                    authenticated_client_id,
+                    "clipboard_write_result",
+                    &id,
+                    if written.is_ok() { "ok" } else { "failed" },
+                );
+                written?;
                 Ok(IpcPayload::ClipboardWritten)
             }
             IpcCommand::GetDiagnostics => {
