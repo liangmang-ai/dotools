@@ -10,10 +10,10 @@ use tokio::sync::Mutex;
 
 const CLIPBOARD_PAUSE: Duration = Duration::from_millis(40);
 
-struct PendingEnter {
+struct PendingActivation {
     query: String,
     // A background refresh may reorder the results. Never substitute a
-    // different item for the row the user could see when pressing Enter.
+    // different item for the row selected with Enter or a number shortcut.
     selected: Option<ItemId>,
 }
 
@@ -27,7 +27,7 @@ pub(super) struct Queries {
     pub(super) displayed_query: String,
     copy: Option<Task<()>>,
     pub(super) pending: bool,
-    enter: Option<PendingEnter>,
+    activation: Option<PendingActivation>,
 }
 
 impl Queries {
@@ -38,7 +38,7 @@ impl Queries {
         self.request = None;
         self.copy = None;
         self.pending = false;
-        self.cancel_enter();
+        self.cancel_activation();
     }
 
     #[cfg(test)]
@@ -54,8 +54,8 @@ impl Queries {
         epoch.is_some() && epoch == self.ready_epoch()
     }
 
-    pub(super) fn cancel_enter(&mut self) {
-        self.enter = None;
+    pub(super) fn cancel_activation(&mut self) {
+        self.activation = None;
     }
 }
 
@@ -82,7 +82,7 @@ impl LauncherWindow {
     pub(super) fn enter_search(&mut self, cx: &mut Context<Self>) {
         if self.queries.pending {
             // There is only one activation intent per request, even for key repeats.
-            self.queries.enter = Some(PendingEnter {
+            self.queries.activation = Some(PendingActivation {
                 query: self.search_input.read(cx).committed_text().to_owned(),
                 selected: if self.showing_previous_query(cx) {
                     None
@@ -128,14 +128,14 @@ impl LauncherWindow {
         let clipboard = tab == LauncherView::Clipboard;
         let is_home_query = !clipboard && query.is_empty();
         // A same-query index refresh can supersede the in-flight search.
-        // Explicit edits, even back to the same text, always cancel Enter.
-        let enter = self
+        // Explicit edits, even back to the same text, always cancel activation.
+        let activation = self
             .queries
-            .enter
+            .activation
             .take()
             .filter(|intent| !typed && !clipboard && intent.query == query);
         self.queries.cancel();
-        self.queries.enter = enter;
+        self.queries.activation = activation;
         let epoch = self.queries.epoch;
         self.queries.pending = true;
         // Keep search rows in place until their replacement is ready. Clipboard
@@ -195,7 +195,7 @@ impl LauncherWindow {
                     view.queries.displayed_query =
                         view.search_input.read(cx).committed_text().to_owned();
                 }
-                let enter = view.queries.enter.take();
+                let activation = view.queries.activation.take();
                 let succeeded = result.is_ok();
                 match result {
                     Ok(Results::HomeGrid { recent, pinned }) => {
@@ -250,7 +250,7 @@ impl LauncherWindow {
                 // New results have not been laid out yet. Resolve directly from
                 // this request, never from a previous frame's scroll bounds.
                 if succeeded
-                    && let Some(intent) = enter
+                    && let Some(intent) = activation
                     && !view.search_input.read(cx).is_composing()
                     && view.search_input.read(cx).committed_text() == intent.query
                 {
