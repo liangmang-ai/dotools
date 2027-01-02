@@ -272,6 +272,17 @@ impl LauncherWindow {
             cx.notify();
             return;
         }
+        // Recording ends on the first key-down. Do not let repeats of the
+        // same modified Tab/Enter navigate away or submit the new draft.
+        if event.is_held
+            && matches!(key, "tab" | "enter")
+            && (mods.control || mods.platform || mods.alt)
+            && self.button_focus.is_none()
+        {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if self.settings_ui.testing
             || self.button_focus.is_some()
             || event.is_held
@@ -279,8 +290,9 @@ impl LauncherWindow {
                 .active_input()
                 .is_some_and(|input| input.focus_handle(cx).is_focused(window))
             || !(mods.control || mods.platform || mods.alt)
-            || key == "tab"
-            || key == "enter"
+            // Normal Tab navigation and Enter submission resume outside
+            // explicit recording. A modified Tab/Enter belongs to the chord.
+            || (!self.settings_ui.recording && matches!(key, "tab" | "enter"))
             || event.prefer_character_input
             || (!self.settings_ui.recording
                 && !mods.shift
@@ -310,10 +322,11 @@ impl LauncherWindow {
                 chord.push_str(name);
             }
         }
-        if key == "space" {
-            chord.push_str("Space");
-        } else {
-            chord.push_str(&key.to_ascii_uppercase());
+        match key {
+            "space" => chord.push_str("Space"),
+            "tab" => chord.push_str("Tab"),
+            "enter" => chord.push_str("Enter"),
+            _ => chord.push_str(&key.to_ascii_uppercase()),
         }
         self.tab_inputs.insert(LauncherView::Settings, chord);
         self.settings_ui.recording = false;

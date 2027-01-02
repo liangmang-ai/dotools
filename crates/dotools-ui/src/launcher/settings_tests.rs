@@ -635,6 +635,38 @@ fn failed_search_feedback_stays_until_a_new_query(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn explicit_hotkey_recording_does_not_switch_tabs_or_submit_modified_enter(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = setup(cx);
+    click(cx, "tab-settings");
+    for (keys, label) in [
+        ("ctrl-tab", "Ctrl+Tab"),
+        ("ctrl-shift-tab", "Ctrl+Shift+Tab"),
+        ("ctrl-enter", "Ctrl+Enter"),
+        ("alt-enter", "Alt+Enter"),
+    ] {
+        click(cx, "record-hotkey");
+        cx.simulate_keystrokes(keys);
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse(keys).unwrap(),
+            is_held: true,
+            prefer_character_input: false,
+        });
+        view.read_with(cx, |v, app| {
+            assert_eq!(v.state.view, super::LauncherView::Settings, "{keys}");
+            assert_eq!(v.active_input().unwrap().read(app).text(), label, "{keys}");
+            assert!(v.service.launcher_hotkey_ui().unwrap().is_none());
+        });
+        cx.simulate_keystrokes("escape");
+    }
+    cx.simulate_keystrokes("ctrl-tab");
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.view, super::LauncherView::Search)
+    });
+}
+
+#[gpui::test]
 fn explicit_theme_choices_do_not_move_language_or_cycle(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx);
     click(cx, "tab-settings");
