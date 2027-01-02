@@ -146,6 +146,49 @@ async fn queued_reminder_create_loses_authority_before_writing() {
 }
 
 #[tokio::test]
+async fn unpairing_after_dispatch_does_not_claim_a_write_was_prevented() {
+    let (service, _, notifier) = crate::tests::make_service(false);
+    let f = Fixture(Arc::new(Host {
+        service: service.clone(),
+        reminder_creates: Mutex::new(()),
+    }));
+    let session = Session {
+        id: "mcp-session".into(),
+        client: "mcp-owner".into(),
+    };
+    for id in [&session.id, &session.client] {
+        service.storage.record_mcp_connection(id, "test").unwrap();
+    }
+    service
+        .set_mcp_pairing_ui(&session.id, &session.client, true)
+        .unwrap();
+    let storage = service.storage.clone();
+    *notifier.on_permission_check.lock().unwrap() = Some(Box::new(move || {
+        storage
+            .set_mcp_pairing("mcp-session", "mcp-owner", false)
+            .unwrap();
+    }));
+    let error =
+        f.0.clone()
+            .dispatch(
+                session,
+                meta(),
+                IpcCommand::CreateReminder {
+                    title: "private".into(),
+                    body: None,
+                    on_click_url: None,
+                    schedule: ScheduleSpec::RelativeSeconds { delay_seconds: 60 },
+                },
+                slot(),
+            )
+            .await
+            .unwrap_err();
+    assert_eq!(service.storage.list_reminders(true).unwrap().len(), 1);
+    assert_eq!(error.code, ErrorCode::OutcomeUnknown);
+    assert!(!error.message.contains("private"));
+}
+
+#[tokio::test]
 async fn in_flight_page_rejects_unpaired_session() {
     revoke_during_reminder_page(true).await;
 }

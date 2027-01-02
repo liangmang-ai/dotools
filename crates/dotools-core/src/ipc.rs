@@ -394,7 +394,17 @@ impl Host {
                 .dispatch_and_recheck_grants(&session.client, &meta, command)
                 .await;
             // Reconfirm the actual proxy, not just its former owner's grants.
-            session.check_pairing(&self.service)?;
+            if let Err(error) = session.check_pairing(&self.service) {
+                if read_only {
+                    return Err(error);
+                }
+                // A write that passed its admission check may have committed.
+                // Withhold the former owner's result without inviting a retry.
+                return Err(DomainError::new(
+                    ErrorCode::OutcomeUnknown,
+                    "Cannot confirm session after dispatch. Check the result before retrying.",
+                ));
+            }
             let (mut payload, grants) = result?;
             project(&mut payload, &grants)?;
             Ok(payload)
