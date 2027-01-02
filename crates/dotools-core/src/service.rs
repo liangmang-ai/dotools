@@ -120,6 +120,7 @@ pub struct AppService {
     pub(crate) executor: WorkflowExecutor,
     pub(crate) reminders: ReminderService,
     pub(crate) search_index: Arc<RwLock<SearchIndex>>,
+    index_refresh: Mutex<()>,
     file_scanner: Mutex<()>,
     // A failed publication must be retried even when discovery returns the same IDs.
     apps_published: Mutex<bool>,
@@ -134,6 +135,7 @@ pub struct AppService {
     clipboard_worker: workers::Health,
     mcp_read_only: AtomicBool,
     launcher_requests: watch::Sender<()>,
+    plugin_changes: watch::Sender<()>,
     index_changes: watch::Sender<u64>,
     active_cancellations: Mutex<HashMap<String, watch::Sender<bool>>>,
     plugin_logs: Mutex<HashMap<String, Vec<String>>>,
@@ -234,6 +236,7 @@ impl AppService {
             executor,
             reminders,
             search_index,
+            index_refresh: Mutex::new(()),
             file_scanner: Mutex::new(()),
             apps_published: Mutex::new(false),
             platform_actions,
@@ -247,6 +250,7 @@ impl AppService {
             clipboard_worker: workers::Health::default(),
             mcp_read_only: AtomicBool::new(persisted_read_only),
             launcher_requests: watch::channel(()).0,
+            plugin_changes: watch::channel(()).0,
             index_changes: watch::channel(0).0,
             active_cancellations: Mutex::new(HashMap::new()),
             plugin_logs: Mutex::new(HashMap::new()),
@@ -286,6 +290,12 @@ impl AppService {
     /// Rebuilds in-memory Tier-1 index from history, pins, and active plugins (skipped in safe mode).
     /// Also filters out history/pins referencing deleted or disabled plugins.
     pub(crate) fn refresh_index_from_storage(&self) -> DomainResult<()> {
+        // Serialize snapshot construction through publication so a slower
+        // refresh cannot overwrite a newer revision. Searches may still read
+        // the current index while the database snapshot is being assembled.
+        let _refresh = self.index_refresh.lock().map_err(|_| {
+            DomainError::new(ErrorCode::Internal, "search index refresh lock poisoned")
+        })?;
         let mut history = self.storage.list_recent_history(200)?;
         let mut pins = self.storage.list_pinned_items()?;
 
@@ -392,7 +402,7 @@ impl AppService {
     pub fn undo_auto_shortcut_ui(&self, id: &str, revision: u64) -> DomainResult<()> {
         self.plugins
             .disable_created_shortcut_internal(id, revision)?;
-        self.refresh_index_from_storage()
+        self.refresh_plugin_index()
     }
 
     /// Updates the diagnostic flag after a hotkey registration attempt.
@@ -584,9 +594,19 @@ impl AppService {
         Ok(entry.text_content)
     }
 
-    /// Signals committed plugin changes and new shortcut undo notifications.
+    /// Signals IPC changes and shortcut undo once their search results are
+    /// visible. Native editors refresh directly on completion.
     pub fn subscribe_plugin_changes_ui(&self) -> watch::Receiver<()> {
-        self.plugins.subscribe_plugin_changes()
+        self.plugin_changes.subscribe()
+    }
+
+    fn refresh_plugin_index(&self) -> DomainResult<()> {
+        self.refresh_index_from_storage().inspect_err(|err| {
+            self.index_degraded.store(true, Ordering::Relaxed);
+            tracing::warn!("search index refresh after plugin change failed: {err}");
+        })?;
+        self.plugin_changes.send_replace(());
+        Ok(())
     }
 
     /// Applies only an explicitly reviewed native change. Locked records and

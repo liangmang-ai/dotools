@@ -52,12 +52,9 @@ impl Request<'_> {
         manifest_json: String,
         as_draft: bool,
     ) -> DomainResult<IpcPayload> {
-        let payload =
-            self.service
-                .plugins
-                .create_plugin(self.mutation(), &manifest_json, as_draft)?;
-        let _ = self.service.refresh_index_from_storage();
-        Ok(payload)
+        self.service
+            .plugins
+            .create_plugin(self.mutation(), &manifest_json, as_draft)
     }
 
     pub(super) fn update_plugin(
@@ -67,15 +64,13 @@ impl Request<'_> {
         expected_revision: u64,
         draft_id: Option<String>,
     ) -> DomainResult<IpcPayload> {
-        let payload = self.service.plugins.update_plugin(
+        self.service.plugins.update_plugin(
             self.mutation(),
             &plugin_id,
             &manifest_json,
             expected_revision,
             draft_id.as_deref(),
-        )?;
-        let _ = self.service.refresh_index_from_storage();
-        Ok(payload)
+        )
     }
 
     pub(super) fn commit_draft(
@@ -83,13 +78,9 @@ impl Request<'_> {
         draft_id: String,
         expected_draft_revision: u64,
     ) -> DomainResult<IpcPayload> {
-        let payload = self.service.plugins.commit_draft(
-            self.mutation(),
-            &draft_id,
-            expected_draft_revision,
-        )?;
-        let _ = self.service.refresh_index_from_storage();
-        Ok(payload)
+        self.service
+            .plugins
+            .commit_draft(self.mutation(), &draft_id, expected_draft_revision)
     }
 
     pub(super) fn toggle_plugin(
@@ -98,14 +89,9 @@ impl Request<'_> {
         enabled: bool,
         expected_revision: u64,
     ) -> DomainResult<IpcPayload> {
-        let payload = self.service.plugins.toggle_plugin(
-            self.mutation(),
-            &plugin_id,
-            enabled,
-            expected_revision,
-        )?;
-        let _ = self.service.refresh_index_from_storage();
-        Ok(payload)
+        self.service
+            .plugins
+            .toggle_plugin(self.mutation(), &plugin_id, enabled, expected_revision)
     }
 
     pub(super) fn delete_plugin(
@@ -113,12 +99,9 @@ impl Request<'_> {
         plugin_id: String,
         expected_revision: u64,
     ) -> DomainResult<IpcPayload> {
-        let payload =
-            self.service
-                .plugins
-                .delete_plugin(self.mutation(), &plugin_id, expected_revision)?;
-        let _ = self.service.refresh_index_from_storage();
-        Ok(payload)
+        self.service
+            .plugins
+            .delete_plugin(self.mutation(), &plugin_id, expected_revision)
     }
 
     pub(super) fn restore_plugin(
@@ -127,14 +110,12 @@ impl Request<'_> {
         expected_revision: u64,
         target_revision: Option<u64>,
     ) -> DomainResult<IpcPayload> {
-        let payload = self.service.plugins.restore_plugin(
+        self.service.plugins.restore_plugin(
             self.mutation(),
             &plugin_id,
             expected_revision,
             target_revision,
-        )?;
-        let _ = self.service.refresh_index_from_storage();
-        Ok(payload)
+        )
     }
 
     pub(super) async fn test_plugin(
