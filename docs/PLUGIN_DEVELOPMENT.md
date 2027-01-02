@@ -40,11 +40,13 @@ dotools plugin dev ./my-plugin
 | `schema_version`、`api_version` | 必填整数。当前都只接受 `1`。前者约束清单结构，后者约束宿主协议。 |
 | `id`、`name`、`version` | 必填。ID 长 2–64，首字符为小写字母或数字，可含 `_`、`-` 和不连续的内部点。更新保留 ID。名称长 1–120，禁止控制字符。版本为 1–32 字符的作者版本号，建议使用语义化版本。 |
 | `kind`、`runtime` | `kind` 为 `shortcut`、`workflow` 或默认的 `plugin`。`runtime` 必填。声明式清单在 `action` 和 `workflow` 中选一个。 |
-| `platforms`、`entry` | 默认支持 `windows` 和 `macos`，可列出适用平台。仅代码运行时需要项目内的相对入口路径，禁止目录穿越。 |
+| `platforms`、`entry` | 默认支持 `windows` 和 `macos`，可列出适用平台。CLI 可离线校验其他平台的清单，宿主仅接受适用当前平台的插件。仅代码运行时需要项目内的相对入口路径，禁止目录穿越。 |
 | `triggers` | 必填 1–32 项。`keyword` 用关键词检索，例 `{"type":"keyword","keywords":["docs"]}`。`prefix` 把前缀后的文本作为输入，如 `rustdoc vec`。关键词、前缀与别名合计最多 16 个，每个最多 64 字符。 |
 | `permissions` | 最多 64 项，需覆盖所有步骤，包括条件分支。按下表声明最小范围。 |
 | `description`、`author`、`icon`、`metadata` | 可选说明、作者、图标与字符串键值。`metadata.alias`、`metadata.aliases` 可填写逗号分隔的别名。 |
 | `preferences`、`targets` | 各最多 32 项。当前没有设置界面或运行时设置值，自动化目标仅保留结构。请勿把密钥写入清单。 |
+
+插件 ID 禁止使用 Windows 设备名 `con`、`prn`、`aux`、`nul`、`com1` 至 `com9`、`lpt1` 至 `lpt9`，带扩展名的写法也会被拒绝。
 
 `hotkey`、`regex`、`clipboard` 仅保留声明，当前不会注册快捷键、匹配正则或监听剪贴板。即使声明已通过校验，快捷键仍可能冲突，剪贴板触发器仍需 `clipboard_read`，请改用关键词或前缀。
 

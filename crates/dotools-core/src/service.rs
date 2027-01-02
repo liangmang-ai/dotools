@@ -233,6 +233,9 @@ impl AppService {
         let mut manifests = Vec::new();
         for rec in active_plugins {
             if let Ok(manifest) = self.plugins.current_manifest(&rec) {
+                if manifest.require_current_platform().is_err() {
+                    continue;
+                }
                 // An application may have appeared after activation, including
                 // when OS discovery completes after the initial database load.
                 if rec.origin == dotools_protocol::PluginOrigin::AiCreated

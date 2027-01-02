@@ -103,14 +103,7 @@ pub fn check_idempotency_tx(
 }
 
 fn validate_safe_plugin_id(plugin_id: &str) -> DomainResult<()> {
-    let valid = !plugin_id.is_empty()
-        && plugin_id.len() <= 64
-        && !plugin_id.contains("..")
-        && !plugin_id.ends_with('.')
-        && plugin_id
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'));
-    if !valid {
+    if !dotools_protocol::portable_plugin_id(plugin_id) {
         return Err(DomainError::new(
             ErrorCode::ValidationFailed,
             format!("unsafe plugin_id `{plugin_id}` for snapshot path"),

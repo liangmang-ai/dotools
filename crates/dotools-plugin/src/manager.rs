@@ -97,6 +97,7 @@ fn encode(value: &impl Serialize) -> DomainResult<String> {
 }
 fn parse_candidate(json: &str) -> DomainResult<PluginManifest> {
     let m = parse_strict_plugin_str(json)?;
+    m.require_current_platform()?;
     allowed(&m)?;
     canonical_manifest_json_and_hash(&m)?;
     Ok(m)
@@ -265,6 +266,7 @@ impl PluginManager {
                 "plugin inactive or permission binding mismatch",
             ));
         }
+        manifest.require_current_platform()?;
         allowed(&manifest)?;
         runnable_runtime(&manifest)?;
         Ok((record, manifest))
@@ -658,6 +660,7 @@ impl PluginManager {
         allowed(&m)?;
         runnable_runtime(&m)?;
         if status == PluginStatus::Active {
+            m.require_current_platform()?;
             self.apps.validate(&m)?;
         }
         if status != PluginStatus::Deleted && !self.conflicts(&m)?.is_empty() {
@@ -935,6 +938,7 @@ impl PluginManager {
         runnable_runtime(&m)?;
         let change: Change = serde_json::from_str(&a.diff_summary).map_err(|_| corrupt())?;
         if change.after == PluginStatus::Active {
+            m.require_current_platform()?;
             self.apps.validate(&m)?;
         }
         let draft = if let Some((draft_id, revision)) = &change.draft {

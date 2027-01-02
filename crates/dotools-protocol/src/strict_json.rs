@@ -497,8 +497,18 @@ pub fn validate_expanded_url(raw: &str, declared: &[Permission]) -> DomainResult
 }
 
 fn path_within_root(path: &str, root: &str) -> bool {
-    let norm_p = path.replace('\\', "/");
-    let norm_r = root.replace('\\', "/");
+    // Check a Windows manifest consistently even in the offline macOS CLI.
+    // Dispatch still resolves both paths on the actual filesystem.
+    let normalize = |value: &str| {
+        let value = value.replace('\\', "/");
+        if windows_absolute(path) && windows_absolute(root) {
+            value.to_lowercase()
+        } else {
+            value
+        }
+    };
+    let norm_p = normalize(path);
+    let norm_r = normalize(root);
     let r = norm_r.trim_end_matches('/');
     if r.is_empty() {
         return false;
@@ -512,21 +522,32 @@ pub fn is_unsafe_display_char(c: char) -> bool {
         || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
+/// IDs become snapshot directories on both platforms. Windows device names
+/// remain reserved with a file extension, even when the manifest is authored elsewhere.
+pub fn portable_plugin_id(id: &str) -> bool {
+    let stem = id.split('.').next().unwrap_or_default();
+    (2..=64).contains(&id.len())
+        && id.as_bytes()[0].is_ascii_alphanumeric()
+        && !id.contains("..")
+        && !id.ends_with('.')
+        && id.bytes().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-')
+        })
+        && !matches!(stem, "con" | "prn" | "aux" | "nul")
+        && !matches!(
+            stem.as_bytes(),
+            [b'c', b'o', b'm', b'1'..=b'9'] | [b'l', b'p', b't', b'1'..=b'9']
+        )
+}
+
 /// Independent business-layer & permission consistency validation beyond JSON Schema syntax.
 pub fn validate_manifest(manifest: &PluginManifest) -> DomainResult<()> {
     let mut issues = Vec::new();
 
-    if !(2..=64).contains(&manifest.id.len())
-        || !manifest.id.as_bytes()[0].is_ascii_alphanumeric()
-        || manifest.id.contains("..")
-        || manifest.id.ends_with('.')
-        || !manifest.id.bytes().all(|c| {
-            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-')
-        })
-    {
+    if !portable_plugin_id(&manifest.id) {
         issues.push(ValidationIssue::new(
             "/id", "unsafe_plugin_id", "plugin id cannot be used as a snapshot directory",
-            Some("Use 2–64 lowercase letters, digits, underscores, hyphens or single internal dots. Begin with a letter or digit.".into()),
+            Some("Use 2–64 lowercase letters, digits, underscores, hyphens or single internal dots. Begin with a letter or digit and avoid Windows device names.".into()),
         ));
     }
 
@@ -644,7 +665,7 @@ pub fn validate_manifest(manifest: &PluginManifest) -> DomainResult<()> {
                 }
             }
             TriggerSpec::Regex { pattern } => {
-                if pattern.len() > 256 {
+                if pattern.chars().count() > 256 {
                     issues.push(ValidationIssue::new(
                         format!("{base}/pattern"),
                         "regex_too_long",
@@ -856,12 +877,16 @@ pub fn validate_manifest(manifest: &PluginManifest) -> DomainResult<()> {
     Ok(())
 }
 
+fn has_parent_segment(path: &str) -> bool {
+    path.split(['/', '\\']).any(|part| part == "..")
+}
+
 fn validate_relative_path(path_ptr: &str, rel: &str, issues: &mut Vec<ValidationIssue>) {
     if rel.is_empty()
         || rel.contains('\0')
         || rel.starts_with('/')
         || rel.starts_with('\\')
-        || rel.contains("..")
+        || has_parent_segment(rel)
         || rel.contains(':')
     {
         issues.push(ValidationIssue::new(
@@ -873,7 +898,7 @@ fn validate_relative_path(path_ptr: &str, rel: &str, issues: &mut Vec<Validation
     }
 }
 
-fn validate_safe_target_path(path_ptr: &str, path: &str, issues: &mut Vec<ValidationIssue>) {
+fn windows_absolute(path: &str) -> bool {
     // Manifest validation must work offline on either platform. The host still
     // checks canonical paths and permission roots on the actual target OS.
     let windows_drive =
@@ -882,7 +907,11 @@ fn validate_safe_target_path(path_ptr: &str, path: &str, issues: &mut Vec<Valida
         rest.split_once(['\\', '/'])
             .is_some_and(|(server, share)| !server.is_empty() && !share.is_empty())
     });
-    if !path.starts_with('/') && !windows_drive && !windows_unc {
+    windows_drive || windows_unc
+}
+
+fn validate_safe_target_path(path_ptr: &str, path: &str, issues: &mut Vec<ValidationIssue>) {
+    if !path.starts_with('/') && !windows_absolute(path) {
         issues.push(ValidationIssue::new(
             path_ptr,
             "absolute_path_required",
@@ -890,7 +919,7 @@ fn validate_safe_target_path(path_ptr: &str, path: &str, issues: &mut Vec<Valida
             Some("Use a full path within an approved root.".into()),
         ));
     }
-    if path.trim().is_empty() || path.contains('\0') || path.contains("..") {
+    if path.trim().is_empty() || path.contains('\0') || has_parent_segment(path) {
         issues.push(ValidationIssue::new(
             path_ptr,
             "unsafe_target_path",

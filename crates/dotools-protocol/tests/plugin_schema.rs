@@ -4,6 +4,82 @@ use std::collections::BTreeSet;
 
 const GUIDE: &str = include_str!("../../../docs/PLUGIN_DEVELOPMENT.md");
 
+fn sample() -> Value {
+    serde_json::from_str(include_str!(
+        "../../../examples/plugins/dotools-repo/plugin.json"
+    ))
+    .unwrap()
+}
+
+#[test]
+fn valid_inner_dots_and_windows_case_are_not_traversal_or_scope_changes() {
+    for (path, root, valid) in [
+        ("/tmp/report..final.txt", "/tmp", true),
+        ("/tmp/../secret", "/tmp", false),
+        ("/TMP/file", "/tmp", false),
+        (r"C:\Users\me\report..final.txt", r"c:\users\ME", true),
+        (r"C:\Users\me\..\secret", r"c:\users\me", false),
+        (r"C:\Users\me2\file", r"c:\users\me", false),
+        (r"\\server\Share\file", r"\\SERVER\share", true),
+    ] {
+        let mut m = sample();
+        m["action"] = json!({"type":"open_path","path":path});
+        m["permissions"] = json!([{"kind":"open_path","allowed_roots":[root]}]);
+        assert_eq!(
+            parse_strict_plugin_str(&m.to_string()).is_ok(),
+            valid,
+            "{path}"
+        );
+    }
+    let mut m = sample();
+    m["runtime"] = json!("js");
+    m.as_object_mut().unwrap().remove("action");
+    for (entry, valid) in [
+        ("dist/report..final.js", true),
+        ("dist/../main.js", false),
+        (r"dist\..\main.js", false),
+    ] {
+        m["entry"] = json!(entry);
+        assert_eq!(
+            parse_strict_plugin_str(&m.to_string()).is_ok(),
+            valid,
+            "{entry}"
+        );
+    }
+}
+
+#[test]
+fn regex_length_uses_unicode_characters() {
+    for (length, valid) in [(100, true), (256, true), (257, false)] {
+        let mut m = sample();
+        m["triggers"] = json!([{"type":"regex","pattern":"字".repeat(length)}]);
+        assert_eq!(parse_strict_plugin_str(&m.to_string()).is_ok(), valid);
+    }
+}
+
+#[test]
+fn plugin_ids_reject_windows_devices_even_with_extensions() {
+    for id in [
+        "con",
+        "prn",
+        "aux",
+        "nul.x",
+        "com1",
+        "com9.file",
+        "lpt1.s",
+        "lpt9",
+    ] {
+        let mut m = sample();
+        m["id"] = json!(id);
+        assert!(parse_strict_plugin_str(&m.to_string()).is_err(), "{id}");
+    }
+    for id in ["console", "com10", "a.nul", "prn-tool"] {
+        let mut m = sample();
+        m["id"] = json!(id);
+        parse_strict_plugin_str(&m.to_string()).unwrap();
+    }
+}
+
 #[test]
 fn published_schema_matches_host_versions_examples_and_guide() {
     let schema: Value = serde_json::from_str(PLUGIN_JSON_SCHEMA_2020_12).unwrap();

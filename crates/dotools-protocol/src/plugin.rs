@@ -368,6 +368,18 @@ pub struct PluginManifest {
 }
 
 impl PluginManifest {
+    /// Offline validation remains portable. The host checks its own target
+    /// before accepting a candidate, activating a revision or indexing it.
+    pub fn require_current_platform(&self) -> crate::DomainResult<()> {
+        if PlatformTarget::current().is_some_and(|target| !self.platforms.contains(&target)) {
+            return Err(crate::DomainError::new(
+                crate::ErrorCode::PlatformUnsupported,
+                "plugin platforms do not include this host",
+            ));
+        }
+        Ok(())
+    }
+
     /// Stable, non-sensitive diagnostics shared by CLI validation and IPC responses.
     pub fn runtime_warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
