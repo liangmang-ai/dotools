@@ -50,6 +50,38 @@ fn app(path: &str) -> DiscoveredApp {
 }
 
 #[test]
+fn unicode_titles_match_canonical_forms_width_and_diacritic_variants() {
+    for (title, query) in [
+        ("re\u{301}sume\u{301}.pdf", "résumé"),
+        ("résumé.pdf", "re\u{301}sume\u{301}"),
+        ("résumé.pdf", "resume"),
+        ("resume.pdf", "résumé"),
+        ("report.pdf", "ｒｅｐｏｒｔ"),
+        ("ＲＥＰＯＲＴ.pdf", "report"),
+    ] {
+        let mut index = SearchIndex::default();
+        index.upsert(file_item(Path::new(title), false), &[]);
+        let results = index.search(query, 1);
+        assert_eq!(results.len(), 1, "{title} / {query}");
+        assert_eq!(
+            results[0].title, title,
+            "retain the original title and target"
+        );
+    }
+}
+
+#[test]
+fn mixed_unicode_titles_preserve_literal_prefix_priority() {
+    for name in ["Report—终稿.pdf", "Report📋.pdf"] {
+        let mut index = SearchIndex::default();
+        for title in [name, "oldreportx.pdf"] {
+            index.upsert(file_item(Path::new(title), false), &[]);
+        }
+        assert_eq!(index.search("report", 2)[0].title, name);
+    }
+}
+
+#[test]
 fn s04_chinese_pinyin_initials_resolve_distinct_launch_targets() {
     let mut index = SearchIndex::default();
     let first = index.index_app(&app("/Applications/WeChat.app"));

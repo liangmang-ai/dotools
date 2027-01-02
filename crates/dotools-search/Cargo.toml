@@ -16,6 +16,7 @@ dotools-protocol = { workspace = true }
 dotools-platform = { workspace = true }
 nucleo-matcher = { workspace = true }
 pinyin = { workspace = true }
+unicode-normalization = { workspace = true }
 notify = { workspace = true }
 tokio = { workspace = true }
 chrono = { workspace = true }

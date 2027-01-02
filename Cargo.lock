@@ -1643,6 +1643,7 @@ dependencies = [
  "pinyin",
  "tokio",
  "tracing",
+ "unicode-normalization",
 ]
 
 [[package]]

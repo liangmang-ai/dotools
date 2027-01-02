@@ -1,5 +1,34 @@
 use nucleo_matcher::{Matcher, Utf32Str, Utf32String};
 use pinyin::ToPinyin;
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+
+fn normalized(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    text.nfkc().flat_map(char::to_lowercase).collect()
+}
+
+// Fold accents on Latin letters only. Other scripts can encode distinct
+// letters using combining marks. Always keep the original spelling too.
+fn unaccented(text: &str) -> Option<Utf32String> {
+    if text.is_ascii() {
+        return None;
+    }
+    let mut latin = false;
+    let folded: String = text
+        .nfd()
+        .filter(|&c| {
+            if is_combining_mark(c) {
+                return !latin;
+            }
+            latin = c.is_ascii_alphabetic();
+            true
+        })
+        .nfc()
+        .collect();
+    (folded != text && !folded.is_empty()).then(|| folded.into())
+}
 
 // Resolve common polyphonic phrases as a unit. This keeps the number of
 // indexed forms bounded even for long names with many ambiguous characters.
@@ -25,12 +54,12 @@ const READINGS: &[(&str, &str, &str)] = &[
 #[derive(Clone)]
 pub(crate) struct Terms {
     title: Utf32String,
-    phonetic: Box<[Utf32String]>,
+    alternatives: Box<[Utf32String]>,
 }
 
 impl Terms {
     pub fn new(text: &str) -> Self {
-        let lower = text.to_lowercase();
+        let lower = normalized(text);
         let mut full = String::new();
         let mut initials = String::new();
         if !lower.is_ascii() {
@@ -56,53 +85,55 @@ impl Terms {
                 }
             }
         }
-        let mut phonetic = Vec::new();
+        let mut alternatives = Vec::new();
+        alternatives.extend(unaccented(&lower));
         if !full.is_empty() && full != lower {
             if full.contains('ü') {
-                phonetic.push(full.replace('ü', "v").into());
-                phonetic.push(full.replace('ü', "u").into());
+                alternatives.push(full.replace('ü', "v").into());
+                alternatives.push(full.replace('ü', "u").into());
             }
-            phonetic.push(full.into());
-            phonetic.push(initials.into());
+            alternatives.push(full.into());
+            alternatives.push(initials.into());
         }
         Self {
             title: lower.into(),
-            phonetic: phonetic.into_boxed_slice(),
+            alternatives: alternatives.into_boxed_slice(),
         }
     }
 }
 
 pub(crate) struct Query {
     pub text: String,
-    words: Vec<Utf32String>,
+    words: Vec<(Utf32String, Option<Utf32String>)>,
     matcher: Matcher,
 }
 
 impl Query {
     pub fn new(text: &str) -> Self {
-        let text = text.trim().to_lowercase();
+        let text = text.trim();
         // Keep the full query for exact keywords and prefix arguments. Matching
         // can switch between Han and phonetic forms even without spaces.
         let mut words = Vec::new();
-        for word in text.split_whitespace() {
+        let push_word = |word: &str| (Utf32String::from(word), unaccented(word));
+        for word in normalized(text).split_whitespace() {
             let mut start = 0;
             let mut previous = ' ';
             for (i, current) in word.char_indices() {
                 if (previous.is_ascii_alphabetic() && current.to_pinyin().is_some())
                     || (current.is_ascii_alphabetic() && previous.to_pinyin().is_some())
                 {
-                    words.push(Utf32String::from(&word[start..i]));
+                    words.push(push_word(&word[start..i]));
                     start = i;
                 }
                 previous = current;
             }
-            words.push(Utf32String::from(&word[start..]));
+            words.push(push_word(&word[start..]));
         }
         let mut matcher = Matcher::default();
         matcher.config.normalize = false;
         matcher.config.prefer_prefix = true;
         Self {
-            text,
+            text: text.to_lowercase(),
             words,
             matcher,
         }
@@ -112,15 +143,19 @@ impl Query {
         if self.words.is_empty() {
             return None;
         }
-        self.words.iter().try_fold(0, |sum, word| {
-            let score = Self::score_word(&mut self.matcher, terms, word.slice(..))?;
+        self.words.iter().try_fold(0, |sum, (word, folded)| {
+            let score =
+                Self::score_word(&mut self.matcher, terms, word.slice(..)).or_else(|| {
+                    Self::score_word(&mut self.matcher, terms, folded.as_ref()?.slice(..))
+                        .map(|score| score - 80)
+                })?;
             Some(sum + score)
         })
     }
 
     fn score_word(matcher: &mut Matcher, terms: &Terms, needle: Utf32Str<'_>) -> Option<i64> {
         let title = terms.title.slice(..);
-        let forms = terms.phonetic.iter().map(|s| s.slice(..));
+        let forms = terms.alternatives.iter().map(|s| s.slice(..));
         // Literal matches have precedence. Avoid running three dynamic
         // programming searches for every common filename prefix or substring.
         if let Some(score) = literal(title, needle) {
@@ -141,7 +176,12 @@ fn literal(haystack: Utf32Str<'_>, needle: Utf32Str<'_>) -> Option<i64> {
     let pos = match (haystack, needle) {
         (Utf32Str::Ascii(h), Utf32Str::Ascii(n)) => h.windows(n.len()).position(|s| s == n)?,
         (Utf32Str::Unicode(h), Utf32Str::Unicode(n)) => h.windows(n.len()).position(|s| s == n)?,
-        _ => return None,
+        (Utf32Str::Unicode(h), Utf32Str::Ascii(n)) => h
+            .windows(n.len())
+            .position(|s| s.iter().copied().eq(n.iter().copied().map(char::from)))?,
+        (Utf32Str::Ascii(h), Utf32Str::Unicode(n)) => h
+            .windows(n.len())
+            .position(|s| s.iter().copied().map(char::from).eq(n.iter().copied()))?,
     };
     let bonus = if needle.len() == haystack.len() {
         240
