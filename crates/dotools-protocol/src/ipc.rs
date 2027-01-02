@@ -400,6 +400,8 @@ pub struct DiagnosticReport {
     pub arch: String,
     pub safe_mode: bool,
     pub hotkey_registered: bool,
+    #[serde(default)]
+    pub ipc_online: bool,
     pub notification_permission: NotificationPermissionStatus,
     pub indexed_apps: usize,
     pub indexed_files: usize,

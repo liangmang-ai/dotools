@@ -11,7 +11,14 @@ use dotools_protocol::{
     Permission, PluginManifest, PluginRecord, PreferenceType, ReminderDefinition, RequestMeta,
     sha256_hex,
 };
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite, BufReader},
     sync::{Mutex, OwnedSemaphorePermit, Semaphore},
@@ -28,10 +35,70 @@ struct Host {
     reminder_creates: Mutex<()>,
 }
 
+const RETRY_DELAY: Duration = Duration::from_millis(100);
+
+async fn back_off(delay: &mut Duration) {
+    tokio::time::sleep(*delay).await;
+    *delay = (*delay * 2).min(Duration::from_secs(3));
+}
+
+async fn accept_ready<T, F: Future<Output = DomainResult<T>>>(
+    online: &AtomicBool,
+    mut accept: impl FnMut() -> F,
+) -> DomainResult<T> {
+    let mut delay = RETRY_DELAY;
+    loop {
+        match accept().await {
+            Err(e) if e.code == ErrorCode::PermissionDenied => continue,
+            Err(e) => {
+                online.store(false, Ordering::Relaxed);
+                if e.code == ErrorCode::HostNotRunning {
+                    return Err(e);
+                }
+                tracing::warn!("IPC accept failed, retrying in {delay:?}: {e}");
+                back_off(&mut delay).await;
+            }
+            Ok(connection) => {
+                online.store(true, Ordering::Relaxed);
+                return Ok(connection);
+            }
+        }
+    }
+}
+
+/// Own the task so shutdown cancels both the active server and any rebind loop.
+pub async fn supervise_local_ipc(service: Arc<AppService>, listener: LocalIpcListener) {
+    let mut server = tokio::task::JoinSet::new();
+    server.spawn(serve_local_ipc(service.clone(), listener));
+    restart_on_exit(service, server).await;
+}
+
+async fn restart_on_exit(
+    service: Arc<AppService>,
+    mut server: tokio::task::JoinSet<DomainResult<()>>,
+) {
+    while let Some(result) = server.join_next().await {
+        service.ipc_online.store(false, Ordering::Relaxed);
+        tracing::error!("IPC listener stopped, restarting: {result:?}");
+        let mut delay = RETRY_DELAY;
+        loop {
+            back_off(&mut delay).await;
+            match LocalIpcListener::bind(&service.storage.paths().root) {
+                Ok(listener) => {
+                    server.spawn(serve_local_ipc(service.clone(), listener));
+                    break;
+                }
+                Err(error) => tracing::warn!("cannot rebind local IPC: {error}"),
+            }
+        }
+    }
+}
+
 pub async fn serve_local_ipc(
     service: Arc<AppService>,
     listener: LocalIpcListener,
 ) -> DomainResult<()> {
+    service.ipc_online.store(true, Ordering::Relaxed);
     let host = Arc::new(Host {
         service,
         reminder_creates: Mutex::new(()),
@@ -41,11 +108,7 @@ pub async fn serve_local_ipc(
     // sessions as new peers arrive so a long-running host stays bounded.
     let mut sessions = tokio::task::JoinSet::new();
     loop {
-        let (stream, peer) = match listener.accept().await {
-            // A failed credential check rejects this peer, not the listener.
-            Err(e) if e.code == ErrorCode::PermissionDenied => continue,
-            result => result?,
-        };
+        let (stream, peer) = accept_ready(&host.service.ipc_online, || listener.accept()).await?;
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             continue;
         };
@@ -742,6 +805,68 @@ mod tests {
                 Err(error.data)
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_accept_failures_back_off_without_losing_the_listener() {
+        let start = Instant::now();
+        let mut attempts = [
+            Err(DomainError::new(
+                ErrorCode::PermissionDenied,
+                "rejected peer",
+            )),
+            Err(DomainError::new(
+                ErrorCode::Internal,
+                "temporary resource pressure",
+            )),
+            Err(DomainError::new(
+                ErrorCode::Internal,
+                "temporary resource pressure",
+            )),
+            Ok(42),
+        ]
+        .into_iter();
+        let online = AtomicBool::new(true);
+        let stream = accept_ready(&online, || std::future::ready(attempts.next().unwrap()))
+            .await
+            .unwrap();
+        assert!(online.load(Ordering::Relaxed));
+        assert_eq!(stream, 42);
+        assert_eq!(start.elapsed(), Duration::from_millis(300));
+    }
+
+    #[tokio::test]
+    async fn supervisor_rebinds_after_an_unrecoverable_listener_failure() {
+        let fixture = Fixture::new();
+        let service = fixture.0.service.clone();
+        let mut server = tokio::task::JoinSet::new();
+        server.spawn(async {
+            Err(DomainError::new(
+                ErrorCode::HostNotRunning,
+                "invalid listener",
+            ))
+        });
+        let supervisor = tokio::spawn(restart_on_exit(service.clone(), server));
+        timeout(Duration::from_secs(5), async {
+            while !service.ipc_online.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let stream =
+                dotools_platform::transport::connect_local_ipc(&service.storage.paths().root)
+                    .await
+                    .unwrap();
+            let reply = exchange(
+                &mut BufReader::new(stream),
+                hello("reconnected", std::process::id(), IPC_PROTOCOL_VERSION),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(reply, IpcResult::Hello(_)));
+        })
+        .await
+        .unwrap();
+        supervisor.abort();
+        assert!(supervisor.await.unwrap_err().is_cancelled());
     }
 
     #[tokio::test]

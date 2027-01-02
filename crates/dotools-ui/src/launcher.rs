@@ -2625,6 +2625,15 @@ impl LauncherWindow {
                     format!("v{} ({}/{})", d.version, d.os, d.arch),
                 ),
                 ("安全模式", format!("{}", d.safe_mode)),
+                (
+                    "MCP 本地连接",
+                    if d.ipc_online {
+                        "监听正常"
+                    } else {
+                        "连接异常，正在重试"
+                    }
+                    .into(),
+                ),
                 ("通知权限", format!("{:?}", d.notification_permission)),
                 (
                     "索引规模",

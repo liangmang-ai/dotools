@@ -1,7 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use clap::{Parser, Subcommand, ValueEnum};
-use dotools_core::{AppService, ipc::serve_local_ipc};
+use dotools_core::{AppService, ipc::supervise_local_ipc};
 use dotools_mcp::{AutoWakeConfig, HostClient, run_stdio_server};
 use dotools_platform::{
     McpClientTarget, SingleInstanceLock, default_data_dir, detect_all_clients,
@@ -394,11 +394,7 @@ fn run_host(
         let mut rx = shutdown_rx.clone();
         rt.spawn(async move {
             tokio::select! {
-                res = serve_local_ipc(svc, listener) => {
-                    if let Err(e) = res {
-                        tracing::error!("local IPC server exited with error: {e}");
-                    }
-                }
+                _ = supervise_local_ipc(svc, listener) => {}
                 _ = rx.changed() => {}
             }
         })

@@ -356,6 +356,45 @@ fn trim_newline(buf: &[u8]) -> &[u8] {
     &buf[..end]
 }
 
+fn accept_error(error: std::io::Error) -> DomainError {
+    use std::io::ErrorKind;
+    // Keep a healthy endpoint through process or system resource exhaustion.
+    // Invalid handles and non-listening sockets require a fresh bind.
+    #[cfg(unix)]
+    let invalid_handle = error.raw_os_error() == Some(9); // EBADF on macOS
+    #[cfg(windows)]
+    let invalid_handle =
+        error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE as i32);
+    let code = if invalid_handle
+        || matches!(
+            error.kind(),
+            ErrorKind::InvalidInput | ErrorKind::NotConnected | ErrorKind::Unsupported
+        ) {
+        ErrorCode::HostNotRunning
+    } else {
+        ErrorCode::Internal
+    };
+    DomainError::new(code, format!("IPC accept failed: {error}"))
+}
+
+#[test]
+fn only_a_broken_listener_requires_rebinding() {
+    use std::io::ErrorKind;
+    assert_eq!(
+        accept_error(ErrorKind::ConnectionAborted.into()).code,
+        ErrorCode::Internal
+    );
+    assert_eq!(
+        accept_error(ErrorKind::NotConnected.into()).code,
+        ErrorCode::HostNotRunning
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        accept_error(std::io::Error::from_raw_os_error(24)).code,
+        ErrorCode::Internal
+    ); // EMFILE
+}
+
 #[cfg(unix)]
 pub mod transport {
     use super::*;
@@ -468,9 +507,7 @@ pub mod transport {
         }
 
         pub async fn accept(&self) -> DomainResult<(UnixStream, VerifiedPeerIdentity)> {
-            let (stream, _) = self.listener.accept().await.map_err(|e| {
-                DomainError::new(ErrorCode::Internal, format!("UDS accept failed: {e}"))
-            })?;
+            let (stream, _) = self.listener.accept().await.map_err(accept_error)?;
             let peer = verify_unix_peer(&stream)?;
             Ok((stream, peer))
         }
@@ -619,9 +656,7 @@ pub mod transport {
         }
 
         pub async fn accept(&self) -> DomainResult<(Stream, VerifiedPeerIdentity)> {
-            let stream = self.listener.accept().await.map_err(|e| {
-                DomainError::new(ErrorCode::Internal, format!("IPC accept failed: {e}"))
-            })?;
+            let stream = self.listener.accept().await.map_err(accept_error)?;
             let peer = verify_peer(&stream, &self.owner_sid)?;
             Ok((stream, peer))
         }
