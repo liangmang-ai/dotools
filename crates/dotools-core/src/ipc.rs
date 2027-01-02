@@ -1049,7 +1049,7 @@ mod tests {
         let hello = || hello("real-client", std::process::id(), IPC_PROTOCOL_VERSION);
         timeout(Duration::from_secs(10), async {
             for _ in 0..2 {
-                let listener = LocalIpcListener::bind(root).unwrap();
+                let listener = LocalIpcListener::bind_for_startup(root).await.unwrap();
                 let server = tokio::spawn(serve_local_ipc(service.clone(), listener));
                 let connect = || async { BufReader::new(connect_local_ipc(root).await.unwrap()) };
                 let ping = || JsonRpcRequest::command(meta(), IpcCommand::Ping);
@@ -1072,13 +1072,13 @@ mod tests {
                     };
                     assert!(matches!(*payload, IpcPayload::Pong { .. }));
                 }
-                drop(second);
                 server.abort();
                 assert!(server.await.unwrap_err().is_cancelled());
                 // No stale connection may keep the old host alive after shutdown.
-                let closed = timeout(Duration::from_secs(1), first.read_u8()).await;
-                assert!(matches!(closed, Ok(Err(_))), "{closed:?}");
-                drop(first);
+                for mut client in [first, second] {
+                    let closed = timeout(Duration::from_secs(1), client.read_u8()).await;
+                    assert!(matches!(closed, Ok(Err(_))), "{closed:?}");
+                }
             }
         })
         .await
