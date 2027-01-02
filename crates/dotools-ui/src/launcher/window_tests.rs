@@ -631,6 +631,29 @@ fn diagnostics_can_repair_or_remove_a_previous_login_item(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn reminder_page_shows_settings_guidance_only_when_notifications_are_denied(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = setup(cx);
+    view.update(cx, |v, cx| v.switch_view(LauncherView::Reminders, cx));
+    cx.run_until_parked();
+    for permission in [
+        NotificationPermissionStatus::Denied,
+        NotificationPermissionStatus::Granted,
+    ] {
+        view.update(cx, |v, cx| {
+            v.reminder_page.perm = permission;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("rem-permission-denied").is_some(),
+            permission == NotificationPermissionStatus::Denied
+        );
+    }
+}
+
+#[gpui::test]
 fn first_reminder_offers_login_startup_without_enabling_it(cx: &mut TestAppContext) {
     use crate::login::{LoginItem, LoginState};
     use std::{cell::Cell, rc::Rc};

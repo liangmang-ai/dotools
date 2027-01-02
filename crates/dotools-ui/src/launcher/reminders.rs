@@ -231,6 +231,17 @@ impl LauncherWindow {
                 ),
         );
 
+        if self.reminder_page.perm == NotificationPermissionStatus::Denied {
+            container = container.child(
+                div()
+                    .debug_selector(|| "rem-permission-denied".into())
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(rgb(self.theme.warning))
+                    .child("通知已关闭。请在系统设置 → 通知 → DoTools 中允许通知，然后刷新。"),
+            );
+        }
+
         if self.login_prompt {
             container = container.child(
                 div()

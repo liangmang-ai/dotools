@@ -179,6 +179,9 @@ impl ReminderService {
             }
         }
 
+        // Only prompt after a validated, new reminder is durably stored.
+        // The permission dialog must not keep a creation request open.
+        self.notifier.prepare_reminder(perm);
         Ok((def, Some(occ), perm))
     }
 
@@ -285,6 +288,7 @@ impl ReminderService {
                 }))
             },
         )?;
+        self.notifier.prepare_reminder(perm);
         Ok((updated, occ, perm))
     }
 
@@ -347,6 +351,15 @@ impl ReminderService {
     /// The result counts processed attempts, including missed deliveries.
     pub async fn reconcile_due(&self, now: DateTime<Utc>) -> DomainResult<usize> {
         self.refresh_local_schedules(now, system_timezone())?;
+        // Do not mark a send in-flight or advance a daily recurrence while
+        // waiting for the first authorization. Skip OS calls on idle ticks.
+        if self.storage.list_due_occurrences(now)?.is_empty()
+            || !self
+                .notifier
+                .prepare_reminder(self.notifier.permission_status().await)
+        {
+            return Ok(0);
+        }
         let mut processed = 0usize;
         let mut summary_items: Vec<(ReminderDefinition, ReminderOccurrence)> = Vec::new();
 
