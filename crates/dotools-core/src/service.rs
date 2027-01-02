@@ -260,7 +260,8 @@ impl AppService {
             true
         };
         history.retain(|h| keep_target(h.kind, &h.target));
-        pins.retain(|p| keep_target(p.kind, &p.target));
+        // Older versions let users pin transient outputs that cannot be executed again.
+        pins.retain(|p| Self::can_pin_item(p.kind) && keep_target(p.kind, &p.target));
 
         let mut idx = self
             .search_index

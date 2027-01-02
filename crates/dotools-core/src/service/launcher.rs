@@ -14,8 +14,19 @@ impl AppService {
         self.safe_mode
     }
 
+    /// Instant results carry a one-off copy action which a stored target cannot recreate.
+    pub fn can_pin_item(kind: ItemKind) -> bool {
+        !matches!(kind, ItemKind::Calculator | ItemKind::BuiltinCommand)
+    }
+
     pub fn set_item_pinned_ui(&self, item: &SearchItem, pinned: bool) -> DomainResult<()> {
         if pinned {
+            if !Self::can_pin_item(item.kind) {
+                return Err(DomainError::new(
+                    ErrorCode::ValidationFailed,
+                    "即时计算和内置命令不能置顶",
+                ));
+            }
             self.storage.pin_item(
                 &item.id,
                 item.kind,

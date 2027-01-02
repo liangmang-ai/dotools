@@ -658,3 +658,46 @@ fn held_enter_repeated_submits_and_double_clicks_do_not_relaunch(cx: &mut TestAp
     wait_for(&launcher, cx, |v| v.activating.is_empty());
     cx.read(|app| assert_eq!(app.global::<Fixture>().launches.try_iter().count(), 1));
 }
+
+#[gpui::test]
+fn transient_results_never_offer_or_accept_pinning(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    for query in ["=12*34", "uuid"] {
+        cx.simulate_input(query);
+        cx.simulate_keystrokes("tab");
+        assert!(cx.debug_bounds("act-pin").is_none());
+        view.read_with(cx, |v, _| {
+            let item = v.state.selected_item().unwrap();
+            assert!(v.service.set_item_pinned_ui(item, true).is_err());
+            assert!(!v.state.actions_panel_open);
+        });
+        cx.simulate_keystrokes("escape");
+    }
+    assert!(fixture_storage(cx).list_pinned_items().unwrap().is_empty());
+}
+
+#[gpui::test]
+fn old_calculator_pins_are_excluded_when_reloading_the_index(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let storage = fixture_storage(cx);
+    let service = view.read_with(cx, |v, _| v.service.clone());
+    let item = service.search_local("=12*34", 9).unwrap().remove(0);
+    storage
+        .pin_item(
+            &item.id,
+            item.kind,
+            &item.title,
+            item.subtitle.as_deref(),
+            &item.target,
+        )
+        .unwrap();
+    assert_eq!(storage.list_pinned_items().unwrap().len(), 1);
+    service.remove_history_ui(&item.id.0).unwrap();
+    assert!(
+        !service
+            .search_local("", 9)
+            .unwrap()
+            .iter()
+            .any(|row| row.id == item.id)
+    );
+}

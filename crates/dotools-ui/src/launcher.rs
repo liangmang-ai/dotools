@@ -1190,7 +1190,16 @@ impl LauncherWindow {
             return;
         }
         if key == "tab" || ((mods.platform || mods.control) && key == "k") {
-            self.state.toggle_actions_panel();
+            if self
+                .state
+                .selected_item()
+                .is_some_and(|item| !AppService::can_pin_item(item.kind))
+            {
+                self.state.actions_panel_open = false;
+                self.state.status_message = Some("即时结果可按回车复制，无法置顶".into());
+            } else {
+                self.state.toggle_actions_panel();
+            }
             self.search_scroll.scroll_to_item(self.state.selected_index);
             cx.notify();
             return;
@@ -1437,6 +1446,7 @@ impl LauncherWindow {
         // Keep the panel outside the scrolling region so it cannot cover the selection.
         if self.state.actions_panel_open
             && let Some(selected) = self.state.selected_item().cloned()
+            && AppService::can_pin_item(selected.kind)
         {
             let pin_label = if selected.pinned {
                 "取消置顶"
@@ -1474,6 +1484,7 @@ impl LauncherWindow {
                             .child(
                                 div()
                                     .id("act-pin")
+                                    .debug_selector(|| "act-pin".into())
                                     .px(px(8.0))
                                     .py(px(3.0))
                                     .rounded(px(4.0))
