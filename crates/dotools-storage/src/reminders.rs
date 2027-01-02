@@ -782,6 +782,24 @@ pub(crate) fn finalize_occurrence_and_schedule_next(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage_err)?;
+    // A delayed receipt must not recreate a deleted occurrence, overwrite a
+    // cancellation or enqueue the same retry after an ambiguous commit.
+    if !tx
+        .query_row(
+            r#"SELECT EXISTS(SELECT 1 FROM reminder_occurrences
+           WHERE occurrence_id=?1 AND reminder_id=?2 AND definition_revision=?3
+           AND status='"outcome_unknown"' AND error_message='claimed for delivery')"#,
+            params![
+                occ.occurrence_id,
+                occ.reminder_id,
+                occ.definition_revision as i64
+            ],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(storage_err)?
+    {
+        return Ok(());
+    }
     upsert_occurrence_in_conn(&tx, occ)?;
     crate::operations::append_audit_log(
         &tx,

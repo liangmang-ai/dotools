@@ -753,3 +753,56 @@ async fn legacy_claim_without_a_daily_successor_recovers_once() {
         assert_eq!(occs[1].scheduled_for, first + Duration::days(1));
     }
 }
+
+#[tokio::test]
+async fn receipt_write_failure_recovers_in_process_without_duplicate_delivery() {
+    for outcome in [OccurrenceStatus::Submitted, OccurrenceStatus::Failed] {
+        let notifier = Arc::new(Notifier {
+            replies: Mutex::new([outcome].into()),
+            ..Default::default()
+        });
+        let service = ReminderService::new(database(), notifier.clone());
+        let (def, event, _) = service
+            .create_reminder(
+                None,
+                "once".into(),
+                None,
+                ScheduleSpec::RelativeSeconds { delay_seconds: 1 },
+                None,
+            )
+            .await
+            .unwrap();
+        let now = event.scheduled_for;
+        let db = rusqlite::Connection::open(&service.storage.paths().db_path).unwrap();
+        db.execute_batch("CREATE TRIGGER fail_result BEFORE INSERT ON reminder_occurrences BEGIN SELECT RAISE(ABORT, 'receipt unavailable'); END;").unwrap();
+        assert!(service.reconcile_due(now).await.is_err());
+        assert_eq!(notifier.sent.lock().unwrap().len(), 1);
+        db.execute_batch("DROP TRIGGER fail_result").unwrap();
+        service.reconcile_due(now).await.unwrap();
+        assert_eq!(
+            service.storage.list_occurrences(Some(&def.id)).unwrap()[0].status,
+            outcome
+        );
+        service
+            .reconcile_due(now + Duration::seconds(12))
+            .await
+            .unwrap();
+        assert_eq!(
+            notifier.sent.lock().unwrap().len(),
+            if outcome == OccurrenceStatus::Failed {
+                2
+            } else {
+                1
+            }
+        );
+        assert_eq!(
+            service
+                .storage
+                .get_reminder(&def.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            ReminderDefinitionStatus::Completed
+        );
+    }
+}
