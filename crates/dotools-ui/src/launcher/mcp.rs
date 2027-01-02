@@ -45,9 +45,9 @@ pub(super) fn mcp_client_heading(client: &McpClientAccess) -> (String, String) {
                 .into_iter()
                 .find(|target| target.client_name() == name)
                 .map_or(name, |target| target.display_name());
-            format!("客户端自报名称 {}", plugin_details::quote(display))
+            crate::messages::reported_name(plugin_details::quote(display))
         }
-        None => "客户端名称未知（等待重新连接）".into(),
+        None => crate::messages::unknown_client().into(),
     };
     let last_seen = client
         .last_seen_at
@@ -56,10 +56,10 @@ pub(super) fn mcp_client_heading(client: &McpClientAccess) -> (String, String) {
                 .format("%Y-%m-%d %H:%M:%S")
                 .to_string()
         })
-        .unwrap_or_else(|| "未知".into());
+        .unwrap_or_else(|| crate::messages::unknown().into());
     (
         label,
-        format!("{} · 最近连接 {last_seen}", client.grants.client_id),
+        crate::messages::last_seen(last_seen, &client.grants.client_id),
     )
 }
 
@@ -103,7 +103,7 @@ impl LauncherWindow {
                     Ok(list) => this.mcp.clients = list,
                     Err(e) => {
                         this.state.status_message =
-                            Some(format!("检测 AI 客户端失败: {}", labels::error(&e)));
+                            Some(crate::messages::detection_error(labels::error(&e)));
                     }
                 }
                 if grants_were_idle
@@ -114,7 +114,7 @@ impl LauncherWindow {
                         Ok(list) => this.mcp.grants = list,
                         Err(e) => {
                             this.state.status_message =
-                                Some(format!("读取 MCP 权限失败: {}", labels::error(&e)));
+                                Some(crate::messages::grants_error(labels::error(&e)));
                         }
                     }
                 }
@@ -130,10 +130,7 @@ impl LauncherWindow {
         }
         let current = self.service.mcp_write_guard();
         if current.enforced_by_env {
-            self.state.status_message = Some(
-                "当前由环境变量 DOTOOLS_MCP_READ_ONLY / DOTOOLS_MCP_ALLOW_WRITES 强制锁定只读"
-                    .into(),
-            );
+            self.state.status_message = Some(crate::messages::enforced().into());
             cx.notify();
             return;
         }
@@ -158,15 +155,14 @@ impl LauncherWindow {
                         Ok(guard) => {
                             this.mcp.guard = guard;
                             this.state.status_message = Some(if guard.read_only {
-                                "已开启 MCP 全局只读保护：暂停所有 AI 写入/执行工具，仅允许只读查询与试运行"
-                                    .into()
+                                crate::messages::guard_enabled().into()
                             } else {
-                                "已恢复 MCP 写入".into()
+                                crate::messages::writes_enabled().into()
                             });
                         }
                         Err(e) => {
                             this.state.status_message =
-                                Some(format!("切换 MCP 只读保护失败: {}", labels::error(&e)));
+                                Some(crate::messages::guard_error(labels::error(&e)));
                         }
                     }
                     cx.notify();
@@ -181,8 +177,7 @@ impl LauncherWindow {
             return;
         }
         let svc = self.service.clone();
-        self.state.status_message =
-            Some(format!("正在为 {} 写入 MCP 配置…", target.display_name()));
+        self.state.status_message = Some(crate::messages::installing(target.display_name()));
         cx.notify();
 
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -199,20 +194,18 @@ impl LauncherWindow {
                             let backup_note = out
                                 .backup_path
                                 .as_deref()
-                                .map(|_| "（已自动备份原配置）")
+                                .map(|_| crate::messages::backup())
                                 .unwrap_or("");
-                            this.state.status_message = Some(format!(
-                                "已为 {} 写入配置{}，重启该客户端后即可生效",
+                            this.state.status_message = Some(crate::messages::installed(
                                 target.display_name(),
-                                backup_note
+                                backup_note,
                             ));
                             this.refresh_mcp_state_async(cx);
                         }
                         Err(e) => {
-                            this.state.status_message = Some(format!(
-                                "写入 {} 配置失败: {}",
+                            this.state.status_message = Some(crate::messages::install_error(
                                 target.display_name(),
-                                labels::error(&e)
+                                labels::error(&e),
                             ));
                         }
                     }
@@ -240,17 +233,16 @@ impl LauncherWindow {
                     match result {
                         Ok(out) => {
                             this.state.status_message = Some(if out.changed {
-                                format!("已从 {} 移除 DoTools MCP 配置", target.display_name())
+                                crate::messages::removed(target.display_name())
                             } else {
-                                format!("{} 中未发现 DoTools 配置项", target.display_name())
+                                crate::messages::no_config(target.display_name())
                             });
                             this.refresh_mcp_state_async(cx);
                         }
                         Err(e) => {
-                            this.state.status_message = Some(format!(
-                                "移除 {} 配置失败: {}",
+                            this.state.status_message = Some(crate::messages::remove_error(
                                 target.display_name(),
-                                labels::error(&e)
+                                labels::error(&e),
                             ));
                         }
                     }
@@ -279,11 +271,11 @@ impl LauncherWindow {
                     match result {
                         Ok(()) => {
                             this.state.status_message =
-                                Some(format!("已复制 {display_name} 的 MCP 配置片段"));
+                                Some(crate::messages::snippet_copied(display_name));
                         }
                         Err(e) => {
                             this.state.status_message =
-                                Some(format!("复制配置失败: {}", labels::error(&e)));
+                                Some(crate::messages::snippet_error(labels::error(&e)));
                         }
                     }
                     cx.notify();
@@ -346,15 +338,36 @@ impl LauncherWindow {
                             {
                                 field.set(&mut slot.grants, next_enabled);
                             }
-                            this.state.status_message = Some(format!(
-                                "已{} `{client_id}` 的{}权限",
-                                if next_enabled { "开启" } else { "关闭" },
-                                field.display_label()
+                            this.state.status_message = Some(crate::messages::grant_changed(
+                                client_id,
+                                if next_enabled {
+                                    crate::messages::on()
+                                } else {
+                                    crate::messages::off()
+                                },
+                                match field {
+                                    ClientGrantField::HistoryRead => {
+                                        crate::messages::grant_history()
+                                    }
+                                    ClientGrantField::ClipboardRead => {
+                                        crate::messages::grant_read()
+                                    }
+                                    ClientGrantField::ClipboardWrite => {
+                                        crate::messages::grant_write()
+                                    }
+                                    ClientGrantField::RemindersBodyRead => {
+                                        crate::messages::grant_body()
+                                    }
+                                    ClientGrantField::RemindersWrite => {
+                                        crate::messages::grant_reminder()
+                                    }
+                                    ClientGrantField::SearchFiles => crate::messages::grant_files(),
+                                },
                             ));
                         }
                         Err(e) => {
                             this.state.status_message =
-                                Some(format!("保存客户端权限失败: {}", labels::error(&e)));
+                                Some(crate::messages::grant_error(labels::error(&e)));
                         }
                     }
                     cx.notify();
@@ -367,11 +380,11 @@ impl LauncherWindow {
     pub(super) fn render_mcp_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let guard = self.mcp.guard;
         let guard_desc = if guard.enforced_by_env {
-            "全局只读已由环境变量强制锁定（DOTOOLS_MCP_READ_ONLY / DOTOOLS_MCP_ALLOW_WRITES）"
+            crate::messages::forced_guard()
         } else if guard.read_only {
-            "全局只读保护已开启：阻止所有 AI 写入/创建/修改/执行，仅保留只读查询与试运行"
+            crate::messages::guard_hint()
         } else {
-            "允许 AI 创建、修改和运行本地指令，变更可在版本历史中回滚"
+            crate::messages::direct_access()
         };
 
         let mut container = div().flex().flex_col().flex_shrink_0().gap(px(8.0));
@@ -408,9 +421,9 @@ impl LauncherWindow {
                                     rgb(self.theme.accent)
                                 })
                                 .child(if guard.read_only {
-                                    "全局 MCP 只读保护（写入已暂停）"
+                                    crate::messages::read_only_guard()
                                 } else {
-                                    "全局 MCP 写保护总开关"
+                                    crate::messages::write_guard()
                                 }),
                         )
                         .child(
@@ -425,11 +438,11 @@ impl LauncherWindow {
                         .id("mcp-ro-toggle")
                         .role(gpui::Role::Button)
                         .aria_label(if guard.enforced_by_env {
-                            "环境锁定"
+                            crate::messages::env_lock()
                         } else if guard.read_only {
-                            "恢复写入"
+                            crate::messages::allow_writes()
                         } else {
-                            "开启只读"
+                            crate::messages::read_only()
                         })
                         .flex_shrink_0()
                         .debug_selector(|| "mcp-ro-toggle".into())
@@ -450,11 +463,11 @@ impl LauncherWindow {
                             this.toggle_mcp_read_only(cx);
                         }))
                         .child(if guard.enforced_by_env {
-                            "环境锁定"
+                            crate::messages::env_lock()
                         } else if guard.read_only {
-                            "恢复写入"
+                            crate::messages::allow_writes()
                         } else {
-                            "开启只读"
+                            crate::messages::read_only()
                         }),
                 ),
         );
@@ -464,7 +477,7 @@ impl LauncherWindow {
             div()
                 .text_xs()
                 .text_color(rgb(self.theme.accent))
-                .child("一键接入 AI 客户端（自动识别本机可执行路径并原子写入，原配置自动生成 .dotools.bak 备份）"),
+                .child(crate::messages::connect_hint()),
         );
 
         if self.mcp.clients.is_empty() {
@@ -474,24 +487,30 @@ impl LauncherWindow {
                     .py(px(6.0))
                     .text_xs()
                     .text_color(rgb(self.theme.secondary))
-                    .child("正在检测本机 AI 客户端配置…"),
+                    .child(crate::messages::detecting()),
             );
         } else {
             for (idx, client) in self.mcp.clients.iter().enumerate() {
                 let target = client.target;
                 let (badge_text, badge_color) = match client.state {
-                    McpClientInstallState::Configured => ("已配置", rgb(self.theme.success)),
-                    McpClientInstallState::NeedsUpdate => ("需要更新", rgb(self.theme.warning)),
-                    McpClientInstallState::InstalledNotConfigured => {
-                        ("已检测到", rgb(self.theme.warning))
+                    McpClientInstallState::Configured => {
+                        (crate::messages::configured(), rgb(self.theme.success))
                     }
-                    McpClientInstallState::NotDetected => ("未检测到", rgb(self.theme.secondary)),
+                    McpClientInstallState::NeedsUpdate => {
+                        (crate::messages::needs_update(), rgb(self.theme.warning))
+                    }
+                    McpClientInstallState::InstalledNotConfigured => {
+                        (crate::messages::detected(), rgb(self.theme.warning))
+                    }
+                    McpClientInstallState::NotDetected => {
+                        (crate::messages::not_detected(), rgb(self.theme.secondary))
+                    }
                 };
                 let install_label = match client.state {
                     McpClientInstallState::Configured | McpClientInstallState::NeedsUpdate => {
-                        "更新配置"
+                        crate::messages::update_config()
                     }
-                    _ => "一键接入",
+                    _ => crate::messages::connect(),
                 };
                 let display_name = client.display_name.clone();
                 let snippet = client.snippet.clone();
@@ -527,7 +546,7 @@ impl LauncherWindow {
                         div()
                             .id(("mcp-copy", idx))
                             .role(gpui::Role::Button)
-                            .aria_label(format!("复制 {} 配置片段", client.display_name))
+                            .aria_label(crate::messages::copy_client(&client.display_name))
                             .debug_selector(|| format!("mcp-copy-{idx}"))
                             .px(px(8.0))
                             .py(px(3.0))
@@ -539,7 +558,7 @@ impl LauncherWindow {
                             .on_click(cx.listener(move |this, _, _window, cx| {
                                 this.copy_mcp_snippet(display_name.clone(), snippet.clone(), cx);
                             }))
-                            .child("复制片段"),
+                            .child(crate::messages::copy_snippet()),
                     );
 
                 if is_configured {
@@ -547,7 +566,7 @@ impl LauncherWindow {
                         div()
                             .id(("mcp-remove", idx))
                             .role(gpui::Role::Button)
-                            .aria_label(format!("移除 {} 配置", client.display_name))
+                            .aria_label(crate::messages::remove_client(&client.display_name))
                             .debug_selector(|| format!("mcp-remove-{idx}"))
                             .px(px(7.0))
                             .py(px(3.0))
@@ -559,7 +578,7 @@ impl LauncherWindow {
                             .on_click(cx.listener(move |this, _, _window, cx| {
                                 this.uninstall_mcp_client(target, cx);
                             }))
-                            .child("移除"),
+                            .child(crate::messages::remove()),
                     );
                 }
 
@@ -628,15 +647,13 @@ impl LauncherWindow {
                         .min_w_0()
                         .text_xs()
                         .text_color(rgb(self.theme.accent))
-                        .child(
-                            "已接入客户端隐私权限（默认最小披露，点击标签按字段原子切换并审计）",
-                        ),
+                        .child(crate::messages::grants()),
                 )
                 .child(
                     div()
                         .id("mcp-refresh")
                         .role(gpui::Role::Button)
-                        .aria_label("刷新 MCP 状态")
+                        .aria_label(crate::messages::refresh_mcp())
                         .flex_shrink_0()
                         .debug_selector(|| "mcp-refresh".into())
                         .px(px(7.0))
@@ -649,12 +666,16 @@ impl LauncherWindow {
                         .on_click(cx.listener(|this, _, _window, cx| {
                             this.refresh_mcp_state_async(cx);
                         }))
-                        .child("刷新"),
+                        .child(crate::messages::refresh()),
                 ),
         );
 
-        container = container.child(div().text_xs().text_color(rgb(self.theme.secondary))
-            .child("授权前请在目标 AI 调用 get_diagnostics，核对 connected_mcp_clients 中的 ID。重启后可在新会话上关联旧身份。"));
+        container = container.child(
+            div()
+                .text_xs()
+                .text_color(rgb(self.theme.secondary))
+                .child(crate::messages::verify_client()),
+        );
         if self.mcp.grants.is_empty() {
             container = container.child(
                 div()
@@ -664,7 +685,7 @@ impl LauncherWindow {
                     .bg(rgb(self.theme.card))
                     .text_xs()
                     .text_color(rgb(self.theme.secondary))
-                    .child("尚无已连接的 MCP 客户端记录。点击上方「一键接入」并在 AI 助手发起一次请求后，点击右侧「刷新」即可查看与授权。"),
+                    .child(crate::messages::no_clients()),
             );
         } else {
             for (idx, client) in self.mcp.grants.iter().enumerate() {
@@ -673,32 +694,32 @@ impl LauncherWindow {
                 let pills: [(ClientGrantField, &'static str, bool); 6] = [
                     (
                         ClientGrantField::HistoryRead,
-                        "历史",
+                        crate::messages::recent_access(),
                         grant.allow_history_read,
                     ),
                     (
                         ClientGrantField::ClipboardRead,
-                        "剪贴板读",
+                        crate::messages::clipboard_read(),
                         grant.allow_clipboard_read,
                     ),
                     (
                         ClientGrantField::ClipboardWrite,
-                        "剪贴板写",
+                        crate::messages::clipboard_write(),
                         grant.allow_clipboard_write,
                     ),
                     (
                         ClientGrantField::RemindersBodyRead,
-                        "提醒正文",
+                        crate::messages::reminder_read(),
                         grant.allow_reminders_body_read,
                     ),
                     (
                         ClientGrantField::RemindersWrite,
-                        "提醒写",
+                        crate::messages::reminder_write(),
                         grant.allow_reminders_write,
                     ),
                     (
                         ClientGrantField::SearchFiles,
-                        "搜文件",
+                        crate::messages::file_search(),
                         grant.allow_search_files,
                     ),
                 ];

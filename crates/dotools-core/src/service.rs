@@ -63,18 +63,6 @@ pub enum ClientGrantField {
 }
 
 impl ClientGrantField {
-    /// Returns the label used on the native consent screen.
-    pub fn display_label(self) -> &'static str {
-        match self {
-            Self::HistoryRead => "最近历史/置顶读取",
-            Self::ClipboardRead => "剪贴板读取",
-            Self::ClipboardWrite => "剪贴板写入",
-            Self::RemindersBodyRead => "全部提醒正文读取",
-            Self::RemindersWrite => "提醒写入/通知",
-            Self::SearchFiles => "文件搜索",
-        }
-    }
-
     /// Updates one field in memory. Use [AppService::update_client_grant_field_ui]
     /// to save and audit a change.
     pub fn set(self, grants: &mut ClientPrivacyGrants, enabled: bool) {
@@ -932,34 +920,8 @@ impl AppService {
     }
 
     /// Formats recent execution statuses, step outcomes and attempt counts for the UI.
-    pub fn recent_plugin_runs_ui(&self) -> DomainResult<Vec<String>> {
-        Ok(self
-            .storage
-            .recent_plugin_runs()?
-            .into_iter()
-            .map(|op| {
-                let mut line = format!(
-                    "{}  {}  {:?}",
-                    op.updated_at
-                        .with_timezone(&chrono::Local)
-                        .format("%m-%d %H:%M:%S"),
-                    op.kind.trim_start_matches("run_plugin:"),
-                    op.status
-                );
-                for step in op.steps {
-                    let status = match (step.error_code, step.outcome) {
-                        (Some(code), _) => format!("{code:?}"),
-                        (_, Some(outcome)) => format!("{outcome:?}"),
-                        _ => "已跳过".into(),
-                    };
-                    line.push_str(&format!(
-                        "\n  {} · {} 次 · {status}",
-                        step.step_id, step.attempts
-                    ));
-                }
-                line
-            })
-            .collect())
+    pub fn recent_plugin_runs_ui(&self) -> DomainResult<Vec<dotools_protocol::OperationRecord>> {
+        self.storage.recent_plugin_runs()
     }
 
     fn append_plugin_log(&self, plugin_id: &str, line: String) {

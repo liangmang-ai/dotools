@@ -141,9 +141,15 @@ impl LauncherWindow {
         if self.shows_search_input() {
             self.search_input.update(cx, |input, cx| {
                 let (label, hint) = match self.state.view {
-                    LauncherView::Clipboard => ("筛选剪贴板", "筛选剪贴板"),
-                    LauncherView::Shortcuts => ("筛选快捷指令", "搜索名称或 ID"),
-                    _ => ("搜索", SEARCH_HINT),
+                    LauncherView::Clipboard => (
+                        crate::messages::filter_clipboard(),
+                        crate::messages::filter_clipboard(),
+                    ),
+                    LauncherView::Shortcuts => (
+                        crate::messages::filter_shortcuts(),
+                        crate::messages::search_shortcuts(),
+                    ),
+                    _ => (crate::messages::search(), crate::messages::search_hint()),
                 };
                 input.accessible_label = label;
                 input.placeholder = hint.into();
@@ -154,11 +160,23 @@ impl LauncherWindow {
         let form = &self.state.shortcut_form;
         self.inline_fields = match self.state.view {
             LauncherView::QuickShortcutForm => vec![
-                Field::new(0, "指令名称", "例如：DoTools GitHub 仓库", &form.name, cx),
-                Field::new(1, "触发关键词", "例如：dt", &form.keyword, cx),
+                Field::new(
+                    0,
+                    crate::messages::shortcut_name(),
+                    crate::messages::example_name(),
+                    &form.name,
+                    cx,
+                ),
+                Field::new(
+                    1,
+                    crate::messages::trigger_keyword(),
+                    crate::messages::example_keyword(),
+                    &form.keyword,
+                    cx,
+                ),
                 Field::new(
                     2,
-                    "目标网址",
+                    crate::messages::target_url(),
                     "https://github.com/liangmang-ai/dotools",
                     &form.url,
                     cx,
@@ -173,15 +191,27 @@ impl LauncherWindow {
                 .map(|(idx, (label, value))| Field::new(idx, label, "", value, cx))
                 .collect(),
             LauncherView::Reminders => match &self.reminder_page.editor {
-                Some(editor) => reminder_details::FIELDS
+                Some(editor) => reminder_details::fields()
                     .iter()
                     .zip(&editor.fields)
                     .enumerate()
                     .map(|(idx, (label, value))| Field::new(idx, label, "", value, cx))
                     .collect(),
-                None => vec![Field::new(0, "提醒标题", "站起来喝水休息", draft, cx)],
+                None => vec![Field::new(
+                    0,
+                    crate::messages::reminder_title(),
+                    crate::messages::break_title(),
+                    draft,
+                    cx,
+                )],
             },
-            LauncherView::Settings => vec![Field::new(0, "启动热键", "Ctrl+Shift+K", draft, cx)],
+            LauncherView::Settings => vec![Field::new(
+                0,
+                crate::messages::key_input(),
+                "Ctrl+Shift+K",
+                draft,
+                cx,
+            )],
             _ => Vec::new(),
         };
     }

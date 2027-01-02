@@ -2,10 +2,10 @@ use super::*;
 
 pub(super) fn search_subtitle(item: &SearchItem) -> String {
     if item.kind == ItemKind::Calculator {
-        return "按回车复制计算结果".into();
+        return crate::messages::copy_result().into();
     }
     if item.id.0 == "builtin:uuid" {
-        return "生成 UUID · 按回车复制".into();
+        return crate::messages::copy_uuid().into();
     }
     let subtitle = item
         .subtitle
@@ -33,9 +33,9 @@ pub(super) fn search_subtitle(item: &SearchItem) -> String {
         });
     if item.stale {
         if subtitle.is_empty() {
-            "已失效".into()
+            crate::messages::stale().into()
         } else {
-            format!("已失效 · {subtitle}")
+            crate::messages::stale_item(subtitle)
         }
     } else {
         subtitle
@@ -44,16 +44,16 @@ pub(super) fn search_subtitle(item: &SearchItem) -> String {
 
 pub(super) fn kind_badge(kind: ItemKind) -> &'static str {
     match kind {
-        ItemKind::Application => "应用",
-        ItemKind::File => "文件",
-        ItemKind::Directory => "目录",
-        ItemKind::Shortcut => "快捷",
-        ItemKind::Workflow => "流程",
-        ItemKind::Plugin => "插件",
-        ItemKind::Calculator => "计算",
-        ItemKind::BuiltinCommand => "命令",
-        ItemKind::Clipboard => "剪贴板",
-        ItemKind::Reminder => "提醒",
+        ItemKind::Application => crate::messages::app(),
+        ItemKind::File => crate::messages::file(),
+        ItemKind::Directory => crate::messages::folder(),
+        ItemKind::Shortcut => crate::messages::shortcut(),
+        ItemKind::Workflow => crate::messages::flow(),
+        ItemKind::Plugin => crate::messages::plugin(),
+        ItemKind::Calculator => crate::messages::calculation(),
+        ItemKind::BuiltinCommand => crate::messages::command(),
+        ItemKind::Clipboard => crate::messages::clipboard(),
+        ItemKind::Reminder => crate::messages::reminders(),
     }
 }
 
@@ -75,7 +75,7 @@ impl LauncherWindow {
         let svc = self.service.clone();
         let title = item.title.clone();
         let kind = item.kind;
-        self.state.status_message = Some(format!("正在执行 {title}…"));
+        self.state.status_message = Some(crate::messages::starting(&title));
         cx.notify();
 
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -103,10 +103,12 @@ impl LauncherWindow {
                             this.auto_hide(window, cx);
                         }
                     }
-                    Err(_) => this.state.status_message = Some("执行任务已中断".into()),
+                    Err(_) => {
+                        this.state.status_message = Some(crate::messages::run_interrupted().into())
+                    }
                     Ok(Err(e)) => {
                         this.state.status_message =
-                            Some(format!("执行失败: {}", labels::error(&e)));
+                            Some(crate::messages::run_error(labels::error(&e)));
                     }
                 }
                 cx.notify();
@@ -145,11 +147,11 @@ impl LauncherWindow {
                     Ok(_) => {
                         this.refresh_search(cx);
                         this.state.actions_panel_open = false;
-                        this.state.status_message = Some(format!("已从最近历史移除: {title}"));
+                        this.state.status_message = Some(crate::messages::removed_recent(title));
                     }
                     Err(e) => {
                         this.state.status_message =
-                            Some(format!("移除历史失败: {}", labels::error(&e)));
+                            Some(crate::messages::history_remove_error(labels::error(&e)));
                     }
                 }
                 cx.notify();

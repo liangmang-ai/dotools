@@ -28,14 +28,14 @@ impl LauncherWindow {
             Ok(()) => {
                 self.clipboard_page.enabled = policy.enabled;
                 self.state.status_message = Some(if policy.enabled {
-                    "剪贴板历史已启用（本地存储，OS 账号隔离，自动跳过敏感密码标记）".into()
+                    crate::messages::clipboard_enabled().into()
                 } else {
-                    "剪贴板历史已暂停采集".into()
+                    crate::messages::clipboard_paused().into()
                 });
             }
             Err(e) => {
                 self.state.status_message =
-                    Some(format!("更新剪贴板策略失败: {}", labels::error(&e)));
+                    Some(crate::messages::clipboard_error(labels::error(&e)));
             }
         }
         self.refresh_clipboard(cx);
@@ -66,9 +66,9 @@ impl LauncherWindow {
                         .flex_1()
                         .min_w_0()
                         .child(if self.clipboard_page.enabled {
-                            "剪贴板历史已启用。点击记录复制，再到目标应用手动粘贴。"
+                            crate::messages::clipboard_hint()
                         } else {
-                            "剪贴板历史默认关闭（保护隐私），点击右侧按钮显式开启"
+                            crate::messages::clipboard_private()
                         }),
                 )
                 .child(
@@ -80,7 +80,7 @@ impl LauncherWindow {
                             div()
                                 .id("cb-clear")
                                 .role(gpui::Role::Button)
-                                .aria_label("清空非置顶")
+                                .aria_label(crate::messages::clear_unpinned())
                                 .debug_selector(|| "cb-clear".into())
                                 .px(px(8.0))
                                 .py(px(4.0))
@@ -92,16 +92,16 @@ impl LauncherWindow {
                                 .on_click(cx.listener(|this, _, _window, cx| {
                                     this.request_removal(Removal::UnpinnedClipboard, cx);
                                 }))
-                                .child("清空非置顶"),
+                                .child(crate::messages::clear_unpinned()),
                         )
                         .child(
                             div()
                                 .id("cb-toggle")
                                 .role(gpui::Role::Button)
                                 .aria_label(if self.clipboard_page.enabled {
-                                    "暂停采集"
+                                    crate::messages::pause()
                                 } else {
-                                    "启用剪贴板历史"
+                                    crate::messages::enable_history()
                                 })
                                 .debug_selector(|| "cb-toggle".into())
                                 .px(px(10.0))
@@ -119,9 +119,9 @@ impl LauncherWindow {
                                     this.toggle_clipboard_enabled(cx);
                                 }))
                                 .child(if self.clipboard_page.enabled {
-                                    "暂停采集"
+                                    crate::messages::pause()
                                 } else {
-                                    "启用剪贴板历史"
+                                    crate::messages::enable_history()
                                 }),
                         ),
                 ),
@@ -137,27 +137,22 @@ impl LauncherWindow {
             .text_xs()
             .text_color(rgb(self.theme.secondary))
             .child(if self.queries.pending {
-                "正在筛选…".to_owned()
+                crate::messages::filtering().to_owned()
             } else if self.clipboard_page.total == 0 {
-                "暂无记录".to_owned()
+                crate::messages::no_entries().to_owned()
             } else {
-                format!(
-                    "第 {}–{} 条，共 {} 条",
-                    start + 1,
-                    end,
-                    self.clipboard_page.total
-                )
+                crate::messages::page_count(start + 1, end, self.clipboard_page.total)
             });
         for (id, label, offset, enabled) in [
             (
                 "clipboard-prev",
-                "上一页",
+                crate::messages::previous(),
                 start.saturating_sub(CLIPBOARD_PAGE_SIZE),
                 start > 0 && !self.queries.pending,
             ),
             (
                 "clipboard-next",
-                "下一页",
+                crate::messages::next(),
                 end,
                 end < self.clipboard_page.total,
             ),
@@ -186,7 +181,7 @@ impl LauncherWindow {
             let preview = entry
                 .preview
                 .as_deref()
-                .unwrap_or("[图片条目]")
+                .unwrap_or(crate::messages::image())
                 .chars()
                 .take(128)
                 .map(|c| if c.is_whitespace() { ' ' } else { c })
@@ -212,7 +207,7 @@ impl LauncherWindow {
                         div()
                             .id(("cb-copy", idx))
                             .role(gpui::Role::Button)
-                            .aria_label(format!("复制第 {} 条 {preview}", idx + 1))
+                            .aria_label(crate::messages::copy_entry(&preview, idx + 1))
                             .min_w_0()
                             .truncate()
                             .debug_selector(|| format!("cb-copy-{idx}"))
@@ -229,14 +224,13 @@ impl LauncherWindow {
                         div()
                             .id(("cb-pin", idx))
                             .role(gpui::Role::Button)
-                            .aria_label(format!(
-                                "{}第 {} 条",
+                            .aria_label(crate::messages::pin_entry(
                                 if entry.pinned {
-                                    "取消置顶"
+                                    crate::messages::unpin_clipboard()
                                 } else {
-                                    "置顶"
+                                    crate::messages::pin_clipboard()
                                 },
-                                idx + 1
+                                idx + 1,
                             ))
                             .debug_selector(|| format!("cb-pin-{idx}"))
                             .flex_shrink_0()
@@ -255,21 +249,23 @@ impl LauncherWindow {
                                 if let Err(error) =
                                     this.service.set_clipboard_pinned_ui(&entry_id, next_pinned)
                                 {
-                                    this.state.status_message =
-                                        Some(removals::failure("置顶操作", error));
+                                    this.state.status_message = Some(removals::failure(
+                                        crate::messages::pin_action(),
+                                        error,
+                                    ));
                                 }
                                 this.refresh_clipboard(cx);
                                 cx.notify();
                             }))
                             .child(if entry.pinned {
-                                "★ 已置顶"
+                                crate::messages::pinned_clipboard()
                             } else {
-                                "置顶"
+                                crate::messages::pin_clipboard()
                             }),
                     )
                     .child(controls::button(
                         format!("cb-delete-{idx}"),
-                        "删除",
+                        crate::messages::delete(),
                         cx,
                         move |this, cx| {
                             this.request_removal(

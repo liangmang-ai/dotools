@@ -10,7 +10,7 @@ impl LauncherWindow {
             Ok(j) => j,
             Err(e) => {
                 self.state.status_message =
-                    Some(format!("快捷指令校验失败: {}", labels::error(&e)));
+                    Some(crate::messages::shortcut_validation(labels::error(&e)));
                 cx.notify();
                 return;
             }
@@ -33,7 +33,8 @@ impl LauncherWindow {
                 this.shortcut_busy = false;
                 match result {
                     Ok(Ok(_)) => {
-                        this.state.status_message = Some("快捷指令已创建并立即生效！".into());
+                        this.state.status_message =
+                            Some(crate::messages::shortcut_created().into());
                         if this.state.shortcut_form == submitted
                             && !(this.state.view == LauncherView::QuickShortcutForm
                                 && this.is_composing(cx))
@@ -53,13 +54,16 @@ impl LauncherWindow {
                                 ErrorCode::RevisionConflict | ErrorCode::KeywordConflict
                             ) || e.message.starts_with("trigger keyword conflict:")
                             {
-                                "关键词或指令已存在，请更换关键词或查看管理指令".into()
+                                crate::messages::keyword_taken().into()
                             } else {
-                                format!("创建快捷指令失败: {}", labels::error(&e))
+                                crate::messages::create_error(labels::error(&e))
                             },
                         )
                     }
-                    Err(_) => this.state.status_message = Some("创建快捷指令任务已中断".into()),
+                    Err(_) => {
+                        this.state.status_message =
+                            Some(crate::messages::create_interrupted().into())
+                    }
                 }
                 cx.notify();
             });
@@ -83,11 +87,11 @@ impl LauncherWindow {
                         div()
                             .text_xs()
                             .text_color(rgb(self.theme.accent))
-                            .child("创建 HTTPS 快捷指令 · Tab 切换字段，回车创建"),
+                            .child(crate::messages::new_https()),
                     )
                     .child(controls::button(
                         "manage-shortcuts",
-                        "管理指令",
+                        crate::messages::manage(),
                         cx,
                         |this, cx| {
                             this.switch_view(LauncherView::Shortcuts, cx);
@@ -101,7 +105,7 @@ impl LauncherWindow {
                 div()
                     .id("sc-submit")
                     .role(gpui::Role::Button)
-                    .aria_label("创建快捷指令")
+                    .aria_label(crate::messages::create_shortcut())
                     .debug_selector(|| "sc-submit".into())
                     .mt(px(6.0))
                     .px(px(12.0))
@@ -115,9 +119,9 @@ impl LauncherWindow {
                         this.submit_quick_shortcut(cx);
                     }))
                     .child(if self.shortcut_busy {
-                        "正在创建…"
+                        crate::messages::creating()
                     } else {
-                        "创建快捷指令"
+                        crate::messages::create_shortcut()
                     }),
             )
     }

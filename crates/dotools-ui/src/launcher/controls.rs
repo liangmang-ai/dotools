@@ -21,11 +21,13 @@ pub(super) fn button(
         .rounded(px(5.))
         .px(px(9.))
         .py(px(5.))
-        .bg(rgb(if label == "删除" || label == "确认删除" {
-            crate::theme::DANGER_BUTTON
-        } else {
-            crate::theme::BUTTON
-        }))
+        .bg(rgb(
+            if label == crate::messages::delete() || label == crate::messages::confirm_delete() {
+                crate::theme::DANGER_BUTTON
+            } else {
+                crate::theme::BUTTON
+            },
+        ))
         .text_color(rgb(crate::theme::ON_BUTTON))
         .text_xs()
         .cursor_pointer()
