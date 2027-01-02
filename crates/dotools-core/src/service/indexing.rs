@@ -83,17 +83,55 @@ fn watch_files(
     Ok(watcher)
 }
 
+// One wakeup covers an installation burst, but keep the affected paths for
+// localized display names. If events are lost, discard only the name cache.
+#[derive(Default)]
+struct ApplicationChanges {
+    paths: Vec<PathBuf>,
+    incomplete: bool,
+}
+
+impl ApplicationChanges {
+    fn record(&mut self, change: notify::Result<Event>) {
+        match change {
+            Ok(event)
+                if !event.need_rescan()
+                    && !event.paths.is_empty()
+                    && self.paths.len() + event.paths.len() <= 128 =>
+            {
+                self.paths.extend(event.paths)
+            }
+            _ => self.incomplete = true,
+        }
+    }
+
+    fn take(&mut self) -> Vec<PathBuf> {
+        let batch = std::mem::take(self);
+        if batch.incomplete {
+            Vec::new()
+        } else {
+            batch.paths
+        }
+    }
+}
+
 fn watch_applications(
     paths: &[PathBuf],
     tx: mpsc::Sender<()>,
+    changes: Arc<Mutex<ApplicationChanges>>,
 ) -> notify::Result<RecommendedWatcher> {
     let mut watcher = RecommendedWatcher::new(
         move |event: notify::Result<Event>| {
-            if event.is_ok_and(|e| !e.need_rescan() && matches!(e.kind, EventKind::Access(_))) {
+            if event
+                .as_ref()
+                .is_ok_and(|e| !e.need_rescan() && matches!(e.kind, EventKind::Access(_)))
+            {
                 return;
             }
-            // One outstanding notification covers an arbitrary burst: the next
-            // scan enumerates the whole source, not only the last event's path.
+            // Publish the wakeup and its paths together. The monitor drains
+            // both under the same lock and releases it before discovery.
+            let mut batch = changes.lock().unwrap_or_else(|err| err.into_inner());
+            batch.record(event);
             let _ = tx.try_send(());
         },
         Config::default().with_follow_symlinks(false),
@@ -175,7 +213,10 @@ impl AppService {
     pub fn monitor_indexes(&self, paths: Vec<PathBuf>, shutdown: watch::Receiver<bool>) {
         let mut discovery = dotools_platform::apps::AppDiscovery::default();
         let apps = roots(dotools_platform::apps::application_directories());
-        let future = self.monitor(roots(paths), apps, shutdown, |full| {
+        let future = self.monitor(roots(paths), apps, shutdown, |full, changes| {
+            if !full {
+                discovery.invalidate_display_names(changes);
+            }
             self.refresh_os_apps(|| discovery.scan(full))
         });
         // This method runs on a blocking worker. Use the host's existing
@@ -197,10 +238,11 @@ impl AppService {
         roots: Vec<PathBuf>,
         app_roots: Vec<PathBuf>,
         mut shutdown: watch::Receiver<bool>,
-        mut scan_apps: impl FnMut(bool) -> DomainResult<usize>,
+        mut scan_apps: impl FnMut(bool, &[PathBuf]) -> DomainResult<usize>,
     ) {
         let (tx, mut rx) = mpsc::channel(128);
         let (app_tx, mut app_rx) = mpsc::channel(1);
+        let app_changes = Arc::new(Mutex::new(ApplicationChanges::default()));
         let overflow = Arc::new(AtomicBool::new(false));
         let mut _watcher = None;
         let mut _app_watcher = None;
@@ -211,20 +253,25 @@ impl AppService {
             let full = Deadline::now() >= next_apps;
             if full || app_change.is_some_and(|deadline| Deadline::now() >= deadline) {
                 if full && !app_roots.is_empty() {
-                    _app_watcher = watch_applications(&app_roots, app_tx.clone())
-                        .map_err(|_| {
-                            tracing::warn!(
-                                "application watcher unavailable, using periodic discovery"
-                            )
-                        })
-                        .ok();
+                    _app_watcher =
+                        watch_applications(&app_roots, app_tx.clone(), app_changes.clone())
+                            .map_err(|_| {
+                                tracing::warn!(
+                                    "application watcher unavailable, using periodic discovery"
+                                )
+                            })
+                            .ok();
                 }
                 if stopping(&shutdown) {
                     return;
                 }
                 app_change = None;
-                let _ = app_rx.try_recv();
-                if let Err(err) = scan_apps(full) {
+                let changed = {
+                    let mut batch = app_changes.lock().unwrap_or_else(|err| err.into_inner());
+                    let _ = app_rx.try_recv();
+                    batch.take()
+                };
+                if let Err(err) = scan_apps(full, &changed) {
                     tracing::warn!("OS app scan failed: {err}");
                 }
                 if full {
@@ -475,6 +522,30 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn application_event_batches_preserve_paths_or_request_a_name_reset() {
+        let mut changes = ApplicationChanges::default();
+        let event = |path: &str| Ok(Event::new(EventKind::Any).add_path(path.into()));
+        changes.record(event("Editor.app/Contents/Info.plist"));
+        changes.record(event("desktop.ini"));
+        assert_eq!(
+            changes.take(),
+            [
+                PathBuf::from("Editor.app/Contents/Info.plist"),
+                PathBuf::from("desktop.ini")
+            ]
+        );
+        for _ in 0..129 {
+            changes.record(event("Editor.app"));
+        }
+        assert!(changes.take().is_empty());
+        changes.record(event("New.app"));
+        assert_eq!(changes.take(), [PathBuf::from("New.app")]);
+        changes.record(event("Other.app"));
+        changes.record(Ok(Event::new(EventKind::Any)));
+        assert!(changes.take().is_empty());
+    }
+
     #[tokio::test]
     async fn shutdown_during_app_discovery_skips_the_pending_file_scan() {
         let dir = tempfile::tempdir().unwrap();
@@ -487,7 +558,7 @@ mod tests {
         // Both scans are due at startup. Simulate a quit while the first one
         // is blocked on application discovery, before it can check shutdown.
         service
-            .monitor(vec![documents], Vec::new(), rx, |full| {
+            .monitor(vec![documents], Vec::new(), rx, |full, _| {
                 assert!(full);
                 stop.send(true).unwrap();
                 Ok(0)
@@ -504,7 +575,7 @@ mod tests {
         let service = AppService::open_default(dir.path(), true).unwrap();
         let (stop, rx) = watch::channel(false);
         let scans = Cell::new(0);
-        let monitor = service.monitor(Vec::new(), Vec::new(), rx, |full| {
+        let monitor = service.monitor(Vec::new(), Vec::new(), rx, |full, _| {
             assert!(full);
             scans.set(scans.get() + 1);
             Ok(0)
@@ -541,7 +612,7 @@ mod tests {
                 .enable_time()
                 .build()
                 .unwrap();
-            runtime.block_on(worker.monitor(Vec::new(), vec![apps], rx, |full| {
+            runtime.block_on(worker.monitor(Vec::new(), vec![apps], rx, |full, _| {
                 let snapshot = if target.is_dir() {
                     vec![DiscoveredApp {
                         app_id: "app:watch-sample".into(),
@@ -608,7 +679,7 @@ mod tests {
                 .enable_time()
                 .build()
                 .unwrap()
-                .block_on(worker.monitor(paths, Vec::new(), rx, |_| Ok(0)))
+                .block_on(worker.monitor(paths, Vec::new(), rx, |_, _| Ok(0)))
         });
         let wait_for = |name: &str, present: bool| {
             let start = Instant::now();

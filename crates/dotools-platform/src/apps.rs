@@ -206,6 +206,15 @@ pub struct AppDiscovery {
 }
 
 impl AppDiscovery {
+    /// Invalidate display names affected by directory events. An empty list
+    /// denotes an incomplete event batch. Keep the separate Store snapshot.
+    pub fn invalidate_display_names(&mut self, paths: &[PathBuf]) {
+        #[cfg(any(windows, target_os = "macos"))]
+        self.names.invalidate(paths);
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let _ = paths;
+    }
+
     /// Recheck package enumeration and localization on startup and periodic
     /// reconciliation. Directory changes reuse the latest Store snapshot.
     pub fn scan(&mut self, full: bool) -> Vec<DiscoveredApp> {
@@ -245,6 +254,26 @@ struct DisplayNames {
 
 #[cfg(any(windows, target_os = "macos", test))]
 impl DisplayNames {
+    fn invalidate(&mut self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            self.names.clear();
+            return;
+        }
+        // macOS bundles keep their localized labels inside Contents. Windows
+        // can localize shortcuts through a sibling desktop.ini. Neither write
+        // necessarily changes the cached target's own mtime or size.
+        self.names.retain(|app, _| {
+            !paths.iter().any(|changed| {
+                changed.starts_with(app)
+                    || app.starts_with(changed)
+                    || (changed
+                        .file_name()
+                        .is_some_and(|name| name.eq_ignore_ascii_case("desktop.ini"))
+                        && changed.parent() == app.parent())
+            })
+        });
+    }
+
     fn lookup(
         &mut self,
         path: &Path,
@@ -593,4 +622,39 @@ fn discovery_reuses_display_names_only_for_matching_path_and_metadata() {
     );
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(base).unwrap();
+}
+
+#[test]
+fn application_names_refresh_after_external_localization_changes() {
+    let base = std::env::temp_dir().join(format!("display-names-{}", uuid::Uuid::new_v4()));
+    let bundle = base.join("Editor.app");
+    let localization = bundle.join("Contents/Resources/en.lproj/InfoPlist.strings");
+    let link = base.join("Tools/Terminal.lnk");
+    let config = base.join("Tools/Desktop.ini");
+    let other = base.join("Other.lnk");
+    std::fs::create_dir_all(localization.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::fs::write(&link, "target").unwrap();
+    std::fs::write(&other, "other").unwrap();
+    let mut names = DisplayNames::default();
+    names.lookup(&other, |_| Some("unrelated".into()));
+
+    for (app, metadata) in [(&bundle, &localization), (&link, &config)] {
+        std::fs::write(metadata, "before").unwrap();
+        let resolve = |_: &Path| std::fs::read_to_string(metadata).ok();
+        assert_eq!(names.lookup(app, resolve).as_deref(), Some("before"));
+        // The application or shortcut itself keeps the same timestamp and size.
+        std::fs::write(metadata, "after").unwrap();
+        names.invalidate(std::slice::from_ref(metadata));
+        assert_eq!(names.lookup(app, resolve).as_deref(), Some("after"));
+        assert_eq!(
+            names
+                .lookup(&other, |_| panic!("unrelated name was evicted"))
+                .as_deref(),
+            Some("unrelated")
+        );
+    }
+    names.invalidate(&[]);
+    assert!(names.names.is_empty());
+    std::fs::remove_dir_all(base).unwrap();
 }
