@@ -135,9 +135,9 @@ impl McpClientTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum McpClientInstallState {
-    /// Config file exists and already contains a valid `dotools` MCP server entry with `command`.
+    /// The entry points to this executable and includes a valid identity slot.
     Configured,
-    /// An entry exists but points to a missing or different executable.
+    /// The executable changed or the entry lacks a valid identity slot.
     NeedsUpdate,
     /// Client directory or config file is present on disk, but `dotools` is not configured yet.
     InstalledNotConfigured,
@@ -152,6 +152,9 @@ pub struct McpClientStatus {
     pub config_path: String,
     pub binary_path: String,
     pub state: McpClientInstallState,
+    /// Distinguishes legacy configurations from executable-only changes.
+    #[serde(default)]
+    pub needs_identity_slot: bool,
     pub snippet: String,
 }
 
@@ -277,13 +280,21 @@ pub fn detect_client_at_path(
     binary_path: &Path,
     custom_data_dir: Option<&Path>,
 ) -> McpClientStatus {
-    let state = inspect_install_state(target, config_path, binary_path);
+    let entry = if config_path.is_file() {
+        fs::read_to_string(config_path)
+            .ok()
+            .and_then(|raw| configured_entry(target, &raw))
+    } else {
+        None
+    };
+    let state = inspect_install_state(target, config_path, binary_path, entry.as_ref());
     McpClientStatus {
         target,
         display_name: target.display_name().to_string(),
         config_path: config_path.to_string_lossy().into_owned(),
         binary_path: binary_path.to_string_lossy().into_owned(),
         state,
+        needs_identity_slot: entry.is_some_and(|entry| entry.slot.is_none()),
         snippet: render_snippet(target, binary_path, custom_data_dir),
     }
 }
@@ -292,24 +303,24 @@ fn inspect_install_state(
     target: McpClientTarget,
     config_path: &Path,
     binary_path: &Path,
+    entry: Option<&ConfiguredEntry>,
 ) -> McpClientInstallState {
+    if let Some(entry) = entry {
+        let path = Path::new(&entry.command);
+        return if entry.slot.is_some()
+            && path.is_absolute()
+            && path.is_file()
+            && path.canonicalize().is_ok_and(|actual| {
+                binary_path
+                    .canonicalize()
+                    .is_ok_and(|expected| actual == expected)
+            }) {
+            McpClientInstallState::Configured
+        } else {
+            McpClientInstallState::NeedsUpdate
+        };
+    }
     if config_path.is_file() {
-        if let Ok(raw) = fs::read_to_string(config_path)
-            && let Some(command) = configured_command(target, &raw)
-        {
-            let path = Path::new(&command);
-            return if path.is_absolute()
-                && path.is_file()
-                && path.canonicalize().is_ok_and(|actual| {
-                    binary_path
-                        .canonicalize()
-                        .is_ok_and(|expected| actual == expected)
-                }) {
-                McpClientInstallState::Configured
-            } else {
-                McpClientInstallState::NeedsUpdate
-            };
-        }
         return McpClientInstallState::InstalledNotConfigured;
     }
 
@@ -330,25 +341,36 @@ fn inspect_install_state(
     }
 }
 
-fn configured_command(target: McpClientTarget, raw: &str) -> Option<String> {
-    let command = if target.is_toml() {
+struct ConfiguredEntry {
+    command: String,
+    slot: Option<Uuid>,
+}
+
+fn configured_entry(target: McpClientTarget, raw: &str) -> Option<ConfiguredEntry> {
+    let (command, slot) = if target.is_toml() {
         let doc = raw.parse::<DocumentMut>().ok()?;
-        doc.get("mcp_servers")?
+        let entry = doc
+            .get("mcp_servers")?
             .as_table_like()?
             .get("dotools")?
-            .as_table_like()?
-            .get("command")?
-            .as_str()?
-            .to_owned()
+            .as_table_like()?;
+        let command = entry.get("command")?.as_str()?.to_owned();
+        let slot = entry
+            .get("args")
+            .and_then(Item::as_array)
+            .and_then(|args| identity_slot(args.iter().map(TomlValue::as_str)));
+        (command, slot)
     } else {
         let val = serde_json::from_str::<Value>(raw).ok()?;
-        val.get("mcpServers")?
-            .get("dotools")?
-            .get("command")?
-            .as_str()?
-            .to_owned()
+        let entry = val.get("mcpServers")?.get("dotools")?;
+        let command = entry.get("command")?.as_str()?.to_owned();
+        let slot = entry
+            .get("args")
+            .and_then(Value::as_array)
+            .and_then(|args| identity_slot(args.iter().map(Value::as_str)));
+        (command, slot)
     };
-    (!command.trim().is_empty()).then_some(command)
+    (!command.trim().is_empty()).then_some(ConfiguredEntry { command, slot })
 }
 
 /// Actionable error for an executable running from a temporary macOS location.
@@ -370,9 +392,25 @@ fn check_install_location(binary_path: &Path) -> DomainResult<()> {
 }
 
 fn identity_slot<'a>(mut args: impl Iterator<Item = Option<&'a str>>) -> Option<Uuid> {
-    args.find(|arg| *arg == Some("--identity-slot"))?;
-    let id = Uuid::parse_str(args.next()??).ok()?;
-    (id.get_version_num() == 4).then_some(id)
+    // Match both CLI spellings, rejecting duplicate or malformed arguments.
+    // Use the same UUID version check as HostClient::use_identity_slot.
+    let mut slot = None;
+    while let Some(arg) = args.next() {
+        let arg = arg?;
+        let raw = if arg == "--identity-slot" {
+            args.next()??
+        } else if let Some(value) = arg.strip_prefix("--identity-slot=") {
+            value
+        } else {
+            continue;
+        };
+        let id = Uuid::parse_str(raw).ok()?;
+        if slot.is_some() || id.get_version_num() != 4 {
+            return None;
+        }
+        slot = Some(id);
+    }
+    slot
 }
 
 fn make_toml_args(args: &[String]) -> Array {
@@ -726,7 +764,7 @@ fn install_client_config_at_path_with_root(
             String::new()
         };
 
-        let currently_installed = configured_command(target, &existing).is_some();
+        let currently_installed = configured_entry(target, &existing).is_some();
 
         let (updated, changed) = if target.is_toml() {
             upsert_codex_toml(&existing, binary_path, custom_data_dir)?
@@ -846,7 +884,7 @@ fn uninstall_client_config_at_path_with_root(
             )
         })?;
 
-        let currently_installed = configured_command(target, &existing).is_some();
+        let currently_installed = configured_entry(target, &existing).is_some();
 
         let (updated, changed) = if target.is_toml() {
             remove_codex_toml(&existing)?
@@ -1533,6 +1571,101 @@ mod tests {
         );
     }
 
+    fn config_with_args(target: McpClientTarget, binary: &Path, args: &[&str]) -> String {
+        if target.is_toml() {
+            format!(
+                "[mcp_servers.dotools]\ncommand = {}\nargs = {}\n",
+                json!(binary),
+                json!(args),
+            )
+        } else {
+            json!({"mcpServers":{"dotools":{"command":binary,"args":args}}}).to_string()
+        }
+    }
+
+    #[test]
+    fn v010_config_needs_identity_update_even_when_executable_is_unchanged() {
+        let dir = std::env::temp_dir().join(format!("mcp-v010-{}", Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let binary = dir.join("dotools");
+        fs::write(&binary, []).unwrap();
+        for target in McpClientTarget::ALL {
+            let cfg = dir.join(target.id());
+            let args = ["mcp", "--client-name", target.client_name(), "--auto-wake"];
+            let original = config_with_args(target, &binary, &args);
+            fs::write(&cfg, &original).unwrap();
+            let status = || detect_client_at_path(target, &cfg, &binary, None);
+            let update = |dry_run| {
+                install_client_config_at_path_with_root(
+                    target,
+                    &cfg,
+                    Some(&dir),
+                    &binary,
+                    None,
+                    dry_run,
+                )
+                .unwrap()
+            };
+            assert_eq!(status().state, McpClientInstallState::NeedsUpdate);
+            assert!(status().needs_identity_slot);
+            assert!(update(true).changed);
+            assert_eq!(fs::read_to_string(&cfg).unwrap(), original);
+
+            let updated = update(false);
+            assert!(updated.changed);
+            let backup = updated.backup_path.unwrap();
+            assert_eq!(fs::read_to_string(&backup).unwrap(), original);
+            let installed = fs::read_to_string(&cfg).unwrap();
+            assert!(installed.contains("--identity-slot"));
+            assert_eq!(status().state, McpClientInstallState::Configured);
+            assert!(!status().needs_identity_slot);
+            assert!(!update(false).changed);
+            assert_eq!(fs::read_to_string(&cfg).unwrap(), installed);
+
+            fs::remove_file(backup).unwrap();
+            fs::remove_file(cfg).unwrap();
+        }
+        fs::remove_file(binary).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_identity_slots_need_repair_and_valid_cli_spellings_are_preserved() {
+        let binary = std::env::current_exe().unwrap();
+        let cfg = std::env::temp_dir().join(format!("mcp-slot-{}", Uuid::new_v4()));
+        let slot = Uuid::new_v4().to_string();
+        let inline = format!("--identity-slot={slot}");
+        for target in McpClientTarget::ALL {
+            let status = |args: &[&str]| {
+                fs::write(&cfg, config_with_args(target, &binary, args)).unwrap();
+                detect_client_at_path(target, &cfg, &binary, None)
+            };
+            for args in [
+                &["mcp", "--identity-slot"][..],
+                &["mcp", "--identity-slot", "broken"],
+                &[
+                    "mcp",
+                    "--identity-slot",
+                    "00000000-0000-0000-0000-000000000000",
+                ],
+                &["mcp", "--identity-slot", &slot, &inline],
+            ] {
+                let client = status(args);
+                assert_eq!(client.state, McpClientInstallState::NeedsUpdate);
+                assert!(client.needs_identity_slot);
+            }
+            assert_eq!(
+                status(&["mcp", &inline]).state,
+                McpClientInstallState::Configured
+            );
+            assert_eq!(
+                status(&["mcp", "--identity-slot", &slot]).state,
+                McpClientInstallState::Configured
+            );
+        }
+        fs::remove_file(cfg).unwrap();
+    }
+
     #[test]
     fn moved_or_missing_command_needs_an_update_for_all_clients() {
         let dir = std::env::temp_dir().join(format!("mcp-move-{}", Uuid::new_v4()));
@@ -1544,6 +1677,7 @@ mod tests {
             let cfg = dir.join(target.id());
             let state = || detect_client_at_path(target, &cfg, &current, None).state;
             fs::write(&cfg, render_snippet(target, &old, None)).unwrap();
+            assert!(!detect_client_at_path(target, &cfg, &current, None).needs_identity_slot);
             assert_ne!(state(), McpClientInstallState::Configured);
             fs::write(&old, []).unwrap();
             assert_ne!(state(), McpClientInstallState::Configured);

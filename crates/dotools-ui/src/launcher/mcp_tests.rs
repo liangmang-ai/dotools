@@ -182,6 +182,7 @@ fn check_mcp_controls(cx: &mut TestAppContext) {
             ),
             binary_path: String::new(),
             state: McpClientInstallState::Configured,
+            needs_identity_slot: false,
             snippet: String::new(),
         }];
         view.mcp.grants = (0..12)
@@ -224,6 +225,42 @@ fn check_mcp_controls(cx: &mut TestAppContext) {
             && copy.right() < remove.left()
     );
     assert!(path.size.height <= px(24.), "{path:?}");
+    assert!(cx.debug_bounds("mcp-identity-update-0").is_none());
+
+    // A legacy client must show why updating is useful without obscuring
+    // the existing update control, including for screen-reader users.
+    cx.simulate_accessibility_activation();
+    launcher.update(cx, |view, cx| {
+        let client = &mut view.mcp.clients[0];
+        client.state = McpClientInstallState::NeedsUpdate;
+        client.needs_identity_slot = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let hint = cx.debug_bounds("mcp-identity-update-0").unwrap();
+    let update = cx.debug_bounds("mcp-install-0").unwrap();
+    assert!(
+        hint.is_contained_within(&viewport) && hint.right() < update.left(),
+        "hint {hint:?}, update {update:?}, viewport {viewport:?}"
+    );
+    assert!(update.is_contained_within(&viewport));
+    let updated_path = cx.debug_bounds("mcp-path-0").unwrap();
+    assert!(
+        updated_path.is_contained_within(&viewport),
+        "updated path {updated_path:?}"
+    );
+    let nodes = super::window_tests::accessibility_nodes(cx);
+    let label = format!("{} Claude Desktop", crate::messages::update_config());
+    let description = format!(
+        "{} · {}",
+        crate::messages::needs_update(),
+        crate::messages::identity_update_hint(),
+    );
+    assert!(
+        nodes
+            .iter()
+            .any(|node| node["label"] == label && node["description"] == description)
+    );
 
     cx.simulate_event(ScrollEvent {
         position: viewport.center(),

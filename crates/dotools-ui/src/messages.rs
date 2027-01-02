@@ -187,6 +187,7 @@ labels! {
     detecting => "正在检测本机 AI 客户端配置…", "Detecting AI clients…";
     configured => "已配置", "Configured";
     needs_update => "需要更新", "Needs update";
+    identity_update_hint => "更新后，客户端重启也能保留身份。", "Keep your ID across restarts.";
     detected => "已检测到", "Detected";
     not_detected => "未检测到", "Not detected";
     update_config => "更新配置", "Update";

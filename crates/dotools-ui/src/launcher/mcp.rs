@@ -529,6 +529,14 @@ impl LauncherWindow {
                             .id(("mcp-install", idx))
                             .role(gpui::Role::Button)
                             .aria_label(format!("{install_label} {}", client.display_name))
+                            .aria_description(if client.needs_identity_slot {
+                                format!(
+                                    "{badge_text} · {}",
+                                    crate::messages::identity_update_hint()
+                                )
+                            } else {
+                                badge_text.to_owned()
+                            })
                             .debug_selector(|| format!("mcp-install-{idx}"))
                             .px(px(8.0))
                             .py(px(3.0))
@@ -606,6 +614,7 @@ impl LauncherWindow {
                                         .flex()
                                         .items_center()
                                         .gap(px(6.0))
+                                        .flex_wrap()
                                         .child(
                                             div()
                                                 .text_xs()
@@ -617,7 +626,18 @@ impl LauncherWindow {
                                                 .text_xs()
                                                 .text_color(badge_color)
                                                 .child(badge_text),
-                                        ),
+                                        )
+                                        .when(client.needs_identity_slot, |row| {
+                                            row.child(
+                                                div()
+                                                    .debug_selector(|| {
+                                                        format!("mcp-identity-update-{idx}")
+                                                    })
+                                                    .text_xs()
+                                                    .text_color(rgb(self.theme.warning))
+                                                    .child(crate::messages::identity_update_hint()),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     div()
