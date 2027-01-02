@@ -6,7 +6,7 @@ use dotools_protocol::{
     canonical_manifest_json_and_hash, parse_strict_plugin_bytes,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
@@ -540,9 +540,20 @@ pub struct PluginInventory {
     /// Never use these IDs to authorize access or execute a plugin.
     pub unreadable: Vec<String>,
     missing_ids: usize,
+    current_json: HashMap<String, String>,
 }
 
 impl PluginInventory {
+    /// Current, digest-verified snapshots only. Callers must still apply current
+    /// manifest policy. Display-only legacy rows have no bound snapshot.
+    pub fn bound_manifests(&self) -> impl Iterator<Item = (&PluginRecord, &str)> {
+        self.records.iter().filter_map(|record| {
+            self.current_json
+                .get(&record.id)
+                .map(|json| (record, json.as_str()))
+        })
+    }
+
     /// An undecodable record always consumes one slot, regardless of origin.
     pub fn occupied_slots(&self) -> usize {
         self.unreadable.len()
@@ -563,36 +574,69 @@ pub(crate) fn inventory(
 ) -> DomainResult<PluginInventory> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, name, kind, runtime, origin, status, locked, active_revision,
-                    content_hash, approved_permissions_json, created_by_client, created_at, updated_at,
-                COALESCE((SELECT COALESCE(modified_by_ai, source_client_id != 'host_ui') FROM plugin_revisions
-                  WHERE plugin_id=plugins.id AND revision=plugins.active_revision), 0)
-             FROM plugins WHERE discarded=0 ORDER BY updated_at DESC",
+            "SELECT p.id, p.name, p.kind, p.runtime, p.origin, p.status, p.locked, p.active_revision,
+                    p.content_hash, p.approved_permissions_json, p.created_by_client, p.created_at, p.updated_at,
+                    COALESCE(r.modified_by_ai, r.source_client_id != 'host_ui', 0),
+                    r.plugin_id, r.revision, r.content_hash, r.snapshot_path, r.manifest_json,
+                    r.created_at, r.revision_status,
+                    CASE WHEN r.plugin_id IS NULL THEN
+                      EXISTS(SELECT 1 FROM plugin_revisions WHERE plugin_id=p.id) ELSE 0 END
+             FROM plugins p LEFT JOIN plugin_revisions r
+               ON r.plugin_id=p.id AND r.revision=p.active_revision
+             WHERE p.discarded=0 ORDER BY p.updated_at DESC",
         )
         .map_err(storage_err)?;
     let mut rows = stmt.query([]).map_err(storage_err)?;
     let mut result = PluginInventory::default();
     while let Some(row) = rows.next().map_err(storage_err)? {
-        let value = row_to_plugin_record(row);
-        if let Some(flag) = skipped {
-            match crate::storage_error::readable(value, "plugins")? {
-                Some(record) => result.records.push(record),
-                None => {
-                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                    if let Some(id) =
-                        crate::storage_error::readable(row.get::<_, String>(0), "plugins")?
-                    {
-                        result.unreadable.push(id);
-                    } else {
-                        result.missing_ids += 1;
-                    }
+        let value = inventory_entry(row);
+        let entry = if let Some(flag) = skipped {
+            let entry = crate::storage_error::readable(value, "plugins")?;
+            if entry.is_none() {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                if let Some(id) =
+                    crate::storage_error::readable(row.get::<_, String>(0), "plugins")?
+                {
+                    result.unreadable.push(id);
+                } else {
+                    result.missing_ids += 1;
                 }
             }
+            entry
         } else {
-            result.records.push(value.map_err(storage_err)?);
+            Some(value.map_err(storage_err)?)
+        };
+        if let Some((record, json)) = entry {
+            if let Some(json) = json {
+                result.current_json.insert(record.id.clone(), json);
+            }
+            result.records.push(record);
         }
     }
     Ok(result)
+}
+
+// Only decode the joined active revision. Malformed old history must not
+// make a repaired shortcut unavailable or charge it another slot.
+fn inventory_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<(PluginRecord, Option<String>)> {
+    let record = row_to_plugin_record(row)?;
+    let mismatched = || decode_sql_err(14, std::io::Error::from(std::io::ErrorKind::InvalidData));
+    if row.get_ref(14)? == rusqlite::types::ValueRef::Null {
+        if row.get::<_, bool>(21)? {
+            return Err(mismatched());
+        }
+        return Ok((record, None));
+    }
+    let current = row_to_revision(row, 14)?;
+    let (json, hash) =
+        canonical_manifest_json_and_hash(&current.manifest).map_err(|e| decode_sql_err(18, e))?;
+    if current.manifest.id != record.id
+        || hash != current.content_hash
+        || hash != record.content_hash
+    {
+        return Err(mismatched());
+    }
+    Ok((record, Some(json)))
 }
 
 pub(crate) fn discard_unreadable(conn: &mut Connection, id: &str) -> DomainResult<()> {
@@ -638,25 +682,30 @@ pub fn get_plugin_revision(
         "SELECT plugin_id, revision, content_hash, snapshot_path, manifest_json, created_at, revision_status
          FROM plugin_revisions WHERE plugin_id = ?1 AND revision = ?2",
         params![plugin_id, revision as i64],
-        |r| {
-            let manifest_json: String = r.get(4)?;
-            let manifest: PluginManifest =
-                serde_json::from_str(&manifest_json).map_err(|e| decode_sql_err(4, e))?;
-            let created_str: String = r.get(5)?;
-            let created_at = parse_ts_strict(&created_str).map_err(|e| decode_sql_err(5, e))?;
-            Ok(PluginRevisionRecord {
-                status: r.get::<_, Option<String>>(6)?.map(|s| serde_json::from_str(&s).map_err(|e| decode_sql_err(6,e))).transpose()?,
-                plugin_id: r.get(0)?,
-                revision: r.get::<_, i64>(1)? as u64,
-                content_hash: r.get(2)?,
-                snapshot_path: r.get(3)?,
-                manifest,
-                created_at,
-            })
-        },
+        |r| row_to_revision(r, 0),
     )
     .optional()
     .map_err(storage_err)
+}
+
+fn row_to_revision(r: &rusqlite::Row<'_>, start: usize) -> rusqlite::Result<PluginRevisionRecord> {
+    let manifest_json: String = r.get(start + 4)?;
+    let manifest =
+        serde_json::from_str(&manifest_json).map_err(|e| decode_sql_err(start + 4, e))?;
+    let created_str: String = r.get(start + 5)?;
+    let created_at = parse_ts_strict(&created_str).map_err(|e| decode_sql_err(start + 5, e))?;
+    Ok(PluginRevisionRecord {
+        status: r
+            .get::<_, Option<String>>(start + 6)?
+            .map(|s| serde_json::from_str(&s).map_err(|e| decode_sql_err(start + 6, e)))
+            .transpose()?,
+        plugin_id: r.get(start)?,
+        revision: r.get::<_, i64>(start + 1)? as u64,
+        content_hash: r.get(start + 2)?,
+        snapshot_path: r.get(start + 3)?,
+        manifest,
+        created_at,
+    })
 }
 
 /// Advances the revision on status changes so concurrent writers detect a stale update.

@@ -275,15 +275,15 @@ impl AppService {
     pub(crate) fn eligible_active_plugin_manifests(
         &self,
     ) -> DomainResult<Vec<(PluginManifest, dotools_protocol::PluginOrigin)>> {
-        let active_plugins = if self.safe_mode {
-            Vec::new()
-        } else {
-            self.storage
-                .list_display_plugins(None, Some(PluginStatus::Active), None)?
-        };
+        if self.safe_mode {
+            return Ok(Vec::new());
+        }
+        let inventory = self.storage.plugin_inventory()?;
         let mut manifests = Vec::new();
-        for rec in active_plugins {
-            if let Ok(manifest) = self.plugins.current_manifest(&rec) {
+        for (rec, json) in inventory.bound_manifests() {
+            if rec.status == PluginStatus::Active
+                && let Ok(manifest) = dotools_protocol::parse_strict_plugin_str(json)
+            {
                 if manifest.require_current_platform().is_err() {
                     continue;
                 }
