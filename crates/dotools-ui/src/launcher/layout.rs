@@ -67,10 +67,10 @@ impl LauncherWindow {
             } else {
                 0.0
             }
-            + if self.search_feedback.is_some() {
-                26.0
-            } else {
-                0.0
+            + match self.state.status_message.as_deref() {
+                Some(text) if text.contains('\n') || text.chars().count() > 42 => 128.0,
+                Some(_) => 28.0,
+                None => 0.0,
             };
 
         if query_empty {

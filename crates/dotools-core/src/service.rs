@@ -897,7 +897,18 @@ impl AppService {
                     report.outcome,
                     steps.len()
                 );
-                // Handover prompts are for the immediate local caller only.
+                // Keep the full instructions only for launcher-initiated runs.
+                // IPC projections strip the private result, and logs use summary.
+                let mut details = serde_json::json!({
+                    "outcome": report.outcome,
+                    "steps_count": report.steps.len(),
+                    "steps": steps,
+                });
+                if actor_client_id == "host_ui"
+                    && let Some(message) = &report.handover_message
+                {
+                    details["handover_message"] = serde_json::Value::String(message.clone());
+                }
                 let summary_msg = report.handover_message.unwrap_or_else(|| summary.clone());
                 self.append_plugin_log(
                     plugin_id,
@@ -919,14 +930,7 @@ impl AppService {
                 let finished = OperationRecord {
                     status: final_status,
                     summary: Some(summary),
-                    result_json: Some(
-                        serde_json::json!({
-                            "outcome": report.outcome,
-                            "steps_count": report.steps.len(),
-                            "steps": steps,
-                        })
-                        .to_string(),
-                    ),
+                    result_json: Some(details.to_string()),
                     updated_at: Utc::now(),
                     ..running_op
                 };

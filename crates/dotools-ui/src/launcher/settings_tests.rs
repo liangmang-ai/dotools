@@ -447,3 +447,85 @@ fn run_history_localizes_operation_and_step_statuses() {
         }
     }
 }
+
+#[gpui::test]
+async fn handover_feedback_wraps_stays_accessible_and_survives_in_local_history(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = setup(cx);
+    cx.simulate_accessibility_activation();
+    let service = view.read_with(cx, |view, _| view.service.clone());
+    let detail = format!(
+        "{}\n确认完成后提交。",
+        "请先打开本地文件并核对内容。".repeat(8)
+    );
+    let manifest = serde_json::json!({
+        "schema_version": CURRENT_SCHEMA_VERSION, "api_version": CURRENT_API_VERSION,
+        "version": "1", "kind": "workflow", "runtime": "declarative",
+        "id": "handover", "name": "核对", "triggers": [{"type":"keyword","keywords":["verify"]}],
+        "permissions": [],
+        "workflow": {"steps": [{"id":"ask","action":{"type":"prompt_handover","message":detail}}]}
+    });
+    service
+        .dispatch_ipc_command(
+            "agent",
+            &RequestMeta {
+                request_id: "create".into(),
+                idempotency_key: None,
+                timeout_ms: None,
+            },
+            IpcCommand::CreatePlugin {
+                manifest_json: manifest.to_string(),
+                as_draft: false,
+            },
+        )
+        .await
+        .unwrap();
+    cx.simulate_input("verify");
+    settle_query(cx);
+    cx.simulate_keystrokes("enter");
+    wait_for(&view, cx, |v| {
+        v.state
+            .status_message
+            .as_ref()
+            .is_some_and(|s| s.contains(&detail))
+    });
+    let message = cx.debug_bounds("search-feedback").unwrap();
+    assert!(
+        message.size.height > px(32.),
+        "one-line feedback: {message:?}"
+    );
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(10));
+    cx.run_until_parked();
+    assert!(
+        accessibility_nodes(cx)
+            .iter()
+            .any(|n| n["role"] == "Alert"
+                && n["label"].as_str().is_some_and(|s| s.contains(&detail)))
+    );
+    click(cx, "dismiss-feedback");
+    assert!(cx.debug_bounds("search-feedback").is_none());
+    assert!(
+        super::settings::run_summary(&service.recent_plugin_runs_ui().unwrap()[0])
+            .contains(&detail)
+    );
+}
+
+#[gpui::test]
+fn failed_search_feedback_stays_until_a_new_query(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    view.update(cx, |v, cx| {
+        v.show_success("done".into(), cx);
+        v.state.status_message = Some(crate::messages::run_interrupted().into());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(10));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("search-feedback").is_some());
+    cx.simulate_input("next");
+    settle_query(cx);
+    assert!(cx.debug_bounds("search-feedback").is_none());
+}
