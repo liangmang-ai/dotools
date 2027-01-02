@@ -1,6 +1,26 @@
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VaultState {
+    Checking,
+    Available,
+    Missing,
+    Unavailable,
+}
+
+impl VaultState {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Checking => crate::messages::vault_pending(),
+            Self::Available => crate::messages::vault_available(),
+            Self::Missing => crate::messages::vault_missing(),
+            Self::Unavailable => crate::messages::vault_unavailable(),
+        }
+    }
+}
+
 pub(super) struct McpPage {
+    vault_checks: HashMap<McpClientTarget, VaultState>,
     pub(super) clients: Vec<McpClientStatus>,
     pub(super) grants: Vec<McpClientAccess>,
     pub(super) pairing: Option<String>,
@@ -20,6 +40,7 @@ impl McpPage {
     pub(super) fn new(guard: McpWriteGuardStatus) -> Self {
         Self {
             clients: Vec::new(),
+            vault_checks: HashMap::new(),
             grants: Vec::new(),
             pairing: None,
             pairing_busy: false,
@@ -100,7 +121,15 @@ impl LauncherWindow {
                     this.mcp.guard = guard;
                 }
                 match clients {
-                    Ok(list) => this.mcp.clients = list,
+                    Ok(list) => {
+                        this.mcp.vault_checks.retain(|target, _| {
+                            list.iter().any(|client| {
+                                client.target == *target
+                                    && client.state == McpClientInstallState::Configured
+                            })
+                        });
+                        this.mcp.clients = list;
+                    }
                     Err(e) => {
                         this.state.status_message =
                             Some(crate::messages::detection_error(labels::error(&e)));
@@ -172,10 +201,52 @@ impl LauncherWindow {
         .detach();
     }
 
+    // Never prompt from background client discovery. Keep the last check
+    // visible if a native authorization dialog temporarily hides the launcher.
+    pub(super) fn check_mcp_credential(
+        &mut self,
+        target: McpClientTarget,
+        probe: impl Future<Output = dotools_protocol::DomainResult<bool>> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.mcp.busy_targets.insert(target) {
+            return;
+        }
+        self.mcp.vault_checks.insert(target, VaultState::Checking);
+        cx.notify();
+        let task = self.tokio.spawn(probe);
+        cx.spawn(async move |this, cx| {
+            let result = match task.await {
+                Ok(Ok(true)) => VaultState::Available,
+                Ok(Ok(false)) => VaultState::Missing,
+                _ => VaultState::Unavailable,
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.mcp.busy_targets.remove(&target);
+                if let Some(status) = view.mcp.vault_checks.get_mut(&target) {
+                    *status = result;
+                    if view.state.view == LauncherView::Settings {
+                        view.state.status_message = Some(
+                            if result == VaultState::Unavailable {
+                                crate::messages::vault_error()
+                            } else {
+                                result.label()
+                            }
+                            .into(),
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn install_mcp_client(&mut self, target: McpClientTarget, cx: &mut Context<Self>) {
         if !self.mcp.busy_targets.insert(target) {
             return;
         }
+        self.mcp.vault_checks.remove(&target);
         let svc = self.service.clone();
         self.state.status_message = Some(crate::messages::installing(target.display_name()));
         cx.notify();
@@ -220,6 +291,7 @@ impl LauncherWindow {
         if !self.mcp.busy_targets.insert(target) {
             return;
         }
+        self.mcp.vault_checks.remove(&target);
         let svc = self.service.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio.spawn_blocking(move || {
@@ -515,6 +587,27 @@ impl LauncherWindow {
                     }
                     _ => crate::messages::connect(),
                 };
+                let credential = (client.state == McpClientInstallState::Configured).then(|| {
+                    let label = self
+                        .mcp
+                        .vault_checks
+                        .get(&target)
+                        .map_or_else(crate::messages::vault_check, |state| state.label());
+                    controls::button(
+                        format!("mcp-credential-{idx}"),
+                        label,
+                        cx,
+                        move |view, cx| {
+                            view.check_mcp_credential(
+                                target,
+                                dotools_core::check_mcp_identity_ui(target),
+                                cx,
+                            )
+                        },
+                    )
+                    .aria_label(format!("{label} {}", client.display_name))
+                    .aria_description(crate::messages::vault_hint())
+                });
                 let display_name = client.display_name.clone();
                 let snippet = client.snippet.clone();
                 let is_configured = matches!(
@@ -630,6 +723,7 @@ impl LauncherWindow {
                                                 .text_color(badge_color)
                                                 .child(badge_text),
                                         )
+                                        .children(credential)
                                         .when(client.needs_identity_slot, |row| {
                                             row.child(
                                                 div()

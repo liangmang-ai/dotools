@@ -1,6 +1,8 @@
 //! Cross-platform one-click MCP client discovery, snippet generation, and atomic config installer.
 //! Supports Codex, Claude Desktop, Cursor, and Claude Code on macOS and Windows.
 
+pub mod identity;
+
 use dotools_protocol::{DomainError, DomainResult, ErrorCode, sha256_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};

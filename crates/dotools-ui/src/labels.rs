@@ -67,6 +67,7 @@ pub(crate) fn error_code(code: ErrorCode) -> &'static str {
         PayloadTooLarge | DepthExceeded => crate::messages::too_large(),
         RevisionConflict | IdempotencyConflict => crate::messages::conflict(),
         PermissionDenied => crate::messages::denied_hint(),
+        CredentialUnavailable => crate::messages::vault_error(),
         ApprovalRequired => crate::messages::expired_action(),
         DraftExpired | DraftRevoked | DraftTakenOver => crate::messages::invalid_draft(),
         KeywordConflict => crate::messages::duplicate_keyword(),
