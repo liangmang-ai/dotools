@@ -10,7 +10,7 @@ pub struct TriggerBindings {
 
 impl TriggerBindings {
     pub fn reserve_keyword(&mut self, keyword: &str) {
-        let normalized = keyword.trim().to_lowercase();
+        let normalized = dotools_search::binding_key(keyword);
         if !normalized.is_empty() {
             self.keywords.insert(normalized);
         }

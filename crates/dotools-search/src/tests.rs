@@ -446,10 +446,11 @@ async fn s07_stale_and_cancelled_batches_cannot_replace_selection() {
     let mut index = SearchIndex::default();
     index.index_app(&app("/a"));
     index.index_app(&app("/b"));
-    let mut session = SearchSession::new(Arc::new(Platform(vec!["/wx".into()])));
+    // Use an app prefix, since exact initials now count as an app binding.
+    let mut session = SearchSession::new(Arc::new(Platform(vec!["/wec".into()])));
     let old = session.begin(&index, "we", 3);
     let previous = session.take_extension().unwrap();
-    let initial = session.begin(&index, "wx", 3);
+    let initial = session.begin(&index, "wec", 3);
     assert!(initial.query_id > old.query_id);
     assert!(session.merge(previous.await).is_none());
     let selected = initial.items[1].clone();
@@ -462,13 +463,13 @@ async fn s07_stale_and_cancelled_batches_cannot_replace_selection() {
     let merged = session.merge(late.clone()).unwrap();
     assert_eq!(merged.items[1], selected);
     assert_eq!(session.selected_item_id(), Some(&selected.id));
-    assert_eq!(merged.items[2].title, "wx");
+    assert_eq!(merged.items[2].title, "wec");
     assert!(session.merge(late).is_none());
-    session.begin(&index, "wx", 3);
+    session.begin(&index, "wec", 3);
     let next = session.take_extension().unwrap().await;
     assert!(session.selected_item_id().is_none());
-    assert_eq!(session.merge(next).unwrap().items[0].title, "wx");
-    session.begin(&index, "wx", 1);
+    assert_eq!(session.merge(next).unwrap().items[0].title, "wec");
+    session.begin(&index, "wec", 1);
     let future = session.take_extension().unwrap();
     session.cancel();
     assert!(session.merge(future.await).is_none());

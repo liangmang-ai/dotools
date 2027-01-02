@@ -2,6 +2,7 @@ use dotools_platform::DiscoveredApp;
 use dotools_protocol::{
     ActionSpec, DomainError, DomainResult, ErrorCode, PluginManifest, TriggerSpec,
 };
+use dotools_search::{app_bindings, binding_key};
 use std::{
     collections::HashMap,
     sync::{Arc, RwLock},
@@ -10,7 +11,13 @@ use std::{
 /// The host supplies a complete snapshot. A manifest can refer to a key, but
 /// cannot supply its own mapping.
 #[derive(Clone, Default)]
-pub struct AppCatalog(Arc<RwLock<HashMap<String, DiscoveredApp>>>);
+pub struct AppCatalog(Arc<RwLock<Snapshot>>);
+
+#[derive(Default)]
+struct Snapshot {
+    apps: HashMap<String, DiscoveredApp>,
+    bindings: HashMap<String, String>,
+}
 
 /// A manifest field would intercept a search for an installed application.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,53 +29,53 @@ pub struct AppConflict {
 impl AppCatalog {
     pub fn conflict(&self, manifest: &PluginManifest) -> DomainResult<Option<AppConflict>> {
         let apps = self.0.read().map_err(|_| unavailable())?;
-        let mut fields = vec![(manifest.name.trim().to_lowercase(), "/name".to_string())];
+        let mut fields = vec![(binding_key(&manifest.name), "/name".to_string())];
         for (i, trigger) in manifest.triggers.iter().enumerate() {
             if let TriggerSpec::Keyword { keywords } | TriggerSpec::Prefix { keywords, .. } =
                 trigger
             {
                 for (j, keyword) in keywords.iter().enumerate() {
-                    fields.push((
-                        keyword.trim().to_lowercase(),
-                        format!("/triggers/{i}/keywords/{j}"),
-                    ));
+                    fields.push((binding_key(keyword), format!("/triggers/{i}/keywords/{j}")));
                 }
             }
         }
         for key in ["alias", "aliases"] {
             if let Some(value) = manifest.metadata.get(key) {
                 for alias in value.split(',') {
-                    fields.push((alias.trim().to_lowercase(), format!("/metadata/{key}")));
+                    fields.push((binding_key(alias), format!("/metadata/{key}")));
                 }
             }
         }
-        for app in apps.values() {
-            for name in app.search_names() {
-                let name = name.trim().to_lowercase();
-                if !name.is_empty()
-                    && let Some((_, field)) = fields.iter().find(|(key, _)| *key == name)
-                {
-                    return Ok(Some(AppConflict {
-                        field: field.clone(),
-                        application: app.name.clone(),
-                    }));
-                }
-            }
-        }
-        Ok(None)
+        Ok(fields.into_iter().find_map(|(key, field)| {
+            apps.bindings.get(&key).map(|application| AppConflict {
+                field,
+                application: application.clone(),
+            })
+        }))
     }
 
     pub fn replace(&self, apps: &[DiscoveredApp]) -> DomainResult<()> {
-        let mut entries = HashMap::new();
+        let mut entries = Snapshot::default();
         for app in apps {
             if app.app_id.is_empty()
                 || app.path.is_empty()
-                || entries.insert(app.app_id.clone(), app.clone()).is_some()
+                || entries
+                    .apps
+                    .insert(app.app_id.clone(), app.clone())
+                    .is_some()
             {
                 return Err(DomainError::new(
                     ErrorCode::ValidationFailed,
                     "duplicate or invalid discovered application",
                 ));
+            }
+            for name in app.search_names() {
+                for key in app_bindings(&name) {
+                    entries
+                        .bindings
+                        .entry(key)
+                        .or_insert_with(|| app.name.clone());
+                }
             }
         }
         *self.0.write().map_err(|_| unavailable())? = entries;
@@ -88,6 +95,7 @@ impl AppCatalog {
             .0
             .read()
             .map_err(|_| unavailable())?
+            .apps
             .get(id)
             .cloned()
             .ok_or_else(|| {

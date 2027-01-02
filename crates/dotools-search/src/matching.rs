@@ -129,7 +129,29 @@ impl Terms {
     }
 }
 
+/// Canonical key shared by application ranking and plugin conflict checks.
+pub fn binding_key(text: &str) -> String {
+    let lower = normalized(text.trim());
+    unaccented(&lower)
+        .map(|folded| folded.slice(..).to_string())
+        .unwrap_or(lower)
+}
+
+/// Exact spellings, full pinyin and initials used to find an installed app.
+pub fn app_bindings(name: &str) -> Vec<String> {
+    let terms = Terms::new(name.trim());
+    let mut keys = std::iter::once(&terms.title)
+        .chain(terms.alternatives.iter())
+        .map(|term| binding_key(&term.slice(..).to_string()))
+        .filter(|key| !key.is_empty())
+        .collect::<Vec<_>>();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
 pub(crate) struct Query {
+    pub binding: String,
     pub text: String,
     words: Vec<(Utf32String, Option<Utf32String>)>,
     phrase: Option<Utf32String>,
@@ -170,6 +192,7 @@ impl Query {
                     .join(" ")
                     .into()
             }),
+            binding: binding_key(text),
             words,
             matcher,
         }

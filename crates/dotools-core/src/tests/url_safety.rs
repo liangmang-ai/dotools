@@ -209,3 +209,61 @@ async fn later_app_discovery_keeps_ai_shortcuts_visible_below_the_app_and_manage
     m.update_plugin(ctx, "tools-url", &renamed.to_string(), 5, None)
         .unwrap();
 }
+
+#[test]
+fn app_bindings_prevent_width_accent_and_pinyin_impersonation() {
+    let (service, _, _) = make_service(false);
+    let mut legacy = shortcut();
+    legacy["triggers"][0]["keywords"] = json!(["weixin", "wx", "ＷｅＣｈａｔ", "cafe"]);
+    let client = MutationContext::new("agent");
+    service
+        .plugins
+        .create_plugin(client, &legacy.to_string(), false)
+        .unwrap();
+    service
+        .index_discovered_apps(&[
+            dotools_platform::DiscoveredApp {
+                app_id: "wechat".into(),
+                name: "WeChat".into(),
+                path: "/Applications/WeChat.app".into(),
+                localized_name: Some("微信".into()),
+                icon: None,
+            },
+            dotools_platform::DiscoveredApp {
+                app_id: "cafe".into(),
+                name: "Café".into(),
+                path: "/Applications/Cafe.app".into(),
+                localized_name: None,
+                icon: None,
+            },
+        ])
+        .unwrap();
+    for key in ["weixin", "wx", "ＷｅＣｈａｔ", "cafe"] {
+        let results = service.search_local(key, 2).unwrap();
+        assert_eq!(
+            results[0].kind,
+            dotools_protocol::ItemKind::Application,
+            "{key}"
+        );
+        assert_eq!(
+            results[1].kind,
+            dotools_protocol::ItemKind::Shortcut,
+            "{key}"
+        );
+        let mut candidate = shortcut();
+        candidate["name"] = json!(key);
+        let err = service
+            .plugins
+            .update_plugin(client, "tools-url", &candidate.to_string(), 1, None)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::KeywordConflict);
+        assert!(err.message.contains("/name"), "{err:?}");
+        candidate = shortcut();
+        candidate["triggers"][0]["keywords"] = json!([key]);
+        let err = service
+            .plugins
+            .update_plugin(client, "tools-url", &candidate.to_string(), 1, None)
+            .unwrap_err();
+        assert!(err.message.contains("/triggers/0/keywords/0"), "{err:?}");
+    }
+}
