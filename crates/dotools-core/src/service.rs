@@ -121,6 +121,8 @@ pub struct AppService {
     pub(crate) reminders: ReminderService,
     pub(crate) search_index: Arc<RwLock<SearchIndex>>,
     file_scanner: Mutex<()>,
+    // A failed publication must be retried even when discovery returns the same IDs.
+    apps_published: Mutex<bool>,
     pub(crate) platform_actions: Arc<dyn PlatformActions>,
     pub(crate) notifier: Arc<dyn NotificationBackend>,
     pub(crate) clipboard: Arc<dyn ClipboardBackend>,
@@ -232,6 +234,7 @@ impl AppService {
             reminders,
             search_index,
             file_scanner: Mutex::new(()),
+            apps_published: Mutex::new(false),
             platform_actions,
             notifier,
             clipboard,
@@ -321,11 +324,25 @@ impl AppService {
 
     /// Indexes discovered OS applications into Tier-1 search index (run off UI thread).
     pub fn index_discovered_apps(&self, apps: &[DiscoveredApp]) -> DomainResult<usize> {
+        self.publish_apps(apps)?;
+        Ok(apps.len())
+    }
+
+    fn publish_apps(&self, apps: &[DiscoveredApp]) -> DomainResult<usize> {
+        // Serialize catalog and search updates without holding the live index
+        // lock during OS discovery, comparison or alias construction.
+        let mut published = self.apps_published.lock().map_err(|_| {
+            DomainError::new(ErrorCode::Internal, "application update lock poisoned")
+        })?;
+        let changed = self.plugins.app_catalog().replace_counted(apps)?;
+        if changed == 0 && *published {
+            return Ok(0);
+        }
+        *published = false;
         let mut snapshot = SearchIndex::default();
         for app in apps {
             snapshot.index_app(app);
         }
-        self.plugins.app_catalog().replace(apps)?;
         let mut idx = self
             .search_index
             .write()
@@ -337,13 +354,28 @@ impl AppService {
             *cnt = apps.len();
         }
         self.index_changes.send_modify(|n| *n = n.wrapping_add(1));
-        Ok(apps.len())
+        *published = true;
+        Ok(changed)
     }
 
     /// Discovers installed applications synchronously and indexes their launch targets.
     pub fn scan_os_apps(&self) -> DomainResult<usize> {
+        #[cfg(debug_assertions)]
+        let started = std::time::Instant::now();
         let apps = discover_installed_apps();
-        self.index_discovered_apps(&apps)
+        #[cfg(debug_assertions)]
+        let discovery_us = started.elapsed().as_micros() as u64;
+        let _changed = self.publish_apps(&apps)?;
+        #[cfg(debug_assertions)]
+        tracing::debug!(
+            target: "dotools_index",
+            scanned = apps.len(),
+            changed = _changed,
+            discovery_us,
+            elapsed_us = started.elapsed().as_micros() as u64,
+            "apps"
+        );
+        Ok(apps.len())
     }
 
     /// Disables an automatically created shortcut only at the displayed revision,

@@ -68,6 +68,8 @@ pub struct ScanReport {
 #[derive(Clone, Default)]
 pub(crate) struct FileIndex {
     config: IndexConfig,
+    #[cfg(debug_assertions)]
+    scanned: usize,
     roots: Vec<PathBuf>,
     truncated_roots: HashSet<PathBuf>,
     pub hot: Arc<HashMap<PathBuf, (Terms, bool)>>,
@@ -142,6 +144,10 @@ impl FileIndex {
         requested: Option<&Path>,
     ) -> io::Result<ScanReport> {
         let mut next = Self::new(self.config.clone());
+        #[cfg(debug_assertions)]
+        {
+            next.scanned = self.scanned;
+        }
         let mut remaining = self.config.max_indexed_files;
         let mut reports = HashMap::<&Path, ScanReport>::new();
         let mut active: Vec<_> = roots.iter().map(PathBuf::as_path).collect();
@@ -258,6 +264,10 @@ impl FileIndex {
             let mut queue = BreadthFirst::default();
             let max_depth = root.components().count() + 96;
             while let Some(path) = first.take().or_else(|| queue.next(&mut report)) {
+                #[cfg(debug_assertions)]
+                {
+                    self.scanned += 1;
+                }
                 let meta = match fs::symlink_metadata(&path) {
                     Ok(meta) => meta,
                     Err(e) if path == subtree && e.kind() != io::ErrorKind::NotFound => {
@@ -383,12 +393,33 @@ impl SearchIndex {
     pub fn file_snapshot(&self) -> Self {
         let mut snapshot = Self::default();
         snapshot.files = self.files.clone();
+        #[cfg(debug_assertions)]
+        {
+            snapshot.files.scanned = 0;
+        }
         snapshot
     }
 
     /// Publish file updates without reverting newer pins, history, apps or plugins.
     pub fn swap_files(&mut self, snapshot: &mut Self) {
         std::mem::swap(&mut self.files, &mut snapshot.files);
+    }
+
+    /// Counts visited paths and changed resident file or folder entries since
+    /// this update's snapshot was taken. Does not read file contents.
+    #[cfg(debug_assertions)]
+    pub fn file_refresh_counts(&self, previous: &Self) -> (usize, usize) {
+        let next = &self.files.hot;
+        let before = &previous.files.hot;
+        let changed = next
+            .iter()
+            .filter(|(path, (_, dir))| before.get(*path).map(|(_, was_dir)| was_dir) != Some(dir))
+            .count()
+            + before
+                .keys()
+                .filter(|path| !next.contains_key(*path))
+                .count();
+        (self.files.scanned, changed)
     }
 
     pub fn indexed_files(&self) -> usize {

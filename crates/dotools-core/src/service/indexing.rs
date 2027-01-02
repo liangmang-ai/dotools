@@ -80,17 +80,32 @@ impl AppService {
     ) -> DomainResult<T> {
         let poisoned = || DomainError::new(ErrorCode::Internal, "search index lock poisoned");
         let _scanning = self.file_scanner.lock().map_err(|_| poisoned())?;
+        #[cfg(debug_assertions)]
+        let started = Instant::now();
         let mut snapshot = self
             .search_index
             .read()
             .map_err(|_| poisoned())?
             .file_snapshot();
+        #[cfg(debug_assertions)]
+        let previous = snapshot.file_snapshot();
         let result = update(&mut snapshot).map_err(|err| {
             DomainError::new(
                 ErrorCode::StorageError,
                 format!("directory scan failed: {err}"),
             )
         })?;
+        #[cfg(debug_assertions)]
+        {
+            let (scanned, changed) = snapshot.file_refresh_counts(&previous);
+            tracing::debug!(
+                target: "dotools_index",
+                scanned,
+                changed,
+                elapsed_us = started.elapsed().as_micros() as u64,
+                "files"
+            );
+        }
         self.search_index
             .write()
             .map_err(|_| poisoned())?
@@ -207,6 +222,97 @@ impl AppService {
 mod tests {
     use super::*;
     use std::{fs, thread};
+
+    #[test]
+    fn unchanged_app_refresh_ignores_order_and_preserves_live_pins_and_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = AppService::open_default(dir.path(), true).unwrap();
+        let app = |name: &str| DiscoveredApp {
+            app_id: format!("app:{name}"),
+            name: name.to_owned(),
+            path: format!("/apps/{name}"),
+            localized_name: None,
+            icon: None,
+        };
+        let mut notes = app("Notes");
+        let mail = app("Mail");
+        let mut changes = service.subscribe_index_changes_ui();
+        assert_eq!(
+            service
+                .publish_apps(&[notes.clone(), mail.clone()])
+                .unwrap(),
+            2
+        );
+        let first = *changes.borrow_and_update();
+        let item = service.search_local("mail", 1).unwrap().remove(0);
+        service.set_item_pinned_ui(&item, true).unwrap();
+        assert_eq!(
+            service
+                .publish_apps(&[mail.clone(), notes.clone()])
+                .unwrap(),
+            0
+        );
+        assert_eq!(*changes.borrow_and_update(), first);
+        assert!(service.search_local("mail", 1).unwrap()[0].pinned);
+        notes.localized_name = Some("Journal".into());
+        assert_eq!(
+            service
+                .publish_apps(&[mail.clone(), notes.clone()])
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            service.search_local("journal", 1).unwrap()[0].title,
+            "Journal"
+        );
+        notes.icon = Some("updated-icon".into());
+        assert_eq!(
+            service
+                .publish_apps(&[mail.clone(), notes.clone()])
+                .unwrap(),
+            1
+        );
+        let indexed = service.search_local("journal", 1).unwrap().remove(0);
+        assert_eq!(indexed.icon, notes.icon);
+        notes.path = "/new/Notes".into();
+        assert_eq!(
+            service
+                .publish_apps(&[mail.clone(), notes.clone()])
+                .unwrap(),
+            1
+        );
+        assert!(service.search_local("mail", 1).unwrap()[0].pinned);
+        notes.name = "Notebook".into();
+        assert_eq!(service.publish_apps(&[notes.clone()]).unwrap(), 2);
+        assert_eq!(service.publish_apps(&[]).unwrap(), 1);
+        assert_eq!(service.publish_apps(&[]).unwrap(), 0);
+        assert!(service.publish_apps(&[mail.clone(), mail]).is_err());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn file_refresh_counts_track_replacements_without_recording_file_contents() {
+        let root = tempfile::Builder::new()
+            .prefix("dotools-refresh-")
+            .tempdir()
+            .unwrap();
+        let path = root.path().join("first.txt");
+        fs::write(&path, "old").unwrap();
+        let previous = SearchIndex::default();
+        let mut next = previous.file_snapshot();
+        next.scan_directories(&[root.path().to_owned()]).unwrap();
+        assert_eq!(next.file_refresh_counts(&previous), (2, 1));
+        let mut previous = next;
+        fs::write(&path, "new").unwrap();
+        let mut next = previous.file_snapshot();
+        next.scan_directories(&[root.path().to_owned()]).unwrap();
+        assert_eq!(next.file_refresh_counts(&previous), (2, 0));
+        fs::rename(&path, root.path().join("renamed.txt")).unwrap();
+        previous = next;
+        let mut next = previous.file_snapshot();
+        next.scan_directories(&[root.path().to_owned()]).unwrap();
+        assert_eq!(next.file_refresh_counts(&previous), (2, 2));
+    }
 
     #[test]
     fn desktop_keeps_first_share_after_root_deduplication() {
