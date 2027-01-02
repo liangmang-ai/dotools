@@ -667,6 +667,59 @@ async fn start_server(host: HostClient) -> BufReader<DuplexStream> {
     io
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+#[tokio::test]
+async fn denied_credential_still_initializes_and_returns_an_actionable_tool_error() {
+    use keyring::credential::{Credential, CredentialBuilderApi};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static READS: AtomicUsize = AtomicUsize::new(0);
+    struct Locked;
+    impl CredentialBuilderApi for Locked {
+        fn build(&self, _: Option<&str>, _: &str, _: &str) -> keyring::Result<Box<Credential>> {
+            READS.fetch_add(1, Ordering::SeqCst);
+            Err(keyring::Error::NoStorageAccess(Box::new(
+                std::io::Error::other("private"),
+            )))
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+    // No real system credential is read. This test binary otherwise uses
+    // unconfigured proxy clients or explicitly injected mock entries.
+    keyring::set_default_credential_builder(Box::new(Locked));
+    let root = Root::new();
+    let mut host = root.client();
+    let slot = Uuid::new_v4().to_string();
+    host.use_identity_slot(&slot).unwrap();
+    let mut io = start_server(host).await;
+    let list = rpc(&mut io, 2, "tools/list", json!({})).await;
+    assert!(list["result"]["tools"].is_array());
+    assert_eq!(READS.load(Ordering::SeqCst), 0);
+    let call = rpc(
+        &mut io,
+        3,
+        "tools/call",
+        json!({"name":"get_plugin_schema","arguments":{}}),
+    )
+    .await;
+    assert_eq!(call["result"]["isError"], true);
+    let details = &call["result"]["structuredContent"];
+    assert_eq!(details["code"], "credential_unavailable");
+    assert!(details["suggestion"].as_str().unwrap().contains("Keychain"));
+    assert!(!call.to_string().contains(&slot));
+    assert!(!call.to_string().contains("private"));
+    let read = rpc(
+        &mut io,
+        4,
+        "resources/read",
+        json!({"uri":"dotools://schema/plugin"}),
+    )
+    .await;
+    assert_eq!(read["error"]["data"]["code"], "credential_unavailable");
+    assert_eq!(READS.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn schema_guidance_works_for_clients_with_tools_only() {
     let root = Root::new();

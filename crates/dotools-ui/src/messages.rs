@@ -190,6 +190,13 @@ labels! {
     connect_hint => "一键接入 AI 客户端（自动识别本机可执行路径并原子写入，原配置自动生成 .dotools.bak 备份）", "Connect an AI client. DoTools detects its path and backs up settings to .dotools.bak before saving.";
     detecting => "正在检测本机 AI 客户端配置…", "Detecting AI clients…";
     configured => "已配置", "Configured";
+    vault_check => "检查凭据", "Check credential";
+    vault_pending => "正在检查凭据…", "Checking…";
+    vault_available => "凭据可读", "Credential readable";
+    vault_missing => "尚无凭据", "No credential yet";
+    vault_unavailable => "凭据不可用", "Credential unavailable";
+    vault_hint => "检查系统凭据，可能提示授权。再次点击可重新检查。", "Check system credentials. You may be asked for access. Click again to recheck.";
+    vault_error => "请解锁系统凭据库，核实 DoTools 后允许访问并重启 AI 客户端。", "Unlock the credential store, verify DoTools, allow access and restart the AI client.";
     needs_update => "需要更新", "Needs update";
     identity_update_hint => "更新后，客户端重启也能保留身份。", "Keep your ID across restarts.";
     detected => "已检测到", "Detected";
