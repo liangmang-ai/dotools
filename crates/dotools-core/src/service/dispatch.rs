@@ -15,6 +15,8 @@ mod search;
 struct Request<'a> {
     service: &'a AppService,
     client: &'a str,
+    // Derived by the host from the verified proof, never from command input.
+    session: &'a str,
     meta: &'a RequestMeta,
     grants: ClientPrivacyGrants,
 }
@@ -28,14 +30,20 @@ impl AppService {
         meta: &RequestMeta,
         command: IpcCommand,
     ) -> DomainResult<IpcPayload> {
-        self.dispatch_and_recheck_grants(authenticated_client_id, meta, command)
-            .await
-            .map(|(payload, _)| payload)
+        self.dispatch_and_recheck_grants(
+            authenticated_client_id,
+            authenticated_client_id,
+            meta,
+            command,
+        )
+        .await
+        .map(|(payload, _)| payload)
     }
 
     pub(crate) async fn dispatch_and_recheck_grants(
         &self,
         authenticated_client_id: &str,
+        verified_session_id: &str,
         meta: &RequestMeta,
         command: IpcCommand,
     ) -> DomainResult<(IpcPayload, ClientPrivacyGrants)> {
@@ -51,6 +59,7 @@ impl AppService {
         let request = Request {
             service: self,
             client: authenticated_client_id,
+            session: verified_session_id,
             grants,
             meta,
         };

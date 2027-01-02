@@ -1,6 +1,7 @@
 //! Cross-platform one-click MCP client discovery, snippet generation, and atomic config installer.
 //! Supports Codex, Claude Desktop, Cursor, and Claude Code on macOS and Windows.
 
+mod backups;
 pub mod identity;
 
 use dotools_protocol::{DomainError, DomainResult, ErrorCode, sha256_hex};
@@ -445,6 +446,7 @@ fn upsert_codex_toml(
     existing: &str,
     binary_path: &Path,
     custom_data_dir: Option<&Path>,
+    retained_slot: Option<Uuid>,
 ) -> DomainResult<(String, bool)> {
     let use_crlf = detect_crlf(existing);
     let mut doc: DocumentMut = existing.parse().map_err(|e| {
@@ -463,6 +465,7 @@ fn upsert_codex_toml(
         .and_then(|table| table.get("args"))
         .and_then(Item::as_array)
         .and_then(|args| identity_slot(args.iter().map(TomlValue::as_str)))
+        .or(retained_slot)
         .unwrap_or_else(Uuid::new_v4);
     let args = proxy_args(McpClientTarget::Codex, custom_data_dir, slot);
 
@@ -509,6 +512,19 @@ fn upsert_codex_toml(
                 ErrorCode::ValidationFailed,
                 "existing `[mcp_servers.dotools]` uses non-stdio transport (`url` / `type`); refusing to overwrite",
             ));
+        }
+        if dotools_tbl.get("command").and_then(Item::as_str) == Some(&bin)
+            && dotools_tbl
+                .get("args")
+                .and_then(Item::as_array)
+                .is_some_and(|values| {
+                    values
+                        .iter()
+                        .map(TomlValue::as_str)
+                        .eq(args.iter().map(|arg| Some(arg.as_str())))
+                })
+        {
+            return Ok((existing.to_owned(), false));
         }
         // Update ONLY `command` and `args`, preserving all user-managed fields (`enabled`,
         // `disabled_tools`, `[mcp_servers.dotools.env]`, comments, etc.).
@@ -607,6 +623,7 @@ fn upsert_json_config(
     existed_on_disk: bool,
     binary_path: &Path,
     custom_data_dir: Option<&Path>,
+    retained_slot: Option<Uuid>,
 ) -> DomainResult<(String, bool)> {
     let use_crlf = detect_crlf(existing);
     let mut root = parse_json_root_strict(existing, existed_on_disk)?;
@@ -647,8 +664,15 @@ fn upsert_json_config(
         .get("args")
         .and_then(Value::as_array)
         .and_then(|args| identity_slot(args.iter().map(Value::as_str)))
+        .or(retained_slot)
         .unwrap_or_else(Uuid::new_v4);
     let args = proxy_args(target, custom_data_dir, slot);
+    if entry.get("command").and_then(Value::as_str) == Some(&bin)
+        && entry.get("args") == Some(&json!(args))
+        && (target != McpClientTarget::ClaudeCode || entry.contains_key("type"))
+    {
+        return Ok((existing.to_owned(), false));
+    }
     if target == McpClientTarget::ClaudeCode {
         entry.insert("type".to_string(), Value::String("stdio".to_string()));
     }
@@ -767,11 +791,23 @@ fn install_client_config_at_path_with_root(
         };
 
         let currently_installed = configured_entry(target, &existing).is_some();
+        let retained = if currently_installed {
+            None
+        } else {
+            backups::Installation::read(config_path)?.retained(target, custom_data_dir)
+        };
 
         let (updated, changed) = if target.is_toml() {
-            upsert_codex_toml(&existing, binary_path, custom_data_dir)?
+            upsert_codex_toml(&existing, binary_path, custom_data_dir, retained)?
         } else {
-            upsert_json_config(target, &existing, existed, binary_path, custom_data_dir)?
+            upsert_json_config(
+                target,
+                &existing,
+                existed,
+                binary_path,
+                custom_data_dir,
+                retained,
+            )?
         };
 
         let snippet = render_snippet(target, binary_path, custom_data_dir);
@@ -815,6 +851,28 @@ pub fn uninstall_client_config(
     custom_data_dir: Option<&Path>,
     dry_run: bool,
 ) -> DomainResult<McpInstallOutcome> {
+    uninstall_client_config_with_options(
+        target,
+        binary_path,
+        custom_data_dir,
+        dry_run,
+        McpRemovalOptions::default(),
+    )
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct McpRemovalOptions {
+    pub delete_backups: bool,
+    pub forget_identity: bool,
+}
+
+pub fn uninstall_client_config_with_options(
+    target: McpClientTarget,
+    binary_path: &Path,
+    custom_data_dir: Option<&Path>,
+    dry_run: bool,
+    options: McpRemovalOptions,
+) -> DomainResult<McpInstallOutcome> {
     let config_path = target.config_path().ok_or_else(|| {
         DomainError::new(
             ErrorCode::StorageError,
@@ -832,6 +890,7 @@ pub fn uninstall_client_config(
         binary_path,
         custom_data_dir,
         dry_run,
+        options,
     )
 }
 
@@ -850,6 +909,7 @@ pub fn uninstall_client_config_at_path(
         binary_path,
         custom_data_dir,
         dry_run,
+        McpRemovalOptions::default(),
     )
 }
 
@@ -860,9 +920,11 @@ fn uninstall_client_config_at_path_with_root(
     binary_path: &Path,
     custom_data_dir: Option<&Path>,
     dry_run: bool,
+    options: McpRemovalOptions,
 ) -> DomainResult<McpInstallOutcome> {
     let _tx_lock = acquire_config_lock(config_path)?;
-    retry_config_edit(|| {
+    let mut requested_slot = None;
+    let mut outcome = retry_config_edit(|| {
         validate_safe_config_path(config_path, trusted_base_root)?;
 
         let snippet = render_snippet(target, binary_path, custom_data_dir);
@@ -886,7 +948,8 @@ fn uninstall_client_config_at_path_with_root(
             )
         })?;
 
-        let currently_installed = configured_entry(target, &existing).is_some();
+        let configured = configured_entry(target, &existing);
+        let currently_installed = configured.is_some();
 
         let (updated, changed) = if target.is_toml() {
             remove_codex_toml(&existing)?
@@ -907,6 +970,28 @@ fn uninstall_client_config_at_path_with_root(
             });
         }
 
+        let slot = configured.and_then(|entry| entry.slot);
+        if options.forget_identity && *requested_slot.get_or_insert(slot) != slot {
+            // A retry after a concurrent config edit cannot authorize another slot.
+            return Err(DomainError::new(
+                ErrorCode::RevisionConflict,
+                "The configured MCP identity changed. Review the connection and retry.",
+            ));
+        }
+        if let Some(slot) = slot {
+            writable_config_permissions(config_path)?;
+            let mut history = backups::Installation::read(config_path)?;
+            check_snapshot(config_path, Some(existing.as_bytes()))?;
+            if options.forget_identity {
+                // Refuse to remove the connection on vault denial. Only the
+                // current configured reference may select a credential to erase.
+                history.remember(target, custom_data_dir, None)?;
+                check_snapshot(config_path, Some(existing.as_bytes()))?;
+                identity::forget(slot)?;
+            } else {
+                history.remember(target, custom_data_dir, Some(slot))?;
+            }
+        }
         let backup_path = write_config_atomically(
             config_path,
             trusted_base_root,
@@ -924,7 +1009,16 @@ fn uninstall_client_config_at_path_with_root(
             installed: false,
             snippet,
         })
-    })
+    })?;
+    if !dry_run && options.delete_backups {
+        validate_safe_config_path(config_path, trusted_base_root)?;
+        let mut history = backups::Installation::read(config_path)?;
+        if history.exists() {
+            history.prune(true)?;
+            outcome.backup_path = None;
+        }
+    }
+    Ok(outcome)
 }
 
 /// Guards a single config path against both intra-process threads and separate processes.
@@ -1461,6 +1555,22 @@ fn write_and_replace_atomically(
 /// 2. Preserves existing file permissions (Unix mode or Windows NTFS ACL via `ReplaceFileW`).
 /// 3. If `target` existed (even 0 bytes), writes a fresh backup preserving the original ACL/mode.
 /// 4. Atomically replaces `target` via a unique temp file + `sync_all` + atomic replacement.
+fn writable_config_permissions(target: &Path) -> DomainResult<Option<fs::Permissions>> {
+    let existing_perms = reject_symlink_or_reparse(target)?.map(|m| m.permissions());
+    if let Some(ref perms) = existing_perms
+        && perms.readonly()
+    {
+        return Err(DomainError::new(
+            ErrorCode::PermissionDenied,
+            format!(
+                "refusing to overwrite read-only config: {}",
+                target.display()
+            ),
+        ));
+    }
+    Ok(existing_perms)
+}
+
 fn write_config_atomically(
     target: &Path,
     trusted_base_root: Option<&Path>,
@@ -1487,27 +1597,12 @@ fn write_config_atomically(
         validate_safe_config_path(target, trusted_base_root)?;
     }
 
-    let existing_perms = reject_symlink_or_reparse(target)?.map(|m| m.permissions());
-    if let Some(ref perms) = existing_perms
-        && perms.readonly()
-    {
-        return Err(DomainError::new(
-            ErrorCode::PermissionDenied,
-            format!(
-                "refusing to overwrite read-only config: {}",
-                target.display()
-            ),
-        ));
-    }
-
+    let existing_perms = writable_config_permissions(target)?;
     let expected = existed.then_some(original_bytes);
     check_snapshot(target, expected)?;
+    let mut history = backups::Installation::read(target)?;
     let backup = if existed {
-        let mut path = backup_path_for(target);
-        if reject_symlink_or_reparse(&path)?.is_some() {
-            path.as_mut_os_string().push(format!(".{}", Uuid::new_v4()));
-            check_snapshot(&path, None)?;
-        }
+        let path = history.reserve(original_bytes)?;
         #[cfg(not(windows))]
         write_and_replace_atomically(&path, None, None, original_bytes, existing_perms.as_ref())?;
         Some(path)
@@ -1522,6 +1617,9 @@ fn write_config_atomically(
         updated_bytes,
         existing_perms.as_ref(),
     )?;
+    if backup.is_some() {
+        history.prune(false)?;
+    }
     Ok(backup)
 }
 
@@ -1534,7 +1632,7 @@ mod tests {
         for target in McpClientTarget::ALL {
             let update = |previous: &str, binary: &str| {
                 if target.is_toml() {
-                    upsert_codex_toml(previous, Path::new(binary), None)
+                    upsert_codex_toml(previous, Path::new(binary), None, None)
                         .unwrap()
                         .0
                 } else {
@@ -1543,6 +1641,7 @@ mod tests {
                         previous,
                         !previous.is_empty(),
                         Path::new(binary),
+                        None,
                         None,
                     )
                     .unwrap()
@@ -1554,6 +1653,246 @@ mod tests {
             assert!(first.contains("--identity-slot"));
             assert_eq!(first.replace("first", "second"), second);
             assert_ne!(first, update("", "first"));
+        }
+    }
+
+    #[test]
+    fn reconnecting_a_removed_client_reuses_its_identity_in_the_same_profile() {
+        let dir = std::env::temp_dir().join(format!("mcp-reconnect-{}", Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let binary = dir.join("dotools");
+        for target in McpClientTarget::ALL {
+            let config = dir.join(target.id());
+            let connect = |profile: Option<&Path>| {
+                install_client_config_at_path_with_root(
+                    target,
+                    &config,
+                    Some(&dir),
+                    &binary,
+                    profile,
+                    false,
+                )
+                .unwrap();
+                configured_entry(target, &fs::read_to_string(&config).unwrap())
+                    .unwrap()
+                    .slot
+                    .unwrap()
+            };
+            let remove = || {
+                uninstall_client_config_at_path_with_root(
+                    target,
+                    &config,
+                    Some(&dir),
+                    &binary,
+                    None,
+                    false,
+                    McpRemovalOptions::default(),
+                )
+                .unwrap()
+            };
+            let slot = connect(None);
+            remove();
+            assert_eq!(connect(None), slot);
+            remove();
+            assert_ne!(connect(Some(&dir)), slot);
+            backups::Installation::read(&config)
+                .unwrap()
+                .prune(true)
+                .unwrap();
+            fs::remove_file(backups::ledger_path(&config)).unwrap();
+            fs::remove_file(config).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn explicit_identity_removal_is_dry_run_safe_and_keeps_the_config_on_denial() {
+        use keyring::credential::{Credential, CredentialBuilderApi};
+        use std::sync::{Arc, atomic::AtomicUsize};
+
+        struct TestStore(Uuid, Arc<AtomicUsize>);
+        impl CredentialBuilderApi for TestStore {
+            fn build(
+                &self,
+                _: Option<&str>,
+                service: &str,
+                user: &str,
+            ) -> keyring::Result<Box<Credential>> {
+                assert_eq!(service, "ai.liangmang.dotools.mcp");
+                assert_eq!(user, self.0.to_string());
+                let mock = keyring::mock::MockCredential::default();
+                if self.1.fetch_add(1, Ordering::SeqCst) == 0 {
+                    mock.set_error(keyring::Error::NoStorageAccess(Box::new(
+                        std::io::Error::other("denied"),
+                    )));
+                }
+                Ok(Box::new(mock))
+            }
+
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("mcp-forget-{}", Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let target = McpClientTarget::Cursor;
+        let config = dir.join("client.json");
+        let binary = dir.join("dotools");
+        let connect = || {
+            install_client_config_at_path_with_root(
+                target,
+                &config,
+                Some(&dir),
+                &binary,
+                None,
+                false,
+            )
+            .unwrap();
+            configured_entry(target, &fs::read_to_string(&config).unwrap())
+                .unwrap()
+                .slot
+                .unwrap()
+        };
+        let remove = |dry_run, forget_identity| {
+            uninstall_client_config_at_path_with_root(
+                target,
+                &config,
+                Some(&dir),
+                &binary,
+                None,
+                dry_run,
+                McpRemovalOptions {
+                    delete_backups: true,
+                    forget_identity,
+                },
+            )
+        };
+        let slot = connect();
+        let calls = Arc::new(AtomicUsize::new(0));
+        keyring::set_default_credential_builder(Box::new(TestStore(slot, calls.clone())));
+        remove(false, false).unwrap();
+        assert_eq!(connect(), slot);
+        let original = fs::read(&config).unwrap();
+        remove(true, true).unwrap();
+        let permissions = fs::metadata(&config).unwrap().permissions();
+        let mut readonly = permissions.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&config, readonly).unwrap();
+        assert_eq!(
+            remove(false, true).unwrap_err().code,
+            ErrorCode::PermissionDenied
+        );
+        fs::set_permissions(&config, permissions).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            remove(false, true).unwrap_err().code,
+            ErrorCode::CredentialUnavailable
+        );
+        assert_eq!(fs::read(&config).unwrap(), original);
+        remove(false, true).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_ne!(connect(), slot);
+        backups::Installation::read(&config)
+            .unwrap()
+            .prune(true)
+            .unwrap();
+        fs::remove_file(backups::ledger_path(&config)).unwrap();
+        fs::remove_file(config).unwrap();
+        fs::remove_dir(dir).unwrap();
+        fs::remove_file(std::env::temp_dir().join(format!("dotools-mcp-{slot}.lock"))).unwrap();
+    }
+
+    #[test]
+    fn repeated_configuration_keeps_original_and_three_latest_backups() {
+        let dir = std::env::temp_dir().join(format!("mcp-retain-{}", Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let cfg = dir.join("client.json");
+        let target = McpClientTarget::Cursor;
+        let binary = dir.join("dotools");
+        let original = r#"{"other":"synthetic"}"#;
+        fs::write(&cfg, original).unwrap();
+        let mut backups = Vec::new();
+        for _ in 0..4 {
+            let install = install_client_config_at_path_with_root(
+                target,
+                &cfg,
+                Some(&dir),
+                &binary,
+                None,
+                false,
+            )
+            .unwrap();
+            let remove = uninstall_client_config_at_path_with_root(
+                target,
+                &cfg,
+                Some(&dir),
+                &binary,
+                None,
+                false,
+                McpRemovalOptions::default(),
+            )
+            .unwrap();
+            for result in [install, remove] {
+                backups.push(PathBuf::from(result.backup_path.unwrap()));
+            }
+        }
+        assert_eq!(backups.iter().filter(|file| file.exists()).count(), 4);
+        assert_eq!(fs::read_to_string(&backups[0]).unwrap(), original);
+        assert!(backups[5..].iter().all(|file| file.is_file()));
+        fs::write(&backups[5], "edited").unwrap();
+        let unrelated = cfg.with_file_name(format!("client.json.dotools.bak.{}", Uuid::new_v4()));
+        fs::write(&unrelated, "manual").unwrap();
+        let purge = |dry_run| {
+            uninstall_client_config_at_path_with_root(
+                target,
+                &cfg,
+                Some(&dir),
+                &binary,
+                None,
+                dry_run,
+                McpRemovalOptions {
+                    delete_backups: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        purge(true);
+        assert_eq!(backups.iter().filter(|file| file.exists()).count(), 4);
+        purge(false);
+        assert_eq!(fs::read_to_string(&backups[5]).unwrap(), "edited");
+        assert_eq!(fs::read_to_string(&unrelated).unwrap(), "manual");
+        assert_eq!(backups.iter().filter(|file| file.exists()).count(), 1);
+        for file in [
+            backups[5].clone(),
+            unrelated,
+            backups::ledger_path(&cfg),
+            cfg,
+        ] {
+            fs::remove_file(file).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn formatting_only_updates_do_not_rewrite_user_config() {
+        let binary = std::env::current_exe().unwrap();
+        for target in McpClientTarget::ALL {
+            let first = render_snippet(target, &binary, None);
+            let (custom, update) = if target.is_toml() {
+                let custom = first
+                    .replace("args = [", "args = [   ")
+                    .replace(", ", ",    ");
+                let updated = upsert_codex_toml(&custom, &binary, None, None).unwrap();
+                (custom, updated)
+            } else {
+                let custom = serde_json::from_str::<Value>(&first).unwrap().to_string();
+                let updated =
+                    upsert_json_config(target, &custom, true, &binary, None, None).unwrap();
+                (custom, updated)
+            };
+            assert_eq!(update, (custom, false));
         }
     }
 
@@ -1625,6 +1964,7 @@ mod tests {
             assert_eq!(fs::read_to_string(&cfg).unwrap(), installed);
 
             fs::remove_file(backup).unwrap();
+            fs::remove_file(backups::ledger_path(&cfg)).unwrap();
             fs::remove_file(cfg).unwrap();
         }
         fs::remove_file(binary).unwrap();
@@ -1771,6 +2111,7 @@ mod tests {
             bin,
             None,
             false,
+            McpRemovalOptions::default(),
         )
         .unwrap();
         assert!(removed.changed);
@@ -2107,6 +2448,7 @@ mod tests {
             "[mcp_servers.dotools]\nurl = \"https://example.invalid/mcp\"\n",
             Path::new("/opt/dotools"),
             None,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::ValidationFailed);
@@ -2114,6 +2456,7 @@ mod tests {
         let err_type = upsert_codex_toml(
             "[mcp_servers.dotools]\ntype = \"http\"\n",
             Path::new("/opt/dotools"),
+            None,
             None,
         )
         .unwrap_err();
@@ -2126,6 +2469,7 @@ mod tests {
             true,
             Path::new("/opt/dotools"),
             None,
+            None,
         )
         .unwrap_err();
         assert_eq!(err_json.code, ErrorCode::ValidationFailed);
@@ -2135,6 +2479,7 @@ mod tests {
             r#"{"mcpServers":{"dotools":{"type":123}}}"#,
             true,
             Path::new("/opt/dotools"),
+            None,
             None,
         )
         .unwrap_err();

@@ -3,9 +3,10 @@ use crate::reminders::ReminderService;
 use chrono::Utc;
 use dotools_platform::{
     ClipboardBackend, DiscoveredApp, McpClientStatus, McpClientTarget, McpInstallOutcome,
-    NotificationBackend, OsClipboardBackend, OsNotificationBackend, OsPlatformActions,
-    PlatformActions, detect_all_clients, discover_installed_apps, install_client_config,
-    resolve_custom_profile_data_dir, resolve_dotools_binary, uninstall_client_config,
+    McpRemovalOptions, NotificationBackend, OsClipboardBackend, OsNotificationBackend,
+    OsPlatformActions, PlatformActions, detect_all_clients, discover_installed_apps,
+    install_client_config, resolve_custom_profile_data_dir, resolve_dotools_binary,
+    uninstall_client_config_with_options,
 };
 use dotools_plugin::{PlatformActionSink, PluginManager, TriggerBindings, WorkflowExecutor};
 use dotools_protocol::{
@@ -738,16 +739,20 @@ impl AppService {
     pub fn uninstall_mcp_client_ui(
         &self,
         target: McpClientTarget,
+        options: McpRemovalOptions,
     ) -> DomainResult<McpInstallOutcome> {
         let bin = resolve_dotools_binary()?;
         let custom = self.custom_profile_data_dir();
-        let outcome = uninstall_client_config(target, &bin, custom.as_deref(), false)?;
+        let outcome =
+            uninstall_client_config_with_options(target, &bin, custom.as_deref(), false, options)?;
         self.storage.append_audit_log(
             "host_ui",
             "mcp_client_uninstall",
             Some(target.id()),
             &serde_json::json!({
                 "config_path": outcome.config_path,
+                "delete_backups": options.delete_backups,
+                "forget_identity": options.forget_identity,
                 "changed": outcome.changed,
             }),
         )?;
@@ -974,21 +979,6 @@ impl AppService {
                 Err(err)
             }
         }
-    }
-
-    fn require_reminder_owner(&self, id: &str, client: &str) -> DomainResult<()> {
-        if self
-            .storage
-            .get_reminder(id)?
-            .is_some_and(|r| r.created_by_client.as_deref() == Some(client))
-        {
-            return Ok(());
-        }
-        // Don't disclose whether a reminder owned by another client exists.
-        Err(DomainError::new(
-            ErrorCode::PermissionDenied,
-            "cannot change another owner's reminder",
-        ))
     }
 
     /// Formats recent execution statuses, step outcomes and attempt counts for the UI.

@@ -287,7 +287,12 @@ impl LauncherWindow {
         .detach();
     }
 
-    pub(super) fn uninstall_mcp_client(&mut self, target: McpClientTarget, cx: &mut Context<Self>) {
+    pub(super) fn uninstall_mcp_client(
+        &mut self,
+        target: McpClientTarget,
+        options: dotools_core::McpRemovalOptions,
+        cx: &mut Context<Self>,
+    ) {
         if !self.mcp.busy_targets.insert(target) {
             return;
         }
@@ -295,7 +300,7 @@ impl LauncherWindow {
         let svc = self.service.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio.spawn_blocking(move || {
-            let res = svc.uninstall_mcp_client_ui(target);
+            let res = svc.uninstall_mcp_client_ui(target, options);
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
@@ -680,7 +685,13 @@ impl LauncherWindow {
                             .text_xs()
                             .text_color(rgb(crate::theme::DANGER_TEXT))
                             .on_click(cx.listener(move |this, _, _window, cx| {
-                                this.uninstall_mcp_client(target, cx);
+                                this.request_removal(
+                                    Removal::Mcp {
+                                        target,
+                                        options: Default::default(),
+                                    },
+                                    cx,
+                                );
                             }))
                             .child(crate::messages::remove()),
                     );
