@@ -472,8 +472,20 @@ fn upsert_codex_toml(
         }
         // Update ONLY `command` and `args`, preserving all user-managed fields (`enabled`,
         // `disabled_tools`, `[mcp_servers.dotools.env]`, comments, etc.).
-        dotools_tbl.insert("command", toml_value(bin));
-        dotools_tbl.insert("args", Item::Value(TomlValue::Array(make_toml_args(&args))));
+        for (key, mut item) in [
+            ("command", toml_value(bin)),
+            ("args", Item::Value(TomlValue::Array(make_toml_args(&args)))),
+        ] {
+            // Mutate in place to preserve key decoration (including leading comments).
+            if let Some(current) = dotools_tbl.get_mut(key) {
+                if let (Some(old), Some(new)) = (current.as_value(), item.as_value_mut()) {
+                    *new.decor_mut() = old.decor().clone();
+                }
+                *current = item;
+            } else {
+                dotools_tbl.insert(key, item);
+            }
+        }
     } else {
         let mut dotools = Table::new();
         dotools.insert("command", toml_value(bin));
@@ -699,71 +711,60 @@ fn install_client_config_at_path_with_root(
     #[cfg(target_os = "macos")]
     check_install_location(binary_path)?;
     let _tx_lock = acquire_config_lock(config_path)?;
-    validate_safe_config_path(config_path, trusted_base_root)?;
+    retry_config_edit(|| {
+        validate_safe_config_path(config_path, trusted_base_root)?;
 
-    let existed = reject_symlink_or_reparse(config_path)?.is_some();
-    if !existed {
-        let bak = backup_path_for(config_path);
-        if reject_symlink_or_reparse(&bak)?.is_some() {
-            return Err(DomainError::new(
-                ErrorCode::StorageError,
-                format!(
-                    "refusing to initialize empty config at {} while backup {} exists (restore backup first)",
-                    config_path.display(),
-                    bak.display()
-                ),
-            ));
+        let existed = reject_symlink_or_reparse(config_path)?.is_some();
+        let existing = if existed {
+            fs::read_to_string(config_path).map_err(|e| {
+                DomainError::new(
+                    ErrorCode::StorageError,
+                    format!("failed to read {}: {e}", config_path.display()),
+                )
+            })?
+        } else {
+            String::new()
+        };
+
+        let currently_installed = configured_command(target, &existing).is_some();
+
+        let (updated, changed) = if target.is_toml() {
+            upsert_codex_toml(&existing, binary_path, custom_data_dir)?
+        } else {
+            upsert_json_config(target, &existing, existed, binary_path, custom_data_dir)?
+        };
+
+        let snippet = render_snippet(target, binary_path, custom_data_dir);
+        if dry_run || !changed {
+            return Ok(McpInstallOutcome {
+                target,
+                config_path: config_path.to_string_lossy().into_owned(),
+                binary_path: binary_path.to_string_lossy().into_owned(),
+                backup_path: None,
+                dry_run,
+                changed,
+                installed: if dry_run { currently_installed } else { true },
+                snippet,
+            });
         }
-    }
-    let existing = if existed {
-        fs::read_to_string(config_path).map_err(|e| {
-            DomainError::new(
-                ErrorCode::StorageError,
-                format!("failed to read {}: {e}", config_path.display()),
-            )
-        })?
-    } else {
-        String::new()
-    };
 
-    let currently_installed = configured_command(target, &existing).is_some();
-
-    let (updated, changed) = if target.is_toml() {
-        upsert_codex_toml(&existing, binary_path, custom_data_dir)?
-    } else {
-        upsert_json_config(target, &existing, existed, binary_path, custom_data_dir)?
-    };
-
-    let snippet = render_snippet(target, binary_path, custom_data_dir);
-    if dry_run || !changed {
-        return Ok(McpInstallOutcome {
+        let backup_path = write_config_atomically(
+            config_path,
+            trusted_base_root,
+            existed,
+            existing.as_bytes(),
+            updated.as_bytes(),
+        )?;
+        Ok(McpInstallOutcome {
             target,
             config_path: config_path.to_string_lossy().into_owned(),
             binary_path: binary_path.to_string_lossy().into_owned(),
-            backup_path: None,
-            dry_run,
-            changed,
-            installed: if dry_run { currently_installed } else { true },
+            backup_path: backup_path.map(|p| p.to_string_lossy().into_owned()),
+            dry_run: false,
+            changed: true,
+            installed: true,
             snippet,
-        });
-    }
-
-    let backup_path = write_config_atomically(
-        config_path,
-        trusted_base_root,
-        existed,
-        existing.as_bytes(),
-        updated.as_bytes(),
-    )?;
-    Ok(McpInstallOutcome {
-        target,
-        config_path: config_path.to_string_lossy().into_owned(),
-        binary_path: binary_path.to_string_lossy().into_owned(),
-        backup_path: backup_path.map(|p| p.to_string_lossy().into_owned()),
-        dry_run: false,
-        changed: true,
-        installed: true,
-        snippet,
+        })
     })
 }
 
@@ -821,66 +822,68 @@ fn uninstall_client_config_at_path_with_root(
     dry_run: bool,
 ) -> DomainResult<McpInstallOutcome> {
     let _tx_lock = acquire_config_lock(config_path)?;
-    validate_safe_config_path(config_path, trusted_base_root)?;
+    retry_config_edit(|| {
+        validate_safe_config_path(config_path, trusted_base_root)?;
 
-    let snippet = render_snippet(target, binary_path, custom_data_dir);
-    if reject_symlink_or_reparse(config_path)?.is_none() {
-        return Ok(McpInstallOutcome {
+        let snippet = render_snippet(target, binary_path, custom_data_dir);
+        if reject_symlink_or_reparse(config_path)?.is_none() {
+            return Ok(McpInstallOutcome {
+                target,
+                config_path: config_path.to_string_lossy().into_owned(),
+                binary_path: binary_path.to_string_lossy().into_owned(),
+                backup_path: None,
+                dry_run,
+                changed: false,
+                installed: false,
+                snippet,
+            });
+        }
+
+        let existing = fs::read_to_string(config_path).map_err(|e| {
+            DomainError::new(
+                ErrorCode::StorageError,
+                format!("failed to read {}: {e}", config_path.display()),
+            )
+        })?;
+
+        let currently_installed = configured_command(target, &existing).is_some();
+
+        let (updated, changed) = if target.is_toml() {
+            remove_codex_toml(&existing)?
+        } else {
+            remove_json_config(&existing, true)?
+        };
+
+        if dry_run || !changed {
+            return Ok(McpInstallOutcome {
+                target,
+                config_path: config_path.to_string_lossy().into_owned(),
+                binary_path: binary_path.to_string_lossy().into_owned(),
+                backup_path: None,
+                dry_run,
+                changed,
+                installed: if dry_run { currently_installed } else { false },
+                snippet,
+            });
+        }
+
+        let backup_path = write_config_atomically(
+            config_path,
+            trusted_base_root,
+            true,
+            existing.as_bytes(),
+            updated.as_bytes(),
+        )?;
+        Ok(McpInstallOutcome {
             target,
             config_path: config_path.to_string_lossy().into_owned(),
             binary_path: binary_path.to_string_lossy().into_owned(),
-            backup_path: None,
-            dry_run,
-            changed: false,
+            backup_path: backup_path.map(|p| p.to_string_lossy().into_owned()),
+            dry_run: false,
+            changed: true,
             installed: false,
             snippet,
-        });
-    }
-
-    let existing = fs::read_to_string(config_path).map_err(|e| {
-        DomainError::new(
-            ErrorCode::StorageError,
-            format!("failed to read {}: {e}", config_path.display()),
-        )
-    })?;
-
-    let currently_installed = configured_command(target, &existing).is_some();
-
-    let (updated, changed) = if target.is_toml() {
-        remove_codex_toml(&existing)?
-    } else {
-        remove_json_config(&existing, true)?
-    };
-
-    if dry_run || !changed {
-        return Ok(McpInstallOutcome {
-            target,
-            config_path: config_path.to_string_lossy().into_owned(),
-            binary_path: binary_path.to_string_lossy().into_owned(),
-            backup_path: None,
-            dry_run,
-            changed,
-            installed: if dry_run { currently_installed } else { false },
-            snippet,
-        });
-    }
-
-    let backup_path = write_config_atomically(
-        config_path,
-        trusted_base_root,
-        true,
-        existing.as_bytes(),
-        updated.as_bytes(),
-    )?;
-    Ok(McpInstallOutcome {
-        target,
-        config_path: config_path.to_string_lossy().into_owned(),
-        binary_path: binary_path.to_string_lossy().into_owned(),
-        backup_path: backup_path.map(|p| p.to_string_lossy().into_owned()),
-        dry_run: false,
-        changed: true,
-        installed: false,
-        snippet,
+        })
     })
 }
 
@@ -1296,9 +1299,36 @@ fn replace_existing_file_preserving_acl(
     }
 }
 
+// Our lock serializes DoTools writers. The client may still save its own configuration.
+fn retry_config_edit<T>(mut edit: impl FnMut() -> DomainResult<T>) -> DomainResult<T> {
+    for _ in 0..2 {
+        match edit() {
+            Err(e) if e.code == ErrorCode::RevisionConflict => continue,
+            result => return result,
+        }
+    }
+    edit()
+}
+
+fn check_snapshot(path: &Path, expected: Option<&[u8]>) -> DomainResult<()> {
+    let present = reject_symlink_or_reparse(path)?.is_some();
+    if present == expected.is_some()
+        && expected.is_none_or(|bytes| fs::read(path).is_ok_and(|current| current == bytes))
+    {
+        return Ok(());
+    }
+    Err(DomainError::new(
+        ErrorCode::RevisionConflict,
+        format!(
+            "{} changed during setup. Pause client edits, then retry.",
+            path.display()
+        ),
+    ))
+}
+
 fn write_and_replace_atomically(
     dest: &Path,
-    dest_existed: bool,
+    expected: Option<&[u8]>,
     windows_backup: Option<&Path>,
     bytes: &[u8],
     existing_perms: Option<&fs::Permissions>,
@@ -1331,20 +1361,45 @@ fn write_and_replace_atomically(
         ));
     }
 
-    // On Unix `rename(2)` atomically replaces `dest` with `tmp_path`'s preserved mode.
-    // On Windows, `ReplaceFileW` atomically replaces an existing `dest` while preserving its
-    // original NTFS ACL/DACL/owner on BOTH the updated file and its `.dotools.bak` backup.
+    // Re-read after flushing the temporary file, immediately before replacement.
+    if let Err(err) = check_snapshot(dest, expected) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
     #[cfg(windows)]
-    let replace_res = if dest_existed {
+    let replace_res = if expected.is_some() {
         replace_existing_file_preserving_acl(&tmp_path, dest, windows_backup)
     } else {
-        let _ = windows_backup;
-        fs::rename(&tmp_path, dest)
+        // MoveFileW has no overwrite flag, even if a concurrent writer wins the race.
+        use std::os::windows::ffi::OsStrExt;
+        let wide = |p: &Path| {
+            p.as_os_str()
+                .encode_wide()
+                .chain(Some(0))
+                .collect::<Vec<_>>()
+        };
+        let (from, to) = (wide(&tmp_path), wide(dest));
+        // SAFETY: Both paths are NUL-terminated and remain live for the call.
+        if unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileW(from.as_ptr(), to.as_ptr()) }
+            == 0
+        {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
     };
     #[cfg(not(windows))]
     let replace_res = {
-        let _ = (dest_existed, windows_backup);
-        fs::rename(&tmp_path, dest)
+        let _ = windows_backup;
+        if expected.is_some() {
+            fs::rename(&tmp_path, dest)
+        } else {
+            // Publish without clobbering a file created after the snapshot check.
+            let res = fs::hard_link(&tmp_path, dest);
+            let _ = fs::remove_file(&tmp_path);
+            res
+        }
     };
 
     if let Err(e) = replace_res {
@@ -1364,7 +1419,7 @@ fn write_and_replace_atomically(
 /// Atomically writes `updated_bytes` to `target`:
 /// 1. Validates parent/target/backup are free of symlinks/reparse points.
 /// 2. Preserves existing file permissions (Unix mode or Windows NTFS ACL via `ReplaceFileW`).
-/// 3. If `target` existed (even 0 bytes), writes `.dotools.bak` preserving the original ACL/mode.
+/// 3. If `target` existed (even 0 bytes), writes a fresh backup preserving the original ACL/mode.
 /// 4. Atomically replaces `target` via a unique temp file + `sync_all` + atomic replacement.
 fn write_config_atomically(
     target: &Path,
@@ -1405,52 +1460,29 @@ fn write_config_atomically(
         ));
     }
 
-    #[cfg(windows)]
-    {
-        let _ = original_bytes;
-        let backup_path = if existed {
-            let bak = backup_path_for(target);
-            reject_symlink_or_reparse(&bak)?;
-            Some(bak)
-        } else {
-            None
-        };
-        write_and_replace_atomically(
-            target,
-            existed,
-            backup_path.as_deref(),
-            updated_bytes,
-            existing_perms.as_ref(),
-        )?;
-        Ok(backup_path)
-    }
+    let expected = existed.then_some(original_bytes);
+    check_snapshot(target, expected)?;
+    let backup = if existed {
+        let mut path = backup_path_for(target);
+        if reject_symlink_or_reparse(&path)?.is_some() {
+            path.as_mut_os_string().push(format!(".{}", Uuid::new_v4()));
+            check_snapshot(&path, None)?;
+        }
+        #[cfg(not(windows))]
+        write_and_replace_atomically(&path, None, None, original_bytes, existing_perms.as_ref())?;
+        Some(path)
+    } else {
+        None
+    };
 
-    #[cfg(not(windows))]
-    {
-        let backup_path = if existed {
-            let bak = backup_path_for(target);
-            let bak_existed = reject_symlink_or_reparse(&bak)?.is_some();
-            write_and_replace_atomically(
-                &bak,
-                bak_existed,
-                None,
-                original_bytes,
-                existing_perms.as_ref(),
-            )?;
-            Some(bak)
-        } else {
-            None
-        };
-
-        write_and_replace_atomically(
-            target,
-            existed,
-            None,
-            updated_bytes,
-            existing_perms.as_ref(),
-        )?;
-        Ok(backup_path)
-    }
+    write_and_replace_atomically(
+        target,
+        expected,
+        backup.as_deref(),
+        updated_bytes,
+        existing_perms.as_ref(),
+    )?;
+    Ok(backup)
 }
 
 #[cfg(test)]
@@ -1545,7 +1577,8 @@ mod tests {
             "command = \"/usr/local/bin/other\"\r\n",
             "\r\n",
             "[mcp_servers.dotools]\r\n",
-            "command = \"/old/dotools\"\r\n",
+            "# keep command\r\ncommand = \"/old/dotools\" # binary\r\n",
+            "# keep args\r\nargs = [\"mcp\"] # flags\r\n",
             "enabled = false\r\n",
             "disabled_tools = [\"run_plugin\"]\r\n",
             "\r\n",
@@ -1589,6 +1622,9 @@ mod tests {
         assert!(updated.contains("disabled_tools = [\"run_plugin\"]"));
         assert!(updated.contains("DOTOOLS_MCP_READ_ONLY = \"1\""));
         assert!(updated.contains("/Applications/DoTools.app/Contents/MacOS/dotools"));
+        for note in ["# keep command", "# binary", "# keep args", "# flags"] {
+            assert!(updated.contains(note), "{note}");
+        }
 
         // Uninstall must remove BOTH [mcp_servers.dotools] AND noncontiguous [mcp_servers.dotools.env],
         // while keeping [[skills.config]], [projects."...#1"], and [mcp_servers."dotools.prod"] intact!
@@ -1603,6 +1639,15 @@ mod tests {
         .unwrap();
         assert!(removed.changed);
         assert!(!removed.installed);
+        assert_ne!(out.backup_path, removed.backup_path);
+        assert_eq!(
+            fs::read_to_string(out.backup_path.unwrap()).unwrap(),
+            initial
+        );
+        assert_eq!(
+            fs::read_to_string(removed.backup_path.unwrap()).unwrap(),
+            updated
+        );
         let after = fs::read_to_string(&cfg).unwrap();
         assert!(!after.contains("DOTOOLS_MCP_READ_ONLY"));
         assert!(after.contains("[[skills.config]]"));
@@ -1766,10 +1811,10 @@ mod tests {
         assert!(!dry.installed);
         assert!(!fresh.exists());
 
-        // Orphan backup without active config must fail closed rather than treating config as empty
+        // An existing backup belongs to the user and survives recreation of a deleted config.
         let orphan_cfg = dir.join("orphan.json");
         fs::write(backup_path_for(&orphan_cfg), r#"{"mcpServers":{}}"#).unwrap();
-        let orphan_err = install_client_config_at_path_with_root(
+        install_client_config_at_path_with_root(
             McpClientTarget::Cursor,
             &orphan_cfg,
             Some(&dir),
@@ -1777,10 +1822,44 @@ mod tests {
             None,
             false,
         )
-        .unwrap_err();
-        assert_eq!(orphan_err.code, ErrorCode::StorageError);
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(backup_path_for(&orphan_cfg)).unwrap(),
+            r#"{"mcpServers":{}}"#
+        );
+        assert!(orphan_cfg.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_writes_are_preserved_on_stale_replacement_or_creation() {
+        let dir = std::env::temp_dir().join(format!("mcp-race-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.toml");
+        fs::write(&cfg, b"external = 1").unwrap();
+        for existed in [true, false] {
+            let error =
+                write_config_atomically(&cfg, Some(&dir), existed, b"", b"ours = 2").unwrap_err();
+            assert_eq!(error.code, ErrorCode::RevisionConflict);
+            assert_eq!(fs::read(&cfg).unwrap(), b"external = 1");
+            assert!(!backup_path_for(&cfg).exists());
+        }
+        let mut attempts = 0;
+        retry_config_edit(|| {
+            let current = fs::read(&cfg).unwrap();
+            if attempts == 0 {
+                fs::write(&cfg, b"external = 3").unwrap();
+            }
+            attempts += 1;
+            let merged = [current.as_slice(), b"\nours = 2"].concat();
+            write_config_atomically(&cfg, Some(&dir), true, &current, &merged)
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(fs::read(&cfg).unwrap(), b"external = 3\nours = 2");
+        assert_eq!(fs::read(backup_path_for(&cfg)).unwrap(), b"external = 3");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]
