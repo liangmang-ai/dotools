@@ -72,6 +72,8 @@ cargo build --release --locked
 
 解开外层压缩包，用 macOS 的 `shasum -a 256` 或 Windows 的 `Get-FileHash` 计算内层压缩包的 SHA-256，与旁边的 `.sha256` 文件比对。校验和只验证文件完整性。测试包未经 Apple 公证，Windows 程序也没有发布者签名。
 
+新构建的包内包含 CycloneDX 格式的 `sbom.cdx.json`，列出该平台的 Cargo 常规依赖、版本和依赖关系。Windows 在解压目录，macOS 在 `DoTools.app/Contents/Resources/`。要核对构建来源，可运行 `gh attestation verify <内层压缩包路径> --repo liangmang-ai/dotools`。只有命令验证成功才表示有可验证的 GitHub 来源证明。早期构建及未启用证明的工作流会缺少这项证据。
+
 | 平台 | 压缩包 | 启动方式 |
 | --- | --- | --- |
 | macOS Apple Silicon | `dotools-0.1.0-macos-arm64.tar.gz` | 解压后打开 `DoTools.app` |

@@ -46,6 +46,7 @@ python3 "$REPO_ROOT/scripts/generate-third-party-notices.py" \
   --manifest-path "$REPO_ROOT/Cargo.toml" \
   --strict-host \
   --out "$APP_DIR/Contents/Resources/THIRD_PARTY_NOTICES.txt"
+python3 "$REPO_ROOT/scripts/generate_sbom.py" --out "$APP_DIR/Contents/Resources/sbom.cdx.json"
 
 cat > "$APP_DIR/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

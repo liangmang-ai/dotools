@@ -72,6 +72,8 @@ For a temporary test build, sign in to GitHub, open a successful [Release workfl
 
 Extract the outer archive. Compare the inner archive’s SHA-256 digest with its adjacent `.sha256` file using `shasum -a 256` on macOS or `Get-FileHash` on Windows. A matching checksum verifies integrity only. These builds lack Apple notarization and Windows publisher signatures.
 
+New packages include a CycloneDX `sbom.cdx.json` with the target's normal Cargo dependencies, versions and dependency graph. Look in the extracted Windows folder or in `DoTools.app/Contents/Resources/` on macOS. To check build provenance, run `gh attestation verify <inner-archive-path> --repo liangmang-ai/dotools`. Treat provenance as verified only when the command succeeds. Earlier builds and workflows without attestations lack this evidence.
+
 | Target | Archive | Launch |
 | --- | --- | --- |
 | macOS Apple Silicon | `dotools-0.1.0-macos-arm64.tar.gz` | Extract and open `DoTools.app` |
