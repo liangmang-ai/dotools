@@ -164,15 +164,19 @@ dotools plugin pack ./my-shortcut --out ./my-shortcut.bundle.json
 
 ## 功能可用性矩阵（v0.1.0）
 
-| 能力模块 | 状态 | macOS | Windows | 说明 |
-|---|:---:|:---:|:---:|---|
-| 原生 GPUI 悬浮窗、托盘、事件驱动热键与中文 IME | Available | 已验证 | CI 编译通过，待实机桌面反馈 | Windows 使用 Win32 `ShowWindow` 隐藏/恢复 |
-| 应用与桌面文件搜索（中文/全拼/首字母）、历史与即时计算 | Available | ✅ | ✅ | Tier-2 Spotlight / Windows Search 规划在 M2 |
-| 本地权威 MCP（4 Resources + 24 Tools）与 `--auto-wake` | Available | ✅ | ✅ | 11 项跨平台 MCP 测试覆盖双端 |
-| L1 声明式快捷指令、多步工作流与原生审批中心 | Available | ✅ | ✅ | 支持零副作用 `test_plugin` 与版本回滚 |
-| 提醒调度（`jiff` IANA 时区/DST） | Available | ✅ | ✅ | 宿主运行期间每 5 秒轮询触发；OS 原生离线定时规划在 M2 |
-| 剪贴板历史（显式开启 + 敏感标记过滤 + 定时清理） | Available | ✅ | ✅ | 来源应用识别为尽力而为（best-effort） |
-| L2 隔离 QuickJS 插件开发工具链（`validate` / `pack` / Worker） | Experimental | ✅ | ✅ | 宿主端到端 Bundle 安装与代码审批规划在 M2 |
+**已实现** 表示有对应代码和下表列出的自动化检查。**CI 通过** 以[同一提交的 macOS 和 Windows 构建记录](https://github.com/liangmang-ai/dotools/actions/workflows/ci.yml)为准。**真机验证** 需要注明系统版本和操作结果的验收记录。以下各项尚无完整的双端真机验收记录。
+
+| 功能 | 实现状态 | 自动化检查 | macOS 与 Windows 的使用限制和待验项目 |
+|---|---|---|---|
+| GPUI 窗口、托盘、热键与中文输入 | 已实现 | [窗口按键和热键冲突](./crates/dotools-ui/src/launcher/window_tests.rs) · [光标与粘贴](./crates/dotools-ui/src/launcher/editor_tests.rs) | 无头窗口测试使用模拟输入。仍需实测系统热键、窗口焦点和输入法候选框。 |
+| 应用与文件搜索、历史和计算器 | 已实现 | [本地化名称、拼音和历史](./crates/dotools-search/src/tests.rs) · [即时计算](./crates/dotools-core/src/lib.rs) | 需实测 Finder 和 Windows Shell 对不同语言应用名的返回值。搜索范围取决于索引目录。 |
+| 本地 MCP（4 Resources + 24 Tools）与 `--auto-wake` | 已实现 | [工具路由、`get_plugin_schema` 与自动唤醒](./crates/dotools-mcp/src/tests.rs) | 客户端是否展示资源和工具取决于其 MCP 支持。 |
+| MCP 客户端权限 | 已实现 | [按客户端授权与撤销](./crates/dotools-ui/src/launcher/mcp_tests.rs) | 剪贴板读取和写入需分别授权。显示名称由客户端提供。 |
+| L1 多步工作流 | 已实现 | [通知权限和提交结果](./crates/dotools-plugin/src/tests/execution.rs) · [运行中应用的处理策略](./crates/dotools-core/src/tests/app_launch.rs) | 测试使用模拟平台。实际通知送达和前台切换受系统权限及窗口策略限制。 |
+| 快捷指令管理与原生审批 | 已实现 | [审批前后对比](./crates/dotools-ui/src/launcher/approval_tests.rs) · [锁定、删除与恢复](./crates/dotools-ui/src/launcher/management_tests.rs) | 需实测从托盘或系统通知打开审批页。 |
+| 本地提醒 | 已实现 | [时区、重启恢复和重试](./crates/dotools-core/src/reminders/tests.rs) | 提醒依赖宿主运行，关机或退出期间无法按时通知。 |
+| 剪贴板历史 | 已实现 | [采集、保留期限与重启](./crates/dotools-core/src/tests/clipboard.rs) | 默认关闭。来源识别和敏感标记依赖系统及复制内容的应用。 |
+| L2 QuickJS 开发工具 | Experimental | [校验与打包](./crates/dotools-cli/src/tests.rs) · [独立 Worker 示例](./scripts/ci-check.sh) | 宿主尚未开放 JS 包安装、代码审批和执行。 |
 
 ---
 

@@ -13,6 +13,7 @@ echo "MCP dependency boundary OK"
 
 python=python3
 if ! command -v "$python" >/dev/null; then python=python; fi
+"$python" -m unittest scripts/test_readme_matrix.py
 "$python" - <<'PY'
 import json
 import re
