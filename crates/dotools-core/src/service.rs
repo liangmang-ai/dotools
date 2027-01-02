@@ -30,6 +30,7 @@ use uuid::Uuid;
 
 mod clipboard;
 mod indexing;
+mod launcher;
 
 pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
 const HOST_SETTING_MCP_READ_ONLY: &str = "mcp_read_only";
@@ -91,17 +92,17 @@ fn mcp_read_only_enforced_by_env() -> bool {
 /// Single authoritative DoTools host service (PRD §11.1 & §13.1).
 /// All UI, MCP IPC, and CLI state mutations go through `AppService`.
 pub struct AppService {
-    pub storage: Storage,
-    pub safe_mode: bool,
-    pub plugins: PluginManager,
-    pub executor: WorkflowExecutor,
-    pub reminders: ReminderService,
-    pub search_index: Arc<RwLock<SearchIndex>>,
+    pub(crate) storage: Storage,
+    pub(crate) safe_mode: bool,
+    pub(crate) plugins: PluginManager,
+    pub(crate) executor: WorkflowExecutor,
+    pub(crate) reminders: ReminderService,
+    pub(crate) search_index: Arc<RwLock<SearchIndex>>,
     file_scanner: Mutex<()>,
-    pub platform_actions: Arc<dyn PlatformActions>,
-    pub platform_search: Arc<dyn PlatformSearch>,
-    pub notifier: Arc<dyn NotificationBackend>,
-    pub clipboard: Arc<dyn ClipboardBackend>,
+    pub(crate) platform_actions: Arc<dyn PlatformActions>,
+    pub(crate) platform_search: Arc<dyn PlatformSearch>,
+    pub(crate) notifier: Arc<dyn NotificationBackend>,
+    pub(crate) clipboard: Arc<dyn ClipboardBackend>,
     clipboard_capture: Mutex<clipboard::Capture>,
     pub(crate) ipc_online: AtomicBool,
     mcp_read_only: AtomicBool,
@@ -219,7 +220,7 @@ impl AppService {
 
     /// Rebuilds in-memory Tier-1 index from history, pins, and active plugins (skipped in safe mode).
     /// Also filters out history/pins referencing deleted or disabled plugins (P1-05).
-    pub fn refresh_index_from_storage(&self) -> DomainResult<()> {
+    pub(crate) fn refresh_index_from_storage(&self) -> DomainResult<()> {
         let mut history = self.storage.list_recent_history(200)?;
         let mut pins = self.storage.list_pinned_items()?;
 
@@ -259,7 +260,8 @@ impl AppService {
             true
         };
         history.retain(|h| keep_target(h.kind, &h.target));
-        pins.retain(|p| keep_target(p.kind, &p.target));
+        // Older versions let users pin transient outputs that cannot be executed again.
+        pins.retain(|p| Self::can_pin_item(p.kind) && keep_target(p.kind, &p.target));
 
         let mut idx = self
             .search_index
@@ -462,8 +464,15 @@ impl AppService {
         query: Option<&str>,
         offset: usize,
         limit: usize,
-    ) -> DomainResult<(Vec<ClipboardEntry>, usize)> {
+    ) -> DomainResult<(Vec<crate::ClipboardPreview>, usize)> {
         self.storage.clipboard_page(query, offset, limit)
+    }
+
+    pub fn clipboard_text_ui(&self, id: &str) -> DomainResult<Option<String>> {
+        let entry = self.storage.clipboard_entry(id)?.ok_or_else(|| {
+            DomainError::new(ErrorCode::NotFound, "clipboard item no longer exists")
+        })?;
+        Ok(entry.text_content)
     }
 
     pub fn paste_clipboard_entry_safely(
@@ -537,14 +546,24 @@ impl AppService {
     }
 
     pub fn set_client_grants_ui(&self, grants: &ClientPrivacyGrants) -> DomainResult<()> {
-        self.storage.save_client_grants(grants)?;
-        self.storage.append_audit_log(
-            "host_ui",
-            "set_client_grants",
-            Some(&grants.client_id),
-            &serde_json::to_value(grants).unwrap_or_default(),
-        )?;
-        Ok(())
+        self.storage.save_client_grants(grants)
+    }
+
+    pub fn recent_audit_entries_ui(&self) -> DomainResult<Vec<String>> {
+        self.storage.recent_audit_entries()
+    }
+
+    // The OS cannot participate in SQLite transactions. Record intent before the
+    // call, then preserve the actual outcome even if recording the receipt fails.
+    fn audit_receipt(&self, actor: &str, action: &str, id: &str, status: &str) {
+        if let Err(err) = self.storage.append_audit_log(
+            actor,
+            action,
+            Some(id),
+            &serde_json::json!({"status":status}),
+        ) {
+            tracing::warn!(request_id = id, "audit receipt unavailable: {err}");
+        }
     }
 
     /// Atomically updates a single privacy grant field for a registered MCP client and records
@@ -565,6 +584,16 @@ impl AppService {
 
     pub fn list_mcp_client_grants_ui(&self) -> DomainResult<Vec<ClientPrivacyGrants>> {
         self.storage.list_all_client_grants()
+    }
+
+    /// Only the native permission panel can associate a new proxy with an existing identity.
+    pub fn set_mcp_pairing_ui(
+        &self,
+        session: &str,
+        identity: &str,
+        linked: bool,
+    ) -> DomainResult<()> {
+        self.storage.set_mcp_pairing(session, identity, linked)
     }
 
     pub fn list_mcp_client_access_ui(&self) -> DomainResult<Vec<crate::McpClientAccess>> {
@@ -715,6 +744,7 @@ impl AppService {
             client_id: actor_client_id.to_string(),
             kind: format!("run_plugin:{plugin_id}"),
             status: OperationStatus::Running,
+            steps: vec![],
             summary: Some(format!("Running plugin `{plugin_id}`")),
             result_json: None,
             error: None,
@@ -739,13 +769,26 @@ impl AppService {
 
         match exec_res {
             Ok(report) => {
-                let summary_msg = report.handover_message.clone().unwrap_or_else(|| {
-                    format!(
-                        "workflow finished with outcome {:?} ({} steps)",
-                        report.outcome,
-                        report.steps.len()
-                    )
-                });
+                let steps: Vec<_> = report
+                    .steps
+                    .iter()
+                    .map(|step| dotools_protocol::WorkflowStepResult {
+                        step_id: step.step_id.clone(),
+                        attempts: step.attempts,
+                        outcome: match step.result {
+                            dotools_plugin::StepResult::Skipped => None,
+                            dotools_plugin::StepResult::Finished(outcome) => Some(outcome),
+                        },
+                        error_code: step.error_code,
+                    })
+                    .collect();
+                let summary = format!(
+                    "workflow finished with outcome {:?} ({} steps)",
+                    report.outcome,
+                    steps.len()
+                );
+                // Handover prompts are for the immediate local caller only.
+                let summary_msg = report.handover_message.unwrap_or_else(|| summary.clone());
                 self.append_plugin_log(
                     plugin_id,
                     format!(
@@ -753,7 +796,7 @@ impl AppService {
                         Utc::now().to_rfc3339(),
                         report.outcome,
                         report.steps.len(),
-                        summary_msg
+                        summary
                     ),
                 );
                 let final_status = match report.outcome {
@@ -765,12 +808,12 @@ impl AppService {
                 };
                 let finished = OperationRecord {
                     status: final_status,
-                    summary: Some(summary_msg.clone()),
+                    summary: Some(summary),
                     result_json: Some(
                         serde_json::json!({
                             "outcome": report.outcome,
                             "steps_count": report.steps.len(),
-                            "handover_message": report.handover_message,
+                            "steps": steps,
                         })
                         .to_string(),
                     ),
@@ -796,12 +839,12 @@ impl AppService {
             Err(err) => {
                 self.append_plugin_log(
                     plugin_id,
-                    format!("[{}] error={}", Utc::now().to_rfc3339(), err.message),
+                    format!("[{}] error={:?}", Utc::now().to_rfc3339(), err.code),
                 );
                 let failed = OperationRecord {
                     status: OperationStatus::Failed,
-                    summary: Some(err.message.clone()),
-                    error: Some(err.clone()),
+                    summary: Some(format!("Workflow failed: {:?}", err.code)),
+                    error: Some(DomainError::new(err.code, "Workflow failed")),
                     updated_at: Utc::now(),
                     ..running_op
                 };
@@ -830,6 +873,36 @@ impl AppService {
             ErrorCode::PermissionDenied,
             "cannot change another owner's reminder",
         ))
+    }
+
+    pub fn recent_plugin_runs_ui(&self) -> DomainResult<Vec<String>> {
+        Ok(self
+            .storage
+            .recent_plugin_runs()?
+            .into_iter()
+            .map(|op| {
+                let mut line = format!(
+                    "{}  {}  {:?}",
+                    op.updated_at
+                        .with_timezone(&chrono::Local)
+                        .format("%m-%d %H:%M:%S"),
+                    op.kind.trim_start_matches("run_plugin:"),
+                    op.status
+                );
+                for step in op.steps {
+                    let status = match (step.error_code, step.outcome) {
+                        (Some(code), _) => format!("{code:?}"),
+                        (_, Some(outcome)) => format!("{outcome:?}"),
+                        _ => "已跳过".into(),
+                    };
+                    line.push_str(&format!(
+                        "\n  {} · {} 次 · {status}",
+                        step.step_id, step.attempts
+                    ));
+                }
+                line
+            })
+            .collect())
     }
 
     fn append_plugin_log(&self, plugin_id: &str, line: String) {
@@ -897,8 +970,8 @@ impl AppService {
                 let record = self.plugins.get_plugin(&plugin_id)?;
                 // Enforce PRD §12.2: only expose plugin source/manifest when client holds grant
                 // or is the original creator of this AI-created plugin.
-                let can_read_source = grants.allow_plugin_source_read
-                    || record.created_by_client.as_deref() == Some(authenticated_client_id);
+                let can_read_source =
+                    crate::ipc::may_read_plugin_source(&record, authenticated_client_id, &grants);
                 let (manifest, raw) = if can_read_source {
                     let m = self.plugins.current_manifest(&record)?;
                     let r = serde_json::to_string_pretty(&m).ok();
@@ -1187,7 +1260,16 @@ impl AppService {
                 self.require_reminder_owner(&reminder_id, authenticated_client_id)?;
                 let (mut reminder, occurrence, permission_status) = self
                     .reminders
-                    .update_reminder(&reminder_id, expected_revision, title, body, schedule)
+                    .update_reminder_as(
+                        dotools_storage::reminders::ReminderMutation {
+                            actor: authenticated_client_id,
+                            id: &reminder_id,
+                            expected_revision,
+                        },
+                        title,
+                        body,
+                        schedule,
+                    )
                     .await?;
                 if !grants.allow_reminders_body_read {
                     reminder.body = None;
@@ -1209,8 +1291,12 @@ impl AppService {
                     ));
                 }
                 self.require_reminder_owner(&reminder_id, authenticated_client_id)?;
-                self.reminders
-                    .delete_reminder(&reminder_id, expected_revision)?;
+                self.storage
+                    .cancel_reminder_as(dotools_storage::reminders::ReminderMutation {
+                        actor: authenticated_client_id,
+                        id: &reminder_id,
+                        expected_revision,
+                    })?;
                 Ok(IpcPayload::ReminderDeleted { reminder_id })
             }
             IpcCommand::SendNotification {
@@ -1236,10 +1322,23 @@ impl AppService {
                         "notification on_click_url is unavailable",
                     ));
                 }
-                let receipt = self
+                let id = Uuid::new_v4().to_string();
+                self.storage.append_audit_log(
+                    authenticated_client_id,
+                    "send_notification",
+                    Some(&id),
+                    &serde_json::json!({}),
+                )?;
+                let result = self
                     .notifier
                     .send_now(&title, &body, on_click_url.as_deref())
-                    .await?;
+                    .await;
+                let status = match &result {
+                    Ok(receipt) => format!("{:?}", receipt.status),
+                    Err(err) => format!("{:?}", err.code),
+                };
+                self.audit_receipt(authenticated_client_id, "notification_result", &id, &status);
+                let receipt = result?;
                 Ok(IpcPayload::NotificationSent {
                     status: receipt.status,
                     permission_status: receipt.permission_status,
@@ -1332,7 +1431,21 @@ impl AppService {
                         "client is not authorized to write clipboard",
                     ));
                 }
-                self.clipboard.write_text(&text)?;
+                let id = Uuid::new_v4().to_string();
+                self.storage.append_audit_log(
+                    authenticated_client_id,
+                    "clipboard_write",
+                    Some(&id),
+                    &serde_json::json!({}),
+                )?;
+                let written = self.clipboard.write_text(&text);
+                self.audit_receipt(
+                    authenticated_client_id,
+                    "clipboard_write_result",
+                    &id,
+                    if written.is_ok() { "ok" } else { "failed" },
+                );
+                written?;
                 Ok(IpcPayload::ClipboardWritten)
             }
             IpcCommand::GetDiagnostics => {

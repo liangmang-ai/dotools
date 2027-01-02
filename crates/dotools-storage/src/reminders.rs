@@ -140,7 +140,13 @@ fn insert_reminder_in_tx(
     if let Some(o) = occ {
         upsert_occurrence_in_conn(tx, o)?;
     }
-    Ok(())
+    crate::operations::append_audit_log(
+        tx,
+        def.created_by_client.as_deref().unwrap_or("host_ui"),
+        "create_reminder",
+        Some(&def.id),
+        &serde_json::json!({"revision":def.revision}),
+    )
 }
 
 pub fn insert_reminder_with_occurrence(
@@ -183,7 +189,8 @@ pub fn upsert_occurrence_in_conn(conn: &Connection, occ: &ReminderOccurrence) ->
                 "occurrence_id belongs to a different reminder_id",
             ));
         }
-        let prev: OccurrenceStatus = serde_json::from_str(&existing_status_s).map_err(ser_err)?;
+        let prev: OccurrenceStatus =
+            serde_json::from_str(&existing_status_s).map_err(crate::storage_decode_error)?;
         let is_terminal = matches!(
             prev,
             OccurrenceStatus::Delivered | OccurrenceStatus::Missed | OccurrenceStatus::Failed
@@ -304,10 +311,15 @@ pub fn list_occurrences(
 /// Updates a reminder with CAS, validates non-empty title and active status (P1-03),
 /// and optionally replaces its occurrence atomically inside the SAME transaction.
 #[allow(clippy::too_many_arguments)]
+pub struct ReminderMutation<'a> {
+    pub id: &'a str,
+    pub expected_revision: u64,
+    pub actor: &'a str,
+}
+
 pub fn update_reminder_cas_with_occurrence(
     conn: &mut Connection,
-    reminder_id: &str,
-    expected_revision: u64,
+    change: ReminderMutation<'_>,
     title: Option<String>,
     body: Option<String>,
     schedule: Option<ScheduleSpec>,
@@ -316,6 +328,11 @@ pub fn update_reminder_cas_with_occurrence(
         Option<DateTime<Utc>>,
     ) -> DomainResult<Option<ReminderOccurrence>>,
 ) -> DomainResult<(ReminderDefinition, Option<ReminderOccurrence>)> {
+    let ReminderMutation {
+        id: reminder_id,
+        expected_revision,
+        actor,
+    } = change;
     let now = Utc::now();
     let now_str = now.to_rfc3339();
     let tx = conn
@@ -421,6 +438,13 @@ pub fn update_reminder_cas_with_occurrence(
         upsert_occurrence_in_conn(&tx, occ)?;
     }
 
+    crate::operations::append_audit_log(
+        &tx,
+        actor,
+        "update_reminder",
+        Some(reminder_id),
+        &serde_json::json!({"revision": current.revision}),
+    )?;
     tx.commit().map_err(storage_err)?;
     Ok((current, new_occ))
 }
@@ -436,8 +460,11 @@ pub fn update_reminder_cas(
 ) -> DomainResult<ReminderDefinition> {
     let (def, _) = update_reminder_cas_with_occurrence(
         conn,
-        reminder_id,
-        expected_revision,
+        ReminderMutation {
+            id: reminder_id,
+            expected_revision,
+            actor: "host_ui",
+        },
         title,
         body,
         schedule,
@@ -473,9 +500,13 @@ pub fn complete_reminder_if_revision(
 /// Cancels a reminder with CAS and invalidates all pending/scheduled occurrences (fixes ST-08).
 pub fn cancel_reminder_cas(
     conn: &mut Connection,
-    reminder_id: &str,
-    expected_revision: u64,
+    change: ReminderMutation<'_>,
 ) -> DomainResult<()> {
+    let ReminderMutation {
+        id: reminder_id,
+        expected_revision,
+        actor,
+    } = change;
     let now_str = Utc::now().to_rfc3339();
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -529,6 +560,13 @@ pub fn cancel_reminder_cas(
         ],
     )
     .map_err(storage_err)?;
+    crate::operations::append_audit_log(
+        &tx,
+        actor,
+        "delete_reminder",
+        Some(reminder_id),
+        &serde_json::json!({"revision": tombstone.revision}),
+    )?;
     tx.commit().map_err(storage_err)?;
     crate::checkpoint_after_delete(conn);
     Ok(())
@@ -710,6 +748,13 @@ pub fn finalize_occurrence_and_schedule_next(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage_err)?;
     upsert_occurrence_in_conn(&tx, occ)?;
+    crate::operations::append_audit_log(
+        &tx,
+        "scheduler",
+        "reminder_occurrence",
+        Some(&occ.reminder_id),
+        &serde_json::json!({"status":occ.status}),
+    )?;
     if let Some(next) = next_occ
         && let Some(def) = get_reminder(&tx, &occ.reminder_id)?
         && def.revision == occ.definition_revision

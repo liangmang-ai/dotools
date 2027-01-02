@@ -1,6 +1,8 @@
 pub mod input;
+mod labels;
 pub mod launcher;
 mod login;
+mod position;
 pub mod state;
 pub mod tray;
 
@@ -129,10 +131,7 @@ pub fn run_gui(
     }
     app.run(move |cx| {
         // P0-04: Initialize tray & global hotkey AFTER GPUI event loop starts and store in App global
-        let configured = service
-            .storage
-            .get_host_setting(tray::HOTKEY_SETTING)
-            .unwrap_or_default();
+        let configured = service.launcher_hotkey_ui().unwrap_or_default();
         let shell =
             HostShellHandles::initialize(configured.as_deref().unwrap_or(tray::DEFAULT_HOTKEY));
         service.set_hotkey_registered(shell.active_name().is_some());
@@ -191,6 +190,10 @@ pub fn run_gui(
                         view.on_window_hidden(cx);
                         hide_native_window(win, cx);
                     });
+                });
+            } else {
+                cx.update(|cx| {
+                    let _ = window_handle.update(cx, |_, win, cx| center_launcher(win, cx));
                 });
             }
 
@@ -269,6 +272,27 @@ pub(crate) fn hide_native_window(window: &gpui::Window, cx: &mut gpui::App) {
     }
 }
 
+fn center_launcher(window: &mut gpui::Window, cx: &mut gpui::App) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(handle) = HasWindowHandle::window_handle(&*window) {
+        match handle.as_raw() {
+            #[cfg(windows)]
+            RawWindowHandle::Win32(win) => position::center_window(win.hwnd.get() as *mut _),
+            #[cfg(target_os = "macos")]
+            RawWindowHandle::AppKit(app) => {
+                // SAFETY: this is the retained native content view of the live window.
+                // We borrow it on the main thread for the duration of this call only.
+                let view = unsafe { app.ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
+                position::center_window(view);
+            }
+            _ => {}
+        }
+    }
+    // A synchronous native resize inside a GPUI window update cannot
+    // re-enter the same window to notify its bounds observer.
+    window.bounds_changed(cx);
+}
+
 /// Restores and activates the native launcher window on both macOS and Windows.
 pub(crate) fn show_native_window(window: &mut gpui::Window, cx: &mut gpui::App) {
     #[cfg(windows)]
@@ -286,6 +310,13 @@ pub(crate) fn show_native_window(window: &mut gpui::Window, cx: &mut gpui::App) 
     }
     cx.activate(true);
     window.activate_window();
+    // GPUI for Windows enqueues restoration of its initial placement for
+    // a hidden window. Center after that task on the same foreground queue.
+    let handle = window.window_handle();
+    cx.spawn(async move |cx| {
+        let _ = cx.update_window(handle, |_, window, cx| center_launcher(window, cx));
+    })
+    .detach();
 }
 
 #[cfg(test)]

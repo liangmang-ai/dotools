@@ -144,3 +144,42 @@ fn reminder_completion_leaves_new_drafts_intact(cx: &mut TestAppContext) {
         assert_eq!(v.search_input.read(app).text(), "send later")
     });
 }
+
+#[gpui::test]
+fn shortcut_ids_preserve_mixed_and_non_ascii_keywords_and_report_duplicates(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = setup(cx);
+    for keyword in ["github仓库", "github", "日历", "日期"] {
+        click(cx, "tab-shortcut");
+        cx.simulate_input("同名");
+        click(cx, "sc-kw");
+        cx.simulate_input(keyword);
+        click(cx, "sc-url");
+        cx.simulate_input("https://example.org");
+        click(cx, "sc-submit");
+        wait_for(&view, cx, |v| !v.shortcut_busy);
+        assert_eq!(
+            view.read_with(cx, |v, _| v.state.view),
+            LauncherView::Search
+        );
+    }
+    click(cx, "tab-shortcut");
+    cx.simulate_input("Other");
+    click(cx, "sc-kw");
+    cx.simulate_input("GITHUB");
+    click(cx, "sc-url");
+    cx.simulate_input("https://example.org");
+    click(cx, "sc-submit");
+    wait_for(&view, cx, |v| !v.shortcut_busy);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.service.list_shortcuts_ui(false).unwrap().len(), 4);
+        assert!(
+            v.state
+                .status_message
+                .as_ref()
+                .unwrap()
+                .contains("关键词或指令已存在")
+        );
+    });
+}

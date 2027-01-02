@@ -1,4 +1,4 @@
-use dotools_protocol::{DomainError, DomainResult, ErrorCode};
+use dotools_protocol::DomainResult;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -47,28 +47,15 @@ impl DataPaths {
             &self.backups_dir,
             &self.cache_dir,
         ] {
-            fs::create_dir_all(dir).map_err(|e| {
-                DomainError::new(
-                    ErrorCode::StorageError,
-                    format!("failed to create directory `{}`: {e}", dir.display()),
-                )
-            })?;
+            fs::create_dir_all(dir)
+                .map_err(|e| crate::storage_io_error("create data directory", e))?;
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             for private_dir in [&self.root, &self.clipboard_images_dir, &self.backups_dir] {
-                fs::set_permissions(private_dir, fs::Permissions::from_mode(0o700)).map_err(
-                    |e| {
-                        DomainError::new(
-                            ErrorCode::StorageError,
-                            format!(
-                                "failed setting 0700 permissions on `{}`: {e}",
-                                private_dir.display()
-                            ),
-                        )
-                    },
-                )?;
+                fs::set_permissions(private_dir, fs::Permissions::from_mode(0o700))
+                    .map_err(|e| crate::storage_io_error("secure data directory", e))?;
             }
         }
         Ok(())

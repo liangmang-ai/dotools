@@ -13,22 +13,79 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 pub const JSONRPC_VERSION: &str = "2.0";
-pub const IPC_PROTOCOL_VERSION: u32 = 1;
+pub const IPC_PROTOCOL_VERSION: u32 = 2;
+pub const SUPPORTED_IPC_VERSIONS: IpcVersions = IpcVersions {
+    min: 2,
+    max: IPC_PROTOCOL_VERSION,
+};
+
+/// An inclusive range. A legacy hello without this field supports only its
+/// explicitly supplied protocol_version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcVersions {
+    pub min: u32,
+    pub max: u32,
+}
+
+impl IpcVersions {
+    pub fn exact(version: u32) -> Self {
+        Self {
+            min: version,
+            max: version,
+        }
+    }
+
+    pub fn highest_common(self, other: Self) -> Option<u32> {
+        let min = self.min.max(other.min);
+        let max = self.max.min(other.max);
+        (self.min > 0 && other.min > 0 && min <= max).then_some(max)
+    }
+
+    pub fn mismatch(self, host: Self) -> DomainError {
+        DomainError::new(
+            ErrorCode::ProtocolMismatch,
+            format!(
+                "IPC 协议协商失败。客户端支持 {}..={}，宿主支持 {}..={}。请更新并重启 DoTools，然后重启 AI 客户端。",
+                self.min, self.max, host.min, host.max
+            ),
+        )
+    }
+}
+
 pub const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_IPC_TIMEOUT_MS: u64 = 15_000;
+
+/// Per-proxy capability. Transmitted only on a verified local stream, never
+/// printed or stored. The assigned client ID is not a usable capability.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SessionCredential(pub [u8; 32]);
+
+impl std::fmt::Debug for SessionCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
 
 /// Handshake initiated on every local IPC connection (UDS / Named Pipe).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HelloRequest {
     pub protocol_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supported_versions: Option<IpcVersions>,
     pub client_name: String,
     pub client_version: String,
     pub pid: u32,
+    // Accept legacy frames for a structured rejection; never grant access without a credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<SessionCredential>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HelloReply {
     pub protocol_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supported_versions: Option<IpcVersions>,
     pub host_version: String,
     /// Host-assigned authenticated client ID (never blindly trusted from client self-report).
     pub assigned_client_id: String,
@@ -337,6 +394,15 @@ impl OperationStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowStepResult {
+    pub step_id: String,
+    pub attempts: u8,
+    /// None denotes a skipped step.
+    pub outcome: Option<ExecutionOutcome>,
+    pub error_code: Option<ErrorCode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationRecord {
     pub operation_id: String,
     pub client_id: String,
@@ -346,6 +412,8 @@ pub struct OperationRecord {
     pub summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<WorkflowStepResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<DomainError>,
     pub created_at: DateTime<Utc>,

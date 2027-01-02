@@ -6,10 +6,10 @@ use dotools_platform::{
 };
 use dotools_protocol::{
     ActionSpec, ClientPrivacyGrants, DEFAULT_IPC_TIMEOUT_MS, DomainError, DomainResult, ErrorCode,
-    HelloReply, IPC_PROTOCOL_VERSION, IpcCommand, IpcParams, IpcPayload, IpcResult, ItemId,
-    ItemKind, ItemTarget, JsonRpcRequest, JsonRpcResponse, MAX_STRING_LEN, OperationRecord,
-    Permission, PluginManifest, PluginRecord, PreferenceType, ReminderDefinition, RequestMeta,
-    sha256_hex,
+    HelloReply, IpcCommand, IpcParams, IpcPayload, IpcResult, IpcVersions, ItemId, ItemKind,
+    ItemTarget, JsonRpcRequest, JsonRpcResponse, MAX_STRING_LEN, OperationRecord, Permission,
+    PluginManifest, PluginRecord, PreferenceType, ReminderDefinition, RequestMeta,
+    SUPPORTED_IPC_VERSIONS, StorageDiagnostic, StorageErrorKind, sha256_hex,
 };
 use std::{
     collections::HashSet,
@@ -137,12 +137,13 @@ fn identify(
             "first IPC frame must be hello",
         ));
     };
-    if hello.protocol_version != IPC_PROTOCOL_VERSION {
-        return Err(DomainError::new(
-            ErrorCode::ProtocolMismatch,
-            "unsupported IPC version",
-        ));
-    }
+    let client = hello
+        .supported_versions
+        .unwrap_or(IpcVersions::exact(hello.protocol_version));
+    let selected = client
+        .highest_common(SUPPORTED_IPC_VERSIONS)
+        .filter(|_| hello.protocol_version == client.max)
+        .ok_or_else(|| client.mismatch(SUPPORTED_IPC_VERSIONS))?;
     if hello.pid == 0 || peer.peer_pid.is_some_and(|pid| pid != hello.pid) {
         return Err(DomainError::new(
             ErrorCode::PermissionDenied,
@@ -161,14 +162,27 @@ fn identify(
             "invalid IPC hello metadata",
         ));
     }
-    // Keep the existing stable grant namespace across reconnects. The label
-    // distinguishes configured clients but is not an OS-authenticated credential.
-    let fingerprint = sha256_hex(format!("{}::{label}", peer.os_uid_or_sid).as_bytes());
+    let credential = hello.credential.ok_or_else(|| {
+        DomainError::new(
+            ErrorCode::PermissionDenied,
+            "Missing proxy credential. Restart the AI client.",
+        )
+    })?;
+    // Bind a fresh 244-bit capability to the verified local identity. Neither
+    // knowledge of the label nor recycling a PID can recover a prior identity.
+    let mut identity = format!(
+        "dotools-mcp-v2\0{}\0{}\0{label}\0",
+        peer.os_uid_or_sid, hello.pid
+    )
+    .into_bytes();
+    identity.extend_from_slice(&credential.0);
+    let fingerprint = sha256_hex(&identity);
     Ok((
         HelloReply {
-            protocol_version: IPC_PROTOCOL_VERSION,
+            protocol_version: selected,
+            supported_versions: Some(SUPPORTED_IPC_VERSIONS),
             host_version: HOST_VERSION.to_string(),
-            assigned_client_id: format!("mcp-{}", &fingerprint[..16]),
+            assigned_client_id: format!("mcp-{}", &fingerprint[..32]),
             safe_mode,
         },
         label.to_owned(),
@@ -259,26 +273,17 @@ async fn handle_connection(
         };
         return write_frame(&mut w, response).await;
     }
-    let (hello, label) = match identify(&peer, first, host.service.safe_mode) {
+    let (mut hello, label) = match identify(&peer, first, host.service.safe_mode) {
         Ok(hello) => hello,
         Err(e) => return write_frame(&mut w, JsonRpcResponse::err(id, e)).await,
     };
-    let cid = hello.assigned_client_id.clone();
+    let session_id = hello.assigned_client_id.clone();
+    let cid = host.service.storage.mcp_identity(&session_id)?;
+    hello.assigned_client_id.clone_from(&cid);
     // Do not acknowledge a session for which grants cannot be loaded.
-    if host
-        .service
-        .storage
-        .record_mcp_connection(&cid, &label)
-        .is_err()
-    {
-        return write_frame(
-            &mut w,
-            JsonRpcResponse::err(
-                id,
-                DomainError::new(ErrorCode::StorageError, "cannot load client authorization"),
-            ),
-        )
-        .await;
+    if let Err(mut error) = host.service.storage.record_mcp_connection(&cid, &label) {
+        redact_error(&mut error);
+        return write_frame(&mut w, JsonRpcResponse::err(id, error)).await;
     }
     write_frame(&mut w, JsonRpcResponse::ok(id, IpcResult::Hello(hello))).await?;
     while let Some(req) = read_jsonrpc_request(&mut reader).await? {
@@ -292,6 +297,21 @@ async fn handle_connection(
             )
             .await;
         };
+        // A revoked link invalidates even a long-lived, previously authenticated
+        // connection. An existing connection cannot silently gain new rights.
+        if host.service.storage.mcp_identity(&session_id)? != cid {
+            return write_frame(
+                &mut w,
+                JsonRpcResponse::err(
+                    req.id,
+                    DomainError::new(
+                        ErrorCode::PermissionDenied,
+                        "Client pairing changed. Reconnect.",
+                    ),
+                ),
+            )
+            .await;
+        }
         let result = host
             .clone()
             .dispatch(cid.clone(), meta, command, slot.clone())
@@ -425,9 +445,31 @@ fn check_command(service: &AppService, cid: &str, command: &IpcCommand) -> Domai
 }
 
 fn redact_error(error: &mut DomainError) {
+    if error.code == ErrorCode::StorageError {
+        // Older operation records lack diagnostics. Do not let a stored message,
+        // malformed identifier or stale retry hint escape as trusted metadata.
+        let (kind, id) = error
+            .storage
+            .as_ref()
+            .and_then(|diagnostic| {
+                uuid::Uuid::parse_str(&diagnostic.error_id)
+                    .ok()
+                    .map(|id| (diagnostic.storage_kind, id))
+            })
+            .unwrap_or_else(|| {
+                let id = uuid::Uuid::new_v4();
+                tracing::error!(error_id = %id, "unclassified local storage failure");
+                (StorageErrorKind::Other, id)
+            });
+        error.message = kind.message().into();
+        error.issues.clear();
+        error.storage = Some(Box::new(StorageDiagnostic::new(kind, id.to_string())));
+        return;
+    }
+    error.storage = None;
     if matches!(
         error.code,
-        ErrorCode::Internal | ErrorCode::StorageError | ErrorCode::PlatformUnsupported
+        ErrorCode::Internal | ErrorCode::PlatformUnsupported
     ) {
         error.message = "Host operation failed. See local diagnostics.".into();
     }
@@ -474,6 +516,19 @@ fn project_permissions(permissions: &mut [Permission], grants: &ClientPrivacyGra
             }
         }
     }
+}
+
+/// Keep the service's source lookup and the final IPC projection in sync.
+/// The creator is the host-recorded principal, never a manifest field or label.
+pub(crate) fn may_read_plugin_source(
+    record: &PluginRecord,
+    authenticated_id: &str,
+    grants: &ClientPrivacyGrants,
+) -> bool {
+    grants.client_id == authenticated_id
+        && (grants.allow_plugin_source_read
+            || (record.origin == dotools_protocol::PluginOrigin::AiCreated
+                && record.created_by_client.as_deref() == Some(authenticated_id)))
 }
 
 fn project_record(record: &mut PluginRecord, grants: &ClientPrivacyGrants) {
@@ -601,7 +656,7 @@ pub(crate) fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) ->
             raw_manifest_json,
         } => {
             project_record(record, grants);
-            if !grants.allow_plugin_source_read {
+            if !may_read_plugin_source(record, &grants.client_id, grants) {
                 *manifest = None;
             }
             *raw_manifest_json = if let Some(m) = manifest {
@@ -613,7 +668,7 @@ pub(crate) fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) ->
         }
         IpcPayload::DraftCreated { draft, .. } => {
             let mut manifest: PluginManifest = serde_json::from_str(&draft.manifest_json)
-                .map_err(|_| DomainError::new(ErrorCode::StorageError, "invalid draft"))?;
+                .map_err(dotools_storage::storage_decode_error)?;
             project_manifest(&mut manifest, grants);
             draft.manifest_json = serde_json::to_string_pretty(&manifest)
                 .map_err(|_| DomainError::new(ErrorCode::Internal, "invalid draft"))?;
@@ -770,11 +825,50 @@ pub(crate) fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) ->
 mod tests {
     use super::*;
     use dotools_platform::{DiscoveredApp, read_jsonrpc_response, write_jsonrpc_request};
-    use dotools_protocol::{HelloRequest, OperationStatus, ScheduleSpec};
+    use dotools_protocol::{HelloRequest, IPC_PROTOCOL_VERSION, OperationStatus, ScheduleSpec};
     use dotools_storage::PluginStore;
     use serde_json::json;
     use tokio::io::DuplexStream;
     use uuid::Uuid;
+
+    #[test]
+    fn storage_errors_keep_traceable_metadata_without_leaking_local_details() {
+        let mut error = dotools_storage::storage_io_error(
+            "test",
+            std::io::Error::new(std::io::ErrorKind::StorageFull, "private path"),
+        );
+        let original = error.storage.as_ref().unwrap().error_id.clone();
+        error.message = "private path".into();
+        error.issues.push(dotools_protocol::ValidationIssue::new(
+            "private path",
+            "raw",
+            "secret",
+            None,
+        ));
+        redact_error(&mut error);
+        let frame = JsonRpcResponse::err("request", error);
+        let json = json!(frame);
+        assert!(!json.to_string().contains("private"));
+        assert!(!json.to_string().contains("secret"));
+        assert_eq!(json["error"]["code"], -32070);
+        let data = &json["error"]["data"];
+        assert_eq!(data["error_id"], original);
+        assert_eq!(data["storage_kind"], "disk_full");
+        assert_eq!(data["retryable"], false);
+        assert_eq!(
+            serde_json::from_value::<JsonRpcResponse>(json).unwrap(),
+            frame
+        );
+
+        let mut legacy: DomainError = serde_json::from_value(json!({
+            "code":"storage_error","message":"private"
+        }))
+        .unwrap();
+        redact_error(&mut legacy);
+        let diagnostic = legacy.storage.unwrap();
+        assert!(!diagnostic.retryable);
+        assert!(Uuid::parse_str(&diagnostic.error_id).is_ok());
+    }
 
     struct Fixture(Arc<Host>);
     impl Fixture {
@@ -824,7 +918,9 @@ mod tests {
             "first",
             HelloRequest {
                 protocol_version: version,
+                supported_versions: None,
                 client_name: label.into(),
+                credential: Some(dotools_protocol::SessionCredential([1; 32])),
                 client_version: "test".into(),
                 pid,
             },
@@ -975,6 +1071,164 @@ mod tests {
         })
         .await
         .expect("IPC lifecycle timed out");
+    }
+
+    #[tokio::test]
+    async fn legacy_hello_gets_an_actionable_version_mismatch() {
+        let f = Fixture::new();
+        let mut request = hello("codex", 23, 1);
+        let IpcParams::Hello(hello) = &mut request.params else {
+            unreachable!()
+        };
+        hello.credential = None;
+        let error = exchange(&mut f.connect(), request).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::ProtocolMismatch);
+        for expected in ["1..=1", "2..=2", "重启 AI 客户端"] {
+            assert!(error.message.contains(expected), "{error:?}");
+        }
+        assert!(f.0.service.storage.list_mcp_clients().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn newer_proxy_can_offer_an_older_authenticated_protocol() {
+        let f = Fixture::new();
+        let mut request = hello("codex", 23, IPC_PROTOCOL_VERSION + 1);
+        let IpcParams::Hello(body) = &mut request.params else {
+            unreachable!()
+        };
+        body.supported_versions = Some(IpcVersions {
+            min: IPC_PROTOCOL_VERSION,
+            max: IPC_PROTOCOL_VERSION + 1,
+        });
+        let IpcResult::Hello(reply) = exchange(&mut f.connect(), request).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(reply.protocol_version, IPC_PROTOCOL_VERSION);
+        assert_eq!(reply.supported_versions, Some(SUPPORTED_IPC_VERSIONS));
+    }
+
+    #[test]
+    fn same_label_does_not_inherit_another_proxy_identity() {
+        let identity = |pid| {
+            let peer = VerifiedPeerIdentity {
+                os_uid_or_sid: "uid:test".into(),
+                peer_pid: Some(pid),
+            };
+            identify(&peer, hello("codex", pid, IPC_PROTOCOL_VERSION), false)
+                .unwrap()
+                .0
+                .assigned_client_id
+        };
+        assert_ne!(identity(23), identity(24));
+    }
+
+    #[tokio::test]
+    async fn proxy_capabilities_require_explicit_pairing_and_support_revocation() {
+        let f = Fixture::new();
+        let service = &f.0.service;
+        let request = |credential: Option<u8>| {
+            let mut request = hello("codex", 23, IPC_PROTOCOL_VERSION);
+            let IpcParams::Hello(body) = &mut request.params else {
+                unreachable!()
+            };
+            body.credential = credential.map(|b| dotools_protocol::SessionCredential([b; 32]));
+            request
+        };
+        let history =
+            || JsonRpcRequest::command(meta(), IpcCommand::ListRecentHistory { limit: None });
+        let mut io = f.connect();
+        assert_eq!(
+            exchange(&mut io, request(None)).await.unwrap_err().code,
+            ErrorCode::PermissionDenied
+        );
+        let mut old = f.connect();
+        let IpcResult::Hello(owner) = exchange(&mut old, request(Some(1))).await.unwrap() else {
+            panic!()
+        };
+        let id = owner.assigned_client_id;
+        service
+            .update_client_grant_field_ui(&id, crate::ClientGrantField::HistoryRead, true)
+            .unwrap();
+
+        // The PID and label can both match. A different proof must still get
+        // an independent principal without the prior session's permissions.
+        let mut new = f.connect();
+        let IpcResult::Hello(fresh) = exchange(&mut new, request(Some(2))).await.unwrap() else {
+            panic!()
+        };
+        let session = fresh.assigned_client_id;
+        assert_ne!(id, session);
+        assert_eq!(
+            exchange(&mut new, history()).await.unwrap_err().code,
+            ErrorCode::PermissionDenied
+        );
+        let IpcResult::Payload(diagnostics) = exchange(
+            &mut new,
+            JsonRpcRequest::command(meta(), IpcCommand::GetDiagnostics),
+        )
+        .await
+        .unwrap() else {
+            panic!()
+        };
+        let IpcPayload::Diagnostics { report } = *diagnostics else {
+            panic!()
+        };
+        assert_eq!(report.connected_mcp_clients, std::slice::from_ref(&session));
+
+        let mut other = f.connect();
+        let IpcResult::Hello(other) =
+            exchange(&mut other, hello("cursor", 23, IPC_PROTOCOL_VERSION))
+                .await
+                .unwrap()
+        else {
+            panic!()
+        };
+        assert!(
+            service
+                .set_mcp_pairing_ui(&session, &other.assigned_client_id, true)
+                .is_err()
+        );
+        service.set_mcp_pairing_ui(&session, &id, true).unwrap();
+        assert!(service.set_mcp_pairing_ui(&id, &session, true).is_err());
+        assert_eq!(
+            exchange(&mut new, history()).await.unwrap_err().code,
+            ErrorCode::PermissionDenied
+        );
+        let mut linked = f.connect();
+        let IpcResult::Hello(reply) = exchange(&mut linked, request(Some(2))).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(reply.assigned_client_id, id);
+        service.set_mcp_read_only_ui(true).unwrap();
+        exchange(&mut linked, history()).await.unwrap();
+        let mutation = JsonRpcRequest::command(
+            meta(),
+            IpcCommand::CreatePlugin {
+                manifest_json: manifest(),
+                as_draft: true,
+            },
+        );
+        assert_eq!(
+            exchange(&mut linked, mutation).await.unwrap_err().code,
+            ErrorCode::PermissionDenied
+        );
+
+        service.set_mcp_pairing_ui(&session, &id, false).unwrap();
+        assert_eq!(
+            exchange(&mut linked, history()).await.unwrap_err().code,
+            ErrorCode::PermissionDenied
+        );
+        let mut detached = f.connect();
+        let IpcResult::Hello(reply) = exchange(&mut detached, request(Some(2))).await.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(reply.assigned_client_id, session);
+        assert_eq!(
+            exchange(&mut detached, history()).await.unwrap_err().code,
+            ErrorCode::PermissionDenied
+        );
+        exchange(&mut old, history()).await.unwrap();
     }
 
     #[tokio::test]
@@ -1204,7 +1458,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn source_grant_never_releases_secret_defaults_or_candidate_paths() {
+    async fn creator_and_explicit_reader_receive_only_the_sanitized_manifest() {
         let f = Fixture::new();
         let create = |as_draft| IpcCommand::CreatePlugin {
             manifest_json: manifest(),
@@ -1216,18 +1470,33 @@ mod tests {
         let read = IpcCommand::GetPlugin {
             plugin_id: "test-plugin".into(),
         };
+        let own = f.command("owner", read.clone()).await.unwrap();
+        let IpcPayload::PluginDetail {
+            manifest: Some(ref manifest),
+            raw_manifest_json: Some(ref raw),
+            ..
+        } = own
+        else {
+            panic!("creator must receive its own manifest")
+        };
+        assert_eq!(
+            serde_json::from_str::<PluginManifest>(raw).unwrap(),
+            *manifest
+        );
+        assert_eq!(manifest.id, "test-plugin");
+        assert!(!json!(own).to_string().contains("hidden-secret"));
         assert!(matches!(
-            f.command("owner", read.clone()).await.unwrap(),
+            f.command("other", read.clone()).await.unwrap(),
             IpcPayload::PluginDetail {
                 manifest: None,
                 raw_manifest_json: None,
                 ..
             }
         ));
-        let mut grants = ClientPrivacyGrants::conservative_default("owner");
+        let mut grants = ClientPrivacyGrants::conservative_default("other");
         grants.allow_plugin_source_read = true;
         f.0.service.set_client_grants_ui(&grants).unwrap();
-        let detail = f.command("owner", read).await.unwrap();
+        let detail = f.command("other", read).await.unwrap();
         assert!(matches!(
             detail,
             IpcPayload::PluginDetail {
@@ -1345,6 +1614,22 @@ mod tests {
             panic!("operation expected")
         };
         assert_eq!(json!(operation.status), "handover_required");
+        let stored =
+            f.0.service
+                .storage
+                .get_operation(&operation_id)
+                .unwrap()
+                .unwrap();
+        assert!(!json!(stored).to_string().contains("private handover note"));
+        assert_eq!(json!(operation)["steps"][0]["step_id"], "action");
+        assert_eq!(json!(operation)["steps"][0]["attempts"], 1);
+        let query = IpcCommand::GetOperation {
+            operation_id: operation_id.clone(),
+        };
+        assert_eq!(
+            f.command("other", query).await.unwrap_err().code,
+            ErrorCode::PermissionDenied
+        );
         assert_eq!(
             f.0.service
                 .storage
@@ -1363,6 +1648,33 @@ mod tests {
         project_operation(&mut legacy);
         assert_eq!(legacy.status, OperationStatus::HandoverRequired);
         assert!(legacy.result_json.is_none());
+        let mut failed = stored;
+        failed.operation_id = "failed-workflow".into();
+        failed.status = OperationStatus::Failed;
+        failed.result_json = Some(json!({"steps":[{"step_id":"notify","attempts":2,"outcome":"failed","error_code":"permission_denied","body":"private"}]}).to_string());
+        f.0.service.storage.upsert_operation(&failed).unwrap();
+        let failure = f
+            .command(
+                "owner",
+                IpcCommand::GetOperation {
+                    operation_id: failed.operation_id,
+                },
+            )
+            .await
+            .unwrap();
+        let projected = json!(failure);
+        assert_eq!(
+            projected["operation"]["steps"][0]["error_code"],
+            "permission_denied"
+        );
+        assert!(!projected.to_string().contains("private"));
+        assert!(
+            f.0.service
+                .recent_plugin_runs_ui()
+                .unwrap()
+                .iter()
+                .any(|line| line.contains("notify · 2 次 · PermissionDenied"))
+        );
         assert!(
             f.0.service
                 .storage

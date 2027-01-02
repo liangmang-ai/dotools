@@ -146,12 +146,8 @@ pub fn record_text_clipboard(
             params![now_str, source_app, id],
         )
         .map_err(storage_err)?;
-        let entry = get_clipboard_entry(&tx, &id)?.ok_or_else(|| {
-            DomainError::new(
-                ErrorCode::StorageError,
-                "existing clipboard entry disappeared during update",
-            )
-        })?;
+        let entry = get_clipboard_entry(&tx, &id)?
+            .ok_or_else(|| crate::corrupt_record("clipboard entry missing during update"))?;
         tx.commit().map_err(storage_err)?;
         delete_pending_images(paths, images_to_delete);
         return Ok(Some(entry));
@@ -179,12 +175,8 @@ pub fn record_text_clipboard(
     )
     .map_err(storage_err)?;
 
-    let entry = get_clipboard_entry(&tx, &id)?.ok_or_else(|| {
-        DomainError::new(
-            ErrorCode::StorageError,
-            "newly inserted clipboard entry disappeared before commit",
-        )
-    })?;
+    let entry = get_clipboard_entry(&tx, &id)?
+        .ok_or_else(|| crate::corrupt_record("clipboard entry missing before commit"))?;
     tx.commit().map_err(storage_err)?;
     // Delete image files strictly after SQLite transaction commits so failed commits never orphan records.
     delete_pending_images(paths, images_to_delete);
@@ -309,24 +301,59 @@ pub fn list_clipboard(
     clipboard_rows(conn, query, 0, limit)
 }
 
-/// Page through clipboard history without loading the entire database into the UI.
-/// SQLite lower() uses the same ASCII-only case folding as the previous filter.
+/// A short list preview cannot accidentally be used as a full ClipboardEntry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipboardPreview {
+    pub id: String,
+    pub preview: Option<String>,
+    pub pinned: bool,
+}
+
+/// Filter full text once and materialize only IDs and sort keys. The left join
+/// preserves the total even when the requested page has become empty.
 pub(crate) fn clipboard_page(
     conn: &Connection,
     query: Option<&str>,
     offset: usize,
     limit: usize,
-) -> DomainResult<(Vec<ClipboardEntry>, usize)> {
+) -> DomainResult<(Vec<ClipboardPreview>, usize)> {
     let query = query.map(str::trim).filter(|s| !s.is_empty());
-    let total = conn
-        .query_row(
-            "SELECT count(*) FROM clipboard_items
-         WHERE ?1 IS NULL OR instr(lower(text_content), lower(?1)) > 0",
-            params![query],
-            |row| row.get::<_, i64>(0),
+    let mut stmt = conn
+        .prepare(
+            "WITH matches AS MATERIALIZED (
+             SELECT id, pinned, last_used_at FROM clipboard_items
+             WHERE ?1 IS NULL OR instr(lower(text_content), lower(?1)) > 0
+         ), page AS (
+             SELECT * FROM matches
+             ORDER BY pinned DESC, last_used_at DESC, id ASC LIMIT ?2 OFFSET ?3
+         )
+         SELECT summary.total, page.id, page.pinned, substr(item.text_content, 1, 128)
+         FROM (SELECT count(*) AS total FROM matches) summary
+         LEFT JOIN page ON true
+         LEFT JOIN clipboard_items AS item ON item.id = page.id
+         ORDER BY page.pinned DESC, page.last_used_at DESC, page.id ASC",
         )
-        .map_err(storage_err)? as usize;
-    Ok((clipboard_rows(conn, query, offset, limit)?, total))
+        .map_err(storage_err)?;
+    let mut rows = stmt
+        .query(params![
+            query,
+            limit.min(200) as i64,
+            i64::try_from(offset).unwrap_or(i64::MAX)
+        ])
+        .map_err(storage_err)?;
+    let mut previews = Vec::new();
+    let mut total = 0;
+    while let Some(row) = rows.next().map_err(storage_err)? {
+        total = row.get::<_, i64>(0).map_err(storage_err)? as usize;
+        if let Some(id) = row.get::<_, Option<String>>(1).map_err(storage_err)? {
+            previews.push(ClipboardPreview {
+                id,
+                pinned: row.get(2).map_err(storage_err)?,
+                preview: row.get(3).map_err(storage_err)?,
+            });
+        }
+    }
+    Ok((previews, total))
 }
 
 fn clipboard_rows(
@@ -371,6 +398,34 @@ pub fn set_clipboard_pinned(conn: &Connection, id: &str, pinned: bool) -> Domain
             ErrorCode::NotFound,
             format!("clipboard entry `{id}` not found"),
         ));
+    }
+    Ok(())
+}
+
+/// Remove exactly one item, including pinned ones, then release its cached image.
+pub fn delete_clipboard_entry(
+    conn: &mut Connection,
+    paths: &DataPaths,
+    id: &str,
+) -> DomainResult<()> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage_err)?;
+    let image: Option<String> = tx
+        .query_row(
+            "SELECT image_rel_path FROM clipboard_items WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage_err)?
+        .ok_or_else(|| DomainError::new(ErrorCode::NotFound, "clipboard entry no longer exists"))?;
+    tx.execute("DELETE FROM clipboard_items WHERE id = ?1", params![id])
+        .map_err(storage_err)?;
+    tx.commit().map_err(storage_err)?;
+    crate::checkpoint_after_delete(conn);
+    if let Some(image) = image {
+        delete_pending_images(paths, vec![image]);
     }
     Ok(())
 }
@@ -433,7 +488,10 @@ pub fn clipboard_stats(
     })
 }
 
-fn get_clipboard_entry(conn: &Connection, id: &str) -> DomainResult<Option<ClipboardEntry>> {
+pub(crate) fn get_clipboard_entry(
+    conn: &Connection,
+    id: &str,
+) -> DomainResult<Option<ClipboardEntry>> {
     conn.query_row(
         "SELECT id, kind, content_hash, text_content, image_rel_path,
                 size_bytes, source_app, pinned, created_at, last_used_at

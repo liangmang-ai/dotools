@@ -31,6 +31,7 @@ fn keyboard_selection_and_actions_stay_visible_above_the_footer(cx: &mut TestApp
         view.service.index_discovered_apps(&apps).unwrap()
     });
     cx.simulate_input("notes");
+    super::window_tests::settle_query(cx);
     cx.simulate_keystrokes("up tab");
     view.read_with(cx, |view, _| assert_eq!(view.state.selected_index, 8));
     let last = cx.debug_bounds("search-row-8").unwrap();
@@ -65,18 +66,13 @@ async fn long_clipboard_and_reminder_lists_scroll_to_their_last_row(cx: &mut Tes
     };
     for i in 0..12 {
         let text = format!("entry {i}\n{}", "line\n".repeat(24));
-        service
-            .storage
+        super::window_tests::fixture_storage(cx)
             .record_text_clipboard(&policy, &text, None)
             .unwrap();
         service
-            .reminders
-            .create_reminder(
-                None,
+            .create_reminder_ui(
                 format!("Reminder {i}"),
-                None,
                 ScheduleSpec::RelativeSeconds { delay_seconds: 600 },
-                None,
             )
             .await
             .unwrap();
@@ -98,30 +94,30 @@ async fn long_clipboard_and_reminder_lists_scroll_to_their_last_row(cx: &mut Tes
     let last = cx.debug_bounds("reminder-delete-11").unwrap();
     assert!(last.is_contained_within(&cx.debug_bounds("reminder-scroll").unwrap()));
     cx.simulate_click(last.center(), Default::default());
+    let confirm = cx.debug_bounds("removal-confirm").unwrap().center();
+    cx.simulate_click(confirm, Default::default());
     wait_for(&view, cx, |view| view.reminders.len() == 11);
 }
 
 #[gpui::test]
 fn clipboard_paging_preserves_the_query_and_reaches_older_matches(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx);
-    let service = view.read_with(cx, |view, _| view.service.clone());
     let policy = ClipboardPolicy {
         enabled: true,
         min_free_disk_bytes: 0,
         ..Default::default()
     };
     for i in 0..35 {
-        service
-            .storage
+        super::window_tests::fixture_storage(cx)
             .record_text_clipboard(&policy, &format!("Entry {i}"), None)
             .unwrap();
     }
-    service
-        .storage
+    super::window_tests::fixture_storage(cx)
         .record_text_clipboard(&policy, "unrelated", None)
         .unwrap();
     view.update(cx, |view, cx| view.switch_view(LauncherView::Clipboard, cx));
     cx.simulate_input("entry");
+    super::window_tests::settle_query(cx);
     let first = view.read_with(cx, |v, _| {
         assert_eq!(v.clipboard_total, 35);
         assert_eq!(v.clipboard_items.len(), 30);
@@ -137,4 +133,306 @@ fn clipboard_paging_preserves_the_query_and_reaches_older_matches(cx: &mut TestA
     let prev = cx.debug_bounds("clipboard-prev").unwrap().center();
     cx.simulate_click(prev, Default::default());
     assert_eq!(view.read_with(cx, |v, _| v.clipboard_items.clone()), first);
+}
+
+#[gpui::test]
+fn clipboard_pin_and_capture_toggle_keep_the_current_filter(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let storage = super::window_tests::fixture_storage(cx);
+    let policy = ClipboardPolicy {
+        enabled: true,
+        min_free_disk_bytes: 0,
+        ..Default::default()
+    };
+    for text in ["alpha", "beta"] {
+        storage.record_text_clipboard(&policy, text, None).unwrap();
+    }
+    view.update(cx, |v, cx| v.switch_view(LauncherView::Clipboard, cx));
+    cx.simulate_input("alpha");
+    super::window_tests::settle_query(cx);
+    for (selector, pinned) in [("cb-pin-0", true), ("cb-toggle", true), ("cb-pin-0", false)] {
+        let target = cx.debug_bounds(selector).unwrap().center();
+        cx.simulate_click(target, Default::default());
+        view.read_with(cx, |v, app| {
+            assert_eq!(v.search_input.read(app).text(), "alpha");
+            assert_eq!(v.clipboard_total, 1);
+            assert_eq!(v.clipboard_items[0].preview.as_deref(), Some("alpha"));
+            assert_eq!(v.clipboard_items[0].pinned, pinned);
+        });
+    }
+}
+
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    let target = cx.debug_bounds(selector).unwrap().center();
+    cx.simulate_click(target, Default::default());
+}
+
+#[gpui::test]
+fn clipboard_removal_requires_confirmation_and_preserves_unrelated_entries(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = setup(cx);
+    let storage = super::window_tests::fixture_storage(cx);
+    let policy = ClipboardPolicy {
+        enabled: true,
+        min_free_disk_bytes: 0,
+        ..Default::default()
+    };
+    for text in ["alpha", "beta", "gamma"] {
+        storage.record_text_clipboard(&policy, text, None).unwrap();
+    }
+    view.update(cx, |v, cx| v.switch_view(LauncherView::Clipboard, cx));
+    cx.simulate_input("alpha");
+    super::window_tests::settle_query(cx);
+    click(cx, "cb-pin-0");
+    click(cx, "cb-clear");
+    assert_eq!(storage.list_clipboard(None, 20).unwrap().len(), 3);
+    cx.simulate_keystrokes("escape");
+    assert_eq!(storage.list_clipboard(None, 20).unwrap().len(), 3);
+    click(cx, "cb-clear");
+    click(cx, "removal-confirm");
+    let items = storage.list_clipboard(None, 20).unwrap();
+    assert_eq!(items.len(), 1);
+    assert!(items[0].pinned);
+    storage
+        .record_text_clipboard(&policy, "keep", None)
+        .unwrap();
+    click(cx, "cb-delete-0");
+    click(cx, "removal-cancel");
+    assert_eq!(storage.list_clipboard(None, 20).unwrap().len(), 2);
+    click(cx, "cb-delete-0");
+    click(cx, "removal-confirm");
+    let remaining = storage.list_clipboard(None, 20).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].text_content.as_deref(), Some("keep"));
+    view.read_with(cx, |v, app| {
+        assert_eq!(v.search_input.read(app).text(), "alpha");
+        assert!(v.clipboard_items.is_empty());
+    });
+}
+
+#[gpui::test]
+fn stale_clipboard_pin_reports_the_error(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let storage = super::window_tests::fixture_storage(cx);
+    let policy = ClipboardPolicy {
+        enabled: true,
+        min_free_disk_bytes: 0,
+        ..Default::default()
+    };
+    storage
+        .record_text_clipboard(&policy, "alpha", None)
+        .unwrap();
+    view.update(cx, |v, cx| v.switch_view(LauncherView::Clipboard, cx));
+    cx.run_until_parked();
+    storage.clear_clipboard(false).unwrap();
+    click(cx, "cb-pin-0");
+    view.read_with(cx, |v, _| {
+        assert!(v.state.status_message.as_ref().unwrap().contains("失败"));
+        assert!(v.clipboard_items.is_empty());
+    });
+}
+
+#[gpui::test]
+async fn stale_reminder_cancellation_leaves_new_revision_intact(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let service = view.read_with(cx, |v, _| v.service.clone());
+    let def = service
+        .create_reminder_ui(
+            "Walk".into(),
+            ScheduleSpec::RelativeSeconds { delay_seconds: 600 },
+        )
+        .await
+        .unwrap();
+    view.update(cx, |v, cx| v.switch_view(LauncherView::Reminders, cx));
+    wait_for(&view, cx, |v| v.reminders.len() == 1);
+    click(cx, "reminder-delete-0");
+    super::window_tests::fixture_storage(cx)
+        .update_reminder_cas_with_occurrence(
+            dotools_storage::reminders::ReminderMutation {
+                id: &def.id,
+                expected_revision: def.revision,
+                actor: "host_ui",
+            },
+            Some("Walk later".into()),
+            None,
+            None,
+            |_, _| Ok(None),
+        )
+        .unwrap();
+    click(cx, "removal-confirm");
+    wait_for(&view, cx, |v| {
+        v.reminders.first().is_some_and(|r| r.title == "Walk later")
+    });
+    view.read_with(cx, |v, _| {
+        assert!(v.state.status_message.as_ref().unwrap().contains("更新"))
+    });
+}
+
+#[gpui::test]
+fn schedule_and_edit_a_daily_reminder_from_the_window(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    view.update(cx, |v, cx| v.switch_view(LauncherView::Reminders, cx));
+    cx.simulate_input("Dinner");
+    click(cx, "rem-new");
+    click(cx, "rem-field-1");
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("19:45");
+    cx.simulate_keystrokes("tab ctrl-a");
+    cx.simulate_input("Asia/Shanghai");
+    click(cx, "rem-save");
+    wait_for(&view, cx, |v| v.reminders.len() == 1);
+    view.read_with(cx, |v, _| {
+        let def = &v.reminders[0];
+        assert_eq!(def.title, "Dinner");
+        assert_eq!(
+            def.schedule,
+            ScheduleSpec::Daily {
+                hour: 19,
+                minute: 45,
+                timezone: "Asia/Shanghai".into(),
+                follow_current_timezone: false
+            }
+        );
+    });
+    click(cx, "reminder-edit-0");
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("Tea");
+    cx.simulate_keystrokes("tab ctrl-a");
+    cx.simulate_input("25:99");
+    click(cx, "rem-save");
+    assert!(cx.debug_bounds("rem-save").is_some());
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("16:15");
+    cx.simulate_keystrokes("ctrl-enter");
+    wait_for(&view, cx, |v| v.reminders[0].revision == 2);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.reminders[0].title, "Tea");
+        assert_eq!(
+            v.reminders[0].schedule,
+            ScheduleSpec::Daily {
+                hour: 16,
+                minute: 15,
+                timezone: "Asia/Shanghai".into(),
+                follow_current_timezone: false
+            }
+        );
+    });
+}
+
+#[gpui::test]
+async fn reminder_list_uses_current_schedule_and_last_delivery_result(cx: &mut TestAppContext) {
+    use dotools_protocol::OccurrenceStatus;
+    let (view, cx) = setup(cx);
+    let svc = view.read_with(cx, |v, _| v.service.clone());
+    let def = svc
+        .create_reminder_ui(
+            "Meeting".into(),
+            ScheduleSpec::Daily {
+                hour: 8,
+                minute: 30,
+                timezone: "Asia/Shanghai".into(),
+                follow_current_timezone: false,
+            },
+        )
+        .await
+        .unwrap();
+    let storage = super::window_tests::fixture_storage(cx);
+    let mut previous = storage
+        .list_occurrences(Some(&def.id))
+        .unwrap()
+        .pop()
+        .unwrap();
+    previous.occurrence_id = "previous".into();
+    previous.scheduled_for -= chrono::Duration::days(1);
+    previous.updated_at = previous.scheduled_for;
+    previous.status = OccurrenceStatus::Submitted;
+    storage.upsert_occurrence(&previous).unwrap();
+    let mut later = previous.clone();
+    later.occurrence_id = "later".into();
+    later.status = OccurrenceStatus::Scheduled;
+    later.scheduled_for += chrono::Duration::hours(28);
+    storage.upsert_occurrence(&later).unwrap();
+    view.update(cx, |v, cx| v.switch_view(LauncherView::Reminders, cx));
+    wait_for(&view, cx, |v| v.reminders.len() == 1);
+    view.read_with(cx, |v, _| {
+        let line = &v.reminder_info[&def.id];
+        assert!(
+            line.contains("每天 08:30")
+                && line.contains("08:30:00 Asia/Shanghai")
+                && line.contains("UTC+08"),
+            "{line}"
+        );
+        assert!(line.contains("上次已提交系统，未确认送达"), "{line}");
+    });
+    previous.status = OccurrenceStatus::Failed;
+    previous.error_message = Some("private text".into());
+    storage.upsert_occurrence(&previous).unwrap();
+    click(cx, "reminder-edit-0");
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("Meeting renamed");
+    click(cx, "rem-save");
+    wait_for(&view, cx, |v| v.reminders[0].revision == 2);
+    view.read_with(cx, |v, _| {
+        let line = &v.reminder_info[&def.id];
+        assert!(
+            line.contains("08:30:00 Asia/Shanghai") && line.contains("上次发送失败"),
+            "{line}"
+        );
+        assert!(!line.contains("private text"));
+    });
+}
+
+#[gpui::test]
+fn absolute_reminder_uses_the_selected_zone_and_detects_revision_conflicts(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = setup(cx);
+    click(cx, "tab-reminders");
+    click(cx, "rem-new");
+    cx.simulate_input("Meeting");
+    let date = (chrono::Utc::now() + chrono::Duration::days(3)).date_naive();
+    cx.simulate_keystrokes("tab ctrl-a");
+    cx.simulate_input(&format!("{date} 14:15"));
+    cx.simulate_keystrokes("tab ctrl-a");
+    cx.simulate_input("Asia/Shanghai");
+    click(cx, "rem-save");
+    wait_for(&view, cx, |v| v.reminders.len() == 1);
+    let def = view.read_with(cx, |v, _| v.reminders[0].clone());
+    assert_eq!(
+        def.schedule,
+        ScheduleSpec::Absolute {
+            fire_at: date.and_hms_opt(6, 15, 0).unwrap().and_utc(),
+            timezone: "Asia/Shanghai".into()
+        }
+    );
+    click(cx, "reminder-edit-0");
+    super::window_tests::fixture_storage(cx)
+        .update_reminder_cas_with_occurrence(
+            dotools_storage::reminders::ReminderMutation {
+                id: &def.id,
+                expected_revision: def.revision,
+                actor: "host_ui",
+            },
+            Some("Changed remotely".into()),
+            None,
+            None,
+            |_, _| Ok(None),
+        )
+        .unwrap();
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("Stale edit");
+    click(cx, "rem-save");
+    wait_for(&view, cx, |v| v.reminders[0].revision == 2);
+    view.read_with(cx, |v, app| {
+        assert_eq!(v.reminders[0].title, "Changed remotely");
+        assert!(
+            v.state
+                .status_message
+                .as_ref()
+                .unwrap()
+                .contains("记录已更新")
+        );
+        assert_eq!(v.search_input.read(app).text(), "Stale edit");
+    });
 }

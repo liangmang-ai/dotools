@@ -33,23 +33,22 @@ fn start(cx: &mut TestAppContext) -> (Entity<LauncherWindow>, &mut VisualTestCon
     (launcher, cx)
 }
 
-const ID: &str = "shortcut-docs-link";
-
 #[gpui::test]
 fn native_shortcut_edit_and_history_preserve_identity_and_add_revisions(cx: &mut TestAppContext) {
     let (launcher, cx) = start(cx);
     let service = launcher.read_with(cx, |v, _| v.service.clone());
+    let id = service.list_shortcuts_ui(false).unwrap().remove(0).id;
     click(cx, "edit-0");
     click(cx, "manage-field-2");
     cx.simulate_keystrokes("ctrl-a");
     cx.simulate_input("https://example.org/two");
     click(cx, "preview-edit");
-    assert_eq!(service.plugins.get_plugin(ID).unwrap().active_revision, 1);
+    assert_eq!(service.plugin_record_ui(&id).unwrap().active_revision, 1);
     confirm(&launcher, cx);
-    let record = service.plugins.get_plugin(ID).unwrap();
+    let record = service.plugin_record_ui(&id).unwrap();
     assert_eq!(record.active_revision, 2);
     assert_eq!(
-        service.plugins.current_manifest(&record).unwrap().action,
+        service.current_manifest_ui(&record).unwrap().action,
         Some(ActionSpec::OpenUrl {
             url: "https://example.org/two".into()
         })
@@ -64,10 +63,10 @@ fn native_shortcut_edit_and_history_preserve_identity_and_add_revisions(cx: &mut
     });
     click(cx, "restore-1");
     confirm(&launcher, cx);
-    let restored = service.plugins.get_plugin(ID).unwrap();
+    let restored = service.plugin_record_ui(&id).unwrap();
     assert_eq!(restored.active_revision, 3);
     assert_eq!(
-        service.plugins.current_manifest(&restored).unwrap().action,
+        service.current_manifest_ui(&restored).unwrap().action,
         Some(ActionSpec::OpenUrl {
             url: "https://example.org/one".into()
         })
@@ -78,7 +77,8 @@ fn native_shortcut_edit_and_history_preserve_identity_and_add_revisions(cx: &mut
 fn lock_toggle_trash_and_restore_require_confirmation(cx: &mut TestAppContext) {
     let (launcher, cx) = start(cx);
     let service = launcher.read_with(cx, |v, _| v.service.clone());
-    let current = || service.plugins.get_plugin(ID).unwrap();
+    let id = service.list_shortcuts_ui(false).unwrap().remove(0).id;
+    let current = || service.plugin_record_ui(&id).unwrap();
     click(cx, "lock-0");
     confirm(&launcher, cx);
     assert!(current().locked);
@@ -118,7 +118,8 @@ fn lock_toggle_trash_and_restore_require_confirmation(cx: &mut TestAppContext) {
 fn stale_confirmation_cannot_delete_a_new_or_locked_revision(cx: &mut TestAppContext) {
     let (launcher, cx) = start(cx);
     let service = launcher.read_with(cx, |v, _| v.service.clone());
-    let current = || service.plugins.get_plugin(ID).unwrap();
+    let id = service.list_shortcuts_ui(false).unwrap().remove(0).id;
+    let current = || service.plugin_record_ui(&id).unwrap();
     click(cx, "delete-0");
     service
         .manage_shortcut_ui(&current(), dotools_core::ShortcutChange::Toggle(false))
@@ -126,7 +127,7 @@ fn stale_confirmation_cannot_delete_a_new_or_locked_revision(cx: &mut TestAppCon
     confirm(&launcher, cx);
     assert_eq!(current().status, PluginStatus::Disabled);
     click(cx, "delete-0");
-    service.set_plugin_locked_ui(ID, true).unwrap();
+    service.set_plugin_locked_ui(&id, true).unwrap();
     confirm(&launcher, cx);
     assert!(current().locked);
     assert_eq!(current().status, PluginStatus::Disabled);
@@ -158,6 +159,7 @@ async fn manage_an_ai_created_shortcut_without_changing_its_origin(cx: &mut Test
         )
         .await
         .unwrap();
+    let id = service.list_shortcuts_ui(false).unwrap().remove(0).id;
     click(cx, "tab-shortcut");
     click(cx, "manage-shortcuts");
     click(cx, "edit-0");
@@ -165,13 +167,13 @@ async fn manage_an_ai_created_shortcut_without_changing_its_origin(cx: &mut Test
     cx.simulate_input("Help");
     click(cx, "preview-edit");
     confirm(&launcher, cx);
-    let record = service.plugins.get_plugin(ID).unwrap();
+    let record = service.plugin_record_ui(&id).unwrap();
     assert_eq!(record.origin, PluginOrigin::AiCreated);
     assert_eq!(record.name, "Help");
     click(cx, "delete-0");
     confirm(&launcher, cx);
     assert_eq!(
-        service.plugins.get_plugin(ID).unwrap().status,
+        service.plugin_record_ui(&id).unwrap().status,
         PluginStatus::Deleted
     );
 }

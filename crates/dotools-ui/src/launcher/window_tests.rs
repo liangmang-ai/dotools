@@ -74,11 +74,17 @@ impl PlatformActions for LaunchRecorder {
 }
 
 struct Fixture {
+    storage: Storage,
+    clipboard: Arc<MemoryClipboard>,
     launches: mpsc::Receiver<String>,
     runtime: tokio::runtime::Runtime,
     _profile: tempfile::TempDir,
 }
 impl gpui::Global for Fixture {}
+
+pub(super) fn fixture_storage(cx: &VisualTestContext) -> Storage {
+    cx.read(|app| app.global::<Fixture>().storage.clone())
+}
 
 pub(super) fn setup(cx: &mut TestAppContext) -> (Entity<LauncherWindow>, &mut VisualTestContext) {
     let profile = tempfile::tempdir().unwrap();
@@ -88,17 +94,21 @@ pub(super) fn setup(cx: &mut TestAppContext) -> (Entity<LauncherWindow>, &mut Vi
         .build()
         .unwrap();
     let (tx, launches) = mpsc::channel();
+    let storage = Storage::open(profile.path()).unwrap();
+    let clipboard = Arc::new(MemoryClipboard::default());
     let service = AppService::with_backends(
-        Storage::open(profile.path()).unwrap(),
+        storage.clone(),
         false,
         Arc::new(LaunchRecorder(tx)),
         Arc::new(NoopPlatformSearch),
         Arc::new(TestNotifications),
-        Arc::new(MemoryClipboard::default()),
+        clipboard.clone(),
     )
     .unwrap();
     let handle = runtime.handle().clone();
     cx.set_global(Fixture {
+        storage,
+        clipboard,
         launches,
         runtime,
         _profile: profile,
@@ -127,6 +137,7 @@ fn duplicate_names_show_distinct_sources_and_long_paths_keep_the_parent(cx: &mut
             .unwrap();
     });
     cx.simulate_input("notes");
+    settle_query(cx);
     launcher.read_with(cx, |view, _| {
         let items = &view.state.items;
         assert_eq!(items.len(), 2);
@@ -171,6 +182,7 @@ fn keyboard_navigation_activates_the_selected_result_and_hides(cx: &mut TestAppC
             .unwrap();
     });
     cx.simulate_input("note");
+    settle_query(cx);
     launcher.read_with(cx, |view, _| {
         assert_eq!(view.state.items.len(), 2);
         assert_eq!(view.state.selected_index, 0);
@@ -220,6 +232,7 @@ pub(super) fn wait_for(
 fn backspace_then_escape_clears_the_query_before_hiding(cx: &mut TestAppContext) {
     let (launcher, cx) = setup(cx);
     cx.simulate_input("note");
+    settle_query(cx);
     cx.simulate_keystrokes("backspace");
     launcher.read_with(cx, |view, cx| {
         assert_eq!(view.search_input.read(cx).text(), "not")
@@ -284,6 +297,7 @@ fn toggle_raises_an_inactive_pinned_window_then_hides_it_once_active(cx: &mut Te
     assert!(launcher.read_with(cx, |view, _| view.is_visible()));
     assert!(cx.update(|window, _| window.is_window_active()));
     cx.simulate_input("note");
+    settle_query(cx);
     launcher.read_with(cx, |view, cx| {
         assert_eq!(view.search_input.read(cx).text(), "note")
     });
@@ -296,14 +310,12 @@ fn toggle_raises_an_inactive_pinned_window_then_hides_it_once_active(cx: &mut Te
 #[gpui::test]
 fn clipboard_history_click_copies_and_requests_manual_paste(cx: &mut TestAppContext) {
     let (launcher, cx) = setup(cx);
-    let service = launcher.read_with(cx, |view, _| view.service.clone());
     let policy = dotools_protocol::ClipboardPolicy {
         enabled: true,
         min_free_disk_bytes: 0,
         ..Default::default()
     };
-    service
-        .storage
+    fixture_storage(cx)
         .record_text_clipboard(&policy, "a copied note", None)
         .unwrap()
         .unwrap();
@@ -312,7 +324,8 @@ fn clipboard_history_click_copies_and_requests_manual_paste(cx: &mut TestAppCont
     let row = cx.debug_bounds("cb-copy-0").unwrap().center();
     cx.simulate_click(row, Default::default());
     assert_eq!(
-        service.clipboard.read_text().unwrap().as_deref(),
+        cx.read(|app| app.global::<Fixture>().clipboard.read_text().unwrap())
+            .as_deref(),
         Some("a copied note")
     );
     launcher.read_with(cx, |view, _| {
@@ -364,6 +377,7 @@ fn pinned_success_and_failed_activation_keep_the_window_open(cx: &mut TestAppCon
             .unwrap();
     });
     cx.simulate_input("edit");
+    settle_query(cx);
     let pin = cx.debug_bounds("pin-window").unwrap().center();
     cx.simulate_click(pin, Default::default());
     cx.simulate_keystrokes("enter");
@@ -371,7 +385,7 @@ fn pinned_success_and_failed_activation_keep_the_window_open(cx: &mut TestAppCon
         view.state
             .status_message
             .as_deref()
-            .is_some_and(|s| s.starts_with("Launched"))
+            .is_some_and(|s| s.starts_with("已启动"))
     });
     assert!(launcher.read_with(cx, |view, _| view.is_visible()));
 
@@ -417,7 +431,7 @@ fn long_hide_restores_filtered_clipboard(cx: &mut TestAppContext) {
             ..Default::default()
         };
         for text in ["alpha", "beta"] {
-            v.service
+            cx.global::<Fixture>()
                 .storage
                 .record_text_clipboard(&policy, text, None)
                 .unwrap();
@@ -425,11 +439,12 @@ fn long_hide_restores_filtered_clipboard(cx: &mut TestAppContext) {
         v.switch_view(LauncherView::Clipboard, cx);
     });
     cx.simulate_input("beta");
+    settle_query(cx);
     assert_eq!(view.read_with(cx, |v, _| v.clipboard_items.len()), 1);
     reopen_after_long_hide(&view, cx);
     view.read_with(cx, |v, _| {
         assert_eq!(v.clipboard_items.len(), 1);
-        assert_eq!(v.clipboard_items[0].text_content.as_deref(), Some("beta"));
+        assert_eq!(v.clipboard_items[0].preview.as_deref(), Some("beta"));
     });
 }
 
@@ -438,13 +453,9 @@ async fn long_hide_reloads_reminders(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx);
     let service = view.read_with(cx, |v, _| v.service.clone());
     service
-        .reminders
-        .create_reminder(
-            None,
+        .create_reminder_ui(
             "Resume".into(),
-            None,
             dotools_protocol::ScheduleSpec::RelativeSeconds { delay_seconds: 600 },
-            None,
         )
         .await
         .unwrap();
@@ -465,7 +476,7 @@ fn long_hide_reloads_diagnostics(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn hotkey_conflict_offers_a_replacement_in_diagnostics(cx: &mut TestAppContext) {
-    use crate::tray::{DEFAULT_HOTKEY, HOTKEY_SETTING, HostShellHandles, HotkeyRegistrar};
+    use crate::tray::{DEFAULT_HOTKEY, HostShellHandles, HotkeyRegistrar};
     use global_hotkey::hotkey::HotKey;
     struct Conflict;
     impl HotkeyRegistrar for Conflict {
@@ -507,13 +518,7 @@ fn hotkey_conflict_offers_a_replacement_in_diagnostics(cx: &mut TestAppContext) 
     wait_for(&view, cx, |v| {
         v.diagnostics.as_ref().is_some_and(|d| d.hotkey_registered)
     });
-    let saved = view.read_with(cx, |v, _| {
-        v.service
-            .storage
-            .get_host_setting(HOTKEY_SETTING)
-            .unwrap()
-            .unwrap()
-    });
+    let saved = view.read_with(cx, |v, _| v.service.launcher_hotkey_ui().unwrap().unwrap());
     let mut restarted = HostShellHandles::with_registrar(Some(Box::new(Conflict)), &saved);
     assert_eq!(restarted.open_label(), "打开 DoTools (Ctrl+Shift+K)");
     assert!(restarted.change_hotkey("K", |_| true).is_err());
@@ -528,12 +533,7 @@ fn hotkey_conflict_offers_a_replacement_in_diagnostics(cx: &mut TestAppContext) 
         )
     });
     assert_eq!(
-        view.read_with(cx, |v, _| v
-            .service
-            .storage
-            .get_host_setting(HOTKEY_SETTING)
-            .unwrap()
-            .unwrap()),
+        view.read_with(cx, |v, _| v.service.launcher_hotkey_ui().unwrap().unwrap()),
         saved
     );
 }
@@ -579,4 +579,337 @@ fn first_reminder_offers_login_startup_without_enabling_it(cx: &mut TestAppConte
     view.update(cx, |v, cx| v.switch_view(LauncherView::Reminders, cx));
     wait_for(&view, cx, |v| !v.reminders.is_empty());
     assert!(cx.debug_bounds("login-enable").is_none());
+}
+
+#[gpui::test]
+async fn service_updates_pins_and_history_without_a_manual_refresh(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    let service = launcher.read_with(cx, |v, _| v.service.clone());
+    service
+        .index_discovered_apps(&[DiscoveredApp {
+            app_id: "notes".into(),
+            name: "Notes".into(),
+            path: "Notes".into(),
+            icon: None,
+            localized_name: None,
+        }])
+        .unwrap();
+    let item = service.search_local("notes", 9).unwrap().remove(0);
+    service.set_item_pinned_ui(&item, true).unwrap();
+    assert!(
+        service
+            .search_local("", 9)
+            .unwrap()
+            .iter()
+            .any(|i| i.id == item.id && i.pinned)
+    );
+    service.set_item_pinned_ui(&item, false).unwrap();
+    assert!(!service.search_local("notes", 9).unwrap()[0].pinned);
+    service.activate_ui_item(&item, "", false).await.unwrap();
+    assert!(
+        service
+            .search_local("", 9)
+            .unwrap()
+            .iter()
+            .any(|i| i.id == item.id)
+    );
+    service.remove_history_ui(&item.id.0).unwrap();
+    assert!(
+        !service
+            .search_local("", 9)
+            .unwrap()
+            .iter()
+            .any(|i| i.id == item.id)
+    );
+}
+
+#[gpui::test]
+fn held_enter_repeated_submits_and_double_clicks_do_not_relaunch(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    launcher.update(cx, |view, _| {
+        view.window_pinned = true;
+        view.service
+            .index_discovered_apps(&[DiscoveredApp {
+                app_id: "Note".into(),
+                name: "Note".into(),
+                localized_name: None,
+                path: "Note".into(),
+                icon: None,
+            }])
+            .unwrap();
+    });
+    cx.simulate_input("note");
+    settle_query(cx);
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        is_held: true,
+        prefer_character_input: false,
+    });
+    assert!(launcher.read_with(cx, |v, _| v.activating.is_empty()));
+    cx.simulate_keystrokes("enter enter enter");
+    wait_for(&launcher, cx, |v| v.activating.is_empty());
+    cx.read(|app| assert_eq!(app.global::<Fixture>().launches.try_iter().count(), 1));
+    let position = cx.debug_bounds("search-row-0").unwrap().center();
+    cx.simulate_click(position, Default::default());
+    wait_for(&launcher, cx, |v| v.activating.is_empty());
+    cx.simulate_event(gpui::MouseDownEvent {
+        position,
+        click_count: 2,
+        ..Default::default()
+    });
+    cx.simulate_event(gpui::MouseUpEvent {
+        position,
+        click_count: 2,
+        ..Default::default()
+    });
+    wait_for(&launcher, cx, |v| v.activating.is_empty());
+    cx.read(|app| assert_eq!(app.global::<Fixture>().launches.try_iter().count(), 1));
+}
+
+#[gpui::test]
+fn transient_results_never_offer_or_accept_pinning(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    for query in ["=12*34", "uuid"] {
+        cx.simulate_input(query);
+        settle_query(cx);
+        cx.simulate_keystrokes("tab");
+        assert!(cx.debug_bounds("act-pin").is_none());
+        view.read_with(cx, |v, _| {
+            let item = v.state.selected_item().unwrap();
+            assert!(v.service.set_item_pinned_ui(item, true).is_err());
+            assert!(!v.state.actions_panel_open);
+        });
+        cx.simulate_keystrokes("escape");
+    }
+    assert!(fixture_storage(cx).list_pinned_items().unwrap().is_empty());
+}
+
+#[gpui::test]
+fn old_calculator_pins_are_excluded_when_reloading_the_index(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let storage = fixture_storage(cx);
+    let service = view.read_with(cx, |v, _| v.service.clone());
+    let item = service.search_local("=12*34", 9).unwrap().remove(0);
+    storage
+        .pin_item(
+            &item.id,
+            item.kind,
+            &item.title,
+            item.subtitle.as_deref(),
+            &item.target,
+        )
+        .unwrap();
+    assert_eq!(storage.list_pinned_items().unwrap().len(), 1);
+    service.remove_history_ui(&item.id.0).unwrap();
+    assert!(
+        !service
+            .search_local("", 9)
+            .unwrap()
+            .iter()
+            .any(|row| row.id == item.id)
+    );
+}
+
+#[gpui::test]
+fn invalid_form_and_long_status_keep_localized_keys_visible(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    view.update(cx, |v, cx| {
+        v.switch_view(LauncherView::QuickShortcutForm, cx)
+    });
+    cx.simulate_keystrokes("enter");
+    view.read_with(cx, |v, _| {
+        assert!(
+            v.state
+                .status_message
+                .as_ref()
+                .unwrap()
+                .contains("请填写名称")
+        )
+    });
+    view.update(cx, |v, cx| {
+        v.switch_view(LauncherView::Search, cx);
+        v.state.status_message = Some("长错误消息\n".repeat(500));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let footer = cx.debug_bounds("status-bar").unwrap();
+    let message = cx.debug_bounds("footer-message").unwrap();
+    let keys = cx.debug_bounds("footer-keys").unwrap();
+    assert!(message.right() <= keys.left());
+    assert!(keys.right() <= footer.right() && keys.bottom() <= footer.bottom());
+    assert!(footer.bottom() <= px(480.));
+    let expected = if cfg!(target_os = "macos") {
+        "⌘1"
+    } else {
+        "Ctrl+1"
+    };
+    assert_eq!(crate::labels::quick_key("1"), expected);
+    assert!(crate::labels::footer(LauncherView::Search).contains(expected));
+}
+
+#[gpui::test]
+fn tab_shortcuts_walk_fields_and_restore_queries(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    cx.simulate_input("query");
+    cx.simulate_keystrokes("ctrl-shift-tab ctrl-shift-tab");
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.view),
+        LauncherView::QuickShortcutForm
+    );
+    cx.simulate_input("Name");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("keyword");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("https://example.org");
+    cx.simulate_keystrokes("shift-tab");
+    view.read_with(cx, |v, app| {
+        assert_eq!(v.search_input.read(app).text(), "keyword");
+        assert_eq!(v.state.shortcut_form.name, "Name");
+        assert_eq!(v.state.shortcut_form.url, "https://example.org");
+    });
+    cx.simulate_keystrokes("ctrl-tab ctrl-tab");
+    view.read_with(cx, |v, app| {
+        assert_eq!(v.state.view, LauncherView::Search);
+        assert_eq!(v.search_input.read(app).text(), "query");
+    });
+}
+
+#[gpui::test]
+fn keyboard_copy_and_reminder_confirmation_do_not_launch_search_results(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let policy = dotools_protocol::ClipboardPolicy {
+        enabled: true,
+        min_free_disk_bytes: 0,
+        ..Default::default()
+    };
+    for text in ["alpha", "beta"] {
+        fixture_storage(cx)
+            .record_text_clipboard(&policy, text, None)
+            .unwrap();
+    }
+    cx.simulate_keystrokes("ctrl-tab");
+    // The new tab must be populated before navigation can target a visible row.
+    assert!(cx.debug_bounds("cb-copy-0").is_some());
+    cx.simulate_keystrokes("up enter");
+    let expected = view.read_with(cx, |v, _| v.clipboard_items.last().unwrap().preview.clone());
+    cx.read(|app| {
+        assert_eq!(
+            app.global::<Fixture>().clipboard.read_text().unwrap(),
+            expected
+        )
+    });
+    cx.simulate_keystrokes("ctrl-tab");
+    cx.simulate_input("Dinner");
+    cx.simulate_keystrokes("enter");
+    wait_for(&view, cx, |v| v.reminders.len() == 1);
+    cx.simulate_keystrokes("down enter enter");
+    view.read_with(cx, |v, _| {
+        assert!(v.pending_removal.is_some());
+        assert_eq!(v.reminders.len(), 1);
+    });
+    cx.simulate_keystrokes("ctrl-enter");
+    wait_for(&view, cx, |v| v.reminders.is_empty());
+    cx.read(|app| assert!(app.global::<Fixture>().launches.try_recv().is_err()));
+}
+
+pub(super) fn settle_query(cx: &mut VisualTestContext) {
+    cx.executor().advance_clock(Duration::from_millis(50));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn search_debounce_supersedes_prior_input_and_prevents_stale_activation(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    cx.simulate_input("=1+2");
+    assert!(view.read_with(cx, |v, _| v.state.items.is_empty()));
+    cx.executor().advance_clock(Duration::from_millis(15));
+    cx.simulate_input("0");
+    cx.executor().advance_clock(Duration::from_millis(15));
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |v, _| v.state.items.is_empty()));
+    cx.executor().advance_clock(Duration::from_millis(100));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert!(v.state.items[0].title.contains("21")));
+    cx.simulate_input("1");
+    cx.simulate_keystrokes("enter");
+    assert!(view.read_with(cx, |v, _| v.state.items.is_empty()
+        && v.activating.is_empty()));
+    cx.simulate_keystrokes("ctrl-tab");
+    cx.executor().advance_clock(Duration::from_millis(100));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(v.state.items.is_empty() && v.state.view == LauncherView::Clipboard)
+    });
+}
+
+#[gpui::test]
+fn clipboard_filters_the_full_body_but_only_copies_by_current_id(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let storage = fixture_storage(cx);
+    let policy = dotools_protocol::ClipboardPolicy {
+        enabled: true,
+        min_free_disk_bytes: 0,
+        ..Default::default()
+    };
+    let long = format!("{}tail-token", "界🙂".repeat(20000));
+    let id = storage
+        .record_text_clipboard(&policy, &long, None)
+        .unwrap()
+        .unwrap()
+        .id;
+    storage
+        .record_text_clipboard(&policy, "unrelated", None)
+        .unwrap();
+    cx.simulate_keystrokes("ctrl-tab");
+    cx.simulate_input("unrelated");
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("TAIL-token");
+    cx.executor().advance_clock(Duration::from_millis(100));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.clipboard_total, 1);
+        let item = &v.clipboard_items[0];
+        assert_eq!(item.id, id);
+        assert_eq!(item.preview.as_ref().unwrap().chars().count(), 128);
+    });
+    let row = cx.debug_bounds("cb-copy-0").unwrap().center();
+    cx.simulate_click(row, Default::default());
+    cx.read(|app| {
+        assert_eq!(
+            app.global::<Fixture>()
+                .clipboard
+                .read_text()
+                .unwrap()
+                .as_deref(),
+            Some(long.as_str())
+        )
+    });
+    storage.delete_clipboard_entry(&id).unwrap();
+    cx.simulate_click(row, Default::default());
+    view.read_with(cx, |v, _| {
+        assert!(v.state.status_message.as_ref().unwrap().contains("失败"))
+    });
+}
+
+#[gpui::test]
+fn reveal_resyncs_layout_after_the_platform_restores_initial_bounds(cx: &mut TestAppContext) {
+    use gpui::{AppContext, px, size};
+    let (_view, cx) = setup(cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let desired = size(px(660.), px(440.));
+    cx.update(|window, app| {
+        // The Windows backend enqueues its initial placement on first activation.
+        // TestWindow::resize changes the native size without a callback, just
+        // like a synchronous SetWindowPos inside an existing window update.
+        let handle = window.window_handle();
+        app.spawn(async move |app| {
+            app.update_window(handle, |_, win, _| win.resize(desired))
+                .unwrap();
+        })
+        .detach();
+        crate::show_native_window(window, app);
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.update(|win, _| win.viewport_size()), desired);
 }

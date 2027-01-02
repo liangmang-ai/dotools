@@ -469,7 +469,7 @@ fn run_host(
                         if let Err(e) = svc.expire_approvals() {
                             tracing::warn!("approval expiry failed: {e}");
                         }
-                        if let Err(e) = svc.reminders.reconcile_due(chrono::Utc::now()).await {
+                        if let Err(e) = svc.reconcile_reminders(chrono::Utc::now()).await {
                             tracing::warn!("reminder reconcile error: {e}");
                         }
                     }

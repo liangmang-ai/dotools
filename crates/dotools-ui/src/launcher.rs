@@ -1,13 +1,14 @@
 use crate::input::{InputChanged, SearchInputView};
+use crate::labels;
 use crate::login::LoginState;
 use crate::state::{EscOutcome, LauncherState, LauncherView, LifecycleTier};
 use dotools_core::{
-    AppService, ClientGrantField, McpClientAccess, McpClientInstallState, McpClientStatus,
-    McpClientTarget, McpWriteGuardStatus,
+    AppService, ClientGrantField, ClipboardPreview, McpClientAccess, McpClientInstallState,
+    McpClientStatus, McpClientTarget, McpWriteGuardStatus,
 };
 use dotools_protocol::{
-    ApprovalRecord, ClipboardEntry, DiagnosticReport, ItemKind, NotificationPermissionStatus,
-    OperationStatus, ReminderDefinition, ReminderDefinitionStatus, ScheduleSpec, SearchItem,
+    ApprovalRecord, DiagnosticReport, ItemKind, NotificationPermissionStatus, OperationStatus,
+    ReminderDefinition, ReminderDefinitionStatus, ScheduleSpec, SearchItem,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -31,7 +32,6 @@ mod mcp_tests;
 
 const MAX_VISIBLE_SEARCH_ITEMS: usize = 9;
 const CLIPBOARD_PAGE_SIZE: usize = 30;
-const LOGIN_PROMPT_DISMISSED: &str = "launcher.dismissed-login-prompt";
 const HOTKEY_NOTIFICATION_TAG: &str = "hotkey-conflict";
 const APPROVAL_NOTIFICATION_TAG: &str = "approvals";
 
@@ -42,7 +42,13 @@ mod list_tests;
 
 mod approval_details;
 mod management;
+mod navigation;
+mod pairing;
+mod queries;
+mod reminder_details;
+mod removals;
 use approval_details::ApprovalDisplayItem;
+use removals::Removal;
 
 // The self-reported label can be arbitrarily long. Keep the host-issued ID
 // and time in a separate element so truncation never hides either one.
@@ -79,6 +85,7 @@ pub struct LauncherWindow {
     _activation_sub: Subscription,
     window_pinned: bool,
     activation_epoch: u64,
+    activating: HashSet<dotools_protocol::ItemId>,
     state: LauncherState,
     tab_inputs: HashMap<LauncherView, String>,
     reminder_busy: bool,
@@ -87,10 +94,17 @@ pub struct LauncherWindow {
     search_scroll: gpui::ScrollHandle,
     clipboard_scroll: gpui::ScrollHandle,
     trim_task: Option<gpui::Task<()>>,
-    clipboard_items: Vec<ClipboardEntry>,
+    navigation: navigation::ListNavigation,
+    pending_removal: Option<Removal>,
+    queries: queries::Queries,
+    clipboard_items: Vec<ClipboardPreview>,
+    clipboard_enabled: bool,
     clipboard_offset: usize,
     clipboard_total: usize,
     reminders: Vec<ReminderDefinition>,
+    reminder_info: HashMap<String, String>,
+    reminder_editor: Option<reminder_details::Editor>,
+    reminder_refresh: u64,
     reminder_perm: NotificationPermissionStatus,
     approvals: Vec<ApprovalDisplayItem>,
     new_shortcut: Option<dotools_protocol::PluginRecord>,
@@ -98,6 +112,8 @@ pub struct LauncherWindow {
     _approval_watcher: gpui::Task<()>,
     mcp_clients: Vec<McpClientStatus>,
     mcp_grants: Vec<McpClientAccess>,
+    mcp_pairing: Option<String>,
+    mcp_pairing_busy: bool,
     mcp_guard: McpWriteGuardStatus,
     mcp_refresh_epoch: u64,
     mcp_guard_epoch: u64,
@@ -110,6 +126,8 @@ pub struct LauncherWindow {
     login_state: LoginState,
     login_prompt: bool,
     diagnostics: Option<DiagnosticReport>,
+    recent_runs: Vec<String>,
+    audit_entries: Vec<String>,
 }
 
 impl LauncherWindow {
@@ -167,7 +185,8 @@ impl LauncherWindow {
         }
         let mcp_guard = service.mcp_write_guard();
         let mut this = Self {
-            new_shortcut: service.plugins.take_new_shortcut_internal(),
+            clipboard_enabled: service.clipboard_policy().enabled,
+            new_shortcut: service.take_new_shortcut_ui(),
             service,
             tokio,
             search_input,
@@ -175,6 +194,7 @@ impl LauncherWindow {
             _activation_sub: activation_sub,
             window_pinned: false,
             activation_epoch: 0,
+            activating: HashSet::new(),
             state: LauncherState::default(),
             tab_inputs: HashMap::new(),
             reminder_busy: false,
@@ -183,16 +203,24 @@ impl LauncherWindow {
             search_scroll: gpui::ScrollHandle::new(),
             clipboard_scroll: gpui::ScrollHandle::new(),
             trim_task: None,
+            navigation: Default::default(),
+            pending_removal: None,
+            queries: Default::default(),
             clipboard_items: Vec::new(),
             clipboard_offset: 0,
             clipboard_total: 0,
             reminders: Vec::new(),
+            reminder_info: HashMap::new(),
+            reminder_editor: None,
+            reminder_refresh: 0,
             reminder_perm: NotificationPermissionStatus::NotDetermined,
             approvals: Vec::new(),
             approval_cooldown: false,
             _approval_watcher: approval_watcher,
             mcp_clients: Vec::new(),
             mcp_grants: Vec::new(),
+            mcp_pairing: None,
+            mcp_pairing_busy: false,
             mcp_guard,
             mcp_refresh_epoch: 0,
             mcp_guard_epoch: 0,
@@ -205,8 +233,10 @@ impl LauncherWindow {
             login_state: LoginState::Unavailable("登录项不可用"),
             login_prompt: false,
             diagnostics: None,
+            recent_runs: Vec::new(),
+            audit_entries: Vec::new(),
         };
-        this.refresh_search("");
+        this.refresh_search(cx);
         this.refresh_approvals();
         this.update_approval_badge(cx);
         if cx
@@ -251,6 +281,9 @@ impl LauncherWindow {
     }
 
     pub fn on_window_hidden(&mut self, cx: &mut Context<Self>) {
+        self.queries.cancel();
+        self.navigation.clear();
+        self.pending_removal = None;
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
         self.state.on_hide(Instant::now());
         // Arm one timer per hide, including Escape. Showing the window drops
@@ -269,16 +302,29 @@ impl LauncherWindow {
         if self.state.tick_lifecycle(Instant::now()) {
             self.clipboard_items.clear();
             self.reminders.clear();
+            self.reminder_info.clear();
+            self.reminder_refresh = self.reminder_refresh.wrapping_add(1);
             self.mcp_clients.clear();
             self.mcp_grants.clear();
             self.diagnostics = None;
+            self.recent_runs.clear();
+            self.audit_entries.clear();
             cx.notify();
         }
     }
 
     fn on_query_updated(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.navigation.clear();
+        self.pending_removal = None;
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
         self.state.on_query_changed();
+        if self.state.view == LauncherView::Reminders
+            && let Some(editor) = self.reminder_editor.as_mut()
+        {
+            editor.change(query);
+            cx.notify();
+            return;
+        }
         if self.state.view == LauncherView::Shortcuts && self.shortcuts.set_field(query) {
             cx.notify();
             return;
@@ -287,8 +333,9 @@ impl LauncherWindow {
             self.tab_inputs.insert(self.state.view, query.to_owned());
         }
         match self.state.view {
-            LauncherView::Search => self.refresh_search(query),
-            LauncherView::Clipboard => self.refresh_clipboard(Some(query)),
+            LauncherView::Search | LauncherView::Clipboard => {
+                self.request_results(query.to_owned(), 0, true, cx)
+            }
             LauncherView::QuickShortcutForm => match self.state.shortcut_form.active_field {
                 0 => self.state.shortcut_form.name = query.to_string(),
                 1 => self.state.shortcut_form.keyword = query.to_string(),
@@ -299,72 +346,52 @@ impl LauncherWindow {
         cx.notify();
     }
 
-    fn refresh_search(&mut self, query: &str) {
-        match self.service.search_local(query, MAX_VISIBLE_SEARCH_ITEMS) {
-            Ok(items) => {
-                self.state.set_results(items);
-                self.search_scroll.scroll_to_item(self.state.selected_index);
-            }
-            Err(e) => self.state.status_message = Some(format!("搜索失败: {}", e.message)),
-        }
-    }
-
-    fn refresh_clipboard(&mut self, query: Option<&str>) {
-        self.load_clipboard_page(query, 0);
-    }
-
-    fn load_clipboard_page(&mut self, query: Option<&str>, offset: usize) {
-        match self
-            .service
-            .clipboard_page_ui(query, offset, CLIPBOARD_PAGE_SIZE)
-        {
-            Ok((items, total)) => {
-                if offset > 0 && offset >= total {
-                    self.load_clipboard_page(query, 0);
-                    return;
-                }
-                self.clipboard_items = items;
-                self.clipboard_offset = offset;
-                self.clipboard_total = total;
-                self.clipboard_scroll.scroll_to_top_of_item(0);
-            }
-            Err(e) => self.state.status_message = Some(format!("读取剪贴板失败: {}", e.message)),
-        }
-    }
-
     /// Non-blocking async refresh via Tokio + GPUI `cx.spawn` (fixes P1-04).
-    fn refresh_reminders_async(&self, cx: &mut Context<Self>) {
+    fn refresh_reminders_async(&mut self, cx: &mut Context<Self>) {
+        self.reminder_refresh = self.reminder_refresh.wrapping_add(1);
+        let generation = self.reminder_refresh;
         let svc = self.service.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio.spawn(async move {
-            let res = svc.reminders.list_reminders(true).await;
+            let res = svc
+                .list_reminders_ui()
+                .await
+                .map(|(mut defs, events, perm)| {
+                    defs.retain(|def| {
+                        matches!(
+                            def.status,
+                            ReminderDefinitionStatus::Enabled
+                                | ReminderDefinitionStatus::Failed
+                                | ReminderDefinitionStatus::Completed
+                        )
+                    });
+                    defs.sort_by_key(|def| def.status == ReminderDefinitionStatus::Completed);
+                    let info = reminder_details::descriptions(&defs, &events);
+                    (defs, info, perm)
+                });
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
             if let Ok(result) = rx.await {
                 let _ = this.update(cx, |this, cx| {
+                    if generation != this.reminder_refresh {
+                        return;
+                    }
                     match result {
-                        Ok((mut defs, _, perm)) => {
-                            defs.retain(|rem| {
-                                matches!(
-                                    rem.status,
-                                    ReminderDefinitionStatus::Enabled
-                                        | ReminderDefinitionStatus::Failed
-                                )
-                            });
+                        Ok((defs, info, perm)) => {
+                            this.reminder_info = info;
                             this.reminders = defs;
                             this.reminder_perm = perm;
-                            this.login_prompt = !this.reminders.is_empty()
+                            this.login_prompt = this
+                                .reminders
+                                .iter()
+                                .any(|def| def.status == ReminderDefinitionStatus::Enabled)
                                 && this.login_state == LoginState::Disabled
-                                && matches!(
-                                    this.service
-                                        .storage
-                                        .get_host_setting(LOGIN_PROMPT_DISMISSED),
-                                    Ok(None)
-                                );
+                                && matches!(this.service.login_prompt_dismissed_ui(), Ok(false));
                         }
                         Err(e) => {
-                            this.state.status_message = Some(format!("读取提醒失败: {}", e.message))
+                            this.state.status_message =
+                                Some(format!("读取提醒失败: {}", labels::error(&e)))
                         }
                     }
                     cx.notify();
@@ -388,11 +415,10 @@ impl LauncherWindow {
 
     fn on_approval_change(&mut self, cx: &mut Context<Self>) {
         if self.new_shortcut.is_none() {
-            self.new_shortcut = self.service.plugins.take_new_shortcut_internal();
+            self.new_shortcut = self.service.take_new_shortcut_ui();
         }
         if self.new_shortcut.is_some() && self.state.view == LauncherView::Search {
-            let query = self.search_input.read(cx).text().to_owned();
-            self.refresh_search(&query);
+            self.refresh_search(cx);
         }
         let previous: HashMap<_, _> = self
             .approvals
@@ -435,8 +461,17 @@ impl LauncherWindow {
             }
             Err(e) => {
                 self.approvals.clear();
-                self.state.status_message = Some(format!("读取审批列表失败: {}", e.message));
+                self.state.status_message =
+                    Some(format!("读取审批列表失败: {}", labels::error(&e)));
             }
+        }
+        if self.navigation.review.as_ref().is_some_and(|id| {
+            !self
+                .approvals
+                .iter()
+                .any(|item| &item.record.operation_id == id)
+        }) {
+            self.navigation.clear();
         }
     }
 
@@ -445,16 +480,27 @@ impl LauncherWindow {
         let svc = self.service.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio.spawn(async move {
-            let res = svc.diagnostics_report().await;
+            let res = svc.diagnostics_report().await.and_then(|d| {
+                Ok((
+                    d,
+                    svc.recent_plugin_runs_ui()?,
+                    svc.recent_audit_entries_ui()?,
+                ))
+            });
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
             if let Ok(result) = rx.await {
                 let _ = this.update(cx, |this, cx| {
                     match result {
-                        Ok(rep) => this.diagnostics = Some(rep),
+                        Ok((rep, runs, entries)) => {
+                            this.diagnostics = Some(rep);
+                            this.recent_runs = runs;
+                            this.audit_entries = entries;
+                        }
                         Err(e) => {
-                            this.state.status_message = Some(format!("读取诊断失败: {}", e.message))
+                            this.state.status_message =
+                                Some(format!("读取诊断失败: {}", labels::error(&e)))
                         }
                     }
                     cx.notify();
@@ -501,7 +547,7 @@ impl LauncherWindow {
                         Ok(list) => this.mcp_clients = list,
                         Err(e) => {
                             this.state.status_message =
-                                Some(format!("检测 AI 客户端失败: {}", e.message));
+                                Some(format!("检测 AI 客户端失败: {}", labels::error(&e)));
                         }
                     }
                     if grants_were_idle
@@ -512,7 +558,7 @@ impl LauncherWindow {
                             Ok(list) => this.mcp_grants = list,
                             Err(e) => {
                                 this.state.status_message =
-                                    Some(format!("读取 MCP 权限失败: {}", e.message));
+                                    Some(format!("读取 MCP 权限失败: {}", labels::error(&e)));
                             }
                         }
                     }
@@ -565,7 +611,7 @@ impl LauncherWindow {
                         }
                         Err(e) => {
                             this.state.status_message =
-                                Some(format!("切换 MCP 只读保护失败: {}", e.message));
+                                Some(format!("切换 MCP 只读保护失败: {}", labels::error(&e)));
                         }
                     }
                     cx.notify();
@@ -611,7 +657,7 @@ impl LauncherWindow {
                             this.state.status_message = Some(format!(
                                 "写入 {} 配置失败: {}",
                                 target.display_name(),
-                                e.message
+                                labels::error(&e)
                             ));
                         }
                     }
@@ -649,7 +695,7 @@ impl LauncherWindow {
                             this.state.status_message = Some(format!(
                                 "移除 {} 配置失败: {}",
                                 target.display_name(),
-                                e.message
+                                labels::error(&e)
                             ));
                         }
                     }
@@ -677,7 +723,7 @@ impl LauncherWindow {
                         }
                         Err(e) => {
                             this.state.status_message =
-                                Some(format!("复制配置失败: {}", e.message));
+                                Some(format!("复制配置失败: {}", labels::error(&e)));
                         }
                     }
                     cx.notify();
@@ -694,6 +740,9 @@ impl LauncherWindow {
         next_enabled: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.mcp_pairing_busy {
+            return;
+        }
         let key = (client_id.clone(), field);
         // Serialize overlapping clicks on the exact same (client_id, field) so two SQLite writes
         // to the same boolean cannot commit out of order, while sibling fields remain concurrent.
@@ -743,7 +792,7 @@ impl LauncherWindow {
                         }
                         Err(e) => {
                             this.state.status_message =
-                                Some(format!("保存客户端权限失败: {}", e.message));
+                                Some(format!("保存客户端权限失败: {}", labels::error(&e)));
                         }
                     }
                     cx.notify();
@@ -755,7 +804,11 @@ impl LauncherWindow {
 
     fn restore_tab_input(&self, cx: &mut Context<Self>) {
         let form = &self.state.shortcut_form;
-        let value = if self.state.view == LauncherView::Shortcuts
+        let value = if self.state.view == LauncherView::Reminders
+            && let Some(editor) = &self.reminder_editor
+        {
+            editor.input().1.to_owned()
+        } else if self.state.view == LauncherView::Shortcuts
             && let Some(text) = self.shortcuts.input_value()
         {
             text
@@ -772,12 +825,36 @@ impl LauncherWindow {
                 .unwrap_or_default()
         };
         self.search_input.update(cx, |input, cx| {
-            input.buffer.set_text(value.replace(['\r', '\n'], " "));
-            cx.notify();
+            input.accessible_role = if matches!(
+                self.state.view,
+                LauncherView::Search | LauncherView::Clipboard
+            ) {
+                gpui::Role::SearchInput
+            } else {
+                gpui::Role::TextInput
+            };
+            input.accessible_label = match self.state.view {
+                LauncherView::Search => "搜索",
+                LauncherView::Clipboard => "筛选剪贴板",
+                LauncherView::Reminders => self
+                    .reminder_editor
+                    .as_ref()
+                    .map_or("提醒标题", |editor| editor.input().0),
+                LauncherView::QuickShortcutForm => {
+                    ["指令名称", "触发关键词", "目标网址"][form.active_field.min(2)]
+                }
+                LauncherView::Shortcuts => "快捷指令",
+                LauncherView::Diagnostics => "快捷键",
+                _ => "输入",
+            };
+            input.restore_draft(value.replace(['\r', '\n'], " "), cx);
         });
     }
 
     pub fn switch_view(&mut self, view: LauncherView, cx: &mut Context<Self>) {
+        self.queries.cancel();
+        self.navigation.clear();
+        self.pending_removal = None;
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
         if self.state.view != view {
             self.state.view = view;
@@ -809,13 +886,9 @@ impl LauncherWindow {
         }
         match self.state.view {
             LauncherView::Search => {
-                let q = self.search_input.read(cx).text().to_string();
-                self.refresh_search(&q);
+                self.refresh_search(cx);
             }
-            LauncherView::Clipboard => {
-                let q = self.search_input.read(cx).text().to_string();
-                self.load_clipboard_page(Some(&q), self.clipboard_offset);
-            }
+            LauncherView::Clipboard => self.refresh_clipboard(cx),
             LauncherView::Reminders => self.refresh_reminders_async(cx),
             LauncherView::Mcp => self.refresh_mcp_state_async(cx),
             LauncherView::Diagnostics => self.refresh_diagnostics_async(cx),
@@ -826,12 +899,22 @@ impl LauncherWindow {
 
     /// Non-blocking item activation off GPUI UI thread (fixes P1-04).
     fn activate_item(&mut self, item: SearchItem, cx: &mut Context<Self>) {
+        let id = item.id.clone();
+        if !self.is_visible()
+            || self.state.view != LauncherView::Search
+            || self.queries.pending
+            || !self.activating.insert(id.clone())
+        {
+            return;
+        }
         // A late completion must not dismiss a new query or a reopened window.
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
         let epoch = self.activation_epoch;
         let input = self.search_input.read(cx).text().to_string();
         let svc = self.service.clone();
-        self.state.status_message = Some(format!("正在执行 {}…", item.title));
+        let title = item.title.clone();
+        let kind = item.kind;
+        self.state.status_message = Some(format!("正在执行 {title}…"));
         cx.notify();
 
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -840,27 +923,29 @@ impl LauncherWindow {
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(result) = rx.await {
-                let _ = this.update_in(cx, |this, window, cx| {
-                    if this.activation_epoch != epoch {
-                        return;
-                    }
-                    match result {
-                        Ok(res) => {
-                            this.state.status_message = Some(res.message);
-                            let q = this.search_input.read(cx).text().to_string();
-                            this.refresh_search(&q);
-                            if res.outcome == dotools_protocol::ExecutionOutcome::Succeeded {
-                                this.auto_hide(window, cx);
-                            }
-                        }
-                        Err(e) => {
-                            this.state.status_message = Some(format!("执行失败: {}", e.message));
+            let result = rx.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.activating.remove(&id);
+                if this.activation_epoch != epoch {
+                    return;
+                }
+                match result {
+                    Ok(Ok(res)) => {
+                        this.state.status_message =
+                            Some(labels::activation(kind, &title, res.outcome, &res.message));
+                        this.refresh_search(cx);
+                        if res.outcome == dotools_protocol::ExecutionOutcome::Succeeded {
+                            this.auto_hide(window, cx);
                         }
                     }
-                    cx.notify();
-                });
-            }
+                    Err(_) => this.state.status_message = Some("执行任务已中断".into()),
+                    Ok(Err(e)) => {
+                        this.state.status_message =
+                            Some(format!("执行失败: {}", labels::error(&e)));
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -869,25 +954,9 @@ impl LauncherWindow {
         let Some(item) = self.state.selected_item().cloned() else {
             return;
         };
-        let res = if item.pinned {
-            self.service.storage.unpin_item(&item.id.0)
-        } else {
-            self.service
-                .storage
-                .pin_item(
-                    &item.id,
-                    item.kind,
-                    &item.title,
-                    item.subtitle.as_deref(),
-                    &item.target,
-                )
-                .map(|_| ())
-        };
-        match res {
+        match self.service.set_item_pinned_ui(&item, !item.pinned) {
             Ok(()) => {
-                let _ = self.service.refresh_index_from_storage();
-                let q = self.search_input.read(cx).text().to_string();
-                self.refresh_search(&q);
+                self.refresh_search(cx);
                 self.state.actions_panel_open = false;
                 self.state.status_message = Some(if item.pinned {
                     format!("已取消置顶: {}", item.title)
@@ -895,7 +964,9 @@ impl LauncherWindow {
                     format!("已置顶: {}", item.title)
                 });
             }
-            Err(e) => self.state.status_message = Some(format!("置顶操作失败: {}", e.message)),
+            Err(e) => {
+                self.state.status_message = Some(format!("置顶操作失败: {}", labels::error(&e)))
+            }
         }
         cx.notify();
     }
@@ -904,15 +975,15 @@ impl LauncherWindow {
         let Some(item) = self.state.selected_item().cloned() else {
             return;
         };
-        match self.service.storage.remove_history_entry(&item.id.0) {
+        match self.service.remove_history_ui(&item.id.0) {
             Ok(_) => {
-                let _ = self.service.refresh_index_from_storage();
-                let q = self.search_input.read(cx).text().to_string();
-                self.refresh_search(&q);
+                self.refresh_search(cx);
                 self.state.actions_panel_open = false;
                 self.state.status_message = Some(format!("已从最近历史移除: {}", item.title));
             }
-            Err(e) => self.state.status_message = Some(format!("移除历史失败: {}", e.message)),
+            Err(e) => {
+                self.state.status_message = Some(format!("移除历史失败: {}", labels::error(&e)))
+            }
         }
         cx.notify();
     }
@@ -949,14 +1020,18 @@ impl LauncherWindow {
                         format!("审批已过期，未能生效: {}", rec.operation_id)
                     }
                     OperationStatus::Cancelled => format!("审批已被取消: {}", rec.operation_id),
-                    other => format!("操作 {} 状态: {:?}", rec.operation_id, other),
+                    OperationStatus::PendingApproval => "等待审批".into(),
+                    OperationStatus::Running => "正在执行".into(),
+                    OperationStatus::Cancelling => "正在取消，等待执行结果".into(),
+                    OperationStatus::HandoverRequired => "需要手动完成操作".into(),
+                    OperationStatus::Failed => "操作失败，请查看诊断信息".into(),
+                    OperationStatus::OutcomeUnknown => "结果未确认，请先检查执行状态再重试".into(),
                 });
                 self.refresh_approvals();
-                let q = self.search_input.read(cx).text().to_string();
-                self.refresh_search(&q);
+                self.refresh_search(cx);
             }
             Err(e) => {
-                self.state.status_message = Some(format!("审批操作失败: {}", e.message));
+                self.state.status_message = Some(format!("审批操作失败: {}", labels::error(&e)));
             }
         }
         cx.notify();
@@ -967,6 +1042,7 @@ impl LauncherWindow {
         policy.enabled = !policy.enabled;
         match self.service.set_clipboard_policy(policy.clone()) {
             Ok(()) => {
+                self.clipboard_enabled = policy.enabled;
                 self.state.status_message = Some(if policy.enabled {
                     "剪贴板历史已启用（本地存储，OS 账号隔离，自动跳过敏感密码标记）".into()
                 } else {
@@ -974,10 +1050,11 @@ impl LauncherWindow {
                 });
             }
             Err(e) => {
-                self.state.status_message = Some(format!("更新剪贴板策略失败: {}", e.message));
+                self.state.status_message =
+                    Some(format!("更新剪贴板策略失败: {}", labels::error(&e)));
             }
         }
-        self.refresh_clipboard(None);
+        self.refresh_clipboard(cx);
         cx.notify();
     }
 
@@ -998,14 +1075,7 @@ impl LauncherWindow {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio.spawn(async move {
             let res = svc
-                .reminders
-                .create_reminder(
-                    None,
-                    title,
-                    None,
-                    ScheduleSpec::RelativeSeconds { delay_seconds: 600 },
-                    None,
-                )
+                .create_reminder_ui(title, ScheduleSpec::RelativeSeconds { delay_seconds: 600 })
                 .await;
             let _ = tx.send(res);
         });
@@ -1014,7 +1084,7 @@ impl LauncherWindow {
             let created = matches!(result, Ok(Ok(_)));
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(Ok((def, _, _))) => {
+                    Ok(Ok(def)) => {
                         this.state.status_message =
                             Some(format!("已创建 10 分钟后提醒: {}", def.title));
                         // Only clear the submitted draft, never a newly typed title.
@@ -1029,7 +1099,8 @@ impl LauncherWindow {
                         this.refresh_reminders_async(cx);
                     }
                     Ok(Err(e)) => {
-                        this.state.status_message = Some(format!("创建提醒失败: {}", e.message))
+                        this.state.status_message =
+                            Some(format!("创建提醒失败: {}", labels::error(&e)))
                     }
                     Err(_) => this.state.status_message = Some("创建提醒任务已中断".into()),
                 }
@@ -1056,7 +1127,8 @@ impl LauncherWindow {
         let manifest_json = match submitted.build_manifest_json() {
             Ok(j) => j,
             Err(e) => {
-                self.state.status_message = Some(format!("快捷指令校验失败: {}", e.message));
+                self.state.status_message =
+                    Some(format!("快捷指令校验失败: {}", labels::error(&e)));
                 cx.notify();
                 return;
             }
@@ -1091,7 +1163,18 @@ impl LauncherWindow {
                         }
                     }
                     Ok(Err(e)) => {
-                        this.state.status_message = Some(format!("创建快捷指令失败: {}", e.message))
+                        use dotools_protocol::ErrorCode;
+                        this.state.status_message = Some(
+                            if matches!(
+                                e.code,
+                                ErrorCode::RevisionConflict | ErrorCode::KeywordConflict
+                            ) || e.message.starts_with("trigger keyword conflict:")
+                            {
+                                "关键词或指令已存在，请更换关键词或查看管理指令".into()
+                            } else {
+                                format!("创建快捷指令失败: {}", labels::error(&e))
+                            },
+                        )
                     }
                     Err(_) => this.state.status_message = Some("创建快捷指令任务已中断".into()),
                 }
@@ -1108,6 +1191,13 @@ impl LauncherWindow {
         }
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
+        if event.is_held
+            && (key == "enter"
+                || ((mods.control || mods.platform) && matches!(key.as_bytes(), [b'1'..=b'9'])))
+        {
+            cx.stop_propagation();
+            return;
+        }
 
         // The editor is single-line. Don't also insert a newline or tab after
         // dispatching one of these keys to the launcher.
@@ -1118,7 +1208,29 @@ impl LauncherWindow {
             cx.stop_propagation();
         }
 
+        if self.pending_removal.is_some() {
+            if key == "enter" && mods.control {
+                self.confirm_removal(cx);
+            } else if key == "escape" {
+                self.pending_removal = None;
+                cx.notify();
+            }
+            return;
+        }
+
+        if key == "tab" && mods.control {
+            self.move_tab(mods.shift, cx);
+            return;
+        }
         if key == "escape" {
+            if self.state.view == LauncherView::Reminders && self.reminder_editor.is_some() {
+                self.cancel_reminder_editor(cx);
+                return;
+            }
+            if self.navigation.review.take().is_some() {
+                cx.notify();
+                return;
+            }
             if self.state.actions_panel_open {
                 self.state.actions_panel_open = false;
                 cx.notify();
@@ -1157,9 +1269,7 @@ impl LauncherWindow {
         // P0-05: Scope Search navigation & quick-select strictly to Search view so other tabs never
         // accidentally execute invisible search results.
         if self.state.view != LauncherView::Search {
-            if key == "enter" && self.state.view == LauncherView::QuickShortcutForm {
-                self.submit_quick_shortcut(cx);
-            }
+            self.on_tab_key(event, cx);
             return;
         }
 
@@ -1176,7 +1286,16 @@ impl LauncherWindow {
             return;
         }
         if key == "tab" || ((mods.platform || mods.control) && key == "k") {
-            self.state.toggle_actions_panel();
+            if self
+                .state
+                .selected_item()
+                .is_some_and(|item| !AppService::can_pin_item(item.kind))
+            {
+                self.state.actions_panel_open = false;
+                self.state.status_message = Some("即时结果可按回车复制，无法置顶".into());
+            } else {
+                self.state.toggle_actions_panel();
+            }
             self.search_scroll.scroll_to_item(self.state.selected_index);
             cx.notify();
             return;
@@ -1223,6 +1342,9 @@ impl LauncherWindow {
         let tab = |id: &'static str, label: String, view: LauncherView, active: bool| {
             div()
                 .id(id)
+                .role(gpui::Role::Tab)
+                .aria_label(label.clone())
+                .aria_selected(active)
                 .debug_selector(|| id.into())
                 .px(px(10.0))
                 .py(px(4.0))
@@ -1230,7 +1352,11 @@ impl LauncherWindow {
                 .text_xs()
                 .cursor_pointer()
                 .bg(if active { rgb(0x2d3748) } else { rgb(0x16181d) })
-                .text_color(if active { rgb(0x93c5fd) } else { rgb(0x9ca3af) })
+                .text_color(if active {
+                    rgb(0x93c5fd)
+                } else {
+                    rgb(labels::SECONDARY)
+                })
                 .on_click(cx.listener(move |this, _, _window, cx| {
                     this.switch_view(view, cx);
                 }))
@@ -1238,6 +1364,9 @@ impl LauncherWindow {
         };
 
         div()
+            .id("launcher-tabs")
+            .role(gpui::Role::TabList)
+            .aria_label("功能页签")
             .flex()
             .items_center()
             .gap(px(6.0))
@@ -1303,6 +1432,8 @@ impl LauncherWindow {
     fn render_search_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut list = div()
             .id("search-scroll")
+            .role(gpui::Role::ListBox)
+            .aria_label("搜索结果")
             .debug_selector(|| "search-scroll".into())
             .track_scroll(&self.search_scroll)
             .min_h_0()
@@ -1318,8 +1449,8 @@ impl LauncherWindow {
                 div()
                     .p(px(24.0))
                     .text_sm()
-                    .text_color(rgb(0x6b7280))
-                    .child("暂无匹配结果 — 试试输入应用名/拼音首字母、=1+2*3、uuid 或让 AI 通过 MCP 创建快捷指令。"),
+                    .text_color(rgb(labels::SECONDARY))
+                    .child(if self.queries.pending {"正在搜索…"}else{"暂无匹配结果 — 试试输入应用名/拼音首字母、=1+2*3、uuid 或让 AI 通过 MCP 创建快捷指令。"}),
             );
         } else {
             for (idx, item) in self
@@ -1336,6 +1467,16 @@ impl LauncherWindow {
                 list = list.child(
                     div()
                         .id(("search-row", idx))
+                        .role(gpui::Role::ListBoxOption)
+                        .aria_label(format!(
+                            "{}{} · {badge}",
+                            if item.pinned { "已置顶 " } else { "" },
+                            single_line(&item.title)
+                        ))
+                        .aria_description(single_line(&search_subtitle(item)))
+                        .aria_selected(selected)
+                        .aria_position_in_set(idx + 1)
+                        .aria_size_of_set(self.state.items.len().min(MAX_VISIBLE_SEARCH_ITEMS))
                         .debug_selector(|| format!("search-row-{idx}"))
                         .flex_shrink_0()
                         .flex()
@@ -1350,9 +1491,13 @@ impl LauncherWindow {
                         } else {
                             rgb(0x16181d)
                         })
-                        .on_click(cx.listener(move |this, _, _window, cx| {
-                            this.activate_item(item_clone.clone(), cx);
-                        }))
+                        .on_click(cx.listener(
+                            move |this, event: &gpui::ClickEvent, _window, cx| {
+                                if event.click_count() == 1 {
+                                    this.activate_item(item_clone.clone(), cx);
+                                }
+                            },
+                        ))
                         .child(
                             div()
                                 .flex()
@@ -1366,7 +1511,7 @@ impl LauncherWindow {
                                         .text_sm()
                                         .truncate()
                                         .text_color(rgb(if item.stale {
-                                            0x9ca3af
+                                            labels::SECONDARY
                                         } else {
                                             0xf9fafb
                                         }))
@@ -1379,7 +1524,7 @@ impl LauncherWindow {
                                     div()
                                         .text_xs()
                                         .truncate()
-                                        .text_color(rgb(0x9ca3af))
+                                        .text_color(rgb(labels::SECONDARY))
                                         .child(single_line(&search_subtitle(item))),
                                 ),
                         )
@@ -1398,7 +1543,7 @@ impl LauncherWindow {
                                         .bg(rgb(0x1f2937))
                                         .text_xs()
                                         .text_color(rgb(if item.stale {
-                                            0x9ca3af
+                                            labels::SECONDARY
                                         } else {
                                             0x93c5fd
                                         }))
@@ -1407,8 +1552,8 @@ impl LauncherWindow {
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(rgb(0x6b7280))
-                                        .child(format!("⌘{}", idx + 1)),
+                                        .text_color(rgb(labels::SECONDARY))
+                                        .child(labels::quick_key(&(idx + 1).to_string())),
                                 ),
                         ),
                 );
@@ -1419,6 +1564,7 @@ impl LauncherWindow {
         // Keep the panel outside the scrolling region so it cannot cover the selection.
         if self.state.actions_panel_open
             && let Some(selected) = self.state.selected_item().cloned()
+            && AppService::can_pin_item(selected.kind)
         {
             let pin_label = if selected.pinned {
                 "取消置顶"
@@ -1456,6 +1602,9 @@ impl LauncherWindow {
                             .child(
                                 div()
                                     .id("act-pin")
+                                    .role(gpui::Role::Button)
+                                    .aria_label(pin_label)
+                                    .debug_selector(|| "act-pin".into())
                                     .px(px(8.0))
                                     .py(px(3.0))
                                     .rounded(px(4.0))
@@ -1471,6 +1620,8 @@ impl LauncherWindow {
                             .child(
                                 div()
                                     .id("act-rm-hist")
+                                    .role(gpui::Role::Button)
+                                    .aria_label("移出历史")
                                     .px(px(8.0))
                                     .py(px(3.0))
                                     .rounded(px(4.0))
@@ -1497,6 +1648,8 @@ impl LauncherWindow {
                 let active = f.active_field == idx;
                 div()
                     .id(id)
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("编辑{label}"))
                     .debug_selector(|| id.into())
                     .flex()
                     .items_center()
@@ -1513,12 +1666,17 @@ impl LauncherWindow {
                         this.restore_tab_input(cx);
                         cx.notify();
                     }))
-                    .child(div().text_xs().text_color(rgb(0x9ca3af)).child(label))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(labels::SECONDARY))
+                            .child(label),
+                    )
                     .child(
                         div()
                             .text_sm()
                             .text_color(if val.is_empty() {
-                                rgb(0x6b7280)
+                                rgb(labels::SECONDARY)
                             } else {
                                 rgb(0xf9fafb)
                             })
@@ -1574,6 +1732,8 @@ impl LauncherWindow {
             .child(
                 div()
                     .id("sc-submit")
+                    .role(gpui::Role::Button)
+                    .aria_label("创建快捷指令")
                     .debug_selector(|| "sc-submit".into())
                     .mt(px(6.0))
                     .px(px(12.0))
@@ -1595,7 +1755,6 @@ impl LauncherWindow {
     }
 
     fn render_clipboard_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let policy = self.service.clipboard_policy();
         let mut container = div()
             .flex()
             .flex_col()
@@ -1618,7 +1777,7 @@ impl LauncherWindow {
                         .text_color(rgb(0xd1d5db))
                         .flex_1()
                         .min_w_0()
-                        .child(if policy.enabled {
+                        .child(if self.clipboard_enabled {
                             "剪贴板历史已启用。点击记录复制，再到目标应用手动粘贴。"
                         } else {
                             "剪贴板历史默认关闭（保护隐私），点击右侧按钮显式开启"
@@ -1632,6 +1791,9 @@ impl LauncherWindow {
                         .child(
                             div()
                                 .id("cb-clear")
+                                .role(gpui::Role::Button)
+                                .aria_label("清空非置顶")
+                                .debug_selector(|| "cb-clear".into())
                                 .px(px(8.0))
                                 .py(px(4.0))
                                 .rounded(px(6.0))
@@ -1640,29 +1802,25 @@ impl LauncherWindow {
                                 .text_xs()
                                 .text_color(rgb(0xfecaca))
                                 .on_click(cx.listener(|this, _, _window, cx| {
-                                    match this.service.storage.clear_clipboard(false) {
-                                        Ok(n) => {
-                                            this.state.status_message =
-                                                Some(format!("已清空 {n} 条非置顶剪贴板记录"));
-                                            this.refresh_clipboard(None);
-                                        }
-                                        Err(e) => {
-                                            this.state.status_message =
-                                                Some(format!("清空失败: {}", e.message));
-                                        }
-                                    }
-                                    cx.notify();
+                                    this.request_removal(Removal::UnpinnedClipboard, cx);
                                 }))
                                 .child("清空非置顶"),
                         )
                         .child(
                             div()
                                 .id("cb-toggle")
+                                .role(gpui::Role::Button)
+                                .aria_label(if self.clipboard_enabled {
+                                    "暂停采集"
+                                } else {
+                                    "启用剪贴板历史"
+                                })
+                                .debug_selector(|| "cb-toggle".into())
                                 .px(px(10.0))
                                 .py(px(4.0))
                                 .rounded(px(6.0))
                                 .cursor_pointer()
-                                .bg(if policy.enabled {
+                                .bg(if self.clipboard_enabled {
                                     rgb(0x374151)
                                 } else {
                                     rgb(0x2563eb)
@@ -1672,7 +1830,7 @@ impl LauncherWindow {
                                 .on_click(cx.listener(|this, _, _window, cx| {
                                     this.toggle_clipboard_enabled(cx);
                                 }))
-                                .child(if policy.enabled {
+                                .child(if self.clipboard_enabled {
                                     "暂停采集"
                                 } else {
                                     "启用剪贴板历史"
@@ -1689,8 +1847,10 @@ impl LauncherWindow {
             .flex_shrink_0()
             .gap(px(12.0))
             .text_xs()
-            .text_color(rgb(0x9ca3af))
-            .child(if self.clipboard_total == 0 {
+            .text_color(rgb(labels::SECONDARY))
+            .child(if self.queries.pending {
+                "正在筛选…".to_owned()
+            } else if self.clipboard_total == 0 {
                 "暂无记录".to_owned()
             } else {
                 format!(
@@ -1705,7 +1865,7 @@ impl LauncherWindow {
                 "clipboard-prev",
                 "上一页",
                 start.saturating_sub(CLIPBOARD_PAGE_SIZE),
-                start > 0,
+                start > 0 && !self.queries.pending,
             ),
             ("clipboard-next", "下一页", end, end < self.clipboard_total),
         ] {
@@ -1713,13 +1873,14 @@ impl LauncherWindow {
                 pager = pager.child(
                     div()
                         .id(id)
+                        .role(gpui::Role::Button)
+                        .aria_label(label)
                         .debug_selector(|| id.into())
                         .cursor_pointer()
                         .text_color(rgb(0x93c5fd))
                         .child(label)
                         .on_click(cx.listener(move |view, _, _, cx| {
-                            let query = view.search_input.read(cx).text().to_owned();
-                            view.load_clipboard_page(Some(&query), offset);
+                            view.load_clipboard_page(offset, cx);
                             cx.notify();
                         })),
                 );
@@ -1738,13 +1899,15 @@ impl LauncherWindow {
             .overflow_y_scroll();
         for (idx, entry) in self.clipboard_items.iter().enumerate() {
             let preview = entry
-                .text_content
+                .preview
                 .as_deref()
                 .unwrap_or("[图片条目]")
                 .chars()
                 .take(128)
                 .map(|c| if c.is_whitespace() { ' ' } else { c })
                 .collect::<String>();
+            let deletion_id = entry.id.clone();
+            let deletion_preview = preview.clone();
             let copy_id = entry.id.clone();
             let entry_id = entry.id.clone();
             let next_pinned = !entry.pinned;
@@ -1759,10 +1922,12 @@ impl LauncherWindow {
                     .px(px(10.0))
                     .py(px(7.0))
                     .rounded(px(6.0))
-                    .bg(rgb(0x1c2028))
+                    .bg(rgb(self.navigation.color(&entry.id, 0x1c2028)))
                     .child(
                         div()
                             .id(("cb-copy", idx))
+                            .role(gpui::Role::Button)
+                            .aria_label(format!("复制第 {} 条 {preview}", idx + 1))
                             .min_w_0()
                             .truncate()
                             .debug_selector(|| format!("cb-copy-{idx}"))
@@ -1771,30 +1936,24 @@ impl LauncherWindow {
                             .text_sm()
                             .text_color(rgb(0xe5e7eb))
                             .on_click(cx.listener(move |this, _, _window, cx| {
-                                if let Some(txt) = this
-                                    .clipboard_items
-                                    .iter()
-                                    .find(|item| item.id == copy_id)
-                                    .and_then(|item| item.text_content.as_deref())
-                                {
-                                    match this.service.clipboard.write_text(txt) {
-                                        Ok(()) => {
-                                            this.state.status_message =
-                                                Some("已复制，请在目标应用手动粘贴".into());
-                                        }
-                                        Err(e) => {
-                                            this.state.status_message =
-                                                Some(format!("复制失败: {}", e.message));
-                                        }
-                                    }
-                                    cx.notify();
-                                }
+                                this.copy_history_item(&copy_id, cx);
                             }))
                             .child(preview),
                     )
                     .child(
                         div()
                             .id(("cb-pin", idx))
+                            .role(gpui::Role::Button)
+                            .aria_label(format!(
+                                "{}第 {} 条",
+                                if entry.pinned {
+                                    "取消置顶"
+                                } else {
+                                    "置顶"
+                                },
+                                idx + 1
+                            ))
+                            .debug_selector(|| format!("cb-pin-{idx}"))
                             .flex_shrink_0()
                             .px(px(6.0))
                             .py(px(2.0))
@@ -1805,14 +1964,16 @@ impl LauncherWindow {
                             .text_color(if entry.pinned {
                                 rgb(0xf59e0b)
                             } else {
-                                rgb(0x9ca3af)
+                                rgb(labels::SECONDARY)
                             })
                             .on_click(cx.listener(move |this, _, _window, cx| {
-                                let _ = this
-                                    .service
-                                    .storage
-                                    .set_clipboard_pinned(&entry_id, next_pinned);
-                                this.refresh_clipboard(None);
+                                if let Err(error) =
+                                    this.service.set_clipboard_pinned_ui(&entry_id, next_pinned)
+                                {
+                                    this.state.status_message =
+                                        Some(removals::failure("置顶操作", error));
+                                }
+                                this.refresh_clipboard(cx);
                                 cx.notify();
                             }))
                             .child(if entry.pinned {
@@ -1820,13 +1981,30 @@ impl LauncherWindow {
                             } else {
                                 "置顶"
                             }),
-                    ),
+                    )
+                    .child(management::button(
+                        format!("cb-delete-{idx}"),
+                        "删除",
+                        cx,
+                        move |this, cx| {
+                            this.request_removal(
+                                Removal::Clipboard {
+                                    id: deletion_id.clone(),
+                                    preview: deletion_preview.clone(),
+                                },
+                                cx,
+                            );
+                        },
+                    )),
             );
         }
         container.child(list)
     }
 
     fn render_reminders_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(editor) = self.reminder_editor.as_ref() {
+            return self.render_editor(editor, cx);
+        }
         let mut container = div()
             .flex()
             .flex_col()
@@ -1844,13 +2022,27 @@ impl LauncherWindow {
                 .rounded(px(8.0))
                 .bg(rgb(0x1e222a))
                 .child(div().text_xs().text_color(rgb(0xd1d5db)).child(format!(
-                    "共 {} 项提醒 · 系统通知权限 {:?}",
+                    "共 {} 项提醒 · 系统通知权限 {}",
                     self.reminders.len(),
-                    self.reminder_perm
+                    labels::notification_permission(self.reminder_perm)
                 )))
+                .child(management::button(
+                    "rem-refresh",
+                    "刷新",
+                    cx,
+                    |this, cx| this.refresh_reminders_async(cx),
+                ))
+                .child(management::button(
+                    "rem-new",
+                    "指定时间或周期",
+                    cx,
+                    |this, cx| this.open_reminder_editor(None, cx),
+                ))
                 .child(
                     div()
                         .id("rem-quick-add")
+                        .role(gpui::Role::Button)
+                        .aria_label("创建 10 分钟后的提醒")
                         .debug_selector(|| "rem-quick-add".into())
                         .px(px(10.0))
                         .py(px(4.0))
@@ -1906,12 +2098,15 @@ impl LauncherWindow {
                 div()
                     .p(px(16.0))
                     .text_sm()
-                    .text_color(rgb(0x6b7280))
+                    .text_color(rgb(labels::SECONDARY))
                     .child("暂无活跃提醒 — 可在顶部输入标题点「+ 10分钟后提醒」，或直接对话 AI 通过 MCP 创建。"),
             );
         } else {
             let mut list = div()
                 .id("reminder-scroll")
+                .role(gpui::Role::List)
+                .aria_label("提醒列表")
+                .track_scroll(&self.navigation.reminders)
                 .debug_selector(|| "reminder-scroll".into())
                 .flex()
                 .flex_col()
@@ -1921,10 +2116,17 @@ impl LauncherWindow {
                 .overflow_y_scroll();
             for (idx, rem) in self.reminders.iter().enumerate() {
                 let rid = rem.id.clone();
+                let title = approval_details::quote(&rem.title);
                 let rev = rem.revision;
+                let edit = rem.clone();
+                let info = self.reminder_info.get(&rem.id).cloned().unwrap_or_default();
                 list = list.child(
                     div()
                         .id(("rem-row", idx))
+                        .role(gpui::Role::ListItem)
+                        .aria_label(single_line(&rem.title))
+                        .aria_description(info.clone())
+                        .gap(px(6.))
                         .flex_shrink_0()
                         .flex()
                         .items_center()
@@ -1932,7 +2134,7 @@ impl LauncherWindow {
                         .px(px(10.0))
                         .py(px(7.0))
                         .rounded(px(6.0))
-                        .bg(rgb(0x1c2028))
+                        .bg(rgb(self.navigation.color(&rem.id, 0x1c2028)))
                         .child(
                             div()
                                 .flex()
@@ -1946,33 +2148,50 @@ impl LauncherWindow {
                                         .text_color(rgb(0xf3f4f6))
                                         .child(single_line(&rem.title)),
                                 )
-                                .child(div().text_xs().text_color(rgb(0x9ca3af)).child(
-                                    if rem.status == ReminderDefinitionStatus::Failed {
-                                        "通知发送失败，已停止重试".to_string()
-                                    } else {
-                                        format!("版本 {} · 已启用", rem.revision)
-                                    },
-                                )),
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(labels::SECONDARY))
+                                        .whitespace_normal()
+                                        .child(info),
+                                ),
                         )
-                        .child(
-                            div()
-                                .id(("rem-del", idx))
-                                .flex_shrink_0()
-                                .debug_selector(|| format!("reminder-delete-{idx}"))
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .rounded(px(4.0))
-                                .cursor_pointer()
-                                .bg(rgb(0x7f1d1d))
-                                .text_xs()
-                                .text_color(rgb(0xfecaca))
-                                .on_click(cx.listener(move |this, _, _window, cx| {
-                                    let _ = this.service.reminders.delete_reminder(&rid, rev);
-                                    this.refresh_reminders_async(cx);
-                                    cx.notify();
-                                }))
-                                .child("取消"),
-                        ),
+                        .when(rem.status == ReminderDefinitionStatus::Enabled, |row| {
+                            row.child(management::button(
+                                format!("reminder-edit-{idx}"),
+                                "编辑",
+                                cx,
+                                move |this, cx| this.open_reminder_editor(Some(&edit), cx),
+                            ))
+                        })
+                        .when(rem.status != ReminderDefinitionStatus::Completed, |row| {
+                            row.child(
+                                div()
+                                    .id(("rem-del", idx))
+                                    .role(gpui::Role::Button)
+                                    .aria_label(format!("取消提醒 {}", rem.title))
+                                    .flex_shrink_0()
+                                    .debug_selector(|| format!("reminder-delete-{idx}"))
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .bg(rgb(0x7f1d1d))
+                                    .text_xs()
+                                    .text_color(rgb(0xfecaca))
+                                    .on_click(cx.listener(move |this, _, _window, cx| {
+                                        this.request_removal(
+                                            Removal::Reminder {
+                                                id: rid.clone(),
+                                                title: title.clone(),
+                                                revision: rev,
+                                            },
+                                            cx,
+                                        );
+                                    }))
+                                    .child("取消"),
+                            )
+                        }),
                 );
             }
             container = container.child(list);
@@ -1988,13 +2207,23 @@ impl LauncherWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (kind, label, color) = if approve {
-            ("accept", "批准", 0x15803d)
+            ("accept", "批准", labels::APPROVE)
         } else {
-            ("reject", "拒绝", 0x991b1b)
+            ("reject", "拒绝", labels::REJECT)
         };
         let operation_id = item.record.operation_id.clone();
         let button = div()
             .id(kind)
+            .role(gpui::Role::Button)
+            .aria_label(format!(
+                "{label}第 {} 项 {}",
+                idx + 1,
+                single_line(&item.headline)
+            ))
+            .when(
+                self.approval_cooldown || (approve && !item.verified),
+                |btn| btn.aria_description("暂不可用"),
+            )
             .debug_selector(|| format!("approval-{kind}-{idx}"))
             .px(px(10.0))
             .py(px(4.0))
@@ -2018,6 +2247,9 @@ impl LauncherWindow {
     fn render_approvals_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut container = div()
             .id("approval-scroll")
+            .role(gpui::Role::List)
+            .aria_label("待审批请求")
+            .track_scroll(&self.navigation.approvals)
             .debug_selector(|| "approval-scroll".into())
             .flex()
             .flex_col()
@@ -2027,22 +2259,43 @@ impl LauncherWindow {
             .p(px(12.0))
             .gap(px(8.0));
         if self.approvals.is_empty() {
-            container =
-                container.child(div().p(px(20.0)).text_sm().text_color(rgb(0x6b7280)).child(
-                    "暂无待审批的高危插件/删除变更（所有 AI 高危操作必须在此由用户本人确认）。",
-                ));
+            container = container.child(
+                div()
+                    .p(px(20.0))
+                    .text_sm()
+                    .text_color(rgb(labels::SECONDARY))
+                    .child(
+                        "暂无待审批的高危插件/删除变更（所有 AI 高危操作必须在此由用户本人确认）。",
+                    ),
+            );
         } else {
             for (idx, item) in self.approvals.iter().enumerate() {
+                if self
+                    .navigation
+                    .review
+                    .as_ref()
+                    .is_some_and(|id| id != &item.record.operation_id)
+                {
+                    continue;
+                }
                 container = container.child(
                     div()
                         .id(format!("approval-{}", item.record.operation_id))
+                        .role(gpui::Role::ListItem)
+                        .aria_label(item.headline.clone())
+                        .aria_description(format!(
+                            "{} {}",
+                            item.permissions_label, item.preview_summary
+                        ))
                         .flex()
                         .flex_shrink_0()
                         .items_start()
                         .gap(px(10.0))
                         .p(px(10.0))
                         .rounded(px(8.0))
-                        .bg(rgb(0x1f2430))
+                        .bg(rgb(self
+                            .navigation
+                            .color(&item.record.operation_id, 0x1f2430)))
                         .child(
                             div()
                                 .flex()
@@ -2067,7 +2320,7 @@ impl LauncherWindow {
                                     div()
                                         .debug_selector(|| format!("approval-preview-{idx}"))
                                         .text_xs()
-                                        .text_color(rgb(0x9ca3af))
+                                        .text_color(rgb(labels::SECONDARY))
                                         .child(item.preview_summary.clone()),
                                 ),
                         )
@@ -2144,11 +2397,24 @@ impl LauncherWindow {
                                     "全局 MCP 写保护总开关"
                                 }),
                         )
-                        .child(div().text_xs().text_color(rgb(0x9ca3af)).child(guard_desc)),
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(labels::SECONDARY))
+                                .child(guard_desc),
+                        ),
                 )
                 .child(
                     div()
                         .id("mcp-ro-toggle")
+                        .role(gpui::Role::Button)
+                        .aria_label(if guard.enforced_by_env {
+                            "环境锁定"
+                        } else if guard.read_only {
+                            "恢复写入"
+                        } else {
+                            "开启只读"
+                        })
                         .flex_shrink_0()
                         .debug_selector(|| "mcp-ro-toggle".into())
                         .px(px(10.0))
@@ -2158,7 +2424,7 @@ impl LauncherWindow {
                         .bg(if guard.enforced_by_env {
                             rgb(0x374151)
                         } else if guard.read_only {
-                            rgb(0x15803d)
+                            rgb(labels::APPROVE)
                         } else {
                             rgb(0xb45309)
                         })
@@ -2191,7 +2457,7 @@ impl LauncherWindow {
                     .px(px(10.0))
                     .py(px(6.0))
                     .text_xs()
-                    .text_color(rgb(0x6b7280))
+                    .text_color(rgb(labels::SECONDARY))
                     .child("正在检测本机 AI 客户端配置…"),
             );
         } else {
@@ -2200,7 +2466,7 @@ impl LauncherWindow {
                 let (badge_text, badge_color) = match client.state {
                     McpClientInstallState::Configured => ("已配置", rgb(0x4ade80)),
                     McpClientInstallState::InstalledNotConfigured => ("已检测到", rgb(0xfbbf24)),
-                    McpClientInstallState::NotDetected => ("未检测到", rgb(0x6b7280)),
+                    McpClientInstallState::NotDetected => ("未检测到", rgb(labels::SECONDARY)),
                 };
                 let install_label = match client.state {
                     McpClientInstallState::Configured => "更新配置",
@@ -2218,6 +2484,8 @@ impl LauncherWindow {
                     .child(
                         div()
                             .id(("mcp-install", idx))
+                            .role(gpui::Role::Button)
+                            .aria_label(format!("{install_label} {}", client.display_name))
                             .debug_selector(|| format!("mcp-install-{idx}"))
                             .px(px(8.0))
                             .py(px(3.0))
@@ -2234,6 +2502,8 @@ impl LauncherWindow {
                     .child(
                         div()
                             .id(("mcp-copy", idx))
+                            .role(gpui::Role::Button)
+                            .aria_label(format!("复制 {} 配置片段", client.display_name))
                             .debug_selector(|| format!("mcp-copy-{idx}"))
                             .px(px(8.0))
                             .py(px(3.0))
@@ -2252,6 +2522,8 @@ impl LauncherWindow {
                     actions_row = actions_row.child(
                         div()
                             .id(("mcp-remove", idx))
+                            .role(gpui::Role::Button)
+                            .aria_label(format!("移除 {} 配置", client.display_name))
                             .debug_selector(|| format!("mcp-remove-{idx}"))
                             .px(px(7.0))
                             .py(px(3.0))
@@ -2310,7 +2582,7 @@ impl LauncherWindow {
                                         .debug_selector(|| format!("mcp-path-{idx}"))
                                         .truncate()
                                         .text_ellipsis_middle()
-                                        .text_color(rgb(0x6b7280))
+                                        .text_color(rgb(labels::SECONDARY))
                                         .child(client.config_path.clone()),
                                 ),
                         )
@@ -2339,6 +2611,8 @@ impl LauncherWindow {
                 .child(
                     div()
                         .id("mcp-refresh")
+                        .role(gpui::Role::Button)
+                        .aria_label("刷新 MCP 状态")
                         .flex_shrink_0()
                         .debug_selector(|| "mcp-refresh".into())
                         .px(px(7.0))
@@ -2355,6 +2629,8 @@ impl LauncherWindow {
                 ),
         );
 
+        container = container.child(div().text_xs().text_color(rgb(0xb8c5d9))
+            .child("授权前请在目标 AI 调用 get_diagnostics，核对 connected_mcp_clients 中的 ID。重启后可在新会话上关联旧身份。"));
         if self.mcp_grants.is_empty() {
             container = container.child(
                 div()
@@ -2363,7 +2639,7 @@ impl LauncherWindow {
                     .rounded(px(6.0))
                     .bg(rgb(0x1c2028))
                     .text_xs()
-                    .text_color(rgb(0x6b7280))
+                    .text_color(rgb(labels::SECONDARY))
                     .child("尚无已连接的 MCP 客户端记录。点击上方「一键接入」并在 AI 助手发起一次请求后，点击右侧「刷新」即可查看与授权。"),
             );
         } else {
@@ -2409,6 +2685,9 @@ impl LauncherWindow {
                     pill_row = pill_row.child(
                         div()
                             .id(("mcp-grant", idx * 10 + p_idx))
+                            .role(gpui::Role::CheckBox)
+                            .aria_label(format!("{} {label}", grant.client_id))
+                            .aria_toggled(gpui::Toggled::from(on))
                             .debug_selector(|| format!("mcp-grant-{}-{field:?}", grant.client_id))
                             .px(px(7.0))
                             .py(px(2.0))
@@ -2416,7 +2695,11 @@ impl LauncherWindow {
                             .cursor_pointer()
                             .bg(if on { rgb(0x14532d) } else { rgb(0x272d38) })
                             .text_xs()
-                            .text_color(if on { rgb(0x86efac) } else { rgb(0x9ca3af) })
+                            .text_color(if on {
+                                rgb(0x86efac)
+                            } else {
+                                rgb(labels::SECONDARY)
+                            })
                             .on_click(cx.listener(move |this, _, _window, cx| {
                                 this.update_client_grant(cid.clone(), field, next_on, cx);
                             }))
@@ -2449,7 +2732,8 @@ impl LauncherWindow {
                                         .child(connection),
                                 ),
                         )
-                        .child(pill_row),
+                        .when(client.paired_with.is_none(), |row| row.child(pill_row))
+                        .child(self.render_mcp_pairing(idx, client, cx)),
                 );
             }
         }
@@ -2459,12 +2743,7 @@ impl LauncherWindow {
 
     fn dismiss_login_prompt(&mut self, cx: &mut Context<Self>) {
         self.login_prompt = false;
-        if self
-            .service
-            .storage
-            .set_host_setting(LOGIN_PROMPT_DISMISSED, "1")
-            .is_err()
-        {
+        if self.service.dismiss_login_prompt_ui().is_err() {
             self.state.status_message = Some("无法保存提示偏好".into());
         }
         cx.notify();
@@ -2535,10 +2814,7 @@ impl LauncherWindow {
         } else {
             let shell = &mut cx.global_mut::<crate::ShellGlobal>().0;
             let result = shell.change_hotkey(key, |name| {
-                self.service
-                    .storage
-                    .set_host_setting(crate::tray::HOTKEY_SETTING, name)
-                    .is_ok()
+                self.service.set_launcher_hotkey_ui(name).is_ok()
             });
             self.service
                 .set_hotkey_registered(shell.active_name().is_some());
@@ -2624,7 +2900,6 @@ impl LauncherWindow {
                     "版本 / 平台",
                     format!("v{} ({}/{})", d.version, d.os, d.arch),
                 ),
-                ("安全模式", format!("{}", d.safe_mode)),
                 (
                     "MCP 本地连接",
                     if d.ipc_online {
@@ -2634,7 +2909,19 @@ impl LauncherWindow {
                     }
                     .into(),
                 ),
-                ("通知权限", format!("{:?}", d.notification_permission)),
+                (
+                    "安全模式",
+                    if d.safe_mode {
+                        "已开启"
+                    } else {
+                        "已关闭"
+                    }
+                    .into(),
+                ),
+                (
+                    "通知权限",
+                    labels::notification_permission(d.notification_permission).into(),
+                ),
                 (
                     "索引规模",
                     format!(
@@ -2670,15 +2957,31 @@ impl LauncherWindow {
                         .py(px(6.0))
                         .rounded(px(6.0))
                         .bg(rgb(0x1c2028))
-                        .child(div().text_xs().text_color(rgb(0x9ca3af)).child(k))
+                        .child(div().text_xs().text_color(rgb(labels::SECONDARY)).child(k))
                         .child(div().text_xs().text_color(rgb(0xf3f4f6)).child(v)),
                 );
+            }
+            container = container.child(div().text_sm().child("最近 20 次指令运行"));
+            if self.recent_runs.is_empty() {
+                container = container.child(div().text_xs().child("暂无运行记录"));
+            }
+            for run in &self.recent_runs {
+                container =
+                    container.child(div().flex_shrink_0().p_2().text_xs().child(run.clone()));
+            }
+            container = container.child(div().text_sm().child("最近 50 条审计记录"));
+            if self.audit_entries.is_empty() {
+                container = container.child(div().text_xs().child("暂无审计记录"));
+            }
+            for entry in &self.audit_entries {
+                container =
+                    container.child(div().flex_shrink_0().p_2().text_xs().child(entry.clone()));
             }
         } else {
             container = container.child(
                 div()
                     .text_sm()
-                    .text_color(rgb(0x9ca3af))
+                    .text_color(rgb(labels::SECONDARY))
                     .child("正在采集本地宿主诊断信息…"),
             );
         }
@@ -2694,7 +2997,7 @@ impl Focusable for LauncherWindow {
 
 impl Render for LauncherWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let safe_badge = self.service.safe_mode.then(|| {
+        let safe_badge = self.service.safe_mode().then(|| {
             div()
                 .px(px(8.0))
                 .py(px(2.0))
@@ -2740,6 +3043,11 @@ impl Render for LauncherWindow {
                             .bg(rgb(0x2563eb))
                             .text_xs()
                             .text_color(rgb(0xffffff))
+                            .window_control_area(gpui::WindowControlArea::Drag)
+                            .cursor(gpui::CursorStyle::OpenHand)
+                            .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+                                window.start_window_move()
+                            })
                             .child("DT"),
                     )
                     .child(self.search_input.clone())
@@ -2747,6 +3055,12 @@ impl Render for LauncherWindow {
                     .child(
                         div()
                             .id("pin-window")
+                            .role(gpui::Role::Button)
+                            .aria_label(if self.window_pinned {
+                                "取消固定"
+                            } else {
+                                "固定窗口"
+                            })
                             .debug_selector(|| "pin-window".into())
                             .flex_shrink_0()
                             .px(px(8.0))
@@ -2757,7 +3071,7 @@ impl Render for LauncherWindow {
                             .text_color(if self.window_pinned {
                                 rgb(0x93c5fd)
                             } else {
-                                rgb(0x9ca3af)
+                                rgb(labels::SECONDARY)
                             })
                             .bg(if self.window_pinned {
                                 rgb(0x263145)
@@ -2799,6 +3113,8 @@ impl Render for LauncherWindow {
                     .child(
                         div()
                             .id("undo-shortcut")
+                            .role(gpui::Role::Button)
+                            .aria_label("撤销并停用快捷指令")
                             .debug_selector(|| "undo-shortcut".into())
                             .cursor_pointer()
                             .child("撤销（停用）")
@@ -2806,13 +3122,13 @@ impl Render for LauncherWindow {
                                 view.state.status_message =
                                     Some(match view.service.undo_auto_shortcut_ui(&id, revision) {
                                         Ok(()) => "已停用指令".into(),
-                                        Err(error) => format!("撤销失败，{}", error.message),
+                                        Err(error) => {
+                                            format!("撤销失败，{}", labels::error(&error))
+                                        }
                                     });
-                                view.new_shortcut =
-                                    view.service.plugins.take_new_shortcut_internal();
+                                view.new_shortcut = view.service.take_new_shortcut_ui();
                                 if view.state.view == LauncherView::Search {
-                                    let query = view.search_input.read(cx).text().to_owned();
-                                    view.refresh_search(&query);
+                                    view.refresh_search(cx);
                                 }
                                 cx.notify();
                             })),
@@ -2820,26 +3136,33 @@ impl Render for LauncherWindow {
                     .child(
                         div()
                             .id("dismiss-shortcut")
+                            .role(gpui::Role::Button)
+                            .aria_label("知道了")
                             .cursor_pointer()
                             .child("知道了")
                             .on_click(cx.listener(|view, _, _, cx| {
-                                view.new_shortcut =
-                                    view.service.plugins.take_new_shortcut_internal();
+                                view.new_shortcut = view.service.take_new_shortcut_ui();
                                 cx.notify();
                             })),
                     )
             }))
-            .child(match self.state.view {
-                LauncherView::Search => self.render_search_body(cx).into_any_element(),
-                LauncherView::QuickShortcutForm => {
-                    self.render_quick_shortcut_body(cx).into_any_element()
+            .child(if let Some(target) = &self.pending_removal {
+                self.render_removal(target, cx).into_any_element()
+            } else {
+                match self.state.view {
+                    LauncherView::Search => self.render_search_body(cx).into_any_element(),
+                    LauncherView::QuickShortcutForm => {
+                        self.render_quick_shortcut_body(cx).into_any_element()
+                    }
+                    LauncherView::Shortcuts => self.render_shortcuts(cx).into_any_element(),
+                    LauncherView::Clipboard => self.render_clipboard_body(cx).into_any_element(),
+                    LauncherView::Reminders => self.render_reminders_body(cx).into_any_element(),
+                    LauncherView::Approvals => self.render_approvals_body(cx).into_any_element(),
+                    LauncherView::Mcp => self.render_mcp_body(cx).into_any_element(),
+                    LauncherView::Diagnostics => {
+                        self.render_diagnostics_body(cx).into_any_element()
+                    }
                 }
-                LauncherView::Shortcuts => self.render_shortcuts(cx).into_any_element(),
-                LauncherView::Clipboard => self.render_clipboard_body(cx).into_any_element(),
-                LauncherView::Reminders => self.render_reminders_body(cx).into_any_element(),
-                LauncherView::Approvals => self.render_approvals_body(cx).into_any_element(),
-                LauncherView::Mcp => self.render_mcp_body(cx).into_any_element(),
-                LauncherView::Diagnostics => self.render_diagnostics_body(cx).into_any_element(),
             })
             .child(
                 // Footer status bar
@@ -2870,14 +3193,25 @@ impl Render for LauncherWindow {
                             .min_w_0()
                             .truncate()
                             .text_xs()
-                            .text_color(rgb(0x9ca3af))
+                            .text_color(rgb(labels::SECONDARY))
+                            .debug_selector(|| "footer-message".into())
                             .child(single_line(&status_text)),
                     )
                     .child(
                         div()
+                            .debug_selector(|| "footer-keys".into())
+                            .flex_shrink_0()
+                            .max_w(gpui::relative(0.68))
+                            .truncate()
                             .text_xs()
-                            .text_color(rgb(0x6b7280))
-                            .child("⏎ 执行 · Tab 操作面板 · ⌘1-9 快选 · Esc 返回/隐藏"),
+                            .text_color(rgb(0xa8b0bd))
+                            .child(if self.pending_removal.is_some() {
+                                "Ctrl+回车 确认 · Esc 返回".into()
+                            } else if self.navigation.review.is_some() {
+                                "Ctrl+回车 批准 · Ctrl+Shift+回车 拒绝 · Esc 返回".into()
+                            } else {
+                                labels::footer(self.state.view)
+                            }),
                     ),
             )
     }
@@ -2888,6 +3222,12 @@ fn single_line(text: &str) -> String {
 }
 
 fn search_subtitle(item: &SearchItem) -> String {
+    if item.kind == ItemKind::Calculator {
+        return "按回车复制计算结果".into();
+    }
+    if item.id.0 == "builtin:uuid" {
+        return "生成 UUID · 按回车复制".into();
+    }
     let subtitle = item
         .subtitle
         .as_deref()

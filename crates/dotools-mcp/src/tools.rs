@@ -69,7 +69,7 @@ pub(crate) static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     );
     add(
         "get_plugin",
-        "Read plugin metadata and source when authorized.",
+        "Read plugin metadata. The original creator or an authorized reader also receives a sanitized manifest. Secrets and restricted paths are removed.",
         json!({"plugin_id":id}),
         &["plugin_id"],
     );

@@ -52,7 +52,7 @@ pub fn configure_connection(conn: &Connection) -> DomainResult<()> {
          PRAGMA synchronous = NORMAL;
          PRAGMA busy_timeout = 5000;",
     )
-    .map_err(|e| DomainError::new(ErrorCode::StorageError, format!("PRAGMA init failed: {e}")))
+    .map_err(|e| migration_error("initialize PRAGMA", e))
 }
 
 /// Apply the pending migrations in a single transaction. SQLite rolls back both
@@ -62,7 +62,7 @@ pub fn run_migrations(conn: &mut Connection, paths: &DataPaths) -> DomainResult<
 }
 
 fn migration_error(context: &str, error: rusqlite::Error) -> DomainError {
-    DomainError::new(ErrorCode::StorageError, format!("{context}: {error}"))
+    crate::storage_error::sqlite(context, error)
 }
 
 fn migrate(conn: &mut Connection, paths: &DataPaths, plan: &[(i64, &str)]) -> DomainResult<()> {
@@ -93,10 +93,7 @@ fn migrate(conn: &mut Connection, paths: &DataPaths, plan: &[(i64, &str)]) -> Do
             ));
         }
         if count != max || (count > 0 && min != 1) {
-            return Err(DomainError::new(
-                ErrorCode::StorageError,
-                "incomplete migration history",
-            ));
+            return Err(crate::corrupt_record("incomplete migration history"));
         }
         max as usize
     } else {

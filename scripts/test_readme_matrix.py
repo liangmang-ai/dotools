@@ -1,6 +1,7 @@
 """Check the bilingual feature matrices against the tests they cite."""
 from pathlib import Path
 import re
+import struct
 import unittest
 
 
@@ -36,6 +37,32 @@ EVIDENCE = {
 
 
 class ReadmeMatrixTests(unittest.TestCase):
+    def test_bilingual_launcher_demo(self):
+        """Both READMEs embed the same short animation and full-size stills."""
+        assets = ROOT / "docs" / "assets"
+        gif = (assets / "dotools-demo.gif").read_bytes()
+        self.assertEqual(gif[:6], b"GIF89a")
+        self.assertEqual(struct.unpack_from("<HH", gif, 6), (720, 480))
+        # Frame delays in GIF graphic control extensions are centiseconds.
+        delays = re.findall(rb"\x21\xf9\x04.(..).\x00", gif, re.DOTALL)
+        self.assertGreater(len(delays), 1)
+        duration = sum(int.from_bytes(delay, "little") for delay in delays)
+        self.assertGreater(duration, 0)
+        self.assertLessEqual(duration, 2000)
+        for name in ("dotools-search.png", "dotools-approval.png"):
+            image = (assets / name).read_bytes()
+            self.assertEqual(image[:8], b"\x89PNG\r\n\x1a\n")
+            self.assertEqual(struct.unpack_from(">II", image, 16), (720, 480))
+        for path in ("README.md", "README_EN.md"):
+            content = (ROOT / path).read_text(encoding="utf-8")
+            demo = content.split("![", 1)[-1].split("\n---", 1)[0]
+            for asset in ("dotools-demo.gif", "dotools-search.png", "dotools-approval.png"):
+                self.assertIn(f"](./docs/assets/{asset})", demo)
+            self.assertIn("v0.1.0", demo)
+            self.assertIn("Windows", demo)
+            self.assertIn("demo-ai", demo)
+            self.assertIn("nt", demo)
+
     def test_matrix_rows_link_to_live_checks_in_both_languages(self):
         for path, symbols in EVIDENCE.items():
             source = (ROOT / path).read_text(encoding="utf-8")

@@ -5,10 +5,16 @@ pub mod operations;
 pub mod paths;
 pub mod plugins;
 pub mod reminders;
+mod storage_error;
 
+#[cfg(test)]
+mod storage_error_tests;
+
+pub use clipboard::ClipboardPreview;
 pub use operations::McpClientAccess;
 pub use paths::DataPaths;
 pub use plugins::{ActivationPlan, IdempotencyLookup, IdempotencyRecord};
+pub use storage_error::{corrupt_record, io as storage_io_error, json as storage_decode_error};
 
 use chrono::{DateTime, Utc};
 use dotools_protocol::{
@@ -103,12 +109,8 @@ impl Storage {
     pub fn open(root_dir: impl AsRef<Path>) -> DomainResult<Self> {
         let paths = DataPaths::from_root(root_dir);
         paths.ensure_dirs()?;
-        let mut conn = Connection::open(&paths.db_path).map_err(|e| {
-            DomainError::new(
-                ErrorCode::StorageError,
-                format!("failed to open SQLite `{}`: {e}", paths.db_path.display()),
-            )
-        })?;
+        let mut conn = Connection::open(&paths.db_path)
+            .map_err(|e| storage_error::sqlite("open database", e))?;
         migrations::configure_connection(&conn)?;
         migrations::run_migrations(&mut conn, &paths)?;
         reminders::quarantine_invalid_times(&mut conn)?;
@@ -233,8 +235,7 @@ impl Storage {
     #[allow(clippy::too_many_arguments)]
     pub fn update_reminder_cas_with_occurrence(
         &self,
-        reminder_id: &str,
-        expected_revision: u64,
+        change: reminders::ReminderMutation<'_>,
         title: Option<String>,
         body: Option<String>,
         schedule: Option<ScheduleSpec>,
@@ -246,8 +247,7 @@ impl Storage {
         let mut conn = self.lock_conn()?;
         reminders::update_reminder_cas_with_occurrence(
             &mut conn,
-            reminder_id,
-            expected_revision,
+            change,
             title,
             body,
             schedule,
@@ -310,8 +310,16 @@ impl Storage {
         reminder_id: &str,
         expected_revision: u64,
     ) -> DomainResult<()> {
+        self.cancel_reminder_as(reminders::ReminderMutation {
+            id: reminder_id,
+            expected_revision,
+            actor: "host_ui",
+        })
+    }
+
+    pub fn cancel_reminder_as(&self, change: reminders::ReminderMutation<'_>) -> DomainResult<()> {
         let mut conn = self.lock_conn()?;
-        reminders::cancel_reminder_cas(&mut conn, reminder_id, expected_revision)
+        reminders::cancel_reminder_cas(&mut conn, change)
     }
 
     // --- Clipboard ---
@@ -341,14 +349,24 @@ impl Storage {
         query: Option<&str>,
         offset: usize,
         limit: usize,
-    ) -> DomainResult<(Vec<ClipboardEntry>, usize)> {
+    ) -> DomainResult<(Vec<ClipboardPreview>, usize)> {
         let conn = self.lock_conn()?;
         clipboard::clipboard_page(&conn, query, offset, limit)
+    }
+
+    pub fn clipboard_entry(&self, id: &str) -> DomainResult<Option<ClipboardEntry>> {
+        let conn = self.lock_conn()?;
+        clipboard::get_clipboard_entry(&conn, id)
     }
 
     pub fn set_clipboard_pinned(&self, id: &str, pinned: bool) -> DomainResult<()> {
         let conn = self.lock_conn()?;
         clipboard::set_clipboard_pinned(&conn, id, pinned)
+    }
+
+    pub fn delete_clipboard_entry(&self, id: &str) -> DomainResult<()> {
+        let mut conn = self.lock_conn()?;
+        clipboard::delete_clipboard_entry(&mut conn, &self.paths, id)
     }
 
     pub fn clear_clipboard(&self, include_pinned: bool) -> DomainResult<usize> {
@@ -437,14 +455,33 @@ impl Storage {
         operations::record_mcp_connection(&mut conn, client_id, label)
     }
 
+    pub fn mcp_identity(&self, session: &str) -> DomainResult<String> {
+        let conn = self.lock_conn()?;
+        operations::mcp_identity(&conn, session)
+    }
+
+    pub fn set_mcp_pairing(&self, session: &str, identity: &str, linked: bool) -> DomainResult<()> {
+        let mut conn = self.lock_conn()?;
+        operations::set_mcp_pairing(&mut conn, session, identity, linked)
+    }
+
     pub fn list_mcp_client_access(&self) -> DomainResult<Vec<McpClientAccess>> {
         let conn = self.lock_conn()?;
         operations::list_mcp_client_access(&conn)
     }
 
     pub fn save_client_grants(&self, grants: &ClientPrivacyGrants) -> DomainResult<()> {
-        let conn = self.lock_conn()?;
-        operations::save_client_grants(&conn, grants)
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(plugins::storage_err)?;
+        operations::save_client_grants(&tx, grants)?;
+        operations::append_audit_log(
+            &tx,
+            "host_ui",
+            "set_client_grants",
+            Some(&grants.client_id),
+            &serde_json::json!(grants),
+        )?;
+        tx.commit().map_err(plugins::storage_err)
     }
 
     pub fn list_mcp_clients(&self) -> DomainResult<Vec<String>> {
@@ -506,6 +543,32 @@ impl Storage {
         )
     }
 
+    pub fn recent_audit_entries(&self) -> DomainResult<Vec<String>> {
+        // Deliberately exclude raw details, including paths from older installations.
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT created_at, actor_client_id, action, target_id,
+                CASE WHEN action IN ('notification_result','clipboard_write_result','reminder_occurrence')
+                    AND json_valid(detail_json) THEN json_extract(detail_json, '$.status') END
+                FROM audit_logs ORDER BY id DESC LIMIT 50"
+        ).map_err(plugins::storage_err)?;
+        stmt.query_map([], |row| {
+            let at: String = row.get(0)?;
+            let actor: String = row.get(1)?;
+            let action: String = row.get(2)?;
+            let target: Option<String> = row.get(3)?;
+            let status: Option<String> = row.get(4)?;
+            Ok(format!(
+                "{at}  {action}  {}\n{actor}  {}",
+                status.unwrap_or_default(),
+                target.unwrap_or_default()
+            ))
+        })
+        .map_err(plugins::storage_err)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(plugins::storage_err)
+    }
+
     pub fn append_audit_log(
         &self,
         actor_client_id: &str,
@@ -515,6 +578,11 @@ impl Storage {
     ) -> DomainResult<()> {
         let conn = self.lock_conn()?;
         operations::append_audit_log(&conn, actor_client_id, action, target_id, detail)
+    }
+
+    pub fn recent_plugin_runs(&self) -> DomainResult<Vec<OperationRecord>> {
+        let conn = self.lock_conn()?;
+        operations::recent_plugin_runs(&conn)
     }
 
     pub fn cancel_operation_and_approval(
@@ -704,6 +772,7 @@ mod tests {
                 client_id: "client".into(),
                 kind: "run_plugin:test".into(),
                 status: Status::Running,
+                steps: vec![],
                 summary: None,
                 result_json: None,
                 error: None,
@@ -868,6 +937,50 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_pages_bound_unicode_previews_without_losing_matches_or_totals() {
+        let store = temp_storage();
+        let policy = ClipboardPolicy {
+            enabled: true,
+            min_free_disk_bytes: 0,
+            ..Default::default()
+        };
+        let text = format!("{}N%_TOKEN", "🦀文".repeat(40000));
+        let item = store
+            .record_text_clipboard(&policy, &text, None)
+            .unwrap()
+            .unwrap();
+        store.set_clipboard_pinned(&item.id, true).unwrap();
+        store
+            .record_text_clipboard(&policy, "unrelated", None)
+            .unwrap();
+        let (items, total) = store.clipboard_page(Some(" n%_token "), 0, 1).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(items[0].preview, Some("🦀文".repeat(64)));
+        assert!(items[0].pinned);
+        assert_eq!(
+            store
+                .clipboard_entry(&items[0].id)
+                .unwrap()
+                .unwrap()
+                .text_content
+                .as_ref(),
+            Some(&text)
+        );
+        assert_eq!(
+            store.list_clipboard(Some("token"), 1).unwrap()[0]
+                .text_content
+                .as_ref(),
+            Some(&text)
+        );
+        assert_eq!(store.clipboard_page(None, 2, 10).unwrap(), (vec![], 2));
+        assert_eq!(store.clipboard_page(None, 0, 0).unwrap(), (vec![], 2));
+        assert_eq!(
+            store.clipboard_page(Some("missing"), 0, 10).unwrap(),
+            (vec![], 0)
+        );
+    }
+
+    #[test]
     fn clipboard_pinned_items_respect_quota_without_auto_deletion() {
         let store = temp_storage();
         let policy = ClipboardPolicy {
@@ -1011,7 +1124,22 @@ mod tests {
         assert_eq!(store.list_pinned_items().unwrap().len(), 1);
 
         // Regression ST-08: cancelling reminder must exclude old due occurrences
+        let count = |action: &str, client: &str| -> i64 {
+            store.lock_conn().unwrap().query_row(
+                "SELECT COUNT(*) FROM audit_logs WHERE action=?1 AND actor_client_id=?2 AND target_id='rem-1' AND detail_json NOT LIKE '%关火%'",
+                [action,client], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(count("create_reminder", "client-a"), 1);
+        store.lock_conn().unwrap().execute_batch("CREATE TEMP TRIGGER fail_audit BEFORE INSERT ON audit_logs BEGIN SELECT RAISE(FAIL, 'audit unavailable'); END;").unwrap();
+        assert!(store.cancel_reminder_cas("rem-1", 1).is_err());
+        assert_eq!(store.list_due_occurrences(now).unwrap().len(), 1);
+        store
+            .lock_conn()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_audit")
+            .unwrap();
         store.cancel_reminder_cas("rem-1", 1).unwrap();
+        assert_eq!(count("delete_reminder", "host_ui"), 1);
         assert!(store.list_due_occurrences(now).unwrap().is_empty());
 
         // Regression ST-18: re-pinning returns persisted sort_order & pinned_at

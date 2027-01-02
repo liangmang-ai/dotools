@@ -8,7 +8,7 @@ pub use dotools_platform::{
     McpClientInstallState, McpClientStatus, McpClientTarget, McpInstallOutcome,
 };
 pub use dotools_plugin::ShortcutChange;
-pub use dotools_storage::McpClientAccess;
+pub use dotools_storage::{ClipboardPreview, McpClientAccess};
 pub use reminders::{ReminderService, compute_next_fire_time};
 pub use service::{AppService, ClientGrantField, HOST_VERSION, McpWriteGuardStatus};
 
@@ -194,6 +194,34 @@ mod tests {
             }
         );
         *notifier.permission.lock().unwrap() = Some(NotificationPermissionStatus::Denied);
+        let mut grants = service
+            .storage
+            .get_or_create_client_grants("client")
+            .unwrap();
+        grants.allow_clipboard_write = true;
+        service.set_client_grants_ui(&grants).unwrap();
+        service
+            .dispatch_ipc_command(
+                "client",
+                &meta,
+                IpcCommand::ClipboardWrite {
+                    text: "private copy".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let entries = service.recent_audit_entries_ui().unwrap().join("\n");
+        for event in [
+            "notification_result  Submitted",
+            "clipboard_write_result  ok",
+            "set_client_grants",
+            "client",
+        ] {
+            assert!(entries.contains(event), "{entries}");
+        }
+        for private in ["Example", "Test only", "private copy"] {
+            assert!(!entries.contains(private));
+        }
         let IpcPayload::Diagnostics { report } = service
             .dispatch_ipc_command("client", &meta, IpcCommand::GetDiagnostics)
             .await

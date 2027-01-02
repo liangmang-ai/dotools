@@ -59,7 +59,7 @@ impl ApprovalDisplayItem {
         for permission in &after.permissions {
             if let Permission::LaunchApp { allowed_apps, .. } = permission {
                 for id in allowed_apps {
-                    if let Ok(app) = service.plugins.app_catalog().lookup(id) {
+                    if let Ok(app) = service.lookup_app_ui(id) {
                         preview_summary.push_str(&format!(
                             "\n本机应用 {} · {} · {}",
                             quote(id),
