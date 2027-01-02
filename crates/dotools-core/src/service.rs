@@ -715,9 +715,8 @@ impl AppService {
                     ),
                 );
                 let final_status = match report.outcome {
-                    ExecutionOutcome::Succeeded | ExecutionOutcome::HandoverRequired => {
-                        OperationStatus::Succeeded
-                    }
+                    ExecutionOutcome::Succeeded => OperationStatus::Succeeded,
+                    ExecutionOutcome::HandoverRequired => OperationStatus::HandoverRequired,
                     ExecutionOutcome::Cancelled => OperationStatus::Cancelled,
                     ExecutionOutcome::OutcomeUnknown => OperationStatus::OutcomeUnknown,
                     ExecutionOutcome::Failed => OperationStatus::Failed,
