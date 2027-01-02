@@ -1,5 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod shutdown;
+
 use clap::{Parser, Subcommand, ValueEnum};
 use dotools_core::{AppService, ipc::supervise_local_ipc};
 use dotools_mcp::{AutoWakeConfig, HostClient, run_stdio_server};
@@ -432,19 +434,12 @@ fn run_host(
             "DoTools headless host running (data_dir={})",
             data_dir.display()
         );
-        if exit_on_stdin_close {
-            // The Tokio worker pool still serves IPC. Avoid a blocked Tokio
-            // stdin task that could delay runtime shutdown after EOF.
-            match std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink()) {
-                Ok(_) => ExitCode::SUCCESS,
-                Err(err) => {
-                    eprintln!("headless supervisor input failed: {err}");
-                    ExitCode::FAILURE
-                }
+        match rt.block_on(shutdown::wait_for_request(exit_on_stdin_close)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("headless shutdown signal failed: {error}");
+                ExitCode::FAILURE
             }
-        } else {
-            let _ = rt.block_on(tokio::signal::ctrl_c());
-            ExitCode::SUCCESS
         }
     } else {
         let handle = rt.handle().clone();
@@ -459,16 +454,13 @@ fn run_host(
 
     // P1-09: Gracefully stop background workers & IPC before releasing SingleInstanceLock
     let _ = shutdown_tx.send(true);
-    rt.block_on(async {
-        let _ = tokio::time::timeout(Duration::from_secs(2), async {
-            let _ = ipc_task.await;
-            let _ = bg_task.await;
-            let _ = clipboard_task.await;
+    shutdown::drain(rt, Duration::from_secs(2), async {
+        let index = async {
             if let Some(task) = index_task {
                 let _ = task.await;
             }
-        })
-        .await;
+        };
+        let _ = tokio::join!(ipc_task, bg_task, clipboard_task, index);
     });
 
     exit_code

@@ -121,25 +121,73 @@ impl SingleInstanceLock {
     }
 }
 
-/// Computes the private per-user local IPC endpoint path.
-/// On Unix, if `<data_root>/run/host.sock` exceeds the conservative 96-byte `SUN_LEN` budget,
-/// deterministically falls back to a verified 0700 per-UID runtime directory under `/tmp`.
+/// Prefer the profile's own socket. Long Unix paths need a short, user-owned
+/// runtime directory shared by the GUI host and the MCP proxy.
 pub fn ipc_socket_path(data_root: &Path) -> PathBuf {
     let preferred = data_root.join("run").join("host.sock");
     #[cfg(unix)]
-    {
-        if preferred.as_os_str().len() <= 96 {
-            return preferred;
+    if preferred.as_os_str().len() > 96 {
+        let candidates = [
+            std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+            Some(std::env::temp_dir()),
+            dirs::home_dir(),
+        ];
+        if let Some(path) = short_socket_path(data_root, candidates.into_iter().flatten()) {
+            return path;
         }
-        let hash = dotools_protocol::sha256_hex(data_root.to_string_lossy().as_bytes());
-        let uid = unsafe { transport::libc_geteuid() };
-        let short_dir = PathBuf::from(format!("/tmp/dt-{uid}"));
-        short_dir.join(format!("h-{}.sock", &hash[..12]))
+        // Fail closed on systems without a suitable directory. Never create or
+        // trust a predictable per-UID directory under a shared writable parent.
     }
-    #[cfg(not(unix))]
-    {
-        preferred
-    }
+    preferred
+}
+
+#[cfg(unix)]
+fn short_socket_path(data_root: &Path, bases: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = unsafe { transport::libc_geteuid() };
+    let hash = dotools_protocol::sha256_hex(data_root.as_os_str().as_encoded_bytes());
+    bases
+        .filter(|base| {
+            base.is_absolute()
+                && fs::symlink_metadata(base).is_ok_and(|meta| {
+                    meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0
+                })
+        })
+        .map(|base| {
+            base.join(".dotools-ipc")
+                .join(format!("{}.sock", &hash[..16]))
+        })
+        .find(|path| path.as_os_str().len() <= 96)
+}
+
+#[cfg(unix)]
+#[test]
+fn long_socket_path_skips_shared_writable_and_symlinked_bases() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = std::env::temp_dir().join(format!(
+        "dt-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..6]
+    ));
+    // Keep the fixture short even on macOS with its long private TMPDIR.
+    let root = if root.as_os_str().len() + 38 > 96 {
+        PathBuf::from("/tmp").join(format!("dt-test-{}", uuid::Uuid::new_v4()))
+    } else {
+        root
+    };
+    fs::create_dir(&root).unwrap();
+    let shared = root.join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+    let link = root.join("link");
+    symlink(&root, &link).unwrap();
+    let path = short_socket_path(
+        &root.join("x".repeat(100)),
+        [shared, link, root.clone()].into_iter(),
+    )
+    .unwrap();
+    assert!(path.starts_with(root.join(".dotools-ipc")));
+    assert!(path.as_os_str().len() <= 96);
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// Authenticated peer metadata derived from OS credentials (never self-reported by client).
