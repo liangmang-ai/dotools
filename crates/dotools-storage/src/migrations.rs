@@ -156,26 +156,7 @@ fn migrate(conn: &mut Connection, paths: &DataPaths, plan: &[(i64, &str)]) -> Do
     if applied > 0 {
         // Retry only after removing earlier snapshots of this profile.
         snapshots::cleanup(conn, paths)?;
-        // VACUUM INTO includes committed WAL frames.
-        let path = paths
-            .backups_dir
-            .join(format!("data_v{applied}_{}.db.bak", uuid::Uuid::new_v4()));
-        let destination = path
-            .to_str()
-            .ok_or_else(|| DomainError::new(ErrorCode::StorageError, "invalid backup path"))?;
-        // Reserve an empty file atomically so a failed VACUUM (e.g. disk full)
-        // can remove its own partial output without guessing from its contents.
-        std::fs::File::create_new(&path)
-            .map_err(|e| crate::storage_io_error("reserve migration snapshot", e))?;
-        if let Err(error) = conn.execute("VACUUM INTO ?1", [destination]) {
-            paths.check_backups_dir()?;
-            if let Err(error) = std::fs::remove_file(path)
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(crate::storage_io_error("remove incomplete snapshot", error));
-            }
-            return Err(migration_error("back up database before migration", error));
-        }
+        snapshots::create(conn, paths, applied)?;
     }
     let result = apply_pending(conn, &plan[applied..]);
     // The transaction has committed or rolled back. Never delete the recovery
@@ -281,6 +262,72 @@ mod tests {
             crate::clipboard::clear_clipboard(db, paths, true).unwrap();
             assert!(!snapshot.exists());
             assert!(user.exists() && foreign.exists() && other.exists());
+        });
+    }
+
+    #[test]
+    fn interrupted_snapshot_cleanup_recovers_without_opening_the_incomplete_database() {
+        with_v1(|db, paths| {
+            let name = format!("data_v1_{}.db.bak.partial", uuid::Uuid::new_v4());
+            let file = |suffix: &str| paths.backups_dir.join(format!("{name}{suffix}"));
+            let owner =
+                snapshots::reserve(paths, &name, &snapshots::profile_created(db).unwrap()).unwrap();
+            for suffix in ["", "-journal", "-wal", "-shm", ".notes"] {
+                std::fs::write(file(suffix), b"synthetic private data").unwrap();
+            }
+            snapshots::cleanup(db, paths).unwrap();
+            assert!(
+                file("").exists() && file("-journal").exists(),
+                "active backup"
+            );
+            drop(owner); // Crash during VACUUM. SQLite cannot open this incomplete copy.
+            run_migrations(db, paths).unwrap();
+            for suffix in ["", "-journal", "-wal", "-shm", ".owner"] {
+                assert!(!file(suffix).exists(), "retained {suffix}");
+            }
+            assert!(file(".notes").exists());
+            assert_eq!(inspect(db), (LATEST_DB_VERSION, "Notes".into()));
+        });
+    }
+
+    #[test]
+    fn partial_cleanup_requires_a_matching_profile_and_a_real_marker() {
+        with_v1(|db, paths| {
+            let candidate = || format!("data_v1_{}.db.bak.partial", uuid::Uuid::new_v4());
+            let other = candidate();
+            drop(snapshots::reserve(paths, &other, "other profile").unwrap());
+            let unmarked = candidate();
+            let manual = candidate();
+            let marker = paths.backups_dir.join(format!("{manual}.owner"));
+            std::fs::write(&marker, [b'x'; 64]).unwrap();
+            for name in [&other, &unmarked, &manual] {
+                std::fs::write(paths.backups_dir.join(name), b"user data").unwrap();
+            }
+            let current = candidate();
+            drop(
+                snapshots::reserve(paths, &current, &snapshots::profile_created(db).unwrap())
+                    .unwrap(),
+            );
+            let journal = paths.backups_dir.join(format!("{current}-journal"));
+            std::fs::write(&journal, b"leftover").unwrap();
+            std::fs::remove_file(paths.backups_dir.join(&current)).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(
+                paths.backups_dir.join(&manual),
+                paths.backups_dir.join(&current),
+            )
+            .unwrap();
+            crate::clipboard::clear_clipboard(db, paths, true).unwrap();
+            assert!(!journal.exists());
+            #[cfg(unix)]
+            assert!(paths.backups_dir.join(current).is_symlink());
+            for name in [other, unmarked, manual] {
+                assert_eq!(
+                    std::fs::read(paths.backups_dir.join(name)).unwrap(),
+                    b"user data"
+                );
+            }
+            assert!(marker.exists());
         });
     }
 

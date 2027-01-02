@@ -191,6 +191,10 @@ dotools plugin pack ./my-shortcut --out ./my-shortcut.bundle.json
 
 ---
 
+## Upgrade snapshots
+
+Temporary database copies under `backups/` can contain plaintext clipboard and reminder data. Current builds mark incomplete `.partial` copies and clean up their SQLite sidecars after interruptions. A damaged `.db.bak` from an older build may be indistinguishable from a manual backup. Quit DoTools and review those files and their `-journal` files before removing any copies you no longer need.
+
 ## Platform & Feature Matrix (current source)
 
 **Implemented** means the code and linked automated checks exist. Check [CI runs for the exact commit](https://github.com/liangmang-ai/dotools/actions/workflows/ci.yml) for **CI pass** results on macOS and Windows. **Desktop verification** requires a record of the OS version, steps and results. Full desktop acceptance records for both platforms are still pending.
