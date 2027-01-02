@@ -60,6 +60,15 @@ impl LauncherWindow {
             return self.last_applied_height;
         }
         let chrome = TOP_BAR_HEIGHT
+            + if self.selected_file().is_some() {
+                if query_empty || self.file_controls.collapsed {
+                    42.
+                } else {
+                    66.
+                }
+            } else {
+                0.
+            }
             + 2.0
             + if self.nav_menu_open { NAV_HEIGHT } else { 0.0 }
             + if self.new_shortcut.is_some() {

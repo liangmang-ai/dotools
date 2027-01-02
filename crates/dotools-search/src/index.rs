@@ -478,6 +478,18 @@ impl SearchIndex {
             .collect()
     }
 
+    /// Hotkeys may resolve only against active registrations, never history.
+    pub fn registered_item(&self, id: &ItemId) -> Option<SearchItem> {
+        let mut item = self
+            .catalog
+            .get(id)
+            .filter(|entry| entry.registered && !entry.item.stale)?
+            .item
+            .clone();
+        self.bind_plugin_launch(&mut item);
+        Some(item)
+    }
+
     /// Resolve an old history ID by its actual plugin target. A stale
     /// stored title must never be paired with a fresh launch binding.
     pub fn bind_plugin_launch(&self, item: &mut SearchItem) {

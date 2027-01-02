@@ -81,6 +81,14 @@ impl PlatformActions for LaunchRecorder {
         }
         Ok(())
     }
+    fn reveal_path(&self, path: &str) -> DomainResult<()> {
+        self.0.send(format!("reveal:{path}")).unwrap();
+        Ok(())
+    }
+    fn choose_application(&self, path: &str) -> DomainResult<()> {
+        self.0.send(format!("choose:{path}")).unwrap();
+        Ok(())
+    }
     fn open_url(&self, url: &str) -> DomainResult<()> {
         self.0.send(format!("url:{url}")).unwrap();
         Ok(())
@@ -1806,4 +1814,118 @@ fn direct_input_requires_enter_on_the_visible_https_destination(cx: &mut TestApp
             .unwrap()
             .is_empty()
     );
+}
+
+#[gpui::test]
+fn file_tools_tab_and_ctrl_k_cycle_real_buttons_and_escape_returns_to_input(
+    cx: &mut TestAppContext,
+) {
+    use super::home_tests::click;
+    let (view, cx) = setup(cx);
+    let svc = view.read_with(cx, |v, _| v.service.clone());
+    let files = tempfile::Builder::new()
+        .prefix("dotools-fixture-")
+        .tempdir()
+        .unwrap();
+    let path = files.path().join("file-actions-8428.txt");
+    std::fs::write(&path, b"x").unwrap();
+    svc.scan_user_directory(files.path()).unwrap();
+    cx.simulate_input("8428");
+    settle_query(cx);
+    cx.simulate_keystrokes("tab enter");
+    cx.run_until_parked();
+    cx.read(|app| {
+        assert_eq!(
+            app.global::<Fixture>()
+                .clipboard
+                .read_text()
+                .unwrap()
+                .as_deref(),
+            path.to_str()
+        )
+    });
+    let next = if cfg!(target_os = "macos") {
+        "cmd-k"
+    } else {
+        "ctrl-k"
+    };
+    for (keys, action) in [
+        (next, "reveal"),
+        #[cfg(windows)]
+        ("tab", "choose"),
+    ] {
+        cx.simulate_keystrokes(keys);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.read(|app| {
+            assert_eq!(
+                app.global::<Fixture>().launches.try_recv().unwrap(),
+                format!("{action}:{}", path.display())
+            )
+        });
+    }
+    cx.simulate_keystrokes("tab enter escape");
+    cx.simulate_input("x");
+    settle_query(cx);
+    view.read_with(cx, |v, app| {
+        assert_eq!(v.search_input.read(app).text(), "8428x")
+    });
+    cx.simulate_keystrokes("backspace");
+    settle_query(cx);
+    assert!(cx.debug_bounds("file-key-hints").is_some());
+    click(cx, "toggle-file-hints");
+    assert!(cx.debug_bounds("file-key-hints").is_none());
+    click(cx, "toggle-file-hints");
+    assert!(cx.debug_bounds("file-key-hints").is_some());
+    cx.read(|app| assert!(app.global::<Fixture>().launches.try_recv().is_err()));
+    assert!(svc.list_recent_history_ui(20).unwrap().is_empty());
+}
+
+#[gpui::test]
+fn file_actions_are_scoped_to_the_visible_stable_selection(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let svc = view.read_with(cx, |v, _| v.service.clone());
+    let files = tempfile::Builder::new()
+        .prefix("dotools-fixture-")
+        .tempdir()
+        .unwrap();
+    let path = files.path().join("星橙项目财务预算8427.txt");
+    std::fs::write(&path, b"x").unwrap();
+    svc.scan_user_directory(files.path()).unwrap();
+    cx.simulate_input("8427");
+    settle_query(cx);
+    let copy = cx.debug_bounds("file-action-c").unwrap().center();
+    cx.simulate_click(copy, Default::default());
+    cx.run_until_parked();
+    cx.read(|app| {
+        assert_eq!(
+            app.global::<Fixture>()
+                .clipboard
+                .read_text()
+                .unwrap()
+                .as_deref(),
+            path.to_str()
+        )
+    });
+    for (selector, action) in [
+        ("file-action-r", "reveal"),
+        #[cfg(windows)]
+        ("file-action-o", "choose"),
+    ] {
+        let pos = cx.debug_bounds(selector).unwrap().center();
+        cx.simulate_click(pos, Default::default());
+        cx.run_until_parked();
+        cx.read(|app| {
+            assert_eq!(
+                app.global::<Fixture>().launches.try_recv().unwrap(),
+                format!("{action}:{}", path.display())
+            )
+        });
+    }
+    assert!(svc.list_recent_history_ui(20).unwrap().is_empty());
+    let pending = view.read_with(cx, |v, _| v.queries.hold_search());
+    cx.simulate_input("x");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("file-action-c").is_none());
+    drop(pending);
 }

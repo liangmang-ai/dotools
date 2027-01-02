@@ -1517,6 +1517,51 @@ fn typing_ahead_keeps_old_rows_inert_and_enter_targets_only_the_latest_query(
 }
 
 #[gpui::test]
+fn result_numbers_follow_the_held_modifier_and_current_order(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    seed_recent_apps(&view, cx, 10);
+    let modifier = Modifiers {
+        platform: cfg!(target_os = "macos"),
+        control: !cfg!(target_os = "macos"),
+        ..Default::default()
+    };
+    cx.simulate_modifiers_change(modifier);
+    assert!(cx.debug_bounds("result-number-1").is_none());
+    cx.simulate_modifiers_change(Modifiers::none());
+    cx.simulate_input("App");
+    settle_query(cx);
+    assert!(cx.debug_bounds("result-number-1").is_none());
+    cx.simulate_modifiers_change(modifier);
+    for (shortcut, result) in [
+        ("result-number-1", "search-row-0"),
+        ("result-number-2", "search-row-1"),
+        ("result-number-3", "search-row-2"),
+        ("result-number-4", "search-row-3"),
+        ("result-number-5", "search-row-4"),
+        ("result-number-6", "search-row-5"),
+        ("result-number-7", "search-row-6"),
+        ("result-number-8", "search-row-7"),
+        ("result-number-9", "search-row-8"),
+    ] {
+        let number = cx.debug_bounds(shortcut).unwrap();
+        let row = cx.debug_bounds(result).unwrap();
+        assert!(number.is_contained_within(&row));
+    }
+    assert!(cx.debug_bounds("result-number-10").is_none());
+    view.update(cx, |view, cx| {
+        view.state.items.reverse();
+        view.state.items.truncate(1);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("result-number-1").is_some());
+    assert!(cx.debug_bounds("result-number-2").is_none());
+    cx.simulate_modifiers_change(Modifiers::none());
+    assert!(cx.debug_bounds("result-number-1").is_none());
+    assert_no_launches(cx);
+}
+
+#[gpui::test]
 fn recents_only_rejects_pointer_and_keyboard_actions_without_changing_selection(
     cx: &mut TestAppContext,
 ) {

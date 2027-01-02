@@ -100,8 +100,12 @@ Choose **Grid menu → Settings → Language** (四格菜单 → 设置 → 语�
 
 1. Press **`Alt + Space`**. If another app uses the shortcut, open Settings from the tray menu, enter a new combination such as `Ctrl+Shift+K` in the launcher hotkey field and press Enter.
 2. Type `=12*34` to see `408`, then press `Enter` to copy.
-3. Search apps and Desktop files with keywords or Chinese/pinyin initials. Use the arrow keys and Enter or left-click a result to open it. Clear the query to see up to 16 recent successful launches in two rows of eight, newest first. Right-clicking opens no menu.
+3. Search apps and Desktop files with keywords or Chinese/pinyin initials. Use the arrow keys and Enter or left-click a result to open it. Clear the query to see up to 16 recent launch requests in two rows of eight, newest first. Right-clicking opens no menu.
 4. Choose **Grid menu → Shortcuts** (快捷指令). Fill in the name, keyword and HTTPS URL, then press Enter. Choose **Manage** (管理指令) to inspect, disable or restore existing items.
+
+Select a file to copy its full path with `Alt+C`, reveal it with `Alt+R`, or choose an app on Windows with `Alt+O`. Windows may accept the request before you cancel the app chooser. Hold Ctrl (Cmd on macOS) to show result numbers. Use Tab or Ctrl+K on a file to reach its actions and Esc to return.
+
+In **Settings → Files and folders**, review indexed locations, set aliases for local paths and clear references to missing items. Clearing a reference leaves the file alone. **Settings → App and shortcut hotkeys** lets you bind individual items. Review a changed target before rebinding it.
 
 ### 3. One-Click AI Assistant Setup via Local MCP (Optional)
 

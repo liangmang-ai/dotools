@@ -11,11 +11,18 @@ use gpui::{
 };
 
 impl LauncherWindow {
-    pub(super) fn render_search_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_search_body(
+        &self,
+        window: &gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let scroll_content = if self.is_home_grid_active(cx) {
             self.render_home_grid(cx)
         } else {
-            self.render_result_list(cx)
+            let numbers = super::keyboard::quick_launch_modifier(window.modifiers())
+                && !self.showing_previous_query(cx)
+                && !self.is_composing(cx);
+            self.render_result_list(numbers, cx)
         };
         div()
             .flex()
@@ -23,6 +30,7 @@ impl LauncherWindow {
             .flex_1()
             .min_h_0()
             .child(scroll_content)
+            .children(self.file_tools(cx))
             .children(self.state.status_message.as_ref().map(|message| {
                 let success = self.feedback_is_success();
                 div()
@@ -71,7 +79,7 @@ impl LauncherWindow {
             }))
     }
 
-    fn render_result_list(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_result_list(&self, numbers: bool, cx: &mut Context<Self>) -> AnyElement {
         let mut scroll = div()
             .id("search-scroll")
             .role(gpui::Role::ListBox)
@@ -123,7 +131,7 @@ impl LauncherWindow {
         } else {
             let visible = &self.state.items[..self.state.items.len().min(MAX_VISIBLE_SEARCH_ITEMS)];
             for (idx, item) in visible.iter().enumerate() {
-                scroll = scroll.child(self.result_row(idx, item, visible.len(), cx));
+                scroll = scroll.child(self.result_row(idx, item, visible.len(), numbers, cx));
             }
         }
         scroll.into_any_element()
@@ -171,6 +179,7 @@ impl LauncherWindow {
         idx: usize,
         item: &SearchItem,
         visible_total: usize,
+        numbers: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let selected = idx == self.state.selected_index;
@@ -189,6 +198,17 @@ impl LauncherWindow {
             .flex_shrink_0()
             .text_size(px(13.))
             .text_color(rgb(self.theme.secondary))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .when(numbers && idx < 9, |col| {
+                col.child(
+                    div()
+                        .debug_selector(move || format!("result-number-{}", idx + 1))
+                        .text_color(rgb(self.theme.accent))
+                        .child((idx + 1).to_string()),
+                )
+            })
             .child(badge);
 
         let row_selector = format!("search-row-{idx}");

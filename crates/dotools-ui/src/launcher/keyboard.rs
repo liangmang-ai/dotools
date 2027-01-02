@@ -51,8 +51,17 @@ pub(super) fn confirm_modifier(mods: Modifiers) -> bool {
     !mods.alt && !mods.shift && (mods.control || (cfg!(target_os = "macos") && mods.platform))
 }
 
+pub(super) fn quick_launch_modifier(mods: Modifiers) -> bool {
+    mods == Modifiers {
+        platform: cfg!(target_os = "macos"),
+        control: !cfg!(target_os = "macos"),
+        ..Default::default()
+    }
+}
+
 impl LauncherWindow {
     pub(super) fn reconcile_control_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reconcile_file_focus(window);
         if self
             .button_focus
             .as_ref()
@@ -74,6 +83,14 @@ impl LauncherWindow {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
         let view = self.state.view;
+        if view == LauncherView::Search
+            && self.pending_removal.is_none()
+            && self.navigate_file_tools(event, window, cx)
+        {
+            cx.stop_propagation();
+            window.prevent_default();
+            return true;
+        }
         if key == "enter"
             && confirm_modifier(mods)
             && self.pending_removal.is_none()
@@ -114,6 +131,8 @@ impl LauncherWindow {
                 self.shortcut_focus.reveal(window, cx);
             } else if view == LauncherView::Reminders {
                 self.reminder_page.focus.reveal(window, cx);
+            } else if view == LauncherView::Settings && self.settings_ui.item_keys.open {
+                self.settings_ui.item_keys.rows.reveal(window, cx);
             }
         }
         cx.notify();

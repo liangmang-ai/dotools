@@ -69,6 +69,7 @@ impl LauncherWindow {
 
     fn field_index(&self) -> usize {
         match self.state.view {
+            LauncherView::Settings if self.settings_ui.files.open => self.settings_ui.files.active,
             LauncherView::QuickShortcutForm => self.state.shortcut_form.active_field,
             LauncherView::Shortcuts => self.shortcuts.editor.as_ref().map_or(0, |e| e.active),
             LauncherView::Reminders => self.reminder_page.editor.as_ref().map_or(0, |e| e.active),
@@ -79,6 +80,9 @@ impl LauncherWindow {
     pub(super) fn focus_field(&mut self, idx: usize, cx: &mut Context<Self>) {
         self.button_focus = None;
         match self.state.view {
+            LauncherView::Settings if self.settings_ui.files.open => {
+                self.settings_ui.files.active = idx
+            }
             LauncherView::QuickShortcutForm => self.state.shortcut_form.active_field = idx,
             LauncherView::Shortcuts => {
                 if let Some(editor) = self.shortcuts.editor.as_mut() {
@@ -132,8 +136,23 @@ impl LauncherWindow {
                     self.tab_inputs.insert(self.state.view, value.to_owned());
                 }
             }
+            LauncherView::Settings if self.settings_ui.files.open => {
+                if let Some(draft) = self.settings_ui.files.draft.as_mut() {
+                    value.clone_into(if idx == 0 {
+                        &mut draft.name
+                    } else {
+                        &mut draft.path
+                    });
+                }
+            }
             LauncherView::Settings => {
-                self.tab_inputs.insert(self.state.view, value.to_owned());
+                if let Some(draft) = self.settings_ui.item_keys.draft.as_mut() {
+                    value.clone_into(&mut draft.key);
+                } else if self.settings_ui.item_keys.open {
+                    self.find_key_target(value, cx);
+                } else {
+                    self.tab_inputs.insert(self.state.view, value.to_owned());
+                }
             }
             _ => return,
         }
@@ -216,11 +235,36 @@ impl LauncherWindow {
                     cx,
                 )],
             },
+            LauncherView::Settings
+                if self.settings_ui.item_keys.open
+                    && self.settings_ui.item_keys.draft.is_none() =>
+            {
+                vec![Field::new(
+                    0,
+                    crate::messages::find_key_target(),
+                    "",
+                    &self.settings_ui.item_keys.query,
+                    cx,
+                )]
+            }
+            LauncherView::Settings if self.settings_ui.files.open => {
+                match &self.settings_ui.files.draft {
+                    Some(draft) => vec![
+                        Field::new(0, crate::messages::file_alias(), "", &draft.name, cx),
+                        Field::new(1, crate::messages::alias_path(), "", &draft.path, cx),
+                    ],
+                    None => vec![],
+                }
+            }
             LauncherView::Settings => vec![Field::new(
                 0,
                 crate::messages::key_input(),
                 crate::messages::capture_hint(),
-                draft,
+                self.settings_ui
+                    .item_keys
+                    .draft
+                    .as_ref()
+                    .map_or(draft, |d| d.key.as_str()),
                 cx,
             )],
             _ => Vec::new(),

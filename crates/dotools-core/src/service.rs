@@ -26,7 +26,15 @@ use uuid::Uuid;
 mod clipboard;
 mod direct_input;
 mod dispatch;
+mod file_actions;
+pub use file_actions::FileAction;
+mod file_aliases;
+pub use file_aliases::FileAlias;
+mod file_settings;
+pub use file_settings::FileReference;
 mod indexing;
+mod item_hotkeys;
+pub use item_hotkeys::ItemHotkey;
 mod launcher;
 mod notifications;
 mod retention;
@@ -126,6 +134,7 @@ pub struct AppService {
     pub(crate) search_index: Arc<RwLock<SearchIndex>>,
     index_refresh: Mutex<()>,
     file_scanner: Mutex<()>,
+    file_aliases: file_aliases::AliasTable,
     // A failed publication must be retried even when discovery returns the same IDs.
     apps_published: Mutex<bool>,
     pub(crate) platform_actions: Arc<dyn PlatformActions>,
@@ -235,6 +244,7 @@ impl AppService {
         };
 
         let svc = Arc::new(Self {
+            file_aliases: file_aliases::AliasTable::load(&storage),
             storage,
             safe_mode,
             plugins,
@@ -468,6 +478,7 @@ impl AppService {
     ) -> DomainResult<(LauncherSearch, bool)> {
         let (mut result, guard) = self.search_with_context(query, limit, true, |_| true, true)?;
         if !guard && limit > 0 && result.calculation.is_none() {
+            self.include_file_alias(query, &mut result.items, limit);
             match direct_input::candidate(query) {
                 Ok(Some(item)) if !result.items.iter().any(|other| other.target == item.target) => {
                     // Keep the existing ranking while reserving the last slot
@@ -549,6 +560,7 @@ impl AppService {
         if direct_input::is_direct(item) {
             return self.activate_direct(item, input);
         }
+        self.check_file_alias(item, input)?;
         let result = match &item.primary_action {
             ActionSpec::OpenUrl { url } => {
                 self.platform_actions.open_url(url)?;
@@ -576,7 +588,7 @@ impl AppService {
                 }
                 ActionExecutionResult {
                     outcome: ExecutionOutcome::Succeeded,
-                    message: format!("Opened {path}"),
+                    message: format!("Submitted open request for {path}"),
                     operation_id: None,
                 }
             }
@@ -650,7 +662,14 @@ impl AppService {
                 &item.target,
             );
             if let Ok(mut idx) = self.search_index.write() {
-                idx.record_execution(item, ExecutionOutcome::Succeeded, false);
+                if item.badge.as_deref() == Some("file-alias") {
+                    // A normal Recent row has no alias text in the search box.
+                    let mut recent = item.clone();
+                    recent.badge = None;
+                    idx.record_execution(&recent, ExecutionOutcome::Succeeded, false);
+                } else {
+                    idx.record_execution(item, ExecutionOutcome::Succeeded, false);
+                }
             }
         }
 
@@ -938,7 +957,9 @@ impl AppService {
         // the cache before loading by ID would leave a second race window.
         let (record, manifest) = self.plugins.execution_snapshot(plugin_id)?;
         if let Some(selected) = selected
-            && (manifest.has_high_risk_permissions() || selected.launch_preview.is_some())
+            && (selected.launch_manifest_digest.is_some()
+                || manifest.has_high_risk_permissions()
+                || selected.launch_preview.is_some())
             && selected.launch_manifest_digest.as_ref() != Some(&record.content_hash)
         {
             return Err(DomainError::new(

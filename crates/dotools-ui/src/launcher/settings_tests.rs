@@ -680,3 +680,102 @@ fn explicit_theme_choices_do_not_move_language_or_cycle(cx: &mut TestAppContext)
         );
     }
 }
+
+#[gpui::test]
+fn file_settings_show_complete_index_locations_and_only_remove_still_missing_paths(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = setup(cx);
+    let files = tempfile::Builder::new()
+        .prefix("dotools-file-settings-")
+        .tempdir()
+        .unwrap();
+    let file = files.path().join("星橙预算.txt");
+    std::fs::write(&file, []).unwrap();
+    let service = view.read_with(cx, |v, _| v.service.clone());
+    service.scan_user_directory(files.path()).unwrap();
+    let target = service.search_local("星橙预算", 1).unwrap().remove(0);
+    let storage = super::window_tests::fixture_storage(cx);
+    storage
+        .record_history_launch(&target.id, target.kind, &target.title, None, &target.target)
+        .unwrap();
+    std::fs::remove_file(&file).unwrap();
+    service.scan_user_directory(files.path()).unwrap();
+    view.update(cx, |v, cx| v.switch_view(super::LauncherView::Settings, cx));
+    settle_query(cx);
+    let viewport = cx.debug_bounds("settings-scroll").unwrap();
+    cx.simulate_event(ScrollEvent {
+        position: viewport.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+        ..Default::default()
+    });
+    click(cx, "manage-files");
+    settle_query(cx);
+    assert!(cx.debug_bounds("file-index-root-0").is_some());
+    assert!(cx.debug_bounds("clean-reference-0").is_some());
+    std::fs::write(&file, []).unwrap();
+    click(cx, "clean-reference-0");
+    settle_query(cx);
+    assert_eq!(storage.list_recent_history(10).unwrap().len(), 1);
+    click(cx, "file-settings-refresh");
+    settle_query(cx);
+    assert!(cx.debug_bounds("clean-reference-0").is_none());
+    std::fs::remove_file(&file).unwrap();
+    click(cx, "file-settings-refresh");
+    settle_query(cx);
+    click(cx, "clean-reference-0");
+    settle_query(cx);
+    assert!(storage.list_recent_history(10).unwrap().is_empty());
+    assert!(cx.debug_bounds("clean-reference-0").is_none());
+    cx.simulate_keystrokes("escape");
+    assert!(cx.debug_bounds("manage-files").is_some());
+}
+
+#[gpui::test]
+fn file_aliases_are_independent_of_home_and_never_published_to_client_search(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = setup(cx);
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("报销 & 付款.txt");
+    std::fs::write(&file, []).unwrap();
+    let service = view.read_with(cx, |v, _| v.service.clone());
+    view.update(cx, |v, cx| {
+        v.switch_view(super::LauncherView::Settings, cx);
+        v.open_file_settings(cx);
+    });
+    settle_query(cx);
+    click(cx, "add-file-alias");
+    cx.simulate_input("finance-notes");
+    click(cx, "file-alias-path");
+    cx.simulate_input(&format!(r#""{}""#, file.display()));
+    click(cx, "save-file-alias");
+    settle_query(cx);
+    assert!(cx.debug_bounds("remove-file-alias-0").is_some());
+    assert!(
+        service
+            .search_local("finance-notes", 10)
+            .unwrap()
+            .is_empty()
+    );
+    cx.simulate_keystrokes("escape escape");
+    cx.simulate_input("finance-notes");
+    settle_query(cx);
+    view.read_with(cx, |v, _| {
+        let item = v.state.selected_item().unwrap();
+        assert!(item.title.contains("报销"));
+        assert_eq!(item.subtitle.as_deref(), file.to_str());
+    });
+    std::fs::remove_file(&file).unwrap();
+    cx.simulate_keystrokes("f5");
+    settle_query(cx);
+    view.read_with(cx, |v, _| assert!(v.state.items.is_empty()));
+    view.update(cx, |v, cx| {
+        v.switch_view(super::LauncherView::Settings, cx);
+        v.open_file_settings(cx);
+    });
+    settle_query(cx);
+    click(cx, "remove-file-alias-0");
+    settle_query(cx);
+    assert!(cx.debug_bounds("remove-file-alias-0").is_none());
+}

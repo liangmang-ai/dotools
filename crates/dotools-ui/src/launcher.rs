@@ -47,10 +47,13 @@ mod settings_tests;
 mod blur;
 mod clipboard;
 mod controls;
+mod file_actions;
+mod file_settings;
 mod home_card;
 mod home_grid;
 mod icons;
 mod inline_fields;
+mod item_hotkeys;
 mod item_icons;
 mod keyboard;
 mod layout;
@@ -86,6 +89,7 @@ pub struct LauncherWindow {
     _input_sub: Subscription,
     page_focus: FocusHandle,
     button_focus: Option<gpui::WeakFocusHandle>,
+    file_controls: file_actions::FileControls,
     shortcut_focus: keyboard::ButtonRows,
     inline_fields: Vec<inline_fields::Field>,
     _activation_sub: Subscription,
@@ -227,6 +231,7 @@ impl LauncherWindow {
             _input_sub: input_sub,
             page_focus: cx.focus_handle(),
             button_focus: None,
+            file_controls: file_actions::FileControls::new(cx),
             shortcut_focus: keyboard::ButtonRows::default(),
             inline_fields: Vec::new(),
             _activation_sub: activation_sub,
@@ -464,7 +469,13 @@ impl LauncherWindow {
     }
 
     pub fn on_window_hidden(&mut self, cx: &mut Context<Self>) {
+        let item_keys = self.settings_ui.item_keys.open;
         self.settings_ui = Default::default();
+        if item_keys {
+            // Never let an item draft become the launcher key after a quick reopen.
+            self.restore_tab_input(cx);
+            self.state.status_message = None;
+        }
         self.button_focus = None;
         if self.pending_native_shows > 0 {
             self.discard_stale_activation = true;
@@ -764,18 +775,11 @@ impl LauncherWindow {
                 return;
             }
         }
-        let quick_launch_mods = if cfg!(target_os = "macos") {
-            gpui::Modifiers {
-                platform: true,
-                ..Default::default()
-            }
-        } else {
-            gpui::Modifiers {
-                control: true,
-                ..Default::default()
-            }
-        };
-        if mods == quick_launch_mods
+        if self.handle_file_key(event, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if keyboard::quick_launch_modifier(mods)
             && !event.is_held
             && !event.prefer_character_input
             && key.len() == 1
@@ -868,6 +872,11 @@ impl Render for LauncherWindow {
                 root.capture_key_down(cx.listener(Self::capture_setting_key))
             })
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_modifiers_changed(cx.listener(|view, _, _, cx| {
+                if view.state.view == LauncherView::Search && !view.is_home_grid_active(cx) {
+                    cx.notify();
+                }
+            }))
             .size_full()
             .flex()
             .flex_col()
@@ -955,7 +964,7 @@ impl Render for LauncherWindow {
                 self.render_removal(target, cx).into_any_element()
             } else {
                 match self.state.view {
-                    LauncherView::Search => self.render_search_body(cx).into_any_element(),
+                    LauncherView::Search => self.render_search_body(window, cx).into_any_element(),
                     LauncherView::QuickShortcutForm => {
                         self.render_quick_shortcut_body(cx).into_any_element()
                     }
@@ -1015,7 +1024,7 @@ impl Render for LauncherWindow {
     }
 }
 
-fn single_line(text: &str) -> String {
+pub(crate) fn single_line(text: &str) -> String {
     text.replace(['\r', '\n'], " ")
 }
 
