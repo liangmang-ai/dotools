@@ -35,6 +35,21 @@ pub fn unconfigured_default_data_dir() -> PathBuf {
         .join(".dotools")
 }
 
+#[test]
+fn both_readmes_document_the_actual_user_data_root() {
+    let default_dir = unconfigured_default_data_dir();
+    let suffix = default_dir.file_name().unwrap().to_str().unwrap();
+    for guide in [
+        include_str!("../../../README.md"),
+        include_str!("../../../README_EN.md"),
+    ] {
+        assert!(guide.contains(&format!(r"%USERPROFILE%\{suffix}")));
+        assert!(guide.contains(&format!("~/{suffix}")));
+        assert!(!guide.contains(r"%APPDATA%\DoTools"));
+        assert!(guide.contains("DOTOOLS_DATA_DIR") && guide.contains("--data-dir"));
+    }
+}
+
 /// Returns the default per-user DoTools local data root (`~/.dotools` or `DOTOOLS_DATA_DIR`).
 pub fn default_data_dir() -> PathBuf {
     if let Some(custom) = std::env::var_os("DOTOOLS_DATA_DIR")

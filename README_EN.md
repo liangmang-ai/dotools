@@ -170,7 +170,8 @@ Measured on a single macOS `x86_64` host with [`benchmarks/benchmark.py`](./benc
 
 ## Data Location, Uninstall & Community
 
-- **Data directory**: `~/.dotools` by default (override with `--data-dir` or `DOTOOLS_DATA_DIR`). Run `./dotools --safe-mode` to disable third-party plugins, or `./dotools diag` for diagnostics.
+- **Data directory** defaults to `%USERPROFILE%\.dotools` on Windows and `~/.dotools` on macOS. The `--data-dir` flag takes precedence over a nonblank `DOTOOLS_DATA_DIR`. Quit DoTools and check which directory you used before backing up or uninstalling.
+- Run `./dotools --safe-mode` to disable third-party plugins, or `./dotools diag` for diagnostics.
 - **Uninstall**: Quit DoTools and delete the app bundle / portable folder and local data directory.
 - **Docs & Governance**: [ARCHITECTURE.md](./docs/ARCHITECTURE.md) · [CONTRIBUTING.md](./CONTRIBUTING.md) · [SECURITY.md](./SECURITY.md) · [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) · [CHANGELOG.md](./CHANGELOG.md) · [ROADMAP.md](./ROADMAP.md)
 - **License**: [Apache-2.0](./LICENSE) (third-party notices in [NOTICE](./NOTICE) and [docs/THIRD_PARTY_LICENSES.md](./docs/THIRD_PARTY_LICENSES.md)).
