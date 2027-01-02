@@ -597,6 +597,35 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_subtraction_follows_file_matches_and_stays_available() {
+        use dotools_protocol::{ItemId, ItemKind, ItemTarget};
+        let (svc, _, _) = make_service(false);
+        let query = "1500-12000";
+        let math = svc.search_local(query, 1).unwrap();
+        assert_eq!(math[0].title, "-10500");
+        svc.storage
+            .record_history_launch(
+                &ItemId::new("file:report"),
+                ItemKind::File,
+                "1500-12000.txt",
+                None,
+                &ItemTarget::File {
+                    path: "1500-12000.txt".into(),
+                },
+            )
+            .unwrap();
+        svc.refresh_index_from_storage().unwrap();
+        assert_eq!(svc.search_local(query, 1).unwrap()[0].kind, ItemKind::File);
+        let hits = svc.search_local(query, 2).unwrap();
+        assert_eq!(hits[0].kind, ItemKind::File);
+        assert_eq!(hits[1].kind, ItemKind::Calculator);
+        assert_eq!(
+            svc.search_local("=1500-12000", 1).unwrap()[0].kind,
+            ItemKind::Calculator
+        );
+    }
+
+    #[test]
     fn instant_calculator_and_timestamp_builtins_work() {
         assert_eq!(eval_arithmetic("1 + 2 * (3 + 4)"), Some(15.0));
         // Deep recursion must fail cleanly without stack overflow

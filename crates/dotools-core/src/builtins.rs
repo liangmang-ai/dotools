@@ -123,29 +123,58 @@ pub fn evaluate_instant_builtins(query: &str) -> Vec<SearchItem> {
     items
 }
 
+fn digits(word: &str) -> bool {
+    !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A long hyphenated number can also be a file identifier. Explicit math
+/// and ordinary short expressions retain their immediate result priority.
+pub(crate) fn ambiguous_subtraction(query: &str) -> bool {
+    let query = query.trim();
+    query.contains('-')
+        && query.split('-').all(digits)
+        && query.bytes().filter(u8::is_ascii_digit).count() >= 7
+}
+
 fn looks_like_math(s: &str) -> bool {
     if s.len() > 256 || !s.contains(['+', '-', '*', '/']) {
         return false;
     }
     // Dates and phone numbers are common filename queries. An explicit '='
     // always allows arithmetic, even for these ambiguous shapes.
-    let digits = |word: &str| !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit());
-    if let [year, month, day] = s.split(['-', '/']).collect::<Vec<_>>().as_slice()
-        && year.len() == 4
-        && (1..=2).contains(&month.len())
-        && (1..=2).contains(&day.len())
-        && [year, month, day].iter().all(|part| digits(part))
-    {
+    let date = s.split(['-', '/']).collect::<Vec<_>>();
+    let year = |word: &str| word.len() == 4 && digits(word);
+    let part = |word: &str| (1..=2).contains(&word.len()) && digits(word);
+    let valid_date = |y: &str, m: &str, d: &str| {
+        year(y)
+            && part(m)
+            && part(d)
+            && chrono::NaiveDate::from_ymd_opt(
+                y.parse().unwrap_or(0),
+                m.parse().unwrap_or(0),
+                d.parse().unwrap_or(0),
+            )
+            .is_some()
+    };
+    if match date.as_slice() {
+        [a, b, c] => valid_date(a, b, c) || valid_date(c, b, a) || valid_date(c, a, b),
+        [y, m] => year(y) && m.len() == 2 && valid_date(y, m, "1"),
+        _ => false,
+    } {
         return false;
     }
+
     let phone = s.strip_prefix('+').unwrap_or(s);
     let groups: Vec<_> = phone.split(['-', ' ']).collect();
-    if (groups.len() >= 2 || s.starts_with('+'))
-        && (9..=15).contains(&groups.iter().map(|g| g.len()).sum::<usize>())
-        && groups.iter().all(|group| digits(group))
-        && (groups[0].len() <= 4 || s.starts_with('+'))
-    {
-        return false;
+    if groups.iter().all(|group| digits(group)) {
+        let lengths = groups.iter().map(|g| g.len()).collect::<Vec<_>>();
+        if (s.starts_with('+') && (9..=15).contains(&lengths.iter().sum::<usize>()))
+            || matches!(lengths.as_slice(), [3, 4] | [3, 3, 4])
+            || (phone.starts_with('1') && lengths == [3, 4, 4])
+            || (phone.starts_with('0') && matches!(lengths.as_slice(), [3 | 4, 7 | 8]))
+        {
+            return false;
+        }
     }
     let has_digit = s.chars().any(|c| c.is_ascii_digit());
     has_digit
@@ -339,6 +368,10 @@ mod tests {
         for q in [
             "2026-12-31",
             "2026/1/2",
+            "01/15/2024",
+            "15-01-2024",
+            "2024-01",
+            "555-1234",
             "010-12345678",
             "138-1234-5678",
             "+86 13812345678",
@@ -347,6 +380,9 @@ mod tests {
         }
         assert_eq!(evaluate_instant_builtins("=2026-12-31")[0].title, "1983");
         assert_eq!(evaluate_instant_builtins("10-3")[0].title, "7");
+        assert_eq!(evaluate_instant_builtins("1500-12000")[0].title, "-10500");
+        assert_eq!(evaluate_instant_builtins("1000-200-300")[0].title, "500");
+        assert_eq!(evaluate_instant_builtins("=555-1234")[0].title, "-679");
         for q in ["ts 1700000000123", "1700000000123"] {
             let hit = &evaluate_instant_builtins(q)[0];
             assert!(
