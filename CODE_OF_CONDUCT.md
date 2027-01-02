@@ -21,7 +21,12 @@ Examples of unacceptable behavior:
 
 ## Enforcement
 
-Instances of unacceptable behavior may be reported to the maintainers via GitHub Security Advisories or private contact on the `liangmang-ai` organization. Maintainers will review and respond fairly and promptly.
+Use the menu beside the offending post and select **Report to repository admins**
+when available. You can also [report abuse privately to GitHub Support](https://github.com/contact/report-abuse).
+Include a link, the date and enough context to identify the conduct. Keep private
+information out of public issues and discussions. See [GitHub's reporting guide](https://docs.github.com/en/communities/maintaining-your-safety-on-github/reporting-abuse-or-spam)
+for the options available to your account. Maintainers will review reports they
+receive fairly and promptly. For a product vulnerability, follow [SECURITY.md](SECURITY.md).
 
 ## Attribution
 

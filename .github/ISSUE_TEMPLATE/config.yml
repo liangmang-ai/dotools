@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
+  - name: Questions and documentation feedback
+    url: https://github.com/liangmang-ai/dotools/discussions
+    about: Ask for setup help, discuss ideas or suggest documentation changes.
   - name: Security Vulnerability (Private Report)
     url: https://github.com/liangmang-ai/dotools/security/advisories/new
     about: Please report security issues privately instead of opening a public issue.
