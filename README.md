@@ -13,7 +13,7 @@
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License"></a>
   <img src="https://img.shields.io/badge/rust-Edition%202024-orange.svg" alt="Rust">
   <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows-lightgrey.svg" alt="Platforms">
-  <img src="https://img.shields.io/badge/status-in%20development-blueviolet.svg" alt="开发中">
+  <a href="https://github.com/liangmang-ai/dotools/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/release-v0.1.0%20preview-blueviolet.svg" alt="v0.1.0 Developer Preview"></a>
 </p>
 
 <p align="center">
@@ -30,7 +30,7 @@
 - **零云端服务端**：数据、搜索索引、快捷指令和审计记录全部保存在本机。
 - **保守隐私默认**：剪贴板历史默认关闭；高危权限与插件修改必须经过原生 UI 人工审批。
 
-> **v0.1.0 正在开发中，尚未发布。** 当前可从源码构建。界面以中文为主，自动化验证范围见下方功能矩阵。
+> **[v0.1.0 开发者预览版](https://github.com/liangmang-ai/dotools/releases/tag/v0.1.0)** 面向测试用户。界面以中文为主，安装限制见下方「快速开始」，验证范围见功能矩阵。
 
 ---
 
@@ -59,26 +59,35 @@
 
 ## 快速开始
 
-### 1. 构建并启动 DoTools
+### 1. 下载并启动 DoTools
+
+**安装限制**　macOS 仅有 ad-hoc 临时签名，没有 Developer ID 签名，未经 Apple 公证。Windows 程序没有 Authenticode 签名。系统可能警告或阻止启动。建议先在测试环境中试用，保留系统安全设置。
+
+| 平台 | v0.1.0 下载 | 启动方式 |
+| --- | --- | --- |
+| Windows x64 | [dotools-0.1.0-windows-x64.zip](https://github.com/liangmang-ai/dotools/releases/download/v0.1.0/dotools-0.1.0-windows-x64.zip) | 完整解压，保留两个 EXE 在同一目录，运行 `dotools.exe` |
+| macOS Apple Silicon | [dotools-0.1.0-macos-arm64.tar.gz](https://github.com/liangmang-ai/dotools/releases/download/v0.1.0/dotools-0.1.0-macos-arm64.tar.gz) | 解压后打开 `DoTools.app` |
+| macOS Intel | [dotools-0.1.0-macos-x64.tar.gz](https://github.com/liangmang-ai/dotools/releases/download/v0.1.0/dotools-0.1.0-macos-x64.tar.gz) | 解压后打开 `DoTools.app` |
+
+用 Windows PowerShell 的 `Get-FileHash` 或 macOS 的 `shasum -a 256` 计算压缩包摘要，与 [SHA256SUMS.txt](https://github.com/liangmang-ai/dotools/releases/download/v0.1.0/SHA256SUMS.txt) 比对。可用 GitHub CLI 验证构建来源，替换为实际下载的文件名。
+
+```sh
+gh attestation verify dotools-0.1.0-windows-x64.zip --repo liangmang-ai/dotools --source-ref refs/tags/v0.1.0
+```
+
+包内的 `sbom.cdx.json` 按 CycloneDX 格式列出该平台的 Cargo 常规依赖。Windows 存放在解压目录，macOS 存放在 `DoTools.app/Contents/Resources/`。
+
+<details>
+<summary>从源码构建 v0.1.0</summary>
 
 ```bash
-git clone https://github.com/liangmang-ai/dotools.git
+git clone --branch v0.1.0 https://github.com/liangmang-ai/dotools.git
 cd dotools
 cargo build --release --locked
 ./target/release/dotools
 ```
 
-如需临时测试包，请登录 GitHub，在 [Release 工作流](https://github.com/liangmang-ai/dotools/actions/workflows/release.yml) 中打开一次成功的运行，核对提交版本后，从 **Artifacts** 下载对应平台的构建产物。临时产物会过期，可能早于当前源码。
-
-解开外层压缩包，用 macOS 的 `shasum -a 256` 或 Windows 的 `Get-FileHash` 计算内层压缩包的 SHA-256，与旁边的 `.sha256` 文件比对。校验和只验证文件完整性。测试包未经 Apple 公证，Windows 程序也没有发布者签名。
-
-新构建的包内包含 CycloneDX 格式的 `sbom.cdx.json`，列出该平台的 Cargo 常规依赖、版本和依赖关系。Windows 在解压目录，macOS 在 `DoTools.app/Contents/Resources/`。要核对构建来源，可运行 `gh attestation verify <内层压缩包路径> --repo liangmang-ai/dotools`。只有命令验证成功才表示有可验证的 GitHub 来源证明。早期构建及未启用证明的工作流会缺少这项证据。
-
-| 平台 | 压缩包 | 启动方式 |
-| --- | --- | --- |
-| macOS Apple Silicon | `dotools-0.1.0-macos-arm64.tar.gz` | 解压后打开 `DoTools.app` |
-| macOS Intel | `dotools-0.1.0-macos-x64.tar.gz` | 解压后打开 `DoTools.app` |
-| Windows x64 | `dotools-0.1.0-windows-x64.zip` | 两个 exe 解压至同一目录，启动 `dotools.exe` |
+</details>
 
 ### 2. 不用 AI，先体验原生启动器
 

@@ -37,6 +37,21 @@ EVIDENCE = {
 
 
 class ReadmeMatrixTests(unittest.TestCase):
+    def test_preview_downloads_include_checksums_and_signing_status(self):
+        changes = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        version = re.search(r"^## \[([0-9.]+)\] - \d{4}-\d{2}-\d{2}", changes, re.M)[1]
+        base = f"https://github.com/liangmang-ai/dotools/releases/download/v{version}/"
+        for filename in ("README.md", "README_EN.md"):
+            guide = (ROOT / filename).read_text(encoding="utf-8")
+            with self.subTest(filename=filename):
+                for archive in (f"dotools-{version}-macos-arm64.tar.gz",
+                                f"dotools-{version}-macos-x64.tar.gz",
+                                f"dotools-{version}-windows-x64.zip", "SHA256SUMS.txt"):
+                    self.assertIn(f"]({base}{archive})", guide)
+                for term in ("ad-hoc", "Developer ID", "Authenticode", "gh attestation verify"):
+                    self.assertIn(term, guide)
+                self.assertNotIn("status-in%20development", guide)
+
     def test_bilingual_launcher_demo(self):
         """Both READMEs embed the same short animation and full-size stills."""
         assets = ROOT / "docs" / "assets"

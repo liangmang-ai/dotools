@@ -13,7 +13,7 @@
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License"></a>
   <img src="https://img.shields.io/badge/rust-Edition%202024-orange.svg" alt="Rust">
   <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows-lightgrey.svg" alt="Platforms">
-  <img src="https://img.shields.io/badge/status-in%20development-blueviolet.svg" alt="In development">
+  <a href="https://github.com/liangmang-ai/dotools/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/release-v0.1.0%20preview-blueviolet.svg" alt="v0.1.0 Developer Preview"></a>
 </p>
 
 <p align="center">
@@ -26,11 +26,11 @@ Press **`Alt + Space`** (`Option + Space` on macOS) to search apps and files, ru
 
 Connect any MCP-compatible assistant (Codex, Claude Desktop, Cursor) to create local shortcuts and workflows in plain language. **Close your AI client — your shortcuts keep working locally.**
 
-- **Built with Rust and GPUI 0.3**: No Electron, Chromium, or Node.js runtime. ~**25 MiB** idle physical footprint in a macOS Intel tray-resident benchmark, with **7.7–8.6 MiB** compressed archives (core app in Rust with bundled SQLite and an isolated QuickJS worker).
+- **Built with Rust and GPUI 0.3**: No Electron, Chromium, or Node.js runtime. ~**25 MiB** idle physical footprint in a macOS Intel tray-resident benchmark (core app in Rust with bundled SQLite and an isolated QuickJS worker).
 - **Zero-Server Local First**: All shortcuts, indexes, reminders, and audit logs live strictly on your machine.
 - **Conservative Privacy Defaults**: Clipboard history is disabled by default; high-risk permissions and plugin mutations require human approval in the native UI.
 
-> **v0.1.0 is in development and has not been published.** Build from source using the steps below. The interface is primarily in Chinese. See the feature matrix for test coverage.
+> **[v0.1.0 Developer Preview](https://github.com/liangmang-ai/dotools/releases/tag/v0.1.0)** is intended for testing. The interface is primarily in Chinese. See Quick start for signing limitations and the feature matrix for test coverage.
 
 ---
 
@@ -59,26 +59,35 @@ This 16-second demo shows the native **DoTools v0.1.0 development build** on Win
 
 ## Quick start
 
-### 1. Build and launch DoTools
+### 1. Download and launch DoTools
+
+**Signing limitations**　The macOS app has an ad-hoc signature, without Developer ID signing or Apple notarization. The Windows executables lack Authenticode signatures. Your system may warn or block launch. Try this preview in a test environment with system protections enabled.
+
+| Platform | v0.1.0 download | Launch |
+| --- | --- | --- |
+| Windows x64 | [dotools-0.1.0-windows-x64.zip](https://github.com/liangmang-ai/dotools/releases/download/v0.1.0/dotools-0.1.0-windows-x64.zip) | Extract both executables to the same directory and run `dotools.exe` |
+| macOS Apple Silicon | [dotools-0.1.0-macos-arm64.tar.gz](https://github.com/liangmang-ai/dotools/releases/download/v0.1.0/dotools-0.1.0-macos-arm64.tar.gz) | Extract and open `DoTools.app` |
+| macOS Intel | [dotools-0.1.0-macos-x64.tar.gz](https://github.com/liangmang-ai/dotools/releases/download/v0.1.0/dotools-0.1.0-macos-x64.tar.gz) | Extract and open `DoTools.app` |
+
+Compare the archive's SHA-256 digest with [SHA256SUMS.txt](https://github.com/liangmang-ai/dotools/releases/download/v0.1.0/SHA256SUMS.txt) using `Get-FileHash` in PowerShell or `shasum -a 256` on macOS. To verify build provenance with GitHub CLI, substitute the archive you downloaded in this command.
+
+```sh
+gh attestation verify dotools-0.1.0-windows-x64.zip --repo liangmang-ai/dotools --source-ref refs/tags/v0.1.0
+```
+
+Each package includes a CycloneDX inventory of normal Cargo dependencies in `sbom.cdx.json`. Look in the extracted folder on Windows or `DoTools.app/Contents/Resources/` on macOS.
+
+<details>
+<summary>Build v0.1.0 from source</summary>
 
 ```bash
-git clone https://github.com/liangmang-ai/dotools.git
+git clone --branch v0.1.0 https://github.com/liangmang-ai/dotools.git
 cd dotools
 cargo build --release --locked
 ./target/release/dotools
 ```
 
-For a temporary test build, sign in to GitHub, open a successful [Release workflow run](https://github.com/liangmang-ai/dotools/actions/workflows/release.yml), and select your target under **Artifacts**. Artifacts expire. A workflow run can use an older commit, so check the commit before testing.
-
-Extract the outer archive. Compare the inner archive’s SHA-256 digest with its adjacent `.sha256` file using `shasum -a 256` on macOS or `Get-FileHash` on Windows. A matching checksum verifies integrity only. These builds lack Apple notarization and Windows publisher signatures.
-
-New packages include a CycloneDX `sbom.cdx.json` with the target's normal Cargo dependencies, versions and dependency graph. Look in the extracted Windows folder or in `DoTools.app/Contents/Resources/` on macOS. To check build provenance, run `gh attestation verify <inner-archive-path> --repo liangmang-ai/dotools`. Treat provenance as verified only when the command succeeds. Earlier builds and workflows without attestations lack this evidence.
-
-| Target | Archive | Launch |
-| --- | --- | --- |
-| macOS Apple Silicon | `dotools-0.1.0-macos-arm64.tar.gz` | Extract and open `DoTools.app` |
-| macOS Intel | `dotools-0.1.0-macos-x64.tar.gz` | Extract and open `DoTools.app` |
-| Windows x64 | `dotools-0.1.0-windows-x64.zip` | Extract both executables together and run `dotools.exe` |
+</details>
 
 ### 2. First Action Without AI
 
@@ -189,7 +198,6 @@ Measured on a single macOS `x86_64` host with [`benchmarks/benchmark.py`](./benc
 
 - **DoTools GUI (`--hidden` tray-resident, 32s after launch)**: 1 process, **25.24 MiB `phys_footprint`** (40.69 MiB RSS), **75.92 ms** cold start to IPC ready, **3.01 / 3.78 ms** MCP `search_items` P50/P95.
 - **DoTools Headless (2s idle)**: 1 process, **3.78 MiB `phys_footprint`** (8.19 MiB RSS).
-- **Release Archives (GitHub Actions)**: macOS ARM64 **7.70 MiB** / macOS x64 **7.87 MiB** (`.tar.gz`) / Windows x64 **8.59 MiB** (`.zip`).
 - **Synthetic Microbenchmarks**: 10,000 Chinese/pinyin filenames search P95 **1.02–2.10 ms**; in-process hotkey event forwarding P95 **0.118 ms**.
 
 ---
