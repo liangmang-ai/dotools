@@ -80,6 +80,11 @@ impl PluginManager {
                 if content_hash != old.content_hash {
                     return Err(corrupt());
                 }
+                if current.status == PluginStatus::Deleted
+                    && current.origin == PluginOrigin::AiCreated
+                {
+                    self.check_ai_capacity()?;
+                }
                 // A deleted shortcut must be explicitly enabled again.
                 let status = if current.status == PluginStatus::Active {
                     PluginStatus::Active

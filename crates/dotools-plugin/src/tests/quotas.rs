@@ -80,7 +80,28 @@ async fn ai_quota_survives_client_changes_and_matches_dry_runs() {
         m.create_plugin(B, &low(), false).unwrap_err().code,
         ErrorCode::QuotaExceeded
     );
+    let deleted = m.get_plugin("app0").unwrap();
+    let restore = || {
+        m.manage_shortcut_internal(
+            &deleted,
+            ShortcutChange::Restore {
+                revision: 1,
+                content_hash: m
+                    .shortcut_revision_internal("app0", 1)
+                    .unwrap()
+                    .content_hash,
+            },
+        )
+    };
+    assert_eq!(restore().unwrap_err().code, ErrorCode::QuotaExceeded);
+    assert_eq!(m.get_plugin("app0").unwrap(), deleted);
     mutated(m.delete_plugin(B, "app1", 2).unwrap());
+    let restored = restore().unwrap();
+    assert_eq!(restored.status, PluginStatus::Disabled);
+    mutated(
+        m.delete_plugin(B, "app0", restored.active_revision)
+            .unwrap(),
+    );
     assert!(
         preview(TestPluginTarget::Draft {
             draft_id: staged.draft_id.clone()
