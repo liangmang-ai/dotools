@@ -96,6 +96,38 @@ fn all_templates_pass_the_host_validator_and_round_trip() {
 }
 
 #[test]
+fn offline_validation_includes_preflight_and_never_claims_a_host_dry_run() {
+    let project = Project::new();
+    let path = init(&project.0, PluginKind::Js).unwrap();
+    let report = validation_report(&validate(&path).unwrap());
+    assert_eq!(report["valid"], true);
+    assert!(report["warnings"].to_string().contains("JS"));
+    let p = &report["preflight"];
+    assert_eq!(p["activatable"], false);
+    assert_eq!(p["host_checked"], false);
+    assert_eq!(p["simulated"], false);
+    assert_eq!(p["reason_codes"][0], "js_disabled");
+    assert_eq!(p["triggers"][0]["available"], false);
+}
+
+#[test]
+fn populated_project_preflight_names_the_conflict_and_gives_recovery_steps() {
+    for kind in [PluginKind::Shortcut, PluginKind::Workflow, PluginKind::Js] {
+        let project = Project::new();
+        let path = init(&project.0, kind).unwrap();
+        let before = fs::read(&path).unwrap();
+        let error = init(&project.0, kind).unwrap_err();
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(
+            error.message.contains("README.md") && error.message.contains("plugin validate"),
+            "{error}"
+        );
+        assert_eq!(diagnostic(&error)["issues"][0]["code"], "file_exists");
+        assert!(validate(&project.0).is_ok());
+    }
+}
+
+#[test]
 fn init_never_overwrites_or_leaves_partial_project() {
     let p = Project::new();
     let path = p.0.join("plugin.json");

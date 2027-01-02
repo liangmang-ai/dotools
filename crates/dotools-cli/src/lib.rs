@@ -227,6 +227,22 @@ pub fn init(dir: &Path, kind: PluginKind) -> DomainResult<PathBuf> {
             for path in created {
                 let _ = fs::remove_file(path);
             }
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                let message = format!(
+                    "{name} already exists. Use a new directory or run dotools plugin validate on the existing project."
+                );
+                return Err(DomainError::validation(
+                    message,
+                    vec![ValidationIssue::new(
+                        "$",
+                        "file_exists",
+                        format!("Cannot overwrite {name}"),
+                        Some(
+                            "Choose an empty directory or run dotools plugin validate DIR.".into(),
+                        ),
+                    )],
+                ));
+            }
             return Err(io_error(error));
         }
     }
@@ -241,9 +257,7 @@ pub async fn run_plugin_command(
 ) -> DomainResult<()> {
     let result = match command {
         PluginCommand::Init { dir, kind } => init(&dir, kind).map(|path| json!({"created":path})),
-        PluginCommand::Validate { path } => validate(&path).map(
-            |m| json!({"valid":true,"id":m.id,"version":m.version,"warnings":m.runtime_warnings()}),
-        ),
+        PluginCommand::Validate { path } => validate(&path).map(|m| validation_report(&m)),
         PluginCommand::Pack { dir, out } => {
             pack(&dir, &out).map(|hash| json!({"out":out,"sha256":hash}))
         }
@@ -259,6 +273,10 @@ pub async fn run_plugin_command(
             Err(error)
         }
     }
+}
+
+fn validation_report(m: &PluginManifest) -> Value {
+    json!({"valid":true,"id":m.id,"version":m.version,"warnings":m.runtime_warnings(),"preflight":m.preflight()})
 }
 
 #[cfg(test)]

@@ -162,6 +162,34 @@ async fn authorized_ai_changes_have_a_visible_revision_bound_undo(cx: &mut TestA
 }
 
 #[test]
+fn plugin_preflight_explains_unavailable_triggers_and_offline_js_before_saving() {
+    let mut m = dotools_protocol::parse_strict_plugin_str(include_str!(
+        "../../../../examples/plugins/temperature-converter/plugin.json"
+    ))
+    .unwrap();
+    let summary = super::plugin_details::describe(None, &m);
+    assert!(
+        summary.contains("本机无法激活")
+            && summary.contains("dotools-plugin-worker")
+            && summary.contains("未试跑")
+    );
+    m = dotools_protocol::parse_strict_plugin_str(include_str!(
+        "../../../../examples/plugins/dotools-repo/plugin.json"
+    ))
+    .unwrap();
+    m.triggers.push(dotools_protocol::TriggerSpec::Regex {
+        pattern: "^abc$".into(),
+    });
+    let summary = super::plugin_details::preflight_summary(&m);
+    assert!(
+        summary.contains("keyword 可用")
+            && summary.contains("regex 不可用")
+            && summary.contains("关键词或前缀"),
+        "{summary}"
+    );
+}
+
+#[test]
 fn workflow_preview_explains_rules_and_escapes_untrusted_text() {
     let manifest_json = serde_json::json!({
         "schema_version": CURRENT_SCHEMA_VERSION, "api_version": CURRENT_API_VERSION,

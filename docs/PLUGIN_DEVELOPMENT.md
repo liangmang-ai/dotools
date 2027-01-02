@@ -33,6 +33,18 @@ dotools plugin dev ./my-plugin
 
 检查 `validate` 返回的 `valid` 和 `warnings`。`dev` 监听清单修改并向宿主发起试运行。也可通过 MCP `test_plugin` 传入 `candidate_json` 检查冲突、所需权限和模拟步骤，确认后用 `create_plugin` 提交。试运行不派发系统动作，不保证目标存在、通知可送达或失败分支可达。打包只生成文件，不会安装或授权。
 
+### 判断插件能否使用
+
+即使 `valid=true`，保存前也要检查 `preflight`。离线 `plugin validate` 在顶层返回该对象，MCP `test_plugin` 在 `result.preflight` 返回。重复执行 `plugin init` 会报告冲突文件，保留现有项目。请换用空目录，或用 `dotools plugin validate DIR` 校验原项目。
+
+| 字段 | 含义 |
+| --- | --- |
+| `activatable` | 当前检查是否允许激活。离线只检查本机能力，宿主保存时还会重新检查当前清单、权限、只读模式和冲突。 |
+| `host_checked` | 宿主收到并检查了候选项。离线校验为 `false`。 |
+| `simulated` | 模拟执行器是否完成试跑。JS 只检查清单，该值为 `false`。 |
+| `triggers[]` | `index` 对应从零开始的清单顺序，`kind` 为触发类型。`supported` 表示宿主实现此类型，`available` 还要求当前激活检查通过。不可用时附 `reason_code` 与 `next_step`。 |
+| `reason_codes`、`next_steps` | 机器可读原因和修复建议。混合触发器可能只有部分可用。遇到 `hotkey_unsupported`、`regex_unsupported`、`clipboard_unsupported` 可改用关键词或前缀。`js_disabled` 表示需改用声明式动作，或通过独立 worker 的 `render` 方法离线调试。 |
+
 ## 字段与兼容性
 
 | 字段 | 写法和限制 |
