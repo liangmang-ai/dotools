@@ -58,6 +58,9 @@ pub mod startup {
     }
 }
 pub mod input;
+
+/// Sanitized version for the command line, settings and support reports.
+pub const BUILD_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " · ", env!("DOTOOLS_BUILD"));
 mod labels;
 pub mod launcher;
 mod login;
@@ -336,6 +339,15 @@ fn handle_launcher_event(
     win: &mut gpui::Window,
     cx: &mut gpui::Context<LauncherWindow>,
 ) {
+    if event == ShellEvent::Toggle
+        && view.is_visible()
+        && view
+            .live_native_active(win)
+            .unwrap_or_else(|| win.is_window_active())
+        && view.handle_hotkey_test(cx)
+    {
+        return;
+    }
     // A native hide can precede the activation callback. Raise an inactive window.
     if event == ShellEvent::Toggle
         && view.is_visible()

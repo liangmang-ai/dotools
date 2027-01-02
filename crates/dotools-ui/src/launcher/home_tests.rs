@@ -499,7 +499,7 @@ fn home_recent_is_capped_at_two_rows_and_theme_persists(cx: &mut TestAppContext)
     click(cx, "nav-menu-toggle");
     assert!(cx.debug_bounds("toggle-home-recent").is_none());
     click(cx, "tab-settings");
-    click(cx, "theme-toggle");
+    click(cx, "theme-light");
     cx.run_until_parked();
     launcher.read_with(cx, |view, _| {
         assert_eq!(view.theme_mode, LauncherThemeMode::Light);

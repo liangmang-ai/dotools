@@ -146,11 +146,39 @@ impl LauncherWindow {
             scroll = scroll.child(
                 div()
                     .px(px(8.0))
-                    .py(px(14.0))
+                    .py(px(6.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
                     .text_xs()
                     .text_color(rgb(self.theme.secondary))
-                    .child(hint),
+                    .child(hint)
+                    .child(
+                        super::controls::button(
+                            "toggle-examples",
+                            if self.examples_expanded {
+                                crate::messages::hide_examples()
+                            } else {
+                                crate::messages::examples()
+                            },
+                            cx,
+                            |this, cx| {
+                                this.examples_expanded = !this.examples_expanded;
+                                cx.notify();
+                            },
+                        )
+                        .aria_expanded(self.examples_expanded),
+                    ),
             );
+            if self.examples_expanded {
+                scroll = scroll.child(
+                    div()
+                        .debug_selector(|| "home-examples".into())
+                        .text_xs()
+                        .px(px(8.))
+                        .child(crate::messages::home_tips()),
+                );
+            }
         }
         div()
             .flex()
