@@ -48,6 +48,15 @@ pub(super) fn run_summary(op: &dotools_protocol::OperationRecord) -> String {
             step.attempts,
         ));
     }
+    if op.status == OperationStatus::HandoverRequired
+        && op.client_id == "host_ui"
+        && let Some(details) = op.result_json.as_deref()
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(details)
+        && let Some(message) = value["handover_message"].as_str()
+    {
+        line.push('\n');
+        line.push_str(message);
+    }
     line
 }
 
@@ -512,6 +521,7 @@ impl LauncherWindow {
                 container = container.child(
                     div()
                         .flex_shrink_0()
+                        .whitespace_normal()
                         .p_2()
                         .text_xs()
                         .child(run_summary(run)),

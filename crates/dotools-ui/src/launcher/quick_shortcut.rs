@@ -33,8 +33,6 @@ impl LauncherWindow {
                 this.shortcut_busy = false;
                 match result {
                     Ok(Ok(_)) => {
-                        this.state.status_message =
-                            Some(crate::messages::shortcut_created().into());
                         if this.state.shortcut_form == submitted
                             && !(this.state.view == LauncherView::QuickShortcutForm
                                 && this.is_composing(cx))
@@ -45,6 +43,7 @@ impl LauncherWindow {
                                 this.switch_view(LauncherView::Search, cx);
                             }
                         }
+                        this.show_success(crate::messages::shortcut_created().into(), cx);
                     }
                     Ok(Err(e)) => {
                         use dotools_protocol::ErrorCode;

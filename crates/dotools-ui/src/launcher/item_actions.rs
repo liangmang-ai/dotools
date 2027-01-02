@@ -46,11 +46,14 @@ impl LauncherWindow {
                 match res {
                     Ok(()) => {
                         this.refresh_search(cx);
-                        this.state.status_message = Some(if next_pinned {
-                            crate::messages::pinned_home(title)
-                        } else {
-                            crate::messages::unpinned(title)
-                        });
+                        this.show_success(
+                            if next_pinned {
+                                crate::messages::pinned_home(title)
+                            } else {
+                                crate::messages::unpinned(title)
+                            },
+                            cx,
+                        );
                     }
                     Err(e) => {
                         this.state.status_message =

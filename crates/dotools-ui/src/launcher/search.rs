@@ -107,8 +107,12 @@ impl LauncherWindow {
                 }
                 match result {
                     Ok(Ok(res)) => {
-                        this.state.status_message =
-                            Some(labels::activation(kind, &title, res.outcome, &res.message));
+                        let message = labels::activation(kind, &title, res.outcome, &res.message);
+                        if res.outcome == dotools_protocol::ExecutionOutcome::Succeeded {
+                            this.show_success(message, cx);
+                        } else {
+                            this.state.status_message = Some(message);
+                        }
                         this.refresh_search(cx);
                         // Finishing a launch is not itself a blur. Never cancel
                         // a fresh preedit if the user is still typing here.
@@ -161,7 +165,7 @@ impl LauncherWindow {
                 match res {
                     Ok(_) => {
                         this.refresh_search(cx);
-                        this.state.status_message = Some(crate::messages::removed_recent(title));
+                        this.show_success(crate::messages::removed_recent(title), cx);
                     }
                     Err(e) => {
                         this.state.status_message =

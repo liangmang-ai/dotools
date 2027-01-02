@@ -22,16 +22,51 @@ impl LauncherWindow {
             .min_h_0()
             .child(scroll_content)
             .children(self.action_panel(cx))
-            .children(self.search_feedback.as_ref().map(|(message, _)| {
+            .children(self.state.status_message.as_ref().map(|message| {
+                let success = self.feedback_is_success();
                 div()
+                    .id("search-feedback")
+                    .role(if success {
+                        gpui::Role::Status
+                    } else {
+                        gpui::Role::Alert
+                    })
+                    .aria_label(message.clone())
                     .debug_selector(|| "search-feedback".into())
+                    .flex()
+                    .items_start()
+                    .gap(px(8.0))
                     .flex_shrink_0()
                     .px(px(14.0))
                     .py(px(4.0))
-                    .truncate()
                     .text_xs()
-                    .text_color(rgb(self.theme.secondary))
-                    .child(single_line(message))
+                    .text_color(rgb(self.theme.primary))
+                    .child(
+                        div()
+                            .id("feedback-scroll")
+                            .min_w_0()
+                            .flex_1()
+                            .max_h(px(120.0))
+                            .overflow_y_scroll()
+                            .whitespace_normal()
+                            .child(message.clone()),
+                    )
+                    .children((!success).then(|| {
+                        div()
+                            .id("dismiss-feedback")
+                            .debug_selector(|| "dismiss-feedback".into())
+                            .role(gpui::Role::Button)
+                            .aria_label(crate::messages::dismiss())
+                            .cursor_pointer()
+                            .flex_shrink_0()
+                            .text_color(rgb(self.theme.accent))
+                            .child(crate::messages::dismiss())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.status_message = None;
+                                this.search_success = None;
+                                cx.notify();
+                            }))
+                    }))
             }))
             .children(self.context_menu(cx))
     }
@@ -199,22 +234,17 @@ impl LauncherWindow {
             .child(right_col)
     }
 
-    /// Start one timer per distinct search message, not per frame or icon refresh.
-    pub(super) fn update_search_feedback(&mut self, cx: &mut Context<Self>) {
-        let Some(message) = self
-            .state
-            .status_message
+    pub(super) fn feedback_is_success(&self) -> bool {
+        self.search_success
             .as_ref()
-            .filter(|_| self.is_visible() && self.state.view == LauncherView::Search)
-        else {
-            self.search_feedback = None;
-            return;
-        };
-        if self
-            .search_feedback
-            .as_ref()
-            .is_some_and(|(shown, _)| shown == message)
-        {
+            .is_some_and(|(shown, _)| self.state.status_message.as_ref() == Some(shown))
+    }
+
+    /// Only positive confirmations expire. A new query, dismissal or newer
+    /// result must not let an old confirmation timer remove a handover.
+    pub(super) fn show_success(&mut self, message: String, cx: &mut Context<Self>) {
+        self.state.status_message = Some(message.clone());
+        if !self.is_visible() || self.state.view != LauncherView::Search {
             return;
         }
         let timer = cx.spawn(async move |this, cx| {
@@ -222,7 +252,7 @@ impl LauncherWindow {
                 .timer(std::time::Duration::from_secs(4))
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if let Some((shown, _)) = this.search_feedback.take()
+                if let Some((shown, _)) = this.search_success.take()
                     && this.state.status_message.as_ref() == Some(&shown)
                 {
                     this.state.status_message = None;
@@ -230,6 +260,6 @@ impl LauncherWindow {
                 }
             });
         });
-        self.search_feedback = Some((message.clone(), timer));
+        self.search_success = Some((message, timer));
     }
 }
