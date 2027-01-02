@@ -269,6 +269,11 @@ impl AppService {
         self.plugins.current_manifest(record)
     }
 
+    /// Loads a hash-bound prior definition for the local editor only. Never execute it.
+    pub fn inspect_manifest_ui(&self, record: &PluginRecord) -> DomainResult<PluginManifest> {
+        self.plugins.inspect_manifest_internal(record)
+    }
+
     /// Reads a specific shortcut revision for preview or restoration.
     pub fn shortcut_revision_ui(
         &self,

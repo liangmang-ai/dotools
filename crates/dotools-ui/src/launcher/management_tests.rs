@@ -214,3 +214,114 @@ fn editor_enter_previews_changes_and_escape_restores_the_filter(cx: &mut TestApp
     });
     assert!(cx.debug_bounds("edit-0").is_some());
 }
+
+fn legacy(cx: &mut TestAppContext) -> (Entity<LauncherWindow>, &mut VisualTestContext) {
+    let (view, cx) = setup(cx);
+    let storage = super::window_tests::fixture_storage(cx);
+    let db = rusqlite::Connection::open(&storage.paths().db_path).unwrap();
+    db.execute_batch(include_str!("../../tests/fixtures/legacy-0f2f111.sql"))
+        .unwrap();
+    click(cx, "tab-shortcut");
+    click(cx, "manage-shortcuts");
+    (view, cx)
+}
+
+#[gpui::test]
+fn legacy_shortcut_shows_the_problem_and_can_be_disabled_and_removed(cx: &mut TestAppContext) {
+    let (view, cx) = legacy(cx);
+    let service = view.read_with(cx, |v, _| v.service.clone());
+    let current = || service.plugin_record_ui("legacy-link").unwrap();
+    assert!(service.current_manifest_ui(&current()).is_err());
+    assert!(cx.debug_bounds("incompatible-0").is_some());
+    click(cx, "lock-0");
+    confirm(&view, cx);
+    assert!(current().locked);
+    click(cx, "lock-0");
+    confirm(&view, cx);
+    click(cx, "toggle-0");
+    confirm(&view, cx);
+    assert_eq!(current().status, PluginStatus::Disabled);
+    assert!(cx.debug_bounds("toggle-0").is_none());
+    assert!(
+        service
+            .manage_shortcut_ui(&current(), dotools_core::ShortcutChange::Toggle(true))
+            .is_err()
+    );
+    click(cx, "delete-0");
+    confirm(&view, cx);
+    assert_eq!(current().status, PluginStatus::Deleted);
+    assert_eq!(current().active_revision, 3);
+}
+
+#[gpui::test]
+async fn legacy_cleanup_via_ipc_rechecks_revision_and_idempotency(cx: &mut TestAppContext) {
+    use dotools_protocol::{IpcCommand, IpcPayload, RequestMeta};
+    let (view, cx) = legacy(cx);
+    let service = view.read_with(cx, |v, _| v.service.clone());
+    let id = "legacy-link";
+    let current = || service.plugin_record_ui(id).unwrap();
+    let hash = current().content_hash;
+    for (index, cmd) in [
+        IpcCommand::TogglePlugin {
+            plugin_id: id.into(),
+            enabled: false,
+            expected_revision: 1,
+        },
+        IpcCommand::DeletePlugin {
+            plugin_id: id.into(),
+            expected_revision: 2,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let meta = RequestMeta {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            idempotency_key: Some(format!("legacy-{index}")),
+            timeout_ms: None,
+        };
+        let send = || service.dispatch_ipc_command("legacy-client", &meta, cmd.clone());
+        let result = send().await.unwrap();
+        assert!(matches!(result, IpcPayload::PluginMutated { .. }));
+        assert_eq!(send().await.unwrap(), result);
+        let row = current();
+        assert_eq!(row.active_revision, index as u64 + 2);
+        assert_eq!(
+            row.status,
+            if index == 1 {
+                PluginStatus::Deleted
+            } else {
+                PluginStatus::Disabled
+            }
+        );
+        assert_eq!(row.content_hash, hash);
+        assert!(service.current_manifest_ui(&row).is_err());
+    }
+}
+
+#[gpui::test]
+fn legacy_edit_must_pass_current_validation_and_mismatched_hash_blocks_cleanup(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = legacy(cx);
+    let service = view.read_with(cx, |v, _| v.service.clone());
+    let current = || service.plugin_record_ui("legacy-link").unwrap();
+    click(cx, "edit-0");
+    click(cx, "preview-edit");
+    assert!(cx.debug_bounds("confirm-change").is_none());
+    cx.simulate_keystrokes("tab ctrl-a");
+    cx.simulate_input("fixed");
+    click(cx, "preview-edit");
+    confirm(&view, cx);
+    assert!(service.current_manifest_ui(&current()).is_ok());
+    assert!(cx.debug_bounds("incompatible-0").is_none());
+    let storage = super::window_tests::fixture_storage(cx);
+    let db = rusqlite::Connection::open(&storage.paths().db_path).unwrap();
+    db.execute("UPDATE plugin_revisions SET content_hash='corrupt' WHERE plugin_id='legacy-link' AND revision=2",[]).unwrap();
+    assert!(
+        service
+            .manage_shortcut_ui(&current(), dotools_core::ShortcutChange::Delete)
+            .is_err()
+    );
+    assert_eq!(current().active_revision, 2);
+}

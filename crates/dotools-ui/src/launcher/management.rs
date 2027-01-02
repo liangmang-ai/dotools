@@ -9,13 +9,14 @@ use dotools_protocol::{
     ActionSpec, DomainError, DomainResult, ErrorCode, PluginManifest, PluginOrigin, PluginRecord,
     PluginRevisionRecord, PluginStatus, TriggerSpec,
 };
-use gpui::{Context, ParentElement, Styled, div, px, rgb};
+use gpui::{Context, InteractiveElement, ParentElement, Styled, div, px, rgb};
 
 const PAGE_SIZE: u64 = 10;
 
 #[derive(Default)]
 pub(super) struct ShortcutManager {
     rows: Vec<PluginRecord>,
+    issues: std::collections::HashMap<String, String>,
     trash: bool,
     pub(super) editor: Option<Editor>,
     history: Option<History>,
@@ -150,8 +151,24 @@ fn label(text: impl Into<String>) -> gpui::Div {
 
 impl LauncherWindow {
     pub(super) fn refresh_shortcuts(&mut self) {
+        self.shortcuts.issues.clear();
         match self.service.list_shortcuts_ui(self.shortcuts.trash) {
-            Ok(records) => self.shortcuts.rows = records,
+            Ok(records) => {
+                for record in &records {
+                    if let Err(error) = self.service.current_manifest_ui(record) {
+                        let reason = match error.issues.first() {
+                            Some(issue) => format!(
+                                "不兼容，需要修复或重建 · {} · {}",
+                                quote(&issue.path),
+                                quote(&issue.message)
+                            ),
+                            None => format!("无法核验版本 · {}", super::labels::error(&error)),
+                        };
+                        self.shortcuts.issues.insert(record.id.clone(), reason);
+                    }
+                }
+                self.shortcuts.rows = records;
+            }
             Err(e) => {
                 self.shortcuts.rows.clear();
                 self.state.status_message = Some(format!("加载指令失败 ({})", e.message));
@@ -207,7 +224,7 @@ impl LauncherWindow {
     }
 
     fn prepare_review(&self, row: PluginRecord, change: ShortcutChange) -> DomainResult<Review> {
-        let before = self.service.current_manifest_ui(&row)?;
+        let before = self.service.inspect_manifest_ui(&row)?;
         let mut after = None;
         let title = match &change {
             ShortcutChange::Edit(m) => {
@@ -493,7 +510,9 @@ impl LauncherWindow {
             PluginOrigin::UserManual => "手动创建",
             PluginOrigin::Community => "社区",
         };
+        let issue = self.shortcuts.issues.get(&record.id);
         let status = match record.status {
+            PluginStatus::Active if issue.is_some() => "不可运行",
             PluginStatus::Active => "启用",
             PluginStatus::Disabled => "停用",
             PluginStatus::Deleted => "已删除",
@@ -526,7 +545,7 @@ impl LauncherWindow {
                     "编辑",
                     cx,
                     move |this, cx| {
-                        match this.service.current_manifest_ui(&r) {
+                        match this.service.inspect_manifest_ui(&r) {
                             Ok(manifest) => {
                                 this.shortcuts.editor = Some(Editor::new(r.clone(), manifest))
                             }
@@ -539,12 +558,14 @@ impl LauncherWindow {
                     },
                 ));
                 let enabled = record.status == PluginStatus::Active;
-                controls = controls.child(change(
-                    "toggle",
-                    if enabled { "停用" } else { "启用" },
-                    ShortcutChange::Toggle(!enabled),
-                    cx,
-                ));
+                if enabled || issue.is_none() {
+                    controls = controls.child(change(
+                        "toggle",
+                        if enabled { "停用" } else { "启用" },
+                        ShortcutChange::Toggle(!enabled),
+                        cx,
+                    ));
+                }
             }
             if !record.locked && record.status != PluginStatus::Deleted {
                 controls = controls.child(change("delete", "删除", ShortcutChange::Delete, cx));
@@ -572,6 +593,13 @@ impl LauncherWindow {
                 quote(&record.name),
                 quote(&record.id)
             ))))
+            .children(issue.map(|reason| {
+                div()
+                    .debug_selector(|| format!("incompatible-{idx}"))
+                    .text_xs()
+                    .text_color(rgb(self.theme.warning))
+                    .child(reason.clone())
+            }))
             .child(controls)
     }
 }

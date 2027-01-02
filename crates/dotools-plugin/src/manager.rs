@@ -215,7 +215,11 @@ impl PluginManager {
         Ok(draft)
     }
 
-    fn revision(&self, id: &str, number: u64) -> DomainResult<PluginRevisionRecord> {
+    fn bound_revision(
+        &self,
+        id: &str,
+        number: u64,
+    ) -> DomainResult<(PluginRevisionRecord, String)> {
         let r = self
             .store
             .get_plugin_revision(id, number)?
@@ -228,8 +232,23 @@ impl PluginManager {
         {
             return Err(corrupt());
         }
+        Ok((r, json))
+    }
+
+    fn revision(&self, id: &str, number: u64) -> DomainResult<PluginRevisionRecord> {
+        let (r, json) = self.bound_revision(id, number)?;
         parse_strict_plugin_str(&json)?;
         Ok(r)
+    }
+
+    /// For local comparison and repair only. A verified digest does not make
+    /// the legacy manifest valid for activation, indexing or execution.
+    pub fn inspect_manifest_internal(&self, record: &PluginRecord) -> DomainResult<PluginManifest> {
+        let (r, _) = self.bound_revision(&record.id, record.active_revision)?;
+        if r.content_hash != record.content_hash {
+            return Err(corrupt());
+        }
+        Ok(r.manifest)
     }
 
     pub fn current_manifest(&self, record: &PluginRecord) -> DomainResult<PluginManifest> {
@@ -518,6 +537,7 @@ impl PluginManager {
                 if current.status == PluginStatus::Deleted {
                     return Err(missing());
                 }
+                self.inspect_manifest_internal(&current)?;
                 self.submit(
                     intent,
                     m,
@@ -572,17 +592,15 @@ impl PluginManager {
             if !matches!(r.status, PluginStatus::Active | PluginStatus::Disabled) {
                 return Err(invalid("cannot toggle this plugin state"));
             }
-            let status = if enabled {
-                PluginStatus::Active
-            } else {
-                PluginStatus::Disabled
-            };
+            if !enabled {
+                return self.deactivate(intent, &r, PluginStatus::Disabled, "toggle_plugin");
+            }
             self.submit(
                 intent,
                 self.current_manifest(&r)?,
                 ApprovalAction::TogglePlugin,
                 Some(&r),
-                status,
+                PluginStatus::Active,
                 None,
             )
         })
@@ -599,14 +617,30 @@ impl PluginManager {
             if r.status == PluginStatus::Deleted {
                 return Err(missing());
             }
-            self.submit(
-                intent,
-                self.current_manifest(&r)?,
-                ApprovalAction::DeletePlugin,
-                Some(&r),
-                PluginStatus::Deleted,
-                None,
-            )
+            self.deactivate(intent, &r, PluginStatus::Deleted, "delete_plugin")
+        })
+    }
+
+    fn deactivate(
+        &self,
+        intent: &Intent<'_>,
+        current: &PluginRecord,
+        status: PluginStatus,
+        action: &str,
+    ) -> DomainResult<IpcPayload> {
+        let warnings = self.inspect_manifest_internal(current)?.runtime_warnings();
+        let record = self.store.update_plugin_status_cas(
+            &current.id,
+            current.active_revision,
+            status,
+            intent.ctx.client_id,
+            action,
+            intent.ctx.idempotency_key.zip(intent.hash.as_deref()),
+        )?;
+        Ok(IpcPayload::PluginMutated {
+            record,
+            warnings,
+            operation_id: None,
         })
     }
 
@@ -836,7 +870,7 @@ impl PluginManager {
             Some(manifest)
         } else if let Some(revision) = approval.base_revision {
             let record = self.existing(&approval.plugin_id, revision)?;
-            Some(self.current_manifest(&record)?)
+            Some(self.inspect_manifest_internal(&record)?)
         } else {
             None
         };

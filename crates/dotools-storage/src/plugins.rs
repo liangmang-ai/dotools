@@ -595,6 +595,7 @@ pub fn update_plugin_status_cas(
     new_status: PluginStatus,
     actor_client_id: &str,
     audit_action: &str,
+    idempotency: Option<(&str, &str)>,
 ) -> DomainResult<PluginRecord> {
     let now = Utc::now();
     let now_str = now.to_rfc3339();
@@ -602,6 +603,12 @@ pub fn update_plugin_status_cas(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage_err)?;
 
+    if let Some((key, hash)) = idempotency
+        && let IdempotencyLookup::Matched(cached) =
+            check_idempotency_tx(&tx, actor_client_id, key, hash)?
+    {
+        return serde_json::from_str(&cached).map_err(crate::storage_decode_error);
+    }
     let current = get_plugin(&tx, plugin_id)?.ok_or_else(|| {
         DomainError::new(
             ErrorCode::NotFound,
@@ -634,30 +641,35 @@ pub fn update_plugin_status_cas(
             |r| r.get(0),
         )
         .map_err(storage_err)?;
-    let next_rev = (latest_rev as u64) + 1;
+    let next_rev = latest_rev
+        .checked_add(1)
+        .ok_or_else(|| crate::corrupt_record("revision overflow"))?;
 
-    // Preserve immutable revision entry pointing to the same manifest snapshot
-    if let Some(prev_rev) = get_plugin_revision(&tx, plugin_id, current.active_revision)? {
-        let canonical = serde_json::to_string_pretty(&prev_rev.manifest).map_err(ser_err)?;
-        tx.execute(
-            "INSERT INTO plugin_revisions (plugin_id, revision, content_hash, snapshot_path, manifest_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                plugin_id,
-                next_rev as i64,
-                prev_rev.content_hash,
-                prev_rev.snapshot_path,
-                canonical,
-                now_str,
-            ],
-        )
-        .map_err(storage_err)?;
+    // A status change reuses the immutable snapshot. Legacy IDs (e.g. Windows
+    // device names) and paths are data only, never interpreted as filenames.
+    let previous = get_plugin_revision(&tx, plugin_id, current.active_revision)?
+        .ok_or_else(|| crate::corrupt_record("missing current plugin revision"))?;
+    let (canonical, hash) = canonical_manifest_json_and_hash(&previous.manifest)?;
+    if previous.plugin_id != plugin_id
+        || previous.manifest.id != plugin_id
+        || previous.revision != expected_revision
+        || hash != previous.content_hash
+        || hash != current.content_hash
+    {
+        return Err(crate::corrupt_record(
+            "inconsistent current plugin revision",
+        ));
     }
+    tx.execute(
+        "INSERT INTO plugin_revisions (plugin_id, revision, content_hash, snapshot_path, manifest_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![plugin_id, next_rev, hash, previous.snapshot_path, canonical, now_str],
+    ).map_err(storage_err)?;
 
     let status_str = serde_json::to_string(&new_status).map_err(ser_err)?;
     tx.execute(
         "UPDATE plugins SET status = ?1, active_revision = ?2, latest_revision = ?2, updated_at = ?3 WHERE id = ?4",
-        params![status_str, next_rev as i64, now_str, plugin_id],
+        params![status_str, next_rev, now_str, plugin_id],
     )
     .map_err(storage_err)?;
 
@@ -671,6 +683,13 @@ pub fn update_plugin_status_cas(
 
     let updated = get_plugin(&tx, plugin_id)?
         .ok_or_else(|| crate::corrupt_record("plugin missing during status update"))?;
+    if let Some((key, hash)) = idempotency {
+        tx.execute(
+            "INSERT INTO idempotency_records (client_id, idempotency_key, request_hash, response_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![actor_client_id, key, hash, serde_json::to_string(&updated).map_err(ser_err)?, now_str],
+        ).map_err(storage_err)?;
+    }
     tx.commit().map_err(storage_err)?;
     Ok(updated)
 }

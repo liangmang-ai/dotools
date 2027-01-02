@@ -50,6 +50,7 @@ impl PluginManager {
         let id = &current.id;
         let rev = current.active_revision;
         if let ShortcutChange::Lock(locked) = change {
+            self.inspect_manifest_internal(&current)?;
             return self.store.set_plugin_locked(id, locked);
         }
         protect(&current)?;
@@ -60,7 +61,7 @@ impl PluginManager {
         let (manifest, status, action) = match change {
             ShortcutChange::Edit(m) if editable => {
                 verify_id(&m, id)?;
-                let before = self.current_manifest(&current)?;
+                let before = self.inspect_manifest_internal(&current)?;
                 // Editing never grants additional capabilities or changes the runtime.
                 if before.permissions != m.permissions
                     || before.runtime != m.runtime
@@ -113,6 +114,7 @@ impl PluginManager {
                     status,
                     "host_ui",
                     "ui_toggle_shortcut",
+                    None,
                 );
             }
             ShortcutChange::Delete if current.status != PluginStatus::Deleted => {
@@ -122,6 +124,7 @@ impl PluginManager {
                     PluginStatus::Deleted,
                     "host_ui",
                     "ui_delete_shortcut",
+                    None,
                 );
             }
             _ => return Err(invalid("shortcut cannot be changed in its current state")),

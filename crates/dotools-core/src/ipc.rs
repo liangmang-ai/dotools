@@ -1585,7 +1585,7 @@ mod tests {
             }
         ));
         assert!(!json!(detail).to_string().contains("hidden-secret"));
-        let approval = f
+        let deleted = f
             .command(
                 "owner",
                 IpcCommand::DeletePlugin {
@@ -1595,15 +1595,14 @@ mod tests {
             )
             .await
             .unwrap();
-        let IpcPayload::ApprovalPending { approval, .. } = approval else {
-            panic!()
-        };
-        assert!(approval.candidate_snapshot_path.is_none());
-        assert!(
-            f.0.service.list_pending_approvals_ui().unwrap()[0]
-                .candidate_snapshot_path
-                .is_some()
-        );
+        assert!(matches!(
+            deleted,
+            IpcPayload::PluginMutated {
+                operation_id: None,
+                ..
+            }
+        ));
+        assert!(!json!(deleted).to_string().contains("hidden-secret"));
     }
 
     #[tokio::test(start_paused = true)]

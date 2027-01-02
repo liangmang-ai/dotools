@@ -5,7 +5,7 @@ fn recreate_locally_uses_next_revision_and_does_not_overwrite_live_items() {
     let h = host();
     let m = &h.manager;
     m.create_plugin(A, &low(), false).unwrap();
-    approved(m, m.delete_plugin(A, "repo", 1).unwrap());
+    mutated(m.delete_plugin(A, "repo", 1).unwrap());
     let record = m.create_local_shortcut_internal(&low()).unwrap();
     assert_eq!(record.active_revision, 3);
     assert_eq!(record.origin, PluginOrigin::UserManual);
@@ -21,7 +21,7 @@ async fn recreate_from_mcp_requires_approval_bound_to_the_tombstone() {
     let h = host();
     let m = &h.manager;
     m.create_local_shortcut_internal(&low()).unwrap();
-    approved(m, m.delete_plugin(A, "repo", 1).unwrap());
+    mutated(m.delete_plugin(A, "repo", 1).unwrap());
     let candidate = shortcut("repo", "new").to_string();
     let test = m
         .test_plugin(

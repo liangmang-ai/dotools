@@ -269,19 +269,23 @@ async fn approval_identifies_client_and_target_status_across_toggle_and_restore(
         .create_local_shortcut_ui(&shortcut("docs", "https://example.org"))
         .unwrap();
     let plugin_id = "approval-review".to_owned();
+    let record = service.plugin_record_ui(&plugin_id).unwrap();
+    service
+        .manage_shortcut_ui(&record, dotools_core::ShortcutChange::Toggle(false))
+        .unwrap();
     for (command, expected) in [
         (
             IpcCommand::TogglePlugin {
                 plugin_id: plugin_id.clone(),
-                enabled: false,
-                expected_revision: 1,
+                enabled: true,
+                expected_revision: 2,
             },
-            "批准后停用",
+            "批准后启用",
         ),
         (
             IpcCommand::RestorePlugin {
                 plugin_id,
-                expected_revision: 2,
+                expected_revision: 3,
                 target_revision: Some(1),
             },
             "批准后启用",

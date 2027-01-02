@@ -103,6 +103,7 @@ pub trait PluginStore: Send + Sync {
         new_status: PluginStatus,
         actor_client_id: &str,
         audit_action: &str,
+        idempotency: Option<(&str, &str)>,
     ) -> DomainResult<PluginRecord>;
     /// Sets the user lock against client edits and returns the persisted record.
     fn set_plugin_locked(&self, plugin_id: &str, locked: bool) -> DomainResult<PluginRecord>;
@@ -821,6 +822,7 @@ impl PluginStore for Storage {
         new_status: PluginStatus,
         actor_client_id: &str,
         audit_action: &str,
+        idempotency: Option<(&str, &str)>,
     ) -> DomainResult<PluginRecord> {
         let mut conn = self.lock_conn()?;
         plugins::update_plugin_status_cas(
@@ -830,6 +832,7 @@ impl PluginStore for Storage {
             new_status,
             actor_client_id,
             audit_action,
+            idempotency,
         )
     }
 
@@ -1366,6 +1369,7 @@ mod tests {
                 PluginStatus::Disabled,
                 "other-client",
                 "disable",
+                None,
             )
             .unwrap();
         assert_eq!(disabled.active_revision, 2);
@@ -1382,6 +1386,7 @@ mod tests {
                     PluginStatus::Active,
                     "other-client",
                     "enable",
+                    None,
                 )
                 .unwrap_err()
                 .code,
