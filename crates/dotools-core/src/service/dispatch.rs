@@ -28,6 +28,17 @@ impl AppService {
         meta: &RequestMeta,
         command: IpcCommand,
     ) -> DomainResult<IpcPayload> {
+        self.dispatch_and_recheck_grants(authenticated_client_id, meta, command)
+            .await
+            .map(|(payload, _)| payload)
+    }
+
+    pub(crate) async fn dispatch_and_recheck_grants(
+        &self,
+        authenticated_client_id: &str,
+        meta: &RequestMeta,
+        command: IpcCommand,
+    ) -> DomainResult<(IpcPayload, ClientPrivacyGrants)> {
         let grants = self
             .storage
             .get_or_create_client_grants(authenticated_client_id)?;
@@ -43,7 +54,7 @@ impl AppService {
             grants,
             meta,
         };
-        match command {
+        let payload = match command {
             IpcCommand::Ping => Ok(IpcPayload::Pong {
                 host_version: HOST_VERSION.to_string(),
             }),
@@ -144,6 +155,21 @@ impl AppService {
                 let report = self.diagnostics_report().await?;
                 Ok(IpcPayload::Diagnostics { report })
             }
+        }?;
+        let current = self
+            .storage
+            .get_or_create_client_grants(authenticated_client_id)?;
+        // A page calculated with cross-client visibility can reveal other
+        // reminders even through next_offset alone. Reject the entire page.
+        if matches!(payload, IpcPayload::Reminders { .. })
+            && (!current.allow_reminders_summary_read
+                || (request.grants.allow_reminders_body_read && !current.allow_reminders_body_read))
+        {
+            return Err(DomainError::new(
+                ErrorCode::PermissionDenied,
+                "reminder access revoked",
+            ));
         }
+        Ok((payload, current))
     }
 }
