@@ -407,6 +407,45 @@ async fn one_shot_never_retries_ambiguous_delivery() {
 }
 
 #[test]
+fn upgrade_fixes_old_daily_timezone_and_first_occurrence_without_following_new_york() {
+    use chrono::Timelike;
+    let root = tempfile::tempdir().unwrap();
+    let db = rusqlite::Connection::open(root.path().join("data.db")).unwrap();
+    db.execute_batch(include_str!(
+        "../../../dotools-storage/src/migrations/001_initial.sql"
+    ))
+    .unwrap();
+    db.execute_batch(include_str!(
+        "../../../dotools-storage/tests/fixtures/v1.sql"
+    ))
+    .unwrap();
+    drop(db);
+    let storage = Storage::open(root.path()).unwrap();
+    let def = storage.get_reminder("shanghai").unwrap().unwrap();
+    assert!(matches!(
+        def.schedule,
+        ScheduleSpec::Daily {
+            follow_current_timezone: false,
+            ..
+        }
+    ));
+    let service = ReminderService::new(storage, Arc::new(Notifier::default()));
+    let initial = service
+        .storage
+        .list_occurrences(Some("shanghai"))
+        .unwrap()
+        .remove(0);
+    assert_eq!(initial.occurrence_id, "shanghai-next");
+    assert_eq!(initial.scheduled_for.hour(), 10);
+    assert!(initial.scheduled_for <= Utc::now() + Duration::days(1));
+    service
+        .refresh_local_schedules(Utc::now(), TimeZone::get("America/New_York").unwrap())
+        .unwrap();
+    let after = service.storage.list_occurrences(Some("shanghai")).unwrap();
+    assert_eq!(after, vec![initial]);
+}
+
+#[test]
 fn daily_defaults_to_the_named_timezone() {
     let schedule: ScheduleSpec =
         serde_json::from_str(r#"{"kind":"daily","hour":18,"minute":0,"timezone":"Asia/Shanghai"}"#)

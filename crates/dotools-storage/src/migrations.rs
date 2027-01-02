@@ -12,6 +12,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (3, MIGRATION_V3),
     (4, MIGRATION_V4),
     (5, MIGRATION_V5),
+    (6, MIGRATION_V6),
 ];
 /// Most recent schema version understood by this build.
 pub const LATEST_DB_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -20,6 +21,21 @@ pub const LATEST_DB_VERSION: i64 = MIGRATIONS.len() as i64;
 // Leave legacy revision sources unknown and require an explicit read grant.
 const MIGRATION_V5: &str = r#"
 ALTER TABLE plugin_revisions ADD COLUMN source_client_id TEXT;
+"#;
+
+// Schema v2 shipped with the corrected default. Preserve explicit follow-mode
+// choices made since that upgrade, including on databases already at v4.
+// The scheduler revalidates the pending wall clock before the first claim.
+const MIGRATION_V6: &str = r#"
+UPDATE reminders
+SET schedule_json = json_set(schedule_json, '$.follow_current_timezone', json('false'))
+WHERE julianday(updated_at) <= (SELECT julianday(applied_at) FROM schema_migrations WHERE version=2)
+  AND CASE WHEN json_valid(schedule_json) THEN
+      json_extract(schedule_json, '$.kind') = 'daily'
+      AND json_type(schedule_json, '$.follow_current_timezone') = 'true'
+      AND (trim(json_extract(schedule_json, '$.timezone')) LIKE '%/%'
+           OR upper(trim(json_extract(schedule_json, '$.timezone'))) = 'UTC')
+  END;
 "#;
 
 // A legacy record has no verified connection time or recoverable display label.
@@ -293,6 +309,31 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(author, None);
+        });
+    }
+
+    #[test]
+    fn named_zone_upgrade_preserves_local_and_later_explicit_follow_settings() {
+        with_v1(|db, paths| {
+            migrate(db, paths, &MIGRATIONS[..4]).unwrap();
+            db.execute_batch(r#"
+                INSERT INTO reminders (id,title,schedule_json,status,missed_policy,revision,created_at,updated_at)
+                SELECT 'local',title,json_set(schedule_json,'$.timezone','Local'),status,missed_policy,revision,created_at,updated_at FROM reminders WHERE id='shanghai';
+                INSERT INTO reminders (id,title,schedule_json,status,missed_policy,revision,created_at,updated_at)
+                SELECT 'explicit',title,schedule_json,status,missed_policy,revision,created_at,'2099-02-01T00:00:00Z' FROM reminders WHERE id='shanghai';
+            "#).unwrap();
+            run_migrations(db, paths).unwrap();
+            for (id, expected) in [("shanghai", false), ("local", true), ("explicit", true)] {
+                let def = crate::reminders::get_reminder(db, id).unwrap().unwrap();
+                let dotools_protocol::ScheduleSpec::Daily {
+                    follow_current_timezone,
+                    ..
+                } = def.schedule
+                else {
+                    panic!("expected daily schedule");
+                };
+                assert_eq!(follow_current_timezone, expected, "{id}");
+            }
         });
     }
 

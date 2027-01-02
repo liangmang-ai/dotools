@@ -47,11 +47,15 @@ impl ReminderService {
         }) {
             tracing::warn!("daily reminder recovery failed: {error}");
         }
-        Self {
+        let service = Self {
             storage,
             notifier,
             last_zone: Mutex::new(None),
+        };
+        if let Err(error) = service.retime_daily_schedules(Utc::now(), None) {
+            tracing::warn!("initial daily schedule reconciliation failed: {error}");
         }
+        service
     }
 
     /// Reads the operating system's current notification permission.
@@ -321,6 +325,18 @@ impl ReminderService {
         if previous.as_ref() == Some(&zone) {
             return Ok(());
         }
+        self.retime_daily_schedules(now, Some(&zone))?;
+        *previous = Some(zone);
+        Ok(())
+    }
+
+    // At startup, reconcile fixed-zone schedules migrated from v1. Local
+    // schedules use the zone observed by the scheduler on its first tick.
+    fn retime_daily_schedules(
+        &self,
+        now: DateTime<Utc>,
+        local: Option<&TimeZone>,
+    ) -> DomainResult<()> {
         self.storage.retime_pending_reminders(|schedule, old| {
             let ScheduleSpec::Daily {
                 hour,
@@ -331,19 +347,20 @@ impl ReminderService {
             else {
                 return Ok(None);
             };
-            if !follow_current_timezone && !timezone.trim().eq_ignore_ascii_case("local") {
-                return Ok(None);
-            }
+            let follows = *follow_current_timezone || timezone.trim().eq_ignore_ascii_case("local");
+            let target = match (follows, local) {
+                (true, Some(zone)) => zone,
+                (false, None) => &resolve_jiff_timezone(timezone, false)?,
+                _ => return Ok(None),
+            };
             // On restart a legitimate missed occurrence still belongs to the
             // configured wall time. Keep it for the normal missed policy.
             let before = old - Duration::nanoseconds(1);
-            if next_daily_fire_time(*hour, *minute, &zone, before)? == old {
+            if next_daily_fire_time(*hour, *minute, target, before)? == old {
                 return Ok(None);
             }
-            next_daily_fire_time(*hour, *minute, &zone, now - Duration::nanoseconds(1)).map(Some)
-        })?;
-        *previous = Some(zone);
-        Ok(())
+            next_daily_fire_time(*hour, *minute, target, now - Duration::nanoseconds(1)).map(Some)
+        })
     }
 
     /// Processes due occurrences one claim at a time. Persists any daily successor
@@ -586,6 +603,7 @@ fn resolve_jiff_timezone(
         return Ok(jiff::tz::TimeZone::UTC);
     }
     if trimmed.len() == 6
+        && trimmed.is_ascii()
         && (trimmed.starts_with('+') || trimmed.starts_with('-'))
         && trimmed.as_bytes()[3] == b':'
         && let (Ok(h), Ok(m)) = (trimmed[1..3].parse::<i32>(), trimmed[4..6].parse::<i32>())
