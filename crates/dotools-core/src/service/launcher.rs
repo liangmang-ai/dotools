@@ -341,6 +341,16 @@ impl AppService {
         self.storage.skipped_reminders()
     }
 
+    /// User-requested diagnostic. Never infer display from OS submission.
+    pub async fn test_notification_ui(
+        &self,
+        body: &str,
+    ) -> DomainResult<dotools_platform::NotificationReceipt> {
+        super::notifications::CallerNotifier::new(self, "host_ui")
+            .send_now("DoTools", body, None)
+            .await
+    }
+
     /// Lists active and inactive reminders, delivery attempts and notification permission.
     pub async fn list_reminders_ui(
         &self,

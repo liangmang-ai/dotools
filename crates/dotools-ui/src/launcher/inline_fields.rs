@@ -103,10 +103,10 @@ impl LauncherWindow {
         }
     }
 
-    fn on_field_changed(&mut self, idx: usize, value: &str, cx: &mut Context<Self>) {
+    pub(super) fn on_field_changed(&mut self, idx: usize, value: &str, cx: &mut Context<Self>) {
         self.navigation.clear();
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
-        self.state.status_message = None;
+        let previous_status = self.state.status_message.take();
         match self.state.view {
             LauncherView::QuickShortcutForm => {
                 self.shortcut_draft_changed();
@@ -120,7 +120,14 @@ impl LauncherWindow {
             }
             LauncherView::Reminders => {
                 if let Some(editor) = self.reminder_page.editor.as_mut() {
-                    value.clone_into(&mut editor.fields[idx]);
+                    editor.update(idx, value);
+                    if let Some(field) = editor.error_field {
+                        self.state.status_message = if field == idx {
+                            editor.check_error()
+                        } else {
+                            previous_status
+                        };
+                    }
                 } else {
                     self.tab_inputs.insert(self.state.view, value.to_owned());
                 }

@@ -430,7 +430,7 @@ async fn interrupted_reminder_shows_terminal_uncertainty_and_user_check(cx: &mut
         .unwrap();
     event.status = dotools_protocol::OccurrenceStatus::OutcomeUnknown;
     def.status = dotools_protocol::ReminderDefinitionStatus::Completed;
-    let info = super::reminder_details::descriptions(std::slice::from_ref(&def), &[event]);
+    let (info, _) = super::reminder_details::descriptions(std::slice::from_ref(&def), &[event]);
     let line = &info[&def.id];
     assert!(
         line.contains("结果未知") && line.contains("已结束") && line.contains("请确认"),
@@ -490,7 +490,7 @@ async fn reminder_list_uses_current_schedule_and_last_delivery_result(cx: &mut T
     exhausted.daily_retry = 2;
     exhausted.scheduled_for = chrono::Utc::now();
     let describe = |events: &[dotools_protocol::ReminderOccurrence]| {
-        super::reminder_details::descriptions(std::slice::from_ref(&def), events)[&def.id].clone()
+        super::reminder_details::descriptions(std::slice::from_ref(&def), events).0[&def.id].clone()
     };
     assert!(describe(&[exhausted]).contains("今天未送达"));
     let mut retry = later.clone();

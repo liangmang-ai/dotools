@@ -89,7 +89,7 @@ impl LauncherWindow {
         if self.pending_removal.is_none()
             && !matches!(
                 view,
-                LauncherView::QuickShortcutForm | LauncherView::Settings
+                LauncherView::QuickShortcutForm | LauncherView::Settings | LauncherView::Reminders
             )
             && !(view == LauncherView::Shortcuts && !self.shortcuts.editing())
         {
@@ -112,6 +112,8 @@ impl LauncherWindow {
             self.button_focus = window.focused(cx).map(|handle| handle.downgrade());
             if view == LauncherView::Shortcuts {
                 self.shortcut_focus.reveal(window, cx);
+            } else if view == LauncherView::Reminders {
+                self.reminder_page.focus.reveal(window, cx);
             }
         }
         cx.notify();

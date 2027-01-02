@@ -47,11 +47,20 @@ impl NotificationBackend for TestNotifications {
 
     async fn send_now(
         &self,
-        _: &str,
-        _: &str,
-        _: Option<&str>,
+        title: &str,
+        body: &str,
+        link: Option<&str>,
     ) -> DomainResult<NotificationReceipt> {
-        panic!("unexpected system notification")
+        assert_eq!(
+            (title, body, link),
+            ("DoTools", crate::messages::rem_test_body(), None)
+        );
+        Ok(NotificationReceipt {
+            status: dotools_protocol::OccurrenceStatus::Submitted,
+            permission_status: NotificationPermissionStatus::NotDetermined,
+            os_notification_id: None,
+            detail: None,
+        })
     }
 }
 
@@ -910,6 +919,7 @@ fn first_reminder_offers_login_startup_without_enabling_it(cx: &mut TestAppConte
     let (view, cx) = setup(cx);
     view.update(cx, |v, cx| v.switch_view(LauncherView::Reminders, cx));
     cx.run_until_parked();
+    cx.simulate_input("Tea");
     let create = cx.debug_bounds("rem-quick-add").unwrap().center();
     cx.simulate_click(create, Default::default());
     wait_for(&view, cx, |v| !v.reminder_page.items.is_empty());
@@ -1150,7 +1160,11 @@ fn keyboard_copy_and_reminder_confirmation_do_not_launch_search_results(cx: &mut
     cx.simulate_input("Dinner");
     cx.simulate_keystrokes("enter");
     wait_for(&view, cx, |v| v.reminder_page.items.len() == 1);
-    cx.simulate_keystrokes("down enter enter");
+    cx.simulate_keystrokes("down enter");
+    assert!(cx.debug_bounds("rem-save").is_some());
+    cx.simulate_keystrokes("escape");
+    super::home_tests::click(cx, "reminder-delete-0");
+    cx.simulate_keystrokes("enter");
     view.read_with(cx, |v, _| {
         assert!(v.pending_removal.is_some());
         assert_eq!(v.reminder_page.items.len(), 1);

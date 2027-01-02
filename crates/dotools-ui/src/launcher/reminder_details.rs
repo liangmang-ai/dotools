@@ -3,19 +3,14 @@ use super::{
     LauncherView, LauncherWindow, ReminderDefinition, ReminderDefinitionStatus, ScheduleSpec,
     controls::button, labels,
 };
-use chrono::{DateTime, Timelike, Utc};
+use chrono::{DateTime, Utc};
 use dotools_protocol::{OccurrenceStatus, ReminderOccurrence};
-use gpui::{Context, ParentElement, Styled, div, px, rgb};
-use jiff::{Timestamp, tz::TimeZone};
+use gpui::Context;
+use jiff::Timestamp;
+mod picker;
+mod schedule;
+use schedule::{Cycle, zone};
 use std::collections::HashMap;
-
-fn zone(name: &str) -> Result<TimeZone, &'static str> {
-    match name {
-        "Local" => Ok(TimeZone::system()),
-        "UTC" => Ok(TimeZone::UTC),
-        _ => TimeZone::get(name).map_err(|_| crate::messages::invalid_zone()),
-    }
-}
 
 fn at(when: DateTime<Utc>, name: &str) -> String {
     if let (Ok(zone), Ok(ts)) = (zone(name), Timestamp::new(when.timestamp(), 0)) {
@@ -39,10 +34,14 @@ fn timezone(schedule: &ScheduleSpec) -> &str {
             follow_current_timezone: true,
             ..
         }
-        | ScheduleSpec::RelativeSeconds { .. } => "Local",
-        ScheduleSpec::Absolute { timezone, .. } | ScheduleSpec::Daily { timezone, .. } => {
-            timezone.trim()
+        | ScheduleSpec::Weekdays {
+            follow_current_timezone: true,
+            ..
         }
+        | ScheduleSpec::RelativeSeconds { .. } => "Local",
+        ScheduleSpec::Absolute { timezone, .. }
+        | ScheduleSpec::Daily { timezone, .. }
+        | ScheduleSpec::Weekdays { timezone, .. } => timezone.trim(),
     }
 }
 
@@ -65,7 +64,7 @@ fn is_today(when: DateTime<Utc>, zone_name: &str) -> bool {
 pub(super) fn descriptions(
     defs: &[ReminderDefinition],
     occurrences: &[ReminderOccurrence],
-) -> HashMap<String, String> {
+) -> (HashMap<String, String>, HashMap<String, DateTime<Utc>>) {
     let mut events: HashMap<&str, (u64, Events)> = defs
         .iter()
         .map(|d| (d.id.as_str(), (d.revision, Events::default())))
@@ -99,11 +98,19 @@ pub(super) fn descriptions(
             _ => {}
         }
     }
-    defs.iter()
+    let next = events
+        .iter()
+        .filter_map(|(id, (_, e))| e.next.map(|t| ((*id).to_owned(), t)))
+        .collect();
+    let info = defs
+        .iter()
         .map(|def| {
             let events = &events[def.id.as_str()].1;
             let cycle = match &def.schedule {
                 ScheduleSpec::Daily { hour, minute, .. } => crate::messages::daily(hour, minute),
+                ScheduleSpec::Weekdays { hour, minute, .. } => {
+                    format!("{} {hour:02}:{minute:02}", crate::messages::weekday_rule())
+                }
                 _ => crate::messages::once().into(),
             };
             if def.status == ReminderDefinitionStatus::Paused {
@@ -139,7 +146,7 @@ pub(super) fn descriptions(
             };
             let outcome = if events.pending_retry {
                 crate::messages::retry_due().to_string()
-            } else if matches!(def.schedule, ScheduleSpec::Daily { .. })
+            } else if def.schedule.is_recurring()
                 && events
                     .failed_daily_at
                     .is_some_and(|when| is_today(when, timezone(&def.schedule)))
@@ -150,7 +157,8 @@ pub(super) fn descriptions(
             };
             (def.id.clone(), format!("{cycle} · {next} · {outcome}"))
         })
-        .collect()
+        .collect();
+    (info, next)
 }
 
 pub(super) fn fields() -> [&'static str; 3] {
@@ -164,58 +172,32 @@ pub(super) fn fields() -> [&'static str; 3] {
 #[derive(Clone, PartialEq)]
 pub(super) struct Editor {
     existing: Option<(String, u64)>,
-    original: Option<[String; 2]>,
+    original: Option<([String; 2], Cycle)>,
+    cycle: Cycle,
+    week_offset: u16,
+    zone_offset: usize,
+    pub(super) error_field: Option<usize>,
     pub(super) fields: [String; 3],
     pub(super) active: usize,
 }
 
 impl Editor {
-    fn schedule(&self) -> Result<Option<ScheduleSpec>, &'static str> {
-        let [_, time, name] = &self.fields;
-        if self
-            .original
-            .as_ref()
-            .is_some_and(|old| old[0] == *time && old[1] == *name)
+    pub(super) fn check_error(&mut self) -> Option<String> {
+        if let Err((idx, msg)) = self.validate()
+            && self.error_field == Some(idx)
         {
-            return Ok(None);
-        }
-        let time = time.trim();
-        let name = name.trim();
-        let zone = zone(name)?;
-        let schedule = if let Some(minutes) = time.strip_suffix('m') {
-            ScheduleSpec::RelativeSeconds {
-                delay_seconds: minutes
-                    .parse::<u64>()
-                    .ok()
-                    .and_then(|n| n.checked_mul(60))
-                    .ok_or(crate::messages::relative_error())?,
-            }
-        } else if let Ok(time) = chrono::NaiveTime::parse_from_str(time, "%H:%M") {
-            ScheduleSpec::Daily {
-                hour: time.hour() as u8,
-                minute: time.minute() as u8,
-                timezone: name.into(),
-                follow_current_timezone: name == "Local",
-            }
+            Some(msg.into())
         } else {
-            let wall = jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M", time)
-                .or_else(|_| jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M:%S", time))
-                .map_err(|_| crate::messages::schedule_error())?;
-            let timestamp = zone
-                .to_ambiguous_timestamp(wall)
-                .unambiguous()
-                .map_err(|_| crate::messages::dst_error())?;
-            let fire_at = DateTime::from_timestamp(timestamp.as_second(), 0)
-                .ok_or(crate::messages::range_error())?;
-            ScheduleSpec::Absolute {
-                fire_at,
-                timezone: name.into(),
-            }
-        };
-        schedule
-            .validate(Utc::now())
-            .map_err(|_| crate::messages::future_error())?;
-        Ok(Some(schedule))
+            self.error_field = None;
+            None
+        }
+    }
+    fn validate(&self) -> Result<Option<ScheduleSpec>, (usize, &'static str)> {
+        if self.fields[0].trim().is_empty() {
+            Err((0, crate::messages::title_required()))
+        } else {
+            self.schedule(Utc::now())
+        }
     }
 }
 
@@ -231,6 +213,10 @@ impl LauncherWindow {
         let mut editor = Editor {
             existing: None,
             original: None,
+            cycle: Cycle::Once,
+            week_offset: 0,
+            zone_offset: 0,
+            error_field: None,
             fields: [
                 self.tab_inputs
                     .get(&LauncherView::Reminders)
@@ -250,7 +236,15 @@ impl LauncherWindow {
             }
             let name = timezone(&def.schedule);
             let time = match &def.schedule {
-                ScheduleSpec::Daily { hour, minute, .. } => format!("{hour:02}:{minute:02}"),
+                ScheduleSpec::Weekdays { hour, minute, .. }
+                | ScheduleSpec::Daily { hour, minute, .. } => {
+                    editor.cycle = if matches!(def.schedule, ScheduleSpec::Weekdays { .. }) {
+                        Cycle::Weekdays
+                    } else {
+                        Cycle::Daily
+                    };
+                    format!("{hour:02}:{minute:02}")
+                }
                 ScheduleSpec::RelativeSeconds { delay_seconds } if delay_seconds % 60 == 0 => {
                     format!("{}m", delay_seconds / 60)
                 }
@@ -265,16 +259,18 @@ impl LauncherWindow {
             if def.status == ReminderDefinitionStatus::Paused {
                 editor.fields = [def.title.clone(), String::new(), name.into()];
             } else {
-                editor.original = Some([time.clone(), name.into()]);
+                editor.original = Some(([time.clone(), name.into()], editor.cycle));
                 editor.fields = [def.title.clone(), time, name.into()];
             }
         }
+        self.state.status_message = None;
         self.reminder_page.editor = Some(editor);
         self.restore_tab_input(cx);
         cx.notify();
     }
 
     pub(super) fn cancel_reminder_editor(&mut self, cx: &mut Context<Self>) {
+        self.state.status_message = None;
         self.reminder_page.editor = None;
         if self.state.view == LauncherView::Reminders {
             self.restore_tab_input(cx);
@@ -290,16 +286,14 @@ impl LauncherWindow {
             return;
         }
         let title = editor.fields[0].trim().to_owned();
-        let schedule = if title.is_empty() {
-            Err(crate::messages::title_required())
-        } else {
-            editor.schedule()
-        };
-        let schedule = match schedule {
+        let schedule = match editor.validate() {
             Ok(schedule) => schedule,
-            Err(msg) => {
+            Err((idx, msg)) => {
+                if let Some(active) = self.reminder_page.editor.as_mut() {
+                    active.error_field = Some(idx);
+                }
                 self.state.status_message = Some(msg.into());
-                cx.notify();
+                self.focus_field(idx, cx);
                 return;
             }
         };
@@ -358,73 +352,5 @@ impl LauncherWindow {
         })
         .detach();
         cx.notify();
-    }
-
-    pub(super) fn render_editor(&self, editor: &Editor, cx: &mut Context<Self>) -> gpui::Div {
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .p(px(14.))
-            .text_sm()
-            .text_color(rgb(self.theme.primary))
-            .child(if editor.existing.is_some() && editor.original.is_none() {
-                crate::messages::edit_paused()
-            } else if editor.existing.is_some() {
-                crate::messages::edit_reminder()
-            } else {
-                crate::messages::new_reminder()
-            })
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(self.theme.secondary))
-                    .child(crate::messages::time_help()),
-            );
-        for idx in 0..fields().len() {
-            body = body.child(self.render_field(format!("rem-field-{idx}"), idx, cx));
-        }
-        let mut row = div().flex().gap(px(7.));
-        for (label, time) in [
-            (crate::messages::in_thirty(), "30m"),
-            (crate::messages::in_hour(), "60m"),
-            (crate::messages::at_nine(), "09:00"),
-        ] {
-            row = row.child(button(
-                format!("rem-preset-{time}"),
-                label,
-                cx,
-                move |this, cx| {
-                    if !this.is_composing(cx)
-                        && let Some(editor) = this.reminder_page.editor.as_mut()
-                    {
-                        editor.active = 1;
-                        editor.fields[1] = time.into();
-                        this.inline_fields[1]
-                            .input
-                            .update(cx, |input, cx| input.restore_draft(time.into(), cx));
-                        cx.notify();
-                    }
-                },
-            ));
-        }
-        body.child(
-            row.child(button(
-                "rem-cancel",
-                crate::messages::discard(),
-                cx,
-                Self::cancel_reminder_editor,
-            ))
-            .child(button(
-                "rem-save",
-                if self.reminder_page.busy {
-                    crate::messages::saving()
-                } else {
-                    crate::messages::save_reminder()
-                },
-                cx,
-                Self::save_reminder,
-            )),
-        )
     }
 }

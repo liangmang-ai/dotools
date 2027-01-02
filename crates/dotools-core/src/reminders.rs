@@ -43,7 +43,7 @@ impl PendingReceipt {
         attempted_at: DateTime<Utc>,
     ) -> Self {
         Self {
-            daily: matches!(def.schedule, ScheduleSpec::Daily { .. }),
+            daily: def.schedule.is_recurring(),
             occurrence,
             attempted_at,
         }
@@ -391,12 +391,18 @@ impl ReminderService {
         local: Option<&TimeZone>,
     ) -> DomainResult<()> {
         self.storage.retime_pending_reminders(|schedule, old| {
-            let ScheduleSpec::Daily {
+            let (ScheduleSpec::Daily {
                 hour,
                 minute,
                 timezone,
                 follow_current_timezone,
-            } = schedule
+            }
+            | ScheduleSpec::Weekdays {
+                hour,
+                minute,
+                timezone,
+                follow_current_timezone,
+            }) = schedule
             else {
                 return Ok(None);
             };
@@ -414,13 +420,26 @@ impl ReminderService {
             };
             // Leave room for daylight-saving transitions. A matching wall
             // time alone cannot validate a daily date in the distant future.
-            if old - now <= Duration::hours(48)
-                && next_daily_fire_time(*hour, *minute, target, old - Duration::nanoseconds(1))?
-                    == old
+            let weekdays = matches!(schedule, ScheduleSpec::Weekdays { .. });
+            if old - now <= Duration::hours(if weekdays { 96 } else { 48 })
+                && next_recurring_fire_time(
+                    *hour,
+                    *minute,
+                    target,
+                    old - Duration::nanoseconds(1),
+                    weekdays,
+                )? == old
             {
                 return Ok(None);
             }
-            next_daily_fire_time(*hour, *minute, target, now - Duration::nanoseconds(1)).map(Some)
+            next_recurring_fire_time(
+                *hour,
+                *minute,
+                target,
+                now - Duration::nanoseconds(1),
+                weekdays,
+            )
+            .map(Some)
         })
     }
 
@@ -446,7 +465,7 @@ impl ReminderService {
         let mut summary_items: Vec<(ReminderDefinition, ReminderOccurrence)> = Vec::new();
 
         while let Some((def, mut occ)) = self.storage.claim_and_reschedule(now, |def, occ| {
-            (occ.daily_retry == 0 && matches!(def.schedule, ScheduleSpec::Daily { .. }))
+            (occ.daily_retry == 0 && def.schedule.is_recurring())
                 .then(|| daily_successor(def, now, permission))
                 .transpose()
         })? {
@@ -454,6 +473,26 @@ impl ReminderService {
                 occ.status = OccurrenceStatus::Missed;
                 occ.permission_status = permission;
                 occ.error_message = Some("notification permission denied".into());
+                occ.updated_at = now;
+                self.store_receipts([PendingReceipt::new(&def, occ, now)])?;
+                processed += 1;
+                continue;
+            }
+            // Friday's overdue attempt or retry must never ring over the weekend.
+            // Its regular successor is already scheduled for the next weekday.
+            if let ScheduleSpec::Weekdays {
+                timezone,
+                follow_current_timezone,
+                ..
+            } = &def.schedule
+                && let Ok(ts) = jiff::Timestamp::new(now.timestamp(), 0)
+                && weekend(
+                    resolve_jiff_timezone(timezone, *follow_current_timezone)?
+                        .to_datetime(ts)
+                        .date(),
+                )
+            {
+                occ.status = OccurrenceStatus::Missed;
                 occ.updated_at = now;
                 self.store_receipts([PendingReceipt::new(&def, occ, now)])?;
                 processed += 1;
@@ -633,18 +672,38 @@ pub fn compute_next_fire_time(
             minute,
             timezone,
             follow_current_timezone,
+        }
+        | ScheduleSpec::Weekdays {
+            hour,
+            minute,
+            timezone,
+            follow_current_timezone,
         } => {
             let tz = resolve_jiff_timezone(timezone, *follow_current_timezone)?;
-            next_daily_fire_time(*hour, *minute, &tz, now)
+            next_recurring_fire_time(
+                *hour,
+                *minute,
+                &tz,
+                now,
+                matches!(schedule, ScheduleSpec::Weekdays { .. }),
+            )
         }
     }
 }
 
-fn next_daily_fire_time(
+fn weekend(date: jiff::civil::Date) -> bool {
+    matches!(
+        date.weekday(),
+        jiff::civil::Weekday::Saturday | jiff::civil::Weekday::Sunday
+    )
+}
+
+fn next_recurring_fire_time(
     hour: u8,
     minute: u8,
     tz: &TimeZone,
     now: DateTime<Utc>,
+    weekdays: bool,
 ) -> DomainResult<DateTime<Utc>> {
     if hour > 23 || minute > 59 {
         return Err(DomainError::new(
@@ -662,20 +721,23 @@ fn next_daily_fire_time(
     let zoned_now = tz.to_datetime(now_ts);
     let target_time = jiff::civil::time(hour as i8, minute as i8, 0, 0);
 
-    let today_dt = zoned_now.date().to_datetime(target_time);
-    let today_zoned = tz
-        .to_zoned_datetime(today_dt)
-        .map_err(|e| DomainError::new(ErrorCode::ValidationFailed, format!("tz error: {e}")))?;
-    let chosen = if today_zoned.timestamp() > now_ts {
-        today_zoned
-    } else {
-        let tomorrow = zoned_now.date().tomorrow().map_err(|e| {
+    // Advance wall dates rather than 24-hour intervals across DST transitions.
+    let mut date = zoned_now.date();
+    let ts = loop {
+        if !weekdays || !weekend(date) {
+            let candidate = tz
+                .to_zoned_datetime(date.to_datetime(target_time))
+                .map_err(|e| {
+                    DomainError::new(ErrorCode::ValidationFailed, format!("tz error: {e}"))
+                })?;
+            if candidate.timestamp() > now_ts && (!weekdays || !weekend(candidate.date())) {
+                break candidate.timestamp();
+            }
+        }
+        date = date.tomorrow().map_err(|e| {
             DomainError::new(ErrorCode::ValidationFailed, format!("date overflow: {e}"))
         })?;
-        tz.to_zoned_datetime(tomorrow.to_datetime(target_time))
-            .map_err(|e| DomainError::new(ErrorCode::ValidationFailed, format!("tz error: {e}")))?
     };
-    let ts = chosen.timestamp();
     DateTime::<Utc>::from_timestamp(ts.as_second(), ts.subsec_nanosecond() as u32)
         .ok_or_else(|| DomainError::new(ErrorCode::ValidationFailed, "timestamp conversion failed"))
 }

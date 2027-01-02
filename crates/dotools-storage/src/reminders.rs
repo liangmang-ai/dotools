@@ -689,7 +689,7 @@ pub(crate) fn recover_schedules(
         missing
     };
     for (def, last, interrupted) in missing {
-        if !matches!(def.schedule, ScheduleSpec::Daily { .. }) {
+        if !def.schedule.is_recurring() {
             // A previous host could have exited after sending but before
             // recording a receipt. Retain the ambiguous claim, never resend.
             if interrupted {
