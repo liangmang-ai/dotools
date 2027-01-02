@@ -1579,6 +1579,8 @@ dependencies = [
  "async-trait",
  "block2 0.6.2",
  "chrono",
+ "core-foundation",
+ "core-graphics",
  "dirs 6.0.0",
  "dotools-protocol",
  "interprocess",

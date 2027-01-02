@@ -45,6 +45,55 @@ pub(super) fn find(
 }
 
 #[cfg(target_os = "macos")]
+pub(super) fn has_window(needle: &str) -> bool {
+    use core_foundation::{base::TCFType, number::CFNumber, string::CFString};
+    use core_graphics::window::*;
+    let Some(windows) = create_window_list(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID,
+    )
+    .and_then(create_description_from_array) else {
+        return false;
+    };
+    let app_pid = find(needle).map(|app| app.processIdentifier());
+    let require_owner = Path::new(needle).is_absolute();
+    let needle = needle.to_lowercase();
+    // SAFETY: CoreGraphics exports these non-null CFString constants for
+    // CGWindow dictionaries. The get rule retains them for this lookup.
+    let (pid_key, owner_key, title_key, layer_key, alpha_key) = unsafe {
+        (
+            CFString::wrap_under_get_rule(kCGWindowOwnerPID),
+            CFString::wrap_under_get_rule(kCGWindowOwnerName),
+            CFString::wrap_under_get_rule(kCGWindowName),
+            CFString::wrap_under_get_rule(kCGWindowLayer),
+            CFString::wrap_under_get_rule(kCGWindowAlpha),
+        )
+    };
+    windows.iter().any(|window| {
+        let number = |key: &CFString| window.find(key)?.downcast::<CFNumber>();
+        let text = |key: &CFString| {
+            window
+                .find(key)?
+                .downcast::<CFString>()
+                .map(|s| s.to_string().to_lowercase())
+        };
+        let pid = number(&pid_key).and_then(|n| n.to_i32());
+        if pid.is_none_or(|p| p <= 0 || p as u32 == std::process::id())
+            || number(&layer_key).and_then(|n| n.to_i32()) != Some(0)
+            || number(&alpha_key).and_then(|n| n.to_f64()) == Some(0.0)
+        {
+            return false;
+        }
+        // The OS may redact another app's title; still require an on-screen
+        // normal-layer window owned by the matched application.
+        app_pid == pid
+            || (!require_owner
+                && (text(&owner_key).is_some_and(|owner| owner == needle)
+                    || text(&title_key).is_some_and(|title| title.contains(&needle))))
+    })
+}
+
+#[cfg(target_os = "macos")]
 pub(super) fn focus(path: &str) -> bool {
     objc2::rc::autoreleasepool(|_| {
         find(path).is_some_and(|app| {

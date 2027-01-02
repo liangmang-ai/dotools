@@ -19,9 +19,7 @@ pub(crate) fn is_app_running(path: &str) -> DomainResult<bool> {
     }
     #[cfg(target_os = "macos")]
     {
-        Ok(objc2::rc::autoreleasepool(|_| {
-            mac_apps::find(path).is_some()
-        }))
+        Ok(objc2::rc::autoreleasepool(|_| mac_apps::has_window(path)))
     }
 }
 
@@ -401,26 +399,11 @@ pub fn is_window_or_app_running(app_or_title: &str) -> DomainResult<bool> {
     }
     #[cfg(target_os = "macos")]
     {
-        Ok(objc2::rc::autoreleasepool(|_| {
-            mac_apps::find(needle).is_some()
-        }))
+        Ok(objc2::rc::autoreleasepool(|_| mac_apps::has_window(needle)))
     }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-
-        let output = std::process::Command::new("tasklist")
-            .creation_flags(CREATE_NO_WINDOW)
-            .arg("/FO")
-            .arg("CSV")
-            .arg("/NH")
-            .output()
-            .map_err(|e| {
-                DomainError::new(ErrorCode::Internal, format!("tasklist check failed: {e}"))
-            })?;
-        let text = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
-        Ok(text.contains(&needle.to_ascii_lowercase()))
+        win_apps::has_window(needle)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
