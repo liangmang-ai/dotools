@@ -58,8 +58,7 @@ impl LauncherThemeMode {
 
 pub(crate) const BLUE: u32 = 0x2563eb;
 pub(crate) const ON_BUTTON: u32 = 0xffffff;
-pub(crate) const APPROVE: u32 = 0x15803d;
-pub(crate) const REJECT: u32 = 0x991b1b;
+pub(crate) const ENABLE_BUTTON: u32 = 0x15803d;
 pub(crate) const DANGER_BUTTON: u32 = 0x7f1d1d;
 pub(crate) const DANGER_TEXT: u32 = 0xfecaca;
 pub(crate) const BUTTON: u32 = 0x27486c;
@@ -87,7 +86,6 @@ pub(crate) struct Palette {
     pub(crate) secondary: u32,
     pub(crate) accent: u32,
     pub(crate) warning: u32,
-    pub(crate) danger: u32,
     pub(crate) success: u32,
     pub(crate) selection: u32,
     pub(crate) caret: u32,
@@ -119,7 +117,6 @@ impl Palette {
                 secondary: 0xbfc9d8,
                 accent: 0x93c5fd,
                 warning: 0xfbbf24,
-                danger: 0xfca5a5,
                 success: 0x4ade80,
                 selection: 0x254a86,
                 caret: 0x4f8cff,
@@ -139,7 +136,6 @@ impl Palette {
                 secondary: 0x374151,
                 accent: 0x17478c,
                 warning: 0x854310,
-                danger: 0x8c1c1c,
                 success: 0x166534,
                 selection: 0xbfdbfe,
                 caret: 0x1d4ed8,
@@ -172,10 +168,8 @@ fn text_meets_normal_size_contrast_on_selected_rows_and_buttons() {
             (theme.secondary, theme.chip),
             (theme.accent, theme.tab),
             (theme.warning, theme.card),
-            (theme.danger, theme.highlight),
             (theme.primary, theme.selection),
-            (ON_BUTTON, APPROVE),
-            (ON_BUTTON, REJECT),
+            (ON_BUTTON, ENABLE_BUTTON),
             (ON_BUTTON, BLUE),
         ] {
             assert!(

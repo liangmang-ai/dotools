@@ -287,7 +287,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_ui_shortcuts_and_approved_edit_claim_keyword_once() {
+    fn concurrent_ui_shortcuts_and_direct_edit_claim_keyword_once() {
         use dotools_plugin::MutationContext;
         use std::sync::Barrier;
 
@@ -305,20 +305,6 @@ mod tests {
         };
         svc.create_local_shortcut_ui(&shortcut("existing", "before"))
             .unwrap();
-        let pending = svc
-            .plugins
-            .update_plugin(
-                MutationContext::new("test-client"),
-                "existing",
-                &shortcut("existing", "shared"),
-                1,
-                None,
-            )
-            .unwrap();
-        let IpcPayload::ApprovalPending { approval, .. } = pending else {
-            panic!("expected approval for existing shortcut edit");
-        };
-
         // Different IDs bypass the storage revision guard. Only the manager's
         // writer can serialize the keyword check with the subsequent activation.
         let start = Barrier::new(5);
@@ -335,7 +321,14 @@ mod tests {
             }
             writes.push(scope.spawn(|| {
                 start.wait();
-                svc.decide_approval_ui(&approval.operation_id, true)
+                svc.plugins
+                    .update_plugin(
+                        MutationContext::new("test-client"),
+                        "existing",
+                        &shortcut("existing", "shared"),
+                        1,
+                        None,
+                    )
                     .map(|_| ())
             }));
             writes
@@ -801,46 +794,8 @@ mod tests {
         assert_eq!(unauth_items.len(), 1);
         assert!(!unauth_items[0].pinned);
 
-        // Cancelling a pending delete approval prevents subsequent UI approval from activating it
-        let del_pending_1 = svc
-            .dispatch_ipc_command(
-                "client-a",
-                &RequestMeta {
-                    request_id: "p2-cancel".into(),
-                    idempotency_key: None,
-                    timeout_ms: None,
-                },
-                IpcCommand::DeletePlugin {
-                    plugin_id: "temp-game".into(),
-                    expected_revision: 1,
-                },
-            )
-            .await
-            .unwrap();
-        let cancel_op_id = match del_pending_1 {
-            IpcPayload::ApprovalPending { approval, .. } => approval.operation_id,
-            _ => panic!("expected ApprovalPending for DeletePlugin"),
-        };
-        svc.dispatch_ipc_command(
-            "client-a",
-            &RequestMeta {
-                request_id: "p2-do-cancel".into(),
-                idempotency_key: None,
-                timeout_ms: None,
-            },
-            IpcCommand::CancelOperation {
-                operation_id: cancel_op_id.clone(),
-            },
-        )
-        .await
-        .unwrap();
-        assert!(
-            svc.decide_approval_ui(&cancel_op_id, true).is_err(),
-            "cancelled approval must never be activatable"
-        );
-
-        // Now submit delete again and approve via host UI, then verify search index is cleanly cleared
-        let del_pending_2 = svc
+        // A direct status change must invalidate stale search and pin targets.
+        let deleted = svc
             .dispatch_ipc_command(
                 "client-a",
                 &RequestMeta {
@@ -855,10 +810,9 @@ mod tests {
             )
             .await
             .unwrap();
-        if let IpcPayload::ApprovalPending { approval, .. } = del_pending_2 {
-            svc.decide_approval_ui(&approval.operation_id, true)
-                .unwrap();
-        }
+        assert!(
+            matches!(deleted, IpcPayload::PluginMutated {record,..} if record.status == dotools_protocol::PluginStatus::Deleted)
+        );
         assert!(
             svc.search_local("lsyx", 5)
                 .unwrap()
@@ -994,7 +948,7 @@ mod tests {
     async fn prelaunch_security_boundaries_enforced() {
         let (svc, _actions, _notifier) = make_service(false);
 
-        // L2 JS activation is disabled in v0.1.0 until source-bound code approval ships in M2.
+        // L2 JS activation is disabled in v0.1.0.
         let js_manifest = r#"{
           "schema_version": 1,
           "api_version": 1,
@@ -1072,7 +1026,7 @@ mod tests {
             panic!("expected Reminders payload");
         }
 
-        // Cancelling a pending approval removes its candidate file from disk.
+        // Installing a high-risk shortcut does not grant the caller execution rights.
         let high_risk = r#"{
           "schema_version": 1,
           "api_version": 1,
@@ -1085,7 +1039,7 @@ mod tests {
           "permissions": [{ "kind": "clipboard_write" }],
           "action": { "type": "clipboard_set", "text": "hello" }
         }"#;
-        let pending = svc
+        let created = svc
             .dispatch_ipc_command(
                 "client-a",
                 &RequestMeta {
@@ -1100,27 +1054,36 @@ mod tests {
             )
             .await
             .unwrap();
-        let op_id = match pending {
-            IpcPayload::ApprovalPending { approval, .. } => approval.operation_id,
-            other => panic!("expected ApprovalPending, got {other:?}"),
+        let IpcPayload::PluginMutated {
+            record,
+            operation_id: None,
+            ..
+        } = created
+        else {
+            panic!("expected immediate mutation");
         };
-        assert!(svc.storage.paths().candidate_file(&op_id).is_file());
-        svc.dispatch_ipc_command(
-            "client-a",
-            &RequestMeta {
-                request_id: "cancel-clipboard-shortcut".into(),
-                idempotency_key: None,
-                timeout_ms: None,
-            },
-            IpcCommand::CancelOperation {
-                operation_id: op_id.clone(),
-            },
-        )
-        .await
-        .unwrap();
-        assert!(
-            !svc.storage.paths().candidate_file(&op_id).exists(),
-            "cancelled approval candidate file must be removed immediately"
+        assert_eq!(record.active_revision, 1);
+        let denied = svc
+            .dispatch_ipc_command(
+                "client-a",
+                &RequestMeta {
+                    request_id: "run-clipboard-shortcut".into(),
+                    idempotency_key: None,
+                    timeout_ms: None,
+                },
+                IpcCommand::RunPlugin {
+                    plugin_id: record.id,
+                    input: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code, ErrorCode::PermissionDenied);
+        assert_eq!(
+            std::fs::read_dir(&svc.storage.paths().candidates_dir)
+                .unwrap()
+                .count(),
+            0
         );
     }
 

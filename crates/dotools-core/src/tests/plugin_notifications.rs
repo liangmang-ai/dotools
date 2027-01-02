@@ -14,11 +14,7 @@ fn install(service: &AppService) {
         .plugins
         .create_plugin(MutationContext::new("client"), &manifest.to_string(), false)
         .unwrap();
-    if let IpcPayload::ApprovalPending { approval, .. } = payload {
-        service
-            .decide_approval_ui(&approval.operation_id, true)
-            .unwrap();
-    }
+    assert!(matches!(payload, IpcPayload::PluginMutated { .. }));
 }
 
 fn meta() -> RequestMeta {

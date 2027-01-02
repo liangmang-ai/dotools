@@ -381,7 +381,6 @@ impl LauncherWindow {
 
     /// Minimalist top search bar inspired by uTools / ZTools.
     pub(super) fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let approval_count = self.approvals.len();
         let is_light = self.theme_mode.is_light(self.window_appearance);
         let safe_badge = self.service.safe_mode().then(|| {
             div()
@@ -408,21 +407,10 @@ impl LauncherWindow {
             })
             .child("⋮⋮");
 
-        let menu_badge = (approval_count > 0).then(|| {
-            div()
-                .px(px(5.0))
-                .py(px(1.0))
-                .rounded(px(8.0))
-                .bg(rgb(crate::theme::REJECT))
-                .text_size(px(10.0))
-                .text_color(rgb(crate::theme::ON_BUTTON))
-                .child(approval_count.to_string())
-        });
-
         let menu_btn = div()
             .id("nav-menu-toggle")
             .role(gpui::Role::Button)
-            .aria_label("功能菜单与外观设置")
+            .aria_label("功能菜单与设置")
             .debug_selector(|| "nav-menu-toggle".into())
             .flex_shrink_0()
             .flex()
@@ -445,8 +433,7 @@ impl LauncherWindow {
                 this.nav_menu_open = !this.nav_menu_open;
                 cx.notify();
             }))
-            .child("DT")
-            .children(menu_badge);
+            .child("DT");
 
         div()
             .flex()
@@ -469,7 +456,6 @@ impl LauncherWindow {
     /// Compact collapsible navigation & preference strip (hidden on default clean Search home,
     /// opened via top-right `DT` menu button or automatically shown inside sub-views).
     pub(super) fn render_nav_drawer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let approval_count = self.approvals.len();
         let tab = |id: &'static str, label: String, view: LauncherView, active: bool| {
             div()
                 .id(id)
@@ -498,8 +484,6 @@ impl LauncherWindow {
                 }))
                 .child(label)
         };
-
-        let theme_label = format!("主题: {}", self.theme_mode.label());
 
         div()
             .id("launcher-tabs")
@@ -540,26 +524,6 @@ impl LauncherWindow {
                         self.state.view == LauncherView::Reminders,
                     ))
                     .child(tab(
-                        "tab-approvals",
-                        if approval_count > 0 {
-                            format!("审批 ({approval_count})")
-                        } else {
-                            "审批".into()
-                        },
-                        LauncherView::Approvals,
-                        self.state.view == LauncherView::Approvals,
-                    ))
-                    .child(tab(
-                        "tab-mcp",
-                        if self.mcp.guard.read_only {
-                            "MCP (只读)".into()
-                        } else {
-                            "MCP".into()
-                        },
-                        LauncherView::Mcp,
-                        self.state.view == LauncherView::Mcp,
-                    ))
-                    .child(tab(
                         "tab-shortcut",
                         "快捷指令".into(),
                         LauncherView::QuickShortcutForm,
@@ -569,36 +533,11 @@ impl LauncherWindow {
                         ),
                     ))
                     .child(tab(
-                        "tab-diag",
-                        "诊断".into(),
-                        LauncherView::Diagnostics,
-                        self.state.view == LauncherView::Diagnostics,
+                        "tab-settings",
+                        "设置".into(),
+                        LauncherView::Settings,
+                        self.state.view == LauncherView::Settings,
                     )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_shrink_0()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .id("theme-toggle")
-                            .role(gpui::Role::Button)
-                            .aria_label("切换外观主题")
-                            .debug_selector(|| "theme-toggle".into())
-                            .px(px(7.0))
-                            .py(px(3.0))
-                            .rounded(px(5.0))
-                            .cursor_pointer()
-                            .bg(rgb(self.theme.chip))
-                            .text_xs()
-                            .text_color(rgb(self.theme.secondary))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cycle_theme_mode(cx);
-                            }))
-                            .child(theme_label),
-                    ),
             )
     }
 

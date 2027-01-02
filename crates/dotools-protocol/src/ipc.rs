@@ -521,9 +521,54 @@ pub struct DiagnosticReport {
     pub connected_mcp_clients: Vec<String>,
 }
 
+/// No manifests, arguments, result snapshots, file paths or raw audit details
+/// cross the diagnostics boundary. Runs and events belong to the requesting client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientActivity {
+    pub runs: Vec<RunSummary>,
+    pub audit: Vec<AuditSummary>,
+    pub revisions: Vec<RevisionSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunSummary {
+    pub operation_id: String,
+    pub plugin_id: String,
+    pub status: OperationStatus,
+    pub updated_at: DateTime<Utc>,
+    pub error_code: Option<ErrorCode>,
+    pub suggestion: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditSummary {
+    pub action: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevisionSummary {
+    pub revision: u64,
+    pub active: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginVersion {
+    pub revision: u64,
+    pub status: PluginStatus,
+}
+
+impl From<&PluginRecord> for PluginVersion {
+    fn from(record: &PluginRecord) -> Self {
+        Self {
+            revision: record.active_revision,
+            status: record.status,
+        }
+    }
+}
+
 /// Public IPC commands exposed to MCP proxies and CLI.
-/// NOTE: Approval decisions (`decide_approval`) are strictly host-internal UI actions
-/// and intentionally excluded from public IPC to prevent self-approval.
 /// Manifest payloads travel as raw UTF-8 JSON strings to preserve duplicate-key detection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -591,7 +636,7 @@ pub enum IpcCommand {
         limit: Option<usize>,
     },
 
-    // Operations (read & cancel only; approvals are decided only in host UI)
+    // Operations (read & cancel only)
     GetOperation {
         operation_id: String,
     },
@@ -659,6 +704,10 @@ pub enum IpcCommand {
 
     // Diagnostics
     GetDiagnostics,
+    GetActivity {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plugin_id: Option<String>,
+    },
 }
 
 impl IpcCommand {
@@ -678,7 +727,8 @@ impl IpcCommand {
             | Self::ListRecentHistory { .. }
             | Self::ListPinnedItems
             | Self::ClipboardRead { .. }
-            | Self::GetDiagnostics => true,
+            | Self::GetDiagnostics
+            | Self::GetActivity { .. } => true,
             Self::CreatePlugin { .. }
             | Self::UpdatePlugin { .. }
             | Self::CommitDraft { .. }
@@ -723,6 +773,7 @@ impl IpcCommand {
             Self::ClipboardRead { .. } => "clipboard_read",
             Self::ClipboardWrite { .. } => "clipboard_write",
             Self::GetDiagnostics => "get_diagnostics",
+            Self::GetActivity { .. } => "get_activity",
         }
     }
 }
@@ -753,6 +804,9 @@ pub enum IpcPayload {
     },
     PluginMutated {
         record: PluginRecord,
+        /// State before the write. Missing on creation or replay of a legacy result.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous: Option<PluginVersion>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         warnings: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -816,5 +870,8 @@ pub enum IpcPayload {
     ClipboardWritten,
     Diagnostics {
         report: DiagnosticReport,
+    },
+    Activity {
+        activity: ClientActivity,
     },
 }

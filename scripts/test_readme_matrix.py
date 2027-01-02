@@ -27,7 +27,7 @@ EVIDENCE = {
     ),
     "crates/dotools-plugin/src/tests/execution.rs": ("notify_respects_os_permissions_and_reports_submission_outcomes",),
     "crates/dotools-core/src/tests/app_launch.rs": ("running_app_policies_continue_to_the_next_workflow_step",),
-    "crates/dotools-ui/src/launcher/approval_tests.rs": ("same_version_approval_shows_old_and_new_targets_and_keywords",),
+    "crates/dotools-ui/src/launcher/settings_tests.rs": ("settings_replaces_approval_mcp_and_diagnostics_tabs",),
     "crates/dotools-ui/src/launcher/management_tests.rs": ("lock_toggle_trash_and_restore_require_confirmation",),
     "crates/dotools-core/src/reminders/tests.rs": ("daily_successor_is_durable_before_the_notification_returns",),
     "crates/dotools-core/src/tests/clipboard.rs": ("restart_restores_policy_and_treats_offline_contents_as_the_baseline",),

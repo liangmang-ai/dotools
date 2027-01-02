@@ -12,7 +12,7 @@ pub mod migrations;
 pub mod operations;
 /// Locations of local state and portable plugin files.
 pub mod paths;
-/// Plugin revisions, draft ownership, approval state and request replay.
+/// Plugin revisions, draft ownership and request replay.
 pub mod plugins;
 /// Reminder definitions and durable delivery attempts.
 pub mod reminders;
@@ -31,8 +31,8 @@ pub use storage_error::{corrupt_record, io as storage_io_error, json as storage_
 
 use chrono::{DateTime, Utc};
 use dotools_protocol::{
-    ApprovalRecord, ClientPrivacyGrants, ClipboardEntry, ClipboardPolicy, ClipboardStats,
-    DomainError, DomainResult, DraftRecord, ErrorCode, HistoryEntry, ItemId, ItemKind, ItemTarget,
+    ClientPrivacyGrants, ClipboardEntry, ClipboardPolicy, ClipboardStats, DomainError,
+    DomainResult, DraftRecord, ErrorCode, HistoryEntry, ItemId, ItemKind, ItemTarget,
     OperationRecord, PinnedItem, PluginRecord, PluginRevisionRecord, PluginRuntime, PluginStatus,
     ReminderDefinition, ReminderOccurrence, ScheduleSpec,
 };
@@ -68,7 +68,7 @@ use std::sync::{Arc, Mutex};
 /// std::fs::remove_dir_all(&dir).unwrap();
 /// ```
 pub trait PluginStore: Send + Sync {
-    /// Commits the snapshot, plugin record and any linked approval or draft together.
+    /// Commits the snapshot, plugin record and any linked draft together.
     /// Supply the active revision for updates. A missing or stale revision yields
     /// `RevisionConflict`. An exact retry returns the cached record and its JSON in
     /// the second tuple slot. A fresh commit returns `None` in that slot.
@@ -103,6 +103,7 @@ pub trait PluginStore: Send + Sync {
         new_status: PluginStatus,
         actor_client_id: &str,
         audit_action: &str,
+        idempotency: Option<(&str, &str)>,
     ) -> DomainResult<PluginRecord>;
     /// Sets the user lock against client edits and returns the persisted record.
     fn set_plugin_locked(&self, plugin_id: &str, locked: bool) -> DomainResult<PluginRecord>;
@@ -110,24 +111,11 @@ pub trait PluginStore: Send + Sync {
     fn save_draft(&self, draft: &DraftRecord) -> DomainResult<()>;
     /// Fetches a draft by ID. Callers must check its state before editing.
     fn get_draft(&self, draft_id: &str) -> DomainResult<Option<DraftRecord>>;
-    /// Persists an approval and its operation in one transaction. A conflicting
-    /// decision on an already terminal approval fails with `RevisionConflict`.
-    fn save_approval_and_operation(
-        &self,
-        approval: &ApprovalRecord,
-        operation: &OperationRecord,
-    ) -> DomainResult<()>;
-    /// Looks up the approval associated with an operation ID, including past decisions.
-    fn get_approval(&self, operation_id: &str) -> DomainResult<Option<ApprovalRecord>>;
-    /// Lists undecided approvals newest first. Expiration runs separately.
-    fn list_pending_approvals(&self) -> DomainResult<Vec<ApprovalRecord>>;
-    /// Checks for a user decision matching this client, plugin, active revision and content hash.
-    fn url_run_approved(&self, client: &str, record: &PluginRecord) -> DomainResult<bool>;
     /// Creates or advances an operation while protecting terminal results from overwrite.
     fn upsert_operation(&self, op: &OperationRecord) -> DomainResult<()>;
     /// Retrieves a single operation by ID. Clients must be authorized by the caller.
     fn get_operation(&self, operation_id: &str) -> DomainResult<Option<OperationRecord>>;
-    /// Lists operations awaiting approval, running or cancelling. `None` selects all clients.
+    /// Lists running or cancelling operations. `None` selects all clients.
     fn list_pending_operations(
         &self,
         client_id: Option<&str>,
@@ -149,8 +137,6 @@ pub trait PluginStore: Send + Sync {
         request_hash: &str,
         response_json: &str,
     ) -> DomainResult<()>;
-    /// Borrows the storage layout used for snapshots and approval candidates.
-    fn data_paths(&self) -> &DataPaths;
 }
 
 /// Thread-safe SQLite WAL storage handle owned exclusively by the single authoritative host.
@@ -746,21 +732,56 @@ impl Storage {
         operations::recent_plugin_runs(&conn)
     }
 
-    /// Cancels a pending operation and approval together. Running work enters
+    /// Check provenance against the exact immutable snapshot, independent of
+    /// the creator recorded for ownership, attribution and quota accounting.
+    pub fn authored_plugin_source(
+        &self,
+        client: &str,
+        record: &PluginRecord,
+    ) -> DomainResult<bool> {
+        self.lock_conn()?
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM plugin_revisions
+             WHERE plugin_id=?1 AND revision=?2 AND content_hash=?3 AND source_client_id=?4)",
+                rusqlite::params![
+                    record.id,
+                    record.active_revision as i64,
+                    record.content_hash,
+                    client
+                ],
+                |row| row.get(0),
+            )
+            .map_err(plugins::storage_err)
+    }
+
+    /// Returns bounded, source-free activity for the authenticated client.
+    pub fn client_activity(
+        &self,
+        client: &str,
+        plugin_id: Option<&str>,
+    ) -> DomainResult<dotools_protocol::ClientActivity> {
+        let conn = self.lock_conn()?;
+        operations::client_activity(&conn, client, plugin_id)
+    }
+
+    /// Requests cancellation for an operation. Running work enters
     /// `Cancelling`. Only the owner or local host may request cancellation.
-    pub fn cancel_operation_and_approval(
+    pub fn cancel_operation(
         &self,
         operation_id: &str,
         actor_client_id: &str,
     ) -> DomainResult<OperationRecord> {
         let mut conn = self.lock_conn()?;
-        operations::cancel_operation_and_approval(&mut conn, operation_id, actor_client_id)
+        operations::cancel_operation(&mut conn, operation_id, actor_client_id)
     }
 
-    /// Marks interrupted running and cancelling operations `OutcomeUnknown` on startup.
+    /// Cancels legacy pending approvals and reconciles interrupted operations at startup.
     pub fn recover_interrupted_operations(&self) -> DomainResult<usize> {
         let mut conn = self.lock_conn()?;
-        operations::recover_interrupted_operations(&mut conn)
+        let changed = operations::recover_interrupted_operations(&mut conn)?;
+        drop(conn);
+        self.paths.cleanup_legacy_candidates();
+        Ok(changed)
     }
 }
 
@@ -822,6 +843,7 @@ impl PluginStore for Storage {
         new_status: PluginStatus,
         actor_client_id: &str,
         audit_action: &str,
+        idempotency: Option<(&str, &str)>,
     ) -> DomainResult<PluginRecord> {
         let mut conn = self.lock_conn()?;
         plugins::update_plugin_status_cas(
@@ -831,6 +853,7 @@ impl PluginStore for Storage {
             new_status,
             actor_client_id,
             audit_action,
+            idempotency,
         )
     }
 
@@ -847,30 +870,6 @@ impl PluginStore for Storage {
     fn get_draft(&self, draft_id: &str) -> DomainResult<Option<DraftRecord>> {
         let conn = self.lock_conn()?;
         plugins::get_draft(&conn, draft_id)
-    }
-
-    fn save_approval_and_operation(
-        &self,
-        approval: &ApprovalRecord,
-        operation: &OperationRecord,
-    ) -> DomainResult<()> {
-        let mut conn = self.lock_conn()?;
-        plugins::save_approval_and_operation(&mut conn, approval, operation)
-    }
-
-    fn get_approval(&self, operation_id: &str) -> DomainResult<Option<ApprovalRecord>> {
-        let conn = self.lock_conn()?;
-        plugins::get_approval(&conn, operation_id)
-    }
-
-    fn list_pending_approvals(&self) -> DomainResult<Vec<ApprovalRecord>> {
-        let conn = self.lock_conn()?;
-        plugins::list_pending_approvals(&conn)
-    }
-
-    fn url_run_approved(&self, client: &str, record: &PluginRecord) -> DomainResult<bool> {
-        let conn = self.lock_conn()?;
-        plugins::url_run_approved(&conn, client, record)
     }
 
     fn upsert_operation(&self, op: &OperationRecord) -> DomainResult<()> {
@@ -923,10 +922,6 @@ impl PluginStore for Storage {
         .map_err(plugins::storage_err)?;
         Ok(())
     }
-
-    fn data_paths(&self) -> &DataPaths {
-        &self.paths
-    }
 }
 
 #[cfg(test)]
@@ -941,6 +936,64 @@ mod tests {
     fn temp_storage() -> Storage {
         let dir = std::env::temp_dir().join(format!("dotools-storage-test-{}", Uuid::new_v4()));
         Storage::open(dir).expect("open temp storage")
+    }
+
+    #[test]
+    fn upgrade_invalidates_pending_requests_without_activating_candidates_or_trusting_paths() {
+        use dotools_protocol::{ApprovalStatus, OperationStatus};
+        let store = temp_storage();
+        let dir = store.paths().root.clone();
+        let id = Uuid::new_v4().to_string();
+        let candidate = store.paths().candidate_file(&id);
+        let unrelated = store.paths().candidate_file("unrelated");
+        std::fs::write(&candidate, b"old candidate").unwrap();
+        std::fs::write(&unrelated, b"keep").unwrap();
+        let now = Utc::now();
+        store
+            .upsert_operation(&OperationRecord {
+                operation_id: id.clone(),
+                client_id: "client".into(),
+                kind: "create_plugin".into(),
+                status: OperationStatus::PendingApproval,
+                steps: vec![],
+                summary: None,
+                result_json: None,
+                error: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        store.lock_conn().unwrap().execute(
+            "INSERT INTO approvals (operation_id,plugin_id,client_id,action,action_summary,target_revision,
+                candidate_snapshot_path,content_hash,requested_permissions_json,diff_summary,status,expires_at,created_at)
+             VALUES (?1,'old','client','create_plugin','legacy request',1,?2,'hash','[]','',?3,?4,?4)",
+            rusqlite::params![id,unrelated.to_string_lossy(),serde_json::to_string(&ApprovalStatus::Pending).unwrap(),now.to_rfc3339()]
+        ).unwrap();
+        assert_eq!(store.recover_interrupted_operations().unwrap(), 1);
+        assert_eq!(store.recover_interrupted_operations().unwrap(), 0);
+        assert_eq!(
+            store.get_operation(&id).unwrap().unwrap().status,
+            OperationStatus::Cancelled
+        );
+        let status: String = store
+            .lock_conn()
+            .unwrap()
+            .query_row(
+                "SELECT status FROM approvals WHERE operation_id=?1 AND decided_at IS NOT NULL",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<ApprovalStatus>(&status).unwrap(),
+            ApprovalStatus::Cancelled
+        );
+        assert!(store.get_plugin("old").unwrap().is_none());
+        assert!(store.list_pending_operations(None).unwrap().is_empty());
+        assert!(!candidate.exists());
+        assert_eq!(std::fs::read(unrelated).unwrap(), b"keep");
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -963,7 +1016,7 @@ mod tests {
             };
             store.upsert_operation(&op).unwrap();
             for _ in 0..2 {
-                let requested = store.cancel_operation_and_approval(id, "client").unwrap();
+                let requested = store.cancel_operation(id, "client").unwrap();
                 assert!(!requested.status.is_terminal());
                 assert_eq!(requested.status, Status::Cancelling);
                 assert_eq!(
@@ -981,7 +1034,7 @@ mod tests {
                 store.get_operation(id).unwrap().unwrap().status,
                 Status::OutcomeUnknown
             );
-            assert!(store.cancel_operation_and_approval(id, "client").is_err());
+            assert!(store.cancel_operation(id, "client").is_err());
         }
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
@@ -1043,9 +1096,9 @@ mod tests {
                 actor_client_id: "client-a".into(),
                 idempotency_key: Some("k1".into()),
                 request_hash: Some("hash-v1".into()),
-                operation_id: Some("op-1".into()),
                 audit_action: "create_plugin".into(),
                 commit_draft_id: None,
+                copied_from_revision: None,
             })
             .unwrap();
         assert!(cached.is_none());
@@ -1062,9 +1115,9 @@ mod tests {
                 actor_client_id: "client-a".into(),
                 idempotency_key: Some("k1".into()),
                 request_hash: Some("hash-v1".into()),
-                operation_id: None,
                 audit_action: "create_plugin".into(),
                 commit_draft_id: None,
+                copied_from_revision: None,
             })
             .unwrap();
         assert!(cached_hit.is_some());
@@ -1083,9 +1136,9 @@ mod tests {
                 actor_client_id: "client-a".into(),
                 idempotency_key: Some("k1".into()),
                 request_hash: Some("hash-v2".into()),
-                operation_id: None,
                 audit_action: "update_plugin".into(),
                 commit_draft_id: None,
+                copied_from_revision: None,
             })
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::IdempotencyConflict);
@@ -1101,9 +1154,9 @@ mod tests {
                 actor_client_id: "client-a".into(),
                 idempotency_key: None,
                 request_hash: None,
-                operation_id: None,
                 audit_action: "update_plugin".into(),
                 commit_draft_id: None,
+                copied_from_revision: None,
             })
             .unwrap_err();
         assert_eq!(rev_err.code, ErrorCode::RevisionConflict);
@@ -1355,9 +1408,9 @@ mod tests {
                 actor_client_id: "creator-client".into(),
                 idempotency_key: None,
                 request_hash: None,
-                operation_id: None,
                 audit_action: "create".into(),
                 commit_draft_id: None,
+                copied_from_revision: None,
             })
             .unwrap();
         let disabled = store
@@ -1367,6 +1420,7 @@ mod tests {
                 PluginStatus::Disabled,
                 "other-client",
                 "disable",
+                None,
             )
             .unwrap();
         assert_eq!(disabled.active_revision, 2);
@@ -1383,6 +1437,7 @@ mod tests {
                     PluginStatus::Active,
                     "other-client",
                     "enable",
+                    None,
                 )
                 .unwrap_err()
                 .code,

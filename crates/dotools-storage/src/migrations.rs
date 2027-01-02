@@ -11,9 +11,16 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (2, MIGRATION_V2),
     (3, MIGRATION_V3),
     (4, MIGRATION_V4),
+    (5, MIGRATION_V5),
 ];
 /// Most recent schema version understood by this build.
 pub const LATEST_DB_VERSION: i64 = MIGRATIONS.len() as i64;
+
+// An old plugin's creator may differ from the author of its active manifest.
+// Leave legacy revision sources unknown and require an explicit read grant.
+const MIGRATION_V5: &str = r#"
+ALTER TABLE plugin_revisions ADD COLUMN source_client_id TEXT;
+"#;
 
 // A legacy record has no verified connection time or recoverable display label.
 // Keep it unpaired. A new proxy cannot prove ownership of an unlabelled ID.
@@ -266,6 +273,26 @@ mod tests {
                 assert!(paths.ensure_dirs().is_err());
             }
             assert!(saved.is_file());
+        });
+    }
+
+    #[test]
+    fn upgrades_v4_without_assigning_an_author_to_legacy_source() {
+        with_v1(|db, paths| {
+            migrate(db, paths, &MIGRATIONS[..4]).unwrap();
+            db.execute(
+                "INSERT INTO plugin_revisions VALUES ('p',1,'hash','path','{}','2001-01-01T00:00:00Z')",
+                [],
+            ).unwrap();
+            run_migrations(db, paths).unwrap();
+            let author: Option<String> = db
+                .query_row(
+                    "SELECT source_client_id FROM plugin_revisions WHERE plugin_id='p'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(author, None);
         });
     }
 

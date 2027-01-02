@@ -121,37 +121,13 @@ fn high() -> String {
     m["action"] = json!({"type":"clipboard_set","text":"private content"});
     m.to_string()
 }
-fn pending(payload: IpcPayload) -> ApprovalRecord {
-    let IpcPayload::ApprovalPending {
-        operation,
-        approval,
-        ..
-    } = payload
-    else {
-        panic!("approval required")
+fn mutated(payload: IpcPayload) -> PluginRecord {
+    let IpcPayload::PluginMutated { record, .. } = payload else {
+        panic!("direct mutation required")
     };
-    assert_eq!(operation.status, OperationStatus::PendingApproval);
-    assert_eq!(operation.operation_id, approval.operation_id);
-    assert_eq!(operation.client_id, approval.client_id);
-    assert_eq!(approval.status, ApprovalStatus::Pending);
-    assert_eq!(
-        approval.target_revision,
-        approval.base_revision.unwrap_or(0) + 1
-    );
-    assert!(approval.expires_at > Utc::now());
-    approval
+    record
 }
-fn approved(manager: &PluginManager, payload: IpcPayload) -> PluginRecord {
-    let a = pending(payload);
-    let op = manager
-        .decide_approval_internal(&a.operation_id, true)
-        .unwrap();
-    assert_eq!(op.status, OperationStatus::Succeeded);
-    let r = manager.get_plugin(&a.plugin_id).unwrap();
-    assert_eq!(r.active_revision, a.target_revision);
-    assert_eq!(r.approved_permissions, a.requested_permissions);
-    r
-}
+
 fn draft(payload: IpcPayload) -> DraftRecord {
     let IpcPayload::DraftCreated { draft, .. } = payload else {
         panic!("draft expected")
@@ -229,7 +205,7 @@ fn a01_low_risk_persists_and_client_scoped_idempotency_is_checked_first() {
 }
 
 #[test]
-fn a03_only_live_original_low_risk_draft_is_editable_and_commit_revokes_it() {
+fn a03_only_live_original_draft_is_editable_and_commit_revokes_it() {
     let h = host();
     let m = &h.manager;
     let d = draft(m.create_plugin(A, &low(), true).unwrap());
@@ -255,7 +231,7 @@ fn a03_only_live_original_low_risk_draft_is_editable_and_commit_revokes_it() {
         m.commit_draft(A, &d.draft_id, 2).unwrap_err().code,
         ErrorCode::DraftRevoked
     );
-    pending(m.update_plugin(A, "repo", &low(), 1, None).unwrap());
+    mutated(m.update_plugin(A, "repo", &low(), 1, None).unwrap());
 }
 
 #[test]
@@ -295,23 +271,50 @@ fn a03_expiry_takeover_lock_origin_or_revocation_block_draft_edits_and_commit() 
     }
 }
 
+#[tokio::test]
+async fn expired_draft_cannot_be_previewed_or_committed_by_its_author() {
+    let h = host();
+    let mut staged = draft(h.manager.create_plugin(A, &low(), true).unwrap());
+    staged.expires_at = Utc::now() - Duration::seconds(1);
+    h.store.save_draft(&staged).unwrap();
+    let target = TestPluginTarget::Draft {
+        draft_id: staged.draft_id.clone(),
+    };
+    let error = h
+        .manager
+        .test_plugin(A.client_id, target, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::DraftExpired);
+    assert_eq!(
+        h.manager
+            .commit_draft(A, &staged.draft_id, staged.draft_revision)
+            .unwrap_err()
+            .code,
+        error.code
+    );
+    assert_eq!(
+        h.manager.get_plugin("repo").unwrap_err().code,
+        ErrorCode::NotFound
+    );
+}
+
 #[test]
-fn a03_approving_a_risk_increase_in_a_draft_does_not_publish_it() {
+fn a03_increasing_risk_in_a_draft_does_not_publish_it() {
     let h = host();
     let m = &h.manager;
     let d = draft(m.create_plugin(A, &low(), true).unwrap());
-    let approval = pending(
+    let edited = draft(
         m.update_plugin(A, "repo", &high(), 1, Some(&d.draft_id))
             .unwrap(),
     );
-    assert_eq!(h.store.get_draft(&d.draft_id).unwrap().unwrap(), d);
-    m.decide_approval_internal(&approval.operation_id, true)
-        .unwrap();
+    assert_eq!(edited.draft_revision, 2);
+    assert_eq!(h.store.get_draft(&d.draft_id).unwrap().unwrap(), edited);
     assert!(m.get_plugin("repo").is_err());
     let saved = h.store.get_draft(&d.draft_id).unwrap().unwrap();
     assert_eq!(saved.draft_revision, 2);
     assert_eq!(saved.status, DraftStatus::Draft);
-    approved(m, m.commit_draft(A, &d.draft_id, 2).unwrap());
+    mutated(m.commit_draft(A, &d.draft_id, 2).unwrap());
     assert_eq!(
         h.store.get_draft(&d.draft_id).unwrap().unwrap().status,
         DraftStatus::Committed
@@ -319,7 +322,7 @@ fn a03_approving_a_risk_increase_in_a_draft_does_not_publish_it() {
 }
 
 #[test]
-fn a03_keyword_prefix_alias_and_hotkey_protection_rechecked_on_approval() {
+fn a03_keyword_prefix_alias_and_hotkey_protection_checked_on_update() {
     let h = host();
     let mut reserved = TriggerBindings::default();
     reserved.reserve_keyword("terminal");
@@ -348,14 +351,10 @@ fn a03_keyword_prefix_alias_and_hotkey_protection_rechecked_on_approval() {
             ErrorCode::KeywordConflict
         );
     }
-    let approval = pending(
-        m.update_plugin(A, "repo", &shortcut("repo", "late").to_string(), 1, None)
-            .unwrap(),
-    );
     m.create_plugin(B, &shortcut("other", "late").to_string(), false)
         .unwrap();
     assert_eq!(
-        m.decide_approval_internal(&approval.operation_id, true)
+        m.update_plugin(A, "repo", &shortcut("repo", "late").to_string(), 1, None)
             .unwrap_err()
             .code,
         ErrorCode::KeywordConflict
@@ -368,11 +367,9 @@ fn a04_two_clients_competing_for_same_revision_cannot_overwrite() {
     let h = host();
     let m = &h.manager;
     m.create_plugin(A, &low(), false).unwrap();
-    let a = pending(m.update_plugin(A, "repo", &low(), 1, None).unwrap());
-    let b = pending(m.update_plugin(B, "repo", &high(), 1, None).unwrap());
     let decisions = std::thread::scope(|s| {
-        let left = s.spawn(|| m.decide_approval_internal(&a.operation_id, true));
-        let right = s.spawn(|| m.decide_approval_internal(&b.operation_id, true));
+        let left = s.spawn(|| m.update_plugin(A, "repo", &low(), 1, None));
+        let right = s.spawn(|| m.update_plugin(B, "repo", &high(), 1, None));
         [left.join().unwrap(), right.join().unwrap()]
     });
     assert_eq!(decisions.iter().filter(|r| r.is_ok()).count(), 1);
@@ -408,82 +405,12 @@ fn a04_concurrent_draft_edits_allow_exactly_one_writer() {
 }
 
 #[test]
-fn a05_rejection_preserves_exact_version_and_grants_and_is_terminal() {
+fn a05_lock_applies_to_all_mutations_and_builtins_are_protected() {
     let h = host();
     let m = &h.manager;
     m.create_plugin(A, &low(), false).unwrap();
-    let before = m.get_plugin("repo").unwrap();
-    let ctx = MutationContext {
-        idempotency_key: Some("u1"),
-        ..B
-    };
-    let payload = m.update_plugin(ctx, "repo", &high(), 1, None).unwrap();
-    assert_eq!(
-        m.update_plugin(ctx, "repo", &high(), 1, None).unwrap(),
-        payload
-    );
-    let a = pending(payload);
-    assert_eq!(a.requested_permissions, [Permission::ClipboardWrite]);
-    assert_eq!(a.client_id, B.client_id);
-    assert_eq!(m.get_plugin("repo").unwrap(), before);
-    let result = m.decide_approval_internal(&a.operation_id, false).unwrap();
-    assert_eq!(result.status, OperationStatus::Rejected);
-    assert_eq!(m.get_plugin("repo").unwrap(), before);
-    assert!(m.decide_approval_internal(&a.operation_id, true).is_err());
-    assert!(h.store.list_pending_approvals().unwrap().is_empty());
-    assert!(
-        !h.store
-            .data_paths()
-            .candidate_file(&a.operation_id)
-            .exists()
-    );
-}
-
-#[test]
-fn a05_rejects_tampering_expiration_and_cancelled_operations() {
-    let h = host();
-    let m = &h.manager;
-    let a = pending(m.create_plugin(A, &high(), false).unwrap());
-    let mut op = h.store.get_operation(&a.operation_id).unwrap().unwrap();
-    let mut expired = a.clone();
-    expired.expires_at = Utc::now() - Duration::seconds(1);
-    expired.operation_id = Uuid::new_v4().to_string();
-    let mut expired_op = op.clone();
-    expired_op.operation_id.clone_from(&expired.operation_id);
-    h.store
-        .save_approval_and_operation(&expired, &expired_op)
-        .unwrap();
-    assert_eq!(
-        m.decide_approval_internal(&expired.operation_id, true)
-            .unwrap()
-            .status,
-        OperationStatus::Expired
-    );
-    let path = h.store.data_paths().candidate_file(&a.operation_id);
-    let original = fs::read(&path).unwrap();
-    fs::write(&path, low()).unwrap();
-    assert!(m.decide_approval_internal(&a.operation_id, true).is_err());
-    fs::write(path, original).unwrap();
-    op.status = OperationStatus::Cancelled;
-    h.store.upsert_operation(&op).unwrap();
-    assert!(m.decide_approval_internal(&a.operation_id, true).is_err());
-    assert!(m.get_plugin("repo").is_err());
-}
-
-#[test]
-fn a05_lock_applies_during_approval_and_builtins_are_protected() {
-    let h = host();
-    let m = &h.manager;
-    m.create_plugin(A, &low(), false).unwrap();
-    let a = pending(m.delete_plugin(B, "repo", 1).unwrap());
     m.manage_shortcut_internal(&m.get_plugin("repo").unwrap(), ShortcutChange::Lock(true))
         .unwrap();
-    assert_eq!(
-        m.decide_approval_internal(&a.operation_id, true)
-            .unwrap_err()
-            .code,
-        ErrorCode::PluginLocked
-    );
     for error in [
         m.update_plugin(A, "repo", &high(), 1, None),
         m.toggle_plugin(A, "repo", false, 1),
@@ -503,9 +430,9 @@ fn a05_lock_applies_during_approval_and_builtins_are_protected() {
             actor_client_id: "host_ui".into(),
             idempotency_key: None,
             request_hash: None,
-            operation_id: None,
             audit_action: "install".into(),
             commit_draft_id: None,
+            copied_from_revision: None,
         })
         .unwrap();
     assert_eq!(
@@ -521,41 +448,38 @@ fn a05_lock_applies_during_approval_and_builtins_are_protected() {
 }
 
 #[test]
-fn idempotent_approval_replays_return_current_terminal_operation() {
-    for accept in [false, true] {
-        let h = host();
-        let m = &h.manager;
-        let ctx = MutationContext {
-            idempotency_key: Some("approval"),
-            ..A
-        };
-        let request = || m.create_plugin(ctx, &high(), false).unwrap();
-        let approval = pending(request());
-        assert_eq!(pending(request()).operation_id, approval.operation_id);
-        let decided = m
-            .decide_approval_internal(&approval.operation_id, accept)
-            .unwrap();
-        let IpcPayload::Operation { operation } = request() else {
-            panic!("stale approval")
-        };
-        assert_eq!(operation.status, decided.status);
-        assert_eq!(operation.operation_id, decided.operation_id);
-        assert!(h.store.list_pending_approvals().unwrap().is_empty());
-    }
+fn direct_mutations_replay_exact_results_without_reapplying() {
+    let h = host();
+    let m = &h.manager;
+    let ctx = MutationContext {
+        idempotency_key: Some("edit"),
+        ..A
+    };
+    let first = mutated(m.create_plugin(A, &low(), false).unwrap());
+    let edit = || mutated(m.update_plugin(ctx, "repo", &high(), 1, None).unwrap());
+    let updated = edit();
+    assert_eq!(updated.active_revision, 2);
+    assert_eq!(updated.approved_permissions, [Permission::ClipboardWrite]);
+    let restored = mutated(m.restore_plugin(B, "repo", 2, Some(1)).unwrap());
+    assert_eq!(restored.approved_permissions, first.approved_permissions);
+    assert_eq!(restored.content_hash, first.content_hash);
+    assert_eq!(edit(), updated);
+    assert_eq!(m.get_plugin("repo").unwrap(), restored);
+    assert!(h.store.list_pending_operations(None).unwrap().is_empty());
 }
 
 #[test]
 fn default_restore_skips_status_only_revisions() {
     let h = host();
     let m = &h.manager;
-    let first = approved(m, m.create_plugin(A, &high(), false).unwrap());
-    let updated = approved(m, m.update_plugin(B, "repo", &low(), 1, None).unwrap());
-    approved(m, m.toggle_plugin(A, "repo", false, 2).unwrap());
-    approved(m, m.toggle_plugin(A, "repo", true, 3).unwrap());
-    let restored = approved(m, m.restore_plugin(A, "repo", 4, None).unwrap());
+    let first = mutated(m.create_plugin(A, &high(), false).unwrap());
+    let updated = mutated(m.update_plugin(B, "repo", &low(), 1, None).unwrap());
+    mutated(m.toggle_plugin(A, "repo", false, 2).unwrap());
+    mutated(m.toggle_plugin(A, "repo", true, 3).unwrap());
+    let restored = mutated(m.restore_plugin(A, "repo", 4, None).unwrap());
     assert_eq!(restored.content_hash, first.content_hash);
     assert_eq!(restored.approved_permissions, first.approved_permissions);
-    let explicit = approved(m, m.restore_plugin(A, "repo", 5, Some(3)).unwrap());
+    let explicit = mutated(m.restore_plugin(A, "repo", 5, Some(3)).unwrap());
     assert_eq!(explicit.content_hash, updated.content_hash);
 }
 
@@ -563,29 +487,29 @@ fn default_restore_skips_status_only_revisions() {
 fn a06_toggle_delete_restore_and_rollback_rebind_permissions_monotonically() {
     let h = host();
     let m = &h.manager;
-    let first = approved(m, m.create_plugin(A, &high(), false).unwrap());
-    let second = approved(m, m.update_plugin(B, "repo", &low(), 1, None).unwrap());
+    let first = mutated(m.create_plugin(A, &high(), false).unwrap());
+    let second = mutated(m.update_plugin(B, "repo", &low(), 1, None).unwrap());
     assert_ne!(first.approved_permissions, second.approved_permissions);
-    let reverted = approved(m, m.restore_plugin(A, "repo", 2, Some(1)).unwrap());
+    let reverted = mutated(m.restore_plugin(A, "repo", 2, Some(1)).unwrap());
     assert_eq!(reverted.content_hash, first.content_hash);
     assert_eq!(reverted.approved_permissions, first.approved_permissions);
     assert_eq!(reverted.active_revision, 3);
     assert_eq!(
-        approved(m, m.toggle_plugin(A, "repo", false, 3).unwrap()).status,
+        mutated(m.toggle_plugin(A, "repo", false, 3).unwrap()).status,
         PluginStatus::Disabled
     );
     assert!(m.execution_manifest("repo").is_err());
     assert_eq!(
-        approved(m, m.toggle_plugin(A, "repo", true, 4).unwrap()).status,
+        mutated(m.toggle_plugin(A, "repo", true, 4).unwrap()).status,
         PluginStatus::Active
     );
     assert_eq!(
-        approved(m, m.delete_plugin(A, "repo", 5).unwrap()).status,
+        mutated(m.delete_plugin(A, "repo", 5).unwrap()).status,
         PluginStatus::Deleted
     );
     assert!(m.list_plugins(None, None, None).unwrap().is_empty());
     assert_eq!(
-        approved(m, m.restore_plugin(A, "repo", 6, None).unwrap()).active_revision,
+        mutated(m.restore_plugin(A, "repo", 6, None).unwrap()).active_revision,
         7
     );
     assert!(m.execution_manifest("repo").is_ok());
@@ -622,7 +546,7 @@ async fn a08_three_dry_run_targets_and_invalid_candidates_have_no_effects() {
         assert_eq!(result.step_traces.len(), 1);
         assert!(result.preview_view.is_some());
         if result.step_traces[0].action_type == "clipboard_set" {
-            assert!(result.requires_approval);
+            assert!(!result.requires_approval);
             assert_eq!(result.detected_permissions, [Permission::ClipboardWrite]);
             assert!(!format!("{result:?}").contains("private content"));
         }
@@ -641,7 +565,7 @@ async fn a08_three_dry_run_targets_and_invalid_candidates_have_no_effects() {
     let mut bad: Value = serde_json::from_str(&high()).unwrap();
     bad["permissions"] = json!([]);
     let result = simulate(candidate(bad.to_string())).await.unwrap();
-    assert!(!result.valid && result.requires_approval);
+    assert!(!result.valid && !result.requires_approval);
     assert_eq!(result.detected_permissions, [Permission::ClipboardWrite]);
     assert!(
         m.test_plugin(
@@ -691,62 +615,6 @@ fn cannot_forge_ownership_change_plugin_id_or_install_stdio() {
 }
 
 #[test]
-fn native_preview_and_interrupted_approval_recovery_do_not_apply_twice() {
-    let h = host();
-    let m = &h.manager;
-    m.create_plugin(A, &low(), false).unwrap();
-    let a = pending(m.update_plugin(B, "repo", &high(), 1, None).unwrap());
-    let preview = m.approval_preview_internal(&a.operation_id).unwrap();
-    assert_eq!(
-        preview.before.unwrap(),
-        parse_strict_plugin_str(&low()).unwrap()
-    );
-    assert_eq!(preview.target_status, Some(PluginStatus::Active));
-    assert_eq!(preview.candidate, parse_strict_plugin_str(&high()).unwrap());
-    // Reproduce a stop between Storage's activation and the approval status write.
-    h.store
-        .activate_plugin(&ActivationPlan {
-            manifest: preview.candidate,
-            origin: PluginOrigin::AiCreated,
-            status: PluginStatus::Active,
-            approved_permissions: a.requested_permissions.clone(),
-            expected_revision: a.base_revision,
-            actor_client_id: a.client_id.clone(),
-            idempotency_key: None,
-            request_hash: None,
-            operation_id: Some(a.operation_id.clone()),
-            audit_action: "update_plugin".into(),
-            commit_draft_id: None,
-        })
-        .unwrap();
-    let reopened = PluginManager::new(h.store.clone());
-    // Atomic single-transaction activation now closes the approval inside `activate_plugin`,
-    // so reconciliation must safely remain idempotent (0 or 1) without ever applying twice.
-    assert!(reopened.reconcile_approvals_internal().unwrap() <= 1);
-    assert_eq!(reopened.reconcile_approvals_internal().unwrap(), 0);
-    assert_eq!(reopened.get_plugin("repo").unwrap().active_revision, 2);
-    assert_eq!(
-        h.store
-            .get_approval(&a.operation_id)
-            .unwrap()
-            .unwrap()
-            .status,
-        ApprovalStatus::Approved
-    );
-    assert!(
-        reopened
-            .decide_approval_internal(&a.operation_id, true)
-            .is_err()
-    );
-    assert!(
-        !h.store
-            .data_paths()
-            .candidate_file(&a.operation_id)
-            .exists()
-    );
-}
-
-#[test]
 fn a03_draft_never_reserves_bindings_and_checks_again_on_commit() {
     let h = host();
     let m = &h.manager;
@@ -762,18 +630,14 @@ fn a03_draft_never_reserves_bindings_and_checks_again_on_commit() {
 }
 
 #[test]
-fn a03_native_takeover_invalidates_pending_edits_and_survives_unlock() {
+fn a03_native_takeover_blocks_edits_and_survives_unlock() {
     let h = host();
     let m = &h.manager;
     let d = draft(m.create_plugin(A, &low(), true).unwrap());
-    let edit = pending(
-        m.update_plugin(A, "repo", &high(), 1, Some(&d.draft_id))
-            .unwrap(),
-    );
     let mut owned = m.take_over_draft_internal(&d.draft_id, 1, true).unwrap();
     assert!(owned.locked && owned.user_taken_over && owned.revoked_at.is_some());
     assert_eq!(
-        m.decide_approval_internal(&edit.operation_id, true)
+        m.update_plugin(A, "repo", &high(), 2, Some(&d.draft_id))
             .unwrap_err()
             .code,
         ErrorCode::PluginLocked
@@ -788,4 +652,93 @@ fn a03_native_takeover_invalidates_pending_edits_and_survives_unlock() {
     );
     assert!(m.commit_draft(A, &d.draft_id, 2).is_err());
     assert!(m.get_plugin("repo").is_err());
+}
+
+#[test]
+fn direct_creation_and_undo_bind_revision_and_permissions_without_pending_files() {
+    let h = host();
+    let m = &h.manager;
+    let original = mutated(m.create_plugin(A, &high(), false).unwrap());
+    assert_eq!(
+        original.approved_permissions,
+        vec![Permission::ClipboardWrite]
+    );
+    assert_eq!(m.take_new_shortcut_internal().unwrap(), original);
+    m.disable_created_shortcut_internal("repo", 1).unwrap();
+    assert_eq!(m.get_plugin("repo").unwrap().status, PluginStatus::Disabled);
+    assert_eq!(
+        m.disable_created_shortcut_internal("repo", 1)
+            .unwrap_err()
+            .code,
+        ErrorCode::RevisionConflict
+    );
+    assert!(m.execution_manifest("repo").is_err());
+    assert_eq!(
+        fs::read_dir(h.store.paths().candidates_dir.clone())
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn cached_legacy_request_replays_only_the_terminal_operation() {
+    let h = host();
+    let ctx = MutationContext {
+        idempotency_key: Some("legacy"),
+        ..A
+    };
+    let now = Utc::now();
+    let operation = OperationRecord {
+        operation_id: "old".into(),
+        client_id: ctx.client_id.into(),
+        kind: "create_plugin".into(),
+        status: OperationStatus::PendingApproval,
+        steps: vec![],
+        summary: None,
+        result_json: None,
+        error: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let approval = ApprovalRecord {
+        operation_id: operation.operation_id.clone(),
+        plugin_id: "repo".into(),
+        client_id: ctx.client_id.into(),
+        action: ApprovalAction::CreatePlugin,
+        action_summary: "legacy".into(),
+        base_revision: None,
+        target_revision: 1,
+        candidate_snapshot_path: None,
+        content_hash: "stale".into(),
+        requested_permissions: vec![],
+        diff_summary: String::new(),
+        status: ApprovalStatus::Pending,
+        expires_at: now + Duration::minutes(10),
+        created_at: now,
+        decided_at: None,
+    };
+    h.store.upsert_operation(&operation).unwrap();
+    let request = serde_json::to_vec(&("create_plugin", high(), false)).unwrap();
+    let response = IpcPayload::ApprovalPending {
+        operation,
+        approval,
+        warnings: vec![],
+    };
+    h.store
+        .save_idempotency(
+            ctx.client_id,
+            "legacy",
+            &sha256_hex(&request),
+            &serde_json::to_string(&response).unwrap(),
+        )
+        .unwrap();
+    let retry = || h.manager.create_plugin(ctx, &high(), false);
+    assert_eq!(retry().unwrap_err().code, ErrorCode::OperationCancelled);
+    h.store.recover_interrupted_operations().unwrap();
+    let IpcPayload::Operation { operation } = retry().unwrap() else {
+        panic!("unexpected retry result")
+    };
+    assert_eq!(operation.status, OperationStatus::Cancelled);
+    assert!(h.manager.get_plugin("repo").is_err());
 }

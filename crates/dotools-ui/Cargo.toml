@@ -49,6 +49,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+rusqlite = { workspace = true }
 async-trait = { workspace = true }
 dotools-platform = { workspace = true }
 dotools-storage = { workspace = true }

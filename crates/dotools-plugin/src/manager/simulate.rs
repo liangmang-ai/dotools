@@ -3,7 +3,7 @@ use crate::{MockActionSink, StepResult, WorkflowExecutor};
 
 impl PluginManager {
     /// All simulation uses a fresh, backend-free executor. No stored operation,
-    /// candidate file, approval, usage counter, JS execution or grant mutation.
+    /// usage counter, JS execution or grant mutation.
     pub async fn test_plugin(
         &self,
         client_id: &str,
@@ -21,19 +21,26 @@ impl PluginManager {
             preview_view: None,
             warnings: Vec::new(),
         };
+        let mut needs_slot = false;
         let m = match target {
             TestPluginTarget::ActivePlugin { plugin_id } => {
                 self.current_manifest(&self.get_plugin(&plugin_id)?)?
             }
-            TestPluginTarget::Draft { draft_id } => self.draft(&draft_id, client_id, None)?.1,
+            TestPluginTarget::Draft { draft_id } => {
+                needs_slot = true;
+                self.draft(&draft_id, client_id, None)?.1
+            }
             TestPluginTarget::CandidateJson { manifest_json } => {
                 match parse_strict_plugin_str(&manifest_json) {
                     Ok(m) => {
-                        if let Some(record) = self.store.get_plugin(&m.id)? {
-                            result.requires_approval = true;
-                            if let Err(err) = protect(&record) {
-                                issue(&mut result, err);
-                            }
+                        let existing = self.store.get_plugin(&m.id)?;
+                        needs_slot = existing
+                            .as_ref()
+                            .is_none_or(|r| r.status == PluginStatus::Deleted);
+                        if let Some(record) = existing
+                            && let Err(err) = protect(&record)
+                        {
+                            issue(&mut result, err);
                         }
                         m
                     }
@@ -59,6 +66,9 @@ impl PluginManager {
                 }
             }
         };
+        if needs_slot && let Err(error) = self.check_ai_capacity() {
+            issue(&mut result, error);
+        }
         detect(&mut result, &m);
         if let Err(error) = self.apps.validate(&m) {
             issue(&mut result, error);
@@ -70,12 +80,11 @@ impl PluginManager {
         }
         result.keyword_conflicts = self.conflicts(&m)?;
         if !result.keyword_conflicts.is_empty() {
-            result.requires_approval = true;
             issue(&mut result, conflict());
         }
         if m.runtime != PluginRuntime::Declarative {
             result.warnings.push(
-                "Only the manifest was checked. L2 JS activation and execution are disabled in v0.1.0 until source-bound code approval ships in M2.".into(),
+                "Only the manifest was checked. L2 JS activation and execution are disabled in v0.1.0.".into(),
             );
             return Ok(result);
         }
@@ -110,7 +119,7 @@ impl PluginManager {
                     let required_permissions = derive_action_permissions(action);
                     let mut warnings = Vec::new();
                     if required_permissions.iter().any(Permission::is_high_risk) {
-                        warnings.push("Requires explicit authorization".into());
+                        warnings.push("Run high-risk actions from the local launcher.".into());
                     }
                     let simulated_effect = match step.result {
                         StepResult::Skipped if failure_branch(idx) => {
@@ -166,15 +175,15 @@ fn detect(result: &mut TestPluginResult, m: &PluginManifest) {
             result.detected_permissions.push(p);
         }
     }
-    result.requires_approval |= !low_risk(m)
+    if m.has_high_risk_permissions()
         || result
             .detected_permissions
             .iter()
-            .any(Permission::is_high_risk);
-    if result.requires_approval {
+            .any(Permission::is_high_risk)
+    {
         result
             .warnings
-            .push("Review the requested permissions and revision before activation.".into());
+            .push("Run high-risk actions from the local launcher.".into());
     }
 }
 

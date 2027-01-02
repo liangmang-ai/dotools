@@ -1,0 +1,190 @@
+use super::home_tests::click;
+use super::window_tests::{accessibility_nodes, settle_query, setup, wait_for};
+use dotools_protocol::{CURRENT_API_VERSION, CURRENT_SCHEMA_VERSION, IpcCommand, RequestMeta};
+use gpui::{ScrollDelta, ScrollEvent, TestAppContext, point, px};
+
+fn shortcut(keyword: &str, url: &str) -> String {
+    serde_json::json!({
+        "schema_version": CURRENT_SCHEMA_VERSION, "api_version": CURRENT_API_VERSION,
+        "version": "1.0.0", "kind": "shortcut", "runtime": "declarative",
+        "id": "docs-shortcut", "name": "文档", "triggers": [{"type": "keyword", "keywords": [keyword]}],
+        "permissions": [{"kind": "open_url", "schemes": ["https"]}],
+        "action": {"type": "open_url", "url": url}
+    }).to_string()
+}
+
+#[gpui::test]
+async fn auto_created_shortcut_can_be_undone_from_the_banner(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let service = view.read_with(cx, |view, _| view.service.clone());
+    service
+        .dispatch_ipc_command(
+            "agent",
+            &RequestMeta {
+                request_id: "create".into(),
+                idempotency_key: None,
+                timeout_ms: None,
+            },
+            IpcCommand::CreatePlugin {
+                manifest_json: shortcut("docs-added", "https://example.org"),
+                as_draft: false,
+            },
+        )
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    assert!(!service.search_local("docs-added", 5).unwrap().is_empty());
+    assert!(cx.delivered_system_notifications().is_empty());
+    let undo = cx.debug_bounds("undo-shortcut").unwrap();
+    cx.simulate_click(undo.center(), Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("undo-shortcut").is_none());
+    assert!(service.search_local("docs-added", 5).unwrap().is_empty());
+    assert!(service.undo_auto_shortcut_ui("docs-shortcut", 1).is_err());
+}
+
+#[test]
+fn workflow_preview_explains_rules_and_escapes_untrusted_text() {
+    let manifest_json = serde_json::json!({
+        "schema_version": CURRENT_SCHEMA_VERSION, "api_version": CURRENT_API_VERSION,
+        "version": "1.0.0", "kind": "workflow", "runtime": "declarative",
+        "id": "test-workflow", "name": "记录", "triggers": [{"type": "keyword", "keywords": ["record"]}],
+        "permissions": [{"kind": "clipboard_write"}],
+        "workflow": {"max_duration_ms": 9000, "steps": [{
+            "id": "copy", "when": {"kind":"platform", "platform":"windows"},
+            "timeout_ms": 1800, "on_error": "handover",
+            "action": {"type":"clipboard_set","text":"safe\n原动作\u{202e}abc"}
+        }]}
+    }).to_string();
+    let manifest = serde_json::from_str(&manifest_json).unwrap();
+    let summary = super::plugin_details::describe(None, &manifest);
+    assert!(super::plugin_details::permissions(&manifest).contains("写入剪贴板"));
+    for expected in [
+        "9000 毫秒",
+        "1800 毫秒",
+        "仅 Windows",
+        "转人工接管",
+        "写入剪贴板",
+        "\\u{202e}",
+    ] {
+        assert!(
+            summary.contains(expected),
+            "missing {expected}: {}",
+            summary
+        );
+    }
+    assert!(!summary.contains("\n原动作"));
+    assert!(!summary.contains('\u{202e}'));
+}
+
+#[gpui::test]
+fn screen_reader_sees_the_selected_result_and_settings_tab(cx: &mut TestAppContext) {
+    let (_view, cx) = setup(cx);
+    cx.simulate_accessibility_activation();
+    cx.simulate_input("=1+2");
+    settle_query(cx);
+    let nodes = accessibility_nodes(cx);
+    assert!(
+        nodes
+            .iter()
+            .any(|n| n["role"] == "Button" && n["label"] == "功能菜单与设置")
+    );
+    assert!(
+        nodes
+            .iter()
+            .any(|n| n["role"] == "SearchInput" && n["label"] == "搜索" && n["value"] == "=1+2")
+    );
+    assert!(
+        nodes
+            .iter()
+            .any(|n| n["role"] == "ListBox" && n["label"] == "搜索结果")
+    );
+    assert!(nodes.iter().any(|n| n["role"] == "ListBoxOption"
+        && n["selected"] == true
+        && n["label"].as_str().unwrap().contains('3')));
+    // Opening the DT navigation menu exposes the TabList and active Search tab to screen readers.
+    let menu = cx.debug_bounds("nav-menu-toggle").unwrap().center();
+    cx.simulate_click(menu, Default::default());
+    let menu_nodes = accessibility_nodes(cx);
+    assert!(
+        menu_nodes
+            .iter()
+            .any(|n| n["role"] == "TabList" && n["label"] == "功能页签")
+    );
+    assert!(
+        menu_nodes
+            .iter()
+            .any(|n| n["role"] == "Tab" && n["label"] == "搜索" && n["selected"] == true)
+    );
+    assert!(
+        menu_nodes
+            .iter()
+            .any(|n| n["role"] == "Tab" && n["label"] == "设置")
+    );
+    assert!(
+        menu_nodes
+            .iter()
+            .filter(|n| n["role"] == "Tab")
+            .all(|n| !matches!(n["label"].as_str(), Some("审批" | "诊断" | "MCP")))
+    );
+}
+
+#[gpui::test]
+fn settings_replaces_approval_mcp_and_diagnostics_tabs(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    cx.executor().allow_parking();
+    cx.simulate_accessibility_activation();
+    click(cx, "nav-menu-toggle");
+    for removed in ["tab-approvals", "tab-mcp", "tab-diag"] {
+        assert!(cx.debug_bounds(removed).is_none(), "obsolete tab {removed}");
+    }
+    click(cx, "tab-settings");
+    for selector in [
+        "hotkey-input",
+        "theme-toggle",
+        "mcp-ro-toggle",
+        "mcp-refresh",
+        "toggle-status",
+    ] {
+        assert!(cx.debug_bounds(selector).is_some(), "missing {selector}");
+    }
+    assert!(cx.debug_bounds("settings-status").is_none());
+    let viewport = cx.debug_bounds("settings-scroll").unwrap();
+    cx.simulate_event(ScrollEvent {
+        position: viewport.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+        ..Default::default()
+    });
+    assert!(
+        cx.debug_bounds("toggle-status")
+            .unwrap()
+            .is_contained_within(&viewport)
+    );
+    click(cx, "toggle-status");
+    wait_for(&launcher, cx, |v| v.diagnostics.is_some());
+    assert!(cx.debug_bounds("settings-status").is_some());
+    cx.simulate_keystrokes("escape ctrl-shift-tab");
+    assert!(cx.debug_bounds("settings-status").is_none());
+    assert!(cx.debug_bounds("hotkey-input").is_some());
+}
+
+#[gpui::test]
+fn settings_can_enable_and_disable_mcp_read_only(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    cx.executor().allow_parking();
+    click(cx, "tab-settings");
+    let current = launcher.read_with(cx, |v, _| v.service.mcp_write_guard());
+    if current.enforced_by_env {
+        click(cx, "mcp-ro-toggle");
+        assert!(launcher.read_with(cx, |v, _| v.service.mcp_write_guard().read_only));
+        return;
+    }
+    for expected in [!current.read_only, current.read_only] {
+        click(cx, "mcp-ro-toggle");
+        wait_for(&launcher, cx, |v| v.mcp.guard_in_flight == 0);
+        launcher.read_with(cx, |v, _| {
+            assert_eq!(v.mcp.guard.read_only, expected);
+            assert_eq!(v.service.persisted_mcp_read_only(), expected);
+        });
+    }
+}

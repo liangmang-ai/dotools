@@ -155,10 +155,26 @@ impl AppService {
                 let report = self.diagnostics_report().await?;
                 Ok(IpcPayload::Diagnostics { report })
             }
+            IpcCommand::GetActivity { plugin_id } => Ok(IpcPayload::Activity {
+                activity: self
+                    .storage
+                    .client_activity(authenticated_client_id, plugin_id.as_deref())?,
+            }),
         }?;
         let current = self
             .storage
             .get_or_create_client_grants(authenticated_client_id)?;
+        // Never fall back to creator-only access after an explicit read
+        // grant was revoked midway through building a plugin detail response.
+        if matches!(payload, IpcPayload::PluginDetail { .. })
+            && request.grants.allow_plugin_source_read
+            && !current.allow_plugin_source_read
+        {
+            return Err(DomainError::new(
+                ErrorCode::PermissionDenied,
+                "plugin source access revoked",
+            ));
+        }
         // A page calculated with cross-client visibility can reveal other
         // reminders even through next_offset alone. Reject the entire page.
         if matches!(payload, IpcPayload::Reminders { .. })

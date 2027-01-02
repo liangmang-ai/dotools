@@ -78,7 +78,7 @@ fn startup_prunes_only_expired_and_unreferenced_history() {
                 std::fs::write(&path, b"{}").unwrap();
             }
             conn.execute(
-                "INSERT INTO plugin_revisions VALUES('sample',?1,?2,?3,'{}','2001-01-01T00:00:00Z')",
+                "INSERT INTO plugin_revisions(plugin_id,revision,content_hash,snapshot_path,manifest_json,created_at) VALUES('sample',?1,?2,?3,'{}','2001-01-01T00:00:00Z')",
                 rusqlite::params![
                     n as i64,
                     if source == 23 { "new" } else { "old" },

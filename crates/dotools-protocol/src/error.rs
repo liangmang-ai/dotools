@@ -205,6 +205,45 @@ pub struct DomainError {
 }
 
 impl DomainError {
+    /// Safe recovery guidance for MCP and CLI clients. Never echo untrusted input.
+    pub fn recovery_hint(&self) -> &'static str {
+        use ErrorCode::*;
+        match self.code {
+            KeywordConflict => {
+                "List plugins and choose a distinct name and keyword. Check local app names too."
+            }
+            RevisionConflict => {
+                "Read get_plugin again and use its current active_revision as expected_revision."
+            }
+            IdempotencyConflict => {
+                "Use the original request unchanged or a fresh key for a new intent."
+            }
+            ValidationFailed | DuplicateKey | InvalidUtf8 | DepthExceeded | PayloadTooLarge => {
+                "Check issues against get_plugin_schema, fix the indicated fields or paths and run test_plugin."
+            }
+            PermissionDenied | PluginLocked | BuiltinProtected | ApprovalRequired => {
+                "Check read-only mode, client permissions and the plugin lock in Settings."
+            }
+            NotFound => "Refresh the list and verify the ID and local target still exist.",
+            HostNotRunning | ProtocolMismatch => {
+                "Start the matching DoTools host and reconnect this client."
+            }
+            Timeout | OutcomeUnknown | OperationCancelled => {
+                "Check get_operation or get_activity before retrying. The action may have taken effect."
+            }
+            DraftExpired | DraftRevoked | DraftTakenOver => {
+                "Refresh the current plugin and start a new draft."
+            }
+            PlatformUnsupported => {
+                "Check the host OS and supported action types before editing the manifest."
+            }
+            StorageError | QuotaExceeded => {
+                "Check available space and profile permissions. Inspect the storage error ID if present."
+            }
+            Internal => "Check get_diagnostics and the recent run status in get_activity.",
+        }
+    }
+
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,

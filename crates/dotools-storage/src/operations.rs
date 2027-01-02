@@ -61,8 +61,8 @@ pub fn upsert_operation(conn: &Connection, op: &OperationRecord) -> DomainResult
     Ok(())
 }
 
-/// Atomically cancels an operation AND any matching Pending approval in one IMMEDIATE transaction.
-pub fn cancel_operation_and_approval(
+/// Records cancellation for an operation belonging to the requesting client.
+pub fn cancel_operation(
     conn: &mut Connection,
     operation_id: &str,
     actor_client_id: &str,
@@ -100,16 +100,6 @@ pub fn cancel_operation_and_approval(
         _ => OperationStatus::Cancelled,
     };
     let cancelled_op_s = serde_json::to_string(&requested).map_err(ser_err)?;
-    let pending_app_s = serde_json::to_string(&ApprovalStatus::Pending).map_err(ser_err)?;
-    let cancelled_app_s = serde_json::to_string(&ApprovalStatus::Cancelled).map_err(ser_err)?;
-
-    tx.execute(
-        "UPDATE approvals SET status = ?1, decided_at = ?2
-         WHERE operation_id = ?3 AND status = ?4",
-        params![cancelled_app_s, now_s, operation_id, pending_app_s],
-    )
-    .map_err(storage_err)?;
-
     tx.execute(
         "UPDATE operations SET status = ?1, updated_at = ?2 WHERE operation_id = ?3",
         params![cancelled_op_s, now_s, operation_id],
@@ -128,14 +118,33 @@ pub fn recover_interrupted_operations(conn: &mut Connection) -> DomainResult<usi
     let running_s = serde_json::to_string(&OperationStatus::Running).map_err(ser_err)?;
     let unknown_s = serde_json::to_string(&OperationStatus::OutcomeUnknown).map_err(ser_err)?;
     let now_s = Utc::now().to_rfc3339();
-    let changed = conn
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage_err)?;
+    // Requests awaiting a decision in older releases must never be executed
+    // implicitly. Keep terminal decisions and in-progress execution history.
+    tx.execute(
+        "UPDATE approvals SET status = ?1, decided_at = ?2 WHERE status = ?3",
+        params![
+            serde_json::to_string(&ApprovalStatus::Cancelled).map_err(ser_err)?,
+            now_s,
+            serde_json::to_string(&ApprovalStatus::Pending).map_err(ser_err)?
+        ],
+    )
+    .map_err(storage_err)?;
+    let cancelled = tx.execute(
+        "UPDATE operations SET status = ?1, updated_at = ?2, summary = 'Legacy request cancelled on upgrade' WHERE status = ?3",
+        params![serde_json::to_string(&OperationStatus::Cancelled).map_err(ser_err)?, now_s, serde_json::to_string(&OperationStatus::PendingApproval).map_err(ser_err)?],
+    ).map_err(storage_err)?;
+    let changed = tx
         .execute(
             "UPDATE operations SET status = ?1, summary = summary || ' (host restarted before completion)', updated_at = ?2
              WHERE status IN (?3, ?4)",
             params![unknown_s, now_s, running_s, cancelling_s],
         )
         .map_err(storage_err)?;
-    Ok(changed)
+    tx.commit().map_err(storage_err)?;
+    Ok(changed + cancelled)
 }
 
 /// Retrieves a single operation by ID. Clients must be authorized by the caller.
@@ -153,12 +162,11 @@ pub fn get_operation(
     .map_err(storage_err)
 }
 
-/// Lists pending, running and cancelling operations, optionally limited to one client.
+/// Lists running and cancelling operations, optionally limited to one client.
 pub fn list_pending_operations_for_client(
     conn: &Connection,
     client_id: Option<&str>,
 ) -> DomainResult<Vec<OperationRecord>> {
-    let pending_s = serde_json::to_string(&OperationStatus::PendingApproval).map_err(ser_err)?;
     let cancelling_s = serde_json::to_string(&OperationStatus::Cancelling).map_err(ser_err)?;
     let running_s = serde_json::to_string(&OperationStatus::Running).map_err(ser_err)?;
     let mut out = Vec::new();
@@ -166,14 +174,11 @@ pub fn list_pending_operations_for_client(
         let mut stmt = conn
             .prepare(
                 "SELECT operation_id, client_id, kind, status, summary, result_json, error_json, created_at, updated_at
-                 FROM operations WHERE client_id = ?1 AND status IN (?2, ?3, ?4) ORDER BY updated_at DESC",
+                 FROM operations WHERE client_id = ?1 AND status IN (?2, ?3) ORDER BY updated_at DESC",
             )
             .map_err(storage_err)?;
         for r in stmt
-            .query_map(
-                params![cid, pending_s, running_s, cancelling_s],
-                row_to_operation,
-            )
+            .query_map(params![cid, running_s, cancelling_s], row_to_operation)
             .map_err(storage_err)?
         {
             out.push(r.map_err(storage_err)?);
@@ -182,14 +187,11 @@ pub fn list_pending_operations_for_client(
         let mut stmt = conn
             .prepare(
                 "SELECT operation_id, client_id, kind, status, summary, result_json, error_json, created_at, updated_at
-                 FROM operations WHERE status IN (?1, ?2, ?3) ORDER BY updated_at DESC",
+                 FROM operations WHERE status IN (?1, ?2) ORDER BY updated_at DESC",
             )
             .map_err(storage_err)?;
         for r in stmt
-            .query_map(
-                params![pending_s, running_s, cancelling_s],
-                row_to_operation,
-            )
+            .query_map(params![running_s, cancelling_s], row_to_operation)
             .map_err(storage_err)?
         {
             out.push(r.map_err(storage_err)?);
@@ -569,6 +571,83 @@ pub fn recent_plugin_runs(conn: &Connection) -> DomainResult<Vec<OperationRecord
         .map_err(storage_err)?
         .collect::<rusqlite::Result<_>>()
         .map_err(storage_err)
+}
+
+/// Apply identity and plugin filters before limiting so another client cannot
+/// displace these entries. Revision numbers are metadata, like list_plugins.
+pub fn client_activity(
+    conn: &Connection,
+    client: &str,
+    plugin_id: Option<&str>,
+) -> DomainResult<dotools_protocol::ClientActivity> {
+    use dotools_protocol::{AuditSummary, ClientActivity, RevisionSummary, RunSummary};
+    let mut runs = conn.prepare(
+        "SELECT operation_id, client_id, kind, status, summary, result_json, error_json, created_at, updated_at
+         FROM operations WHERE client_id=?1 AND kind GLOB 'run_plugin:*'
+         AND (?2 IS NULL OR kind='run_plugin:' || ?2) ORDER BY updated_at DESC LIMIT 20"
+    ).map_err(storage_err)?;
+    let runs = runs
+        .query_map(params![client, plugin_id], row_to_operation)
+        .map_err(storage_err)?
+        .map(|row| {
+            let op = row.map_err(storage_err)?;
+            let error = op.error.or_else(|| {
+                op.steps
+                    .iter()
+                    .find_map(|step| step.error_code)
+                    .map(|code| DomainError::new(code, ""))
+            });
+            Ok(RunSummary {
+                operation_id: op.operation_id,
+                plugin_id: op.kind.trim_start_matches("run_plugin:").to_owned(),
+                status: op.status,
+                updated_at: op.updated_at,
+                error_code: error.as_ref().map(|e| e.code),
+                suggestion: error.map(|e| e.recovery_hint().to_owned()),
+            })
+        })
+        .collect::<DomainResult<Vec<_>>>()?;
+    let mut audit = conn
+        .prepare(
+            "SELECT action, created_at FROM audit_logs WHERE actor_client_id=?1
+         AND (?2 IS NULL OR target_id=?2) ORDER BY id DESC LIMIT 50",
+        )
+        .map_err(storage_err)?;
+    let audit = audit
+        .query_map(params![client, plugin_id], |row| {
+            Ok(AuditSummary {
+                action: row.get(0)?,
+                created_at: parse_ts_strict(&row.get::<_, String>(1)?)
+                    .map_err(|e| decode_sql_err(1, e))?,
+            })
+        })
+        .map_err(storage_err)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(storage_err)?;
+    let mut revisions = conn
+        .prepare(
+            "SELECT r.revision, r.revision=p.active_revision, r.created_at
+         FROM plugin_revisions r JOIN plugins p ON r.plugin_id=p.id WHERE r.plugin_id=?1
+         ORDER BY r.revision DESC LIMIT 20",
+        )
+        .map_err(storage_err)?;
+    let revisions = revisions
+        .query_map([plugin_id], |row| {
+            Ok(RevisionSummary {
+                revision: u64::try_from(row.get::<_, i64>(0)?).map_err(|e| decode_sql_err(0, e))?,
+                active: row.get(1)?,
+                created_at: parse_ts_strict(&row.get::<_, String>(2)?)
+                    .map_err(|e| decode_sql_err(2, e))?,
+            })
+        })
+        .map_err(storage_err)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(storage_err)?;
+    Ok(ClientActivity {
+        runs,
+        audit,
+        revisions,
+    })
 }
 
 fn row_to_operation(r: &rusqlite::Row<'_>) -> rusqlite::Result<OperationRecord> {

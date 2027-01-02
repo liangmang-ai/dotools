@@ -24,10 +24,15 @@ impl Request<'_> {
 
     pub(super) fn get_plugin(&self, plugin_id: String) -> DomainResult<IpcPayload> {
         let record = self.service.plugins.get_plugin(&plugin_id)?;
-        // Enforce PRD §12.2: only expose plugin source/manifest when client holds grant
-        // or is the original creator of this AI-created plugin.
+        // Creator access applies only to a manifest supplied by that client.
+        // The creator of the plugin ID can differ from the source author.
         let can_read_source =
-            crate::ipc::may_read_plugin_source(&record, self.client, &self.grants);
+            crate::ipc::may_read_plugin_source(&record, self.client, &self.grants)
+                && (self.grants.allow_plugin_source_read
+                    || self
+                        .service
+                        .storage
+                        .authored_plugin_source(self.client, &record)?);
         let (manifest, raw) = if can_read_source {
             let m = self.service.plugins.current_manifest(&record)?;
             let r = serde_json::to_string_pretty(&m).ok();
@@ -150,14 +155,6 @@ impl Request<'_> {
         plugin_id: String,
         input: Option<String>,
     ) -> DomainResult<IpcPayload> {
-        if !self.service.safe_mode
-            && let Some(pending) = self
-                .service
-                .plugins
-                .request_url_run(self.client, &plugin_id)?
-        {
-            return Ok(pending);
-        }
         let (operation_id, outcome, message) = self
             .service
             .run_plugin_by_id(self.client, &plugin_id, input.as_deref().unwrap_or(""))

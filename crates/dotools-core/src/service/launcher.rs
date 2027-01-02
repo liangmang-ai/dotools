@@ -2,7 +2,7 @@
 //! in-memory index invalidation together instead of exposing database handles.
 use super::*;
 use dotools_protocol::{
-    IfRunningPolicy, ItemId, NotificationPermissionStatus, PluginKind, PluginRevisionRecord,
+    IfRunningPolicy, ItemId, NotificationPermissionStatus, PluginRevisionRecord,
     ReminderDefinition, ReminderOccurrence, ScheduleSpec,
 };
 
@@ -250,13 +250,10 @@ impl AppService {
         self.plugins.take_new_shortcut_internal()
     }
 
-    /// Lists shortcuts for the active management screen or the deleted-items view.
+    /// Lists every locally managed shortcut, plugin and workflow, or their deleted records.
     pub fn list_shortcuts_ui(&self, deleted: bool) -> DomainResult<Vec<PluginRecord>> {
-        let mut records =
-            self.plugins
-                .list_plugins(None, deleted.then_some(PluginStatus::Deleted), None)?;
-        records.retain(|record| record.kind == PluginKind::Shortcut);
-        Ok(records)
+        self.plugins
+            .list_plugins(None, deleted.then_some(PluginStatus::Deleted), None)
     }
 
     /// Looks up the latest plugin record for local inspection.
@@ -267,6 +264,11 @@ impl AppService {
     /// Loads the manifest associated with the supplied plugin record.
     pub fn current_manifest_ui(&self, record: &PluginRecord) -> DomainResult<PluginManifest> {
         self.plugins.current_manifest(record)
+    }
+
+    /// Loads a hash-bound prior definition for the local editor only. Never execute it.
+    pub fn inspect_manifest_ui(&self, record: &PluginRecord) -> DomainResult<PluginManifest> {
+        self.plugins.inspect_manifest_internal(record)
     }
 
     /// Reads a specific shortcut revision for preview or restoration.
