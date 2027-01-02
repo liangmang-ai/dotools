@@ -126,6 +126,10 @@ impl LauncherWindow {
                     Err(_) => {
                         this.state.status_message = Some(crate::messages::run_interrupted().into())
                     }
+                    Ok(Err(e)) if e.code == dotools_protocol::ErrorCode::RevisionConflict => {
+                        this.refresh_search(cx);
+                        this.state.status_message = Some(crate::messages::review_launch().into());
+                    }
                     Ok(Err(e)) => {
                         this.state.status_message =
                             Some(crate::messages::run_error(labels::error(&e)));

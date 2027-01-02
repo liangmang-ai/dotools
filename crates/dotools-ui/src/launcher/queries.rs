@@ -15,6 +15,9 @@ struct PendingActivation {
     // A background refresh may reorder the results. Never substitute a
     // different item for the row selected with Enter or a number shortcut.
     selected: Option<ItemId>,
+    // The same plugin ID can acquire a different target while a lookup runs.
+    launch_preview: Option<String>,
+    launch_manifest_digest: Option<String>,
 }
 
 #[derive(Default)]
@@ -82,13 +85,15 @@ impl LauncherWindow {
     pub(super) fn enter_search(&mut self, cx: &mut Context<Self>) {
         if self.queries.pending {
             // There is only one activation intent per request, even for key repeats.
+            let shown = self
+                .state
+                .selected_item()
+                .filter(|_| !self.showing_previous_query(cx));
             self.queries.activation = Some(PendingActivation {
                 query: self.search_input.read(cx).committed_text().to_owned(),
-                selected: if self.showing_previous_query(cx) {
-                    None
-                } else {
-                    self.state.selected_item().map(|item| item.id.clone())
-                },
+                selected: shown.map(|item| item.id.clone()),
+                launch_preview: shown.and_then(|item| item.launch_preview.clone()),
+                launch_manifest_digest: shown.and_then(|item| item.launch_manifest_digest.clone()),
             });
         } else {
             self.activate_visible_selection(cx);
@@ -258,8 +263,19 @@ impl LauncherWindow {
                         Some(id) => view.state.items.iter().find(|item| item.id == id),
                         None => view.state.items.first(),
                     };
-                    if let Some(item) = target.cloned() {
-                        view.activate_item(item, cx);
+                    if let Some(item) = target {
+                        // A fast Enter can also arrive before the very first
+                        // preview. Show the result before accepting that launch.
+                        if item.launch_preview != intent.launch_preview
+                            || (item.launch_preview.is_some()
+                                && item.launch_manifest_digest != intent.launch_manifest_digest)
+                        {
+                            view.state.status_message =
+                                Some(crate::messages::review_launch().into());
+                            view.reveal_selected_item(cx);
+                        } else {
+                            view.activate_item(item.clone(), cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -298,4 +314,108 @@ impl LauncherWindow {
             });
         }));
     }
+}
+
+#[cfg(test)]
+#[gpui::test]
+async fn pending_shortcuts_wait_for_a_new_or_replaced_launch_preview(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::window_tests::{Fixture, settle_query, setup, wait_for};
+    use dotools_protocol::{IpcCommand, RequestMeta};
+    let (launcher, cx) = setup(cx);
+    let service = launcher.read_with(cx, |v, _| v.service.clone());
+    let apps = ["Alpha", "Beta"].map(|name| dotools_platform::DiscoveredApp {
+        app_id: format!("app:{name}"),
+        name: name.into(),
+        localized_name: None,
+        path: format!("/Applications/{name}.app"),
+        icon: None,
+    });
+    service.index_discovered_apps(&apps).unwrap();
+    let meta = || RequestMeta {
+        request_id: uuid::Uuid::new_v4().to_string(),
+        timeout_ms: None,
+        idempotency_key: None,
+    };
+    let manifest = |id: &str| {
+        serde_json::json!({
+            "schema_version":1,"api_version":1,"id":"preview-check","name":"My notebook",
+            "version":"1","kind":"shortcut","runtime":"declarative",
+            "triggers":[{"type":"keyword","keywords":["notebook"]}],
+            "permissions":[{"kind":"launch_app","allowed_apps":[id]}],
+            "action":{"type":"launch_app","app_id":id}
+        })
+        .to_string()
+    };
+    service
+        .dispatch_ipc_command(
+            "test-ai-client",
+            &meta(),
+            IpcCommand::CreatePlugin {
+                manifest_json: manifest(&apps[0].app_id),
+                as_draft: false,
+            },
+        )
+        .await
+        .unwrap();
+    settle_query(cx);
+    for (index, app) in apps.iter().enumerate() {
+        let pending = launcher.read_with(cx, |v, _| v.queries.hold_search());
+        if index == 0 {
+            // Enter before the first result has been drawn.
+            cx.simulate_input("notebook");
+            cx.simulate_keystrokes("enter");
+        } else {
+            // Same ID and query, but a different launch target.
+            launcher.update(cx, |v, cx| v.refresh_search(cx));
+            cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+                "cmd-1"
+            } else {
+                "ctrl-1"
+            });
+            service
+                .dispatch_ipc_command(
+                    "test-ai-client",
+                    &meta(),
+                    IpcCommand::UpdatePlugin {
+                        plugin_id: "preview-check".into(),
+                        manifest_json: manifest(&app.app_id),
+                        expected_revision: 1,
+                        draft_id: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        drop(pending);
+        settle_query(cx);
+        wait_for(&launcher, cx, |v| {
+            !v.queries.pending && v.activating.is_empty()
+        });
+        launcher.read_with(cx, |v, _| {
+            assert!(v.is_visible(), "an unseen target must not launch");
+            assert!(
+                v.state.items[0]
+                    .launch_preview
+                    .as_deref()
+                    .unwrap()
+                    .contains(&app.path)
+            );
+        });
+        cx.read(|app| assert!(app.global::<Fixture>().launches.try_recv().is_err()));
+    }
+    // An unchanged, already displayed preview still accepts Enter on refresh.
+    let pending = launcher.read_with(cx, |v, _| v.queries.hold_search());
+    launcher.update(cx, |v, cx| v.refresh_search(cx));
+    cx.simulate_keystrokes("enter");
+    drop(pending);
+    settle_query(cx);
+    wait_for(&launcher, cx, |v| !v.is_visible());
+    cx.read(|app| {
+        assert_eq!(
+            app.global::<Fixture>().launches.try_recv().unwrap(),
+            apps[1].path
+        )
+    });
 }

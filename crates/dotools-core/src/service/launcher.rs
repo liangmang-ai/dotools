@@ -52,6 +52,7 @@ fn synthesize_home_item(
         primary_action,
         secondary_actions: Vec::new(),
         launch_preview: None,
+        launch_manifest_digest: None,
         source_hint: None,
         badge: None,
         pinned,
@@ -189,6 +190,17 @@ impl AppService {
             recent_items.push(item);
         }
 
+        // A directly loaded pin/history row may have missed the ranked
+        // catalog (including an older, noncanonical item ID).
+        let index = self
+            .search_index
+            .read()
+            .map_err(|_| DomainError::new(ErrorCode::Internal, "search index lock poisoned"))?;
+        for item in recent_items.iter_mut().chain(&mut pinned_items) {
+            if item.launch_manifest_digest.is_none() {
+                index.bind_plugin_launch(item);
+            }
+        }
         Ok((recent_items, pinned_items))
     }
 
