@@ -642,6 +642,19 @@ fn install_client_config_at_path_with_root(
     validate_safe_config_path(config_path, trusted_base_root)?;
 
     let existed = reject_symlink_or_reparse(config_path)?.is_some();
+    if !existed {
+        let bak = backup_path_for(config_path);
+        if reject_symlink_or_reparse(&bak)?.is_some() {
+            return Err(DomainError::new(
+                ErrorCode::StorageError,
+                format!(
+                    "refusing to initialize empty config at {} while backup {} exists (restore backup first)",
+                    config_path.display(),
+                    bak.display()
+                ),
+            ));
+        }
+    }
     let existing = if existed {
         fs::read_to_string(config_path).map_err(|e| {
             DomainError::new(
@@ -1028,7 +1041,7 @@ fn create_private_file_windows(path: &Path) -> std::io::Result<File> {
     use std::ffi::c_void;
     use std::mem::size_of;
     use std::os::windows::io::{FromRawHandle, RawHandle};
-    use std::ptr::{null, null_mut};
+    use std::ptr::null_mut;
     use widestring::U16CString;
     use windows_sys::Win32::{
         Foundation::{INVALID_HANDLE_VALUE, LocalFree},
@@ -1193,12 +1206,36 @@ fn replace_existing_file_preserving_acl(
     if ok == 0 {
         let err = std::io::Error::last_os_error();
         // Error 1177 (`ERROR_UNABLE_TO_MOVE_REPLACEMENT_2`) means `dest` was already moved to
-        // `backup_path` while `tmp_path` could not be moved into `dest`. Restore `dest` from
-        // `backup_path` immediately so the active configuration is not left missing.
+        // `backup_path` while `tmp_path` could not be moved into `dest`. Retry restoring `dest`
+        // from `backup_path` on transient sharing violations, and explicitly surface the backup
+        // path if restoration still fails.
         if err.raw_os_error() == Some(ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 as i32)
             && let Some(bak) = backup_path
         {
-            let _ = fs::rename(bak, dest);
+            let mut last_restore_err = None;
+            for delay_ms in [0u64, 15, 30, 60, 120] {
+                if delay_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                match fs::rename(bak, dest) {
+                    Ok(()) => {
+                        last_restore_err = None;
+                        break;
+                    }
+                    Err(e) => last_restore_err = Some(e),
+                }
+            }
+            if let Some(restore_err) = last_restore_err {
+                return Err(std::io::Error::new(
+                    err.kind(),
+                    format!(
+                        "ReplaceFileW failed ({err}) and automatic rollback from backup {} to {} failed ({restore_err}); original config is preserved at {}",
+                        bak.display(),
+                        dest.display(),
+                        bak.display()
+                    ),
+                ));
+            }
         }
         Err(err)
     } else {
@@ -1593,6 +1630,20 @@ mod tests {
         assert!(dry.changed);
         assert!(!dry.installed);
         assert!(!fresh.exists());
+
+        // Orphan backup without active config must fail closed rather than treating config as empty
+        let orphan_cfg = dir.join("orphan.json");
+        fs::write(backup_path_for(&orphan_cfg), r#"{"mcpServers":{}}"#).unwrap();
+        let orphan_err = install_client_config_at_path_with_root(
+            McpClientTarget::Cursor,
+            &orphan_cfg,
+            Some(&dir),
+            bin,
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(orphan_err.code, ErrorCode::StorageError);
 
         let _ = fs::remove_dir_all(&dir);
     }
