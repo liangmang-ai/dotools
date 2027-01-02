@@ -148,6 +148,7 @@ impl LauncherWindow {
         } else {
             crate::messages::pin()
         };
+        let epoch = self.queries.ready_epoch();
         let action = |name: &'static str, label: &'static str, kind: ItemAction| {
             let item = item.clone();
             let selected = kind == self.item_action;
@@ -164,7 +165,9 @@ impl LauncherWindow {
                     self.theme.panel
                 }))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.perform_item_action(kind, item.clone(), cx);
+                    if this.queries.accepts_click(epoch) {
+                        this.perform_item_action(kind, item.clone(), cx);
+                    }
                 }))
                 .px(px(8.0))
                 .py(px(3.0))

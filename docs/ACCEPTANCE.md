@@ -10,7 +10,7 @@
 | S04 | `s04_scan_to_search_uses_display_name_and_original_stem` `s04_dispatched_application_only_enters_recents_after_success` <a id="s04"></a> | 在安装微信的桌面确认 wx 实际启动或聚焦 |
 | S05 | `s05_custom_directories_support_pinyin_and_distinguish_same_name_hits` <a id="s05"></a> | 系统索引提供方及桌面异步结果融合 |
 | S06 | `s06_history_requires_success_and_never_clears_pins_or_leaks_private_items` `s06_storage_snapshot_stale_and_frequency_decay` <a id="s06"></a> | 完整窗口历史操作流程 |
-| S07 | `enter_during_index_refresh_keeps_the_selected_target` `pending_enter_does_not_survive_edits_escape_or_hiding` `selection_lock_prevents_async_batch_jump_and_long_hide_trims_cache` `fast_enter_activates_once_after_the_same_debounced_query` <a id="s07"></a> | — |
+| S07 | `enter_during_index_refresh_keeps_the_selected_target` `pending_enter_does_not_survive_edits_escape_or_hiding` `selection_lock_prevents_async_batch_jump_and_long_hide_trims_cache` `fast_enter_activates_once_after_the_same_pending_query` <a id="s07"></a> | — |
 | C01 | `enabling_and_resuming_skip_current_contents_but_capture_the_next_copy` `clipboard_pinned_items_respect_quota_without_auto_deletion` <a id="c01"></a> | 图片、模糊检索和跨应用纯文本粘贴 |
 | C02 | `unchanged_generations_are_not_read_and_unstable_snapshots_are_discarded` `either_name_or_bundle_id_blocks_capture_even_after_switching_apps` <a id="c02"></a> | 系统剪贴板原生排除标记 |
 | C03 | `a_matching_foreground_window_does_not_authorize_synthetic_input` `clipboard_history_click_copies_and_requests_manual_paste` <a id="c03"></a> | 实机快速切换前台应用时确认只复制和手动粘贴提示 |

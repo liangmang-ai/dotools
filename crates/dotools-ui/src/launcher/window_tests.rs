@@ -996,27 +996,24 @@ pub(super) fn settle_query(cx: &mut VisualTestContext) {
 }
 
 #[gpui::test]
-fn changing_tabs_cancels_enter_queued_during_search_debounce(cx: &mut TestAppContext) {
+fn changing_tabs_cancels_enter_queued_during_search(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx);
     cx.simulate_input("=1+2");
-    assert!(view.read_with(cx, |v, _| v.state.items.is_empty()));
-    cx.executor().advance_clock(Duration::from_millis(15));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert_eq!(v.state.items[0].title, "3"));
+    let pending = view.read_with(cx, |v, _| v.queries.hold_search());
     cx.simulate_input("0");
-    cx.executor().advance_clock(Duration::from_millis(15));
-    cx.run_until_parked();
-    assert!(view.read_with(cx, |v, _| v.state.items.is_empty()));
-    cx.executor().advance_clock(Duration::from_millis(100));
-    cx.run_until_parked();
-    view.read_with(cx, |v, _| assert!(v.state.items[0].title.contains("21")));
     cx.simulate_input("1");
     cx.simulate_keystrokes("enter");
-    assert!(view.read_with(cx, |v, _| v.state.items.is_empty()
-        && v.activating.is_empty()));
-    cx.simulate_keystrokes("ctrl-tab");
-    cx.executor().advance_clock(Duration::from_millis(100));
-    cx.run_until_parked();
     view.read_with(cx, |v, _| {
-        assert!(v.state.items.is_empty() && v.state.view == LauncherView::Clipboard);
+        assert!(v.queries.pending && v.activating.is_empty());
+        assert_eq!(v.state.items[0].title, "3");
+    });
+    cx.simulate_keystrokes("ctrl-tab");
+    drop(pending);
+    settle_query(cx);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.view, LauncherView::Clipboard);
         assert!(v.activating.is_empty());
     });
     cx.read(|app| assert_eq!(app.global::<Fixture>().clipboard.read_text().unwrap(), None));
@@ -1044,7 +1041,12 @@ fn clipboard_filters_the_full_body_but_only_copies_by_current_id(cx: &mut TestAp
     cx.simulate_input("unrelated");
     cx.simulate_keystrokes("ctrl-a");
     cx.simulate_input("TAIL-token");
-    cx.executor().advance_clock(Duration::from_millis(100));
+    cx.executor().advance_clock(Duration::from_millis(39));
+    view.read_with(cx, |v, _| {
+        assert!(v.queries.pending);
+        assert!(v.clipboard_page.items.is_empty());
+    });
+    cx.executor().advance_clock(Duration::from_millis(1));
     cx.run_until_parked();
     view.read_with(cx, |v, _| {
         assert_eq!(v.clipboard_page.total, 1);

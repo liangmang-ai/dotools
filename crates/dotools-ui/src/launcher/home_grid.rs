@@ -13,8 +13,13 @@ impl LauncherWindow {
     /// Returns true when the launcher is displaying the empty-state home grid.
     /// Uses `committed_text()` so uncommitted IME preedit never splits Home cards from `state.items`.
     pub(super) fn is_home_grid_active(&self, cx: &Context<Self>) -> bool {
-        self.state.view == LauncherView::Search
-            && self.search_input.read(cx).committed_text().is_empty()
+        if self.state.view != LauncherView::Search {
+            return false;
+        }
+        if self.queries.pending {
+            return self.queries.displayed_query.is_empty();
+        }
+        self.search_input.read(cx).committed_text().is_empty()
     }
 
     /// Number of currently visible items in the "最近使用" grid section.

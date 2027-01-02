@@ -1,12 +1,14 @@
-//! Debounce edits before dispatching expensive work. Paging and explicit
-//! refreshes use the same background path without waiting for a typing pause.
+//! Dispatch local searches immediately, keeping only the latest waiter.
+//! Only typed clipboard filters pause before querying SQLite.
 use super::{CLIPBOARD_PAGE_SIZE, LauncherView, LauncherWindow, MAX_VISIBLE_SEARCH_ITEMS, labels};
 use dotools_core::ClipboardPreview;
 use dotools_protocol::{DomainResult, ItemId, SearchItem};
 use gpui::{Context, Task};
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Mutex;
 
-const INPUT_PAUSE: Duration = Duration::from_millis(40);
+const CLIPBOARD_PAUSE: Duration = Duration::from_millis(40);
 
 struct PendingEnter {
     query: String,
@@ -19,6 +21,10 @@ struct PendingEnter {
 pub(super) struct Queries {
     epoch: u64,
     request: Option<Task<()>>,
+    // Search itself is synchronous. Keep the permit in the actual worker,
+    // even if a newer edit drops the task that was awaiting its result.
+    search_slot: Arc<Mutex<()>>,
+    pub(super) displayed_query: String,
     copy: Option<Task<()>>,
     pub(super) pending: bool,
     enter: Option<PendingEnter>,
@@ -33,6 +39,19 @@ impl Queries {
         self.copy = None;
         self.pending = false;
         self.cancel_enter();
+    }
+
+    #[cfg(test)]
+    pub(super) fn hold_search(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.search_slot.clone().try_lock_owned().unwrap()
+    }
+
+    pub(super) fn ready_epoch(&self) -> Option<u64> {
+        (!self.pending).then_some(self.epoch)
+    }
+
+    pub(super) fn accepts_click(&self, epoch: Option<u64>) -> bool {
+        epoch.is_some() && epoch == self.ready_epoch()
     }
 
     pub(super) fn cancel_enter(&mut self) {
@@ -55,12 +74,21 @@ enum Results {
 }
 
 impl LauncherWindow {
+    pub(super) fn showing_previous_query(&self, cx: &Context<Self>) -> bool {
+        self.queries.pending
+            && self.search_input.read(cx).committed_text() != self.queries.displayed_query
+    }
+
     pub(super) fn enter_search(&mut self, cx: &mut Context<Self>) {
         if self.queries.pending {
             // There is only one activation intent per request, even for key repeats.
             self.queries.enter = Some(PendingEnter {
                 query: self.search_input.read(cx).committed_text().to_owned(),
-                selected: self.state.selected_item().map(|item| item.id.clone()),
+                selected: if self.showing_previous_query(cx) {
+                    None
+                } else {
+                    self.state.selected_item().map(|item| item.id.clone())
+                },
             });
         } else {
             self.activate_visible_selection(cx);
@@ -106,24 +134,28 @@ impl LauncherWindow {
         self.queries.enter = enter;
         let epoch = self.queries.epoch;
         self.queries.pending = true;
-        // Never allow a key or delayed click to activate a stale or invisible previous query.
+        // Keep search rows in place until their replacement is ready. Clipboard
+        // contents are private and disappear immediately when filters change.
         if clipboard {
             self.clipboard_page.offset = offset;
             self.clipboard_page.total = 0;
             self.clipboard_page.items.clear();
-        } else if is_home_query {
-            self.sync_home_grid_items();
-        } else if typed {
-            self.state.set_results(Vec::new());
         }
         let service = self.service.clone();
+        let slot = self.queries.search_slot.clone();
         self.queries.request = Some(cx.spawn(async move |this, cx| {
-            if typed {
-                cx.background_executor().timer(INPUT_PAUSE).await;
-            }
+            let permit = if clipboard {
+                if typed {
+                    cx.background_executor().timer(CLIPBOARD_PAUSE).await;
+                }
+                None
+            } else {
+                Some(slot.lock_owned().await)
+            };
             let result: DomainResult<Results> = cx
                 .background_executor()
                 .spawn(async move {
+                    let _permit = permit;
                     if !clipboard {
                         if query.is_empty() {
                             let (recent, pinned) = service.home_grid_snapshot_ui(48)?;
@@ -155,6 +187,10 @@ impl LauncherWindow {
                     return;
                 }
                 view.queries.pending = false;
+                if !clipboard {
+                    view.queries.displayed_query =
+                        view.search_input.read(cx).committed_text().to_owned();
+                }
                 let enter = view.queries.enter.take();
                 let succeeded = result.is_ok();
                 // Do not leave a menu open on a replaced or reordered result.
