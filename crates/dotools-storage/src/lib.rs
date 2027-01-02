@@ -38,7 +38,10 @@ use dotools_protocol::{
 };
 use rusqlite::Connection;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 
 /// Persistence contract shared by the plugin manager and the host.
 ///
@@ -145,6 +148,7 @@ pub struct Storage {
     paths: DataPaths,
     conn: Arc<Mutex<Connection>>,
     skipped_records: Arc<std::sync::atomic::AtomicBool>,
+    clipboard_quota_epoch: Arc<AtomicU64>,
 }
 
 /// Run only after a committed explicit deletion. A reader can hold a snapshot
@@ -201,6 +205,7 @@ impl Storage {
             paths,
             conn: Arc::new(Mutex::new(conn)),
             skipped_records: Arc::default(),
+            clipboard_quota_epoch: Arc::default(),
         })
     }
 
@@ -505,19 +510,33 @@ impl Storage {
     /// Changes whether an entry is pinned against ordinary cleanup.
     pub fn set_clipboard_pinned(&self, id: &str, pinned: bool) -> DomainResult<()> {
         let conn = self.lock_conn()?;
-        clipboard::set_clipboard_pinned(&conn, id, pinned)
+        clipboard::set_clipboard_pinned(&conn, id, pinned)?;
+        self.clipboard_quota_epoch.fetch_add(1, Ordering::Release);
+        Ok(())
     }
 
     /// Deletes one entry even when pinned and releases its image after commit.
     pub fn delete_clipboard_entry(&self, id: &str) -> DomainResult<()> {
         let mut conn = self.lock_conn()?;
-        clipboard::delete_clipboard_entry(&mut conn, &self.paths, id)
+        clipboard::delete_clipboard_entry(&mut conn, &self.paths, id)?;
+        self.clipboard_quota_epoch.fetch_add(1, Ordering::Release);
+        Ok(())
     }
 
     /// Clears entries, preserving pins unless explicitly included, and returns the deletion count.
     pub fn clear_clipboard(&self, include_pinned: bool) -> DomainResult<usize> {
         let mut conn = self.lock_conn()?;
-        clipboard::clear_clipboard(&mut conn, &self.paths, include_pinned)
+        let removed = clipboard::clear_clipboard(&mut conn, &self.paths, include_pinned)?;
+        if include_pinned && removed > 0 {
+            self.clipboard_quota_epoch.fetch_add(1, Ordering::Release);
+        }
+        Ok(removed)
+    }
+
+    /// Changes after a write that may affect pinned bytes. Shared by all host clones
+    /// so blocked capture can skip both clipboard reads and database queries.
+    pub fn clipboard_quota_epoch(&self) -> u64 {
+        self.clipboard_quota_epoch.load(Ordering::Acquire)
     }
 
     /// Applies the retention policy and returns how many entries were removed.
