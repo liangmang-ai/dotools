@@ -616,3 +616,45 @@ async fn service_updates_pins_and_history_without_a_manual_refresh(cx: &mut Test
             .any(|i| i.id == item.id)
     );
 }
+
+#[gpui::test]
+fn held_enter_repeated_submits_and_double_clicks_do_not_relaunch(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    launcher.update(cx, |view, _| {
+        view.window_pinned = true;
+        view.service
+            .index_discovered_apps(&[DiscoveredApp {
+                app_id: "Note".into(),
+                name: "Note".into(),
+                localized_name: None,
+                path: "Note".into(),
+                icon: None,
+            }])
+            .unwrap();
+    });
+    cx.simulate_input("note");
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        is_held: true,
+        prefer_character_input: false,
+    });
+    assert!(launcher.read_with(cx, |v, _| v.activating.is_empty()));
+    cx.simulate_keystrokes("enter enter enter");
+    wait_for(&launcher, cx, |v| v.activating.is_empty());
+    cx.read(|app| assert_eq!(app.global::<Fixture>().launches.try_iter().count(), 1));
+    let position = cx.debug_bounds("search-row-0").unwrap().center();
+    cx.simulate_click(position, Default::default());
+    wait_for(&launcher, cx, |v| v.activating.is_empty());
+    cx.simulate_event(gpui::MouseDownEvent {
+        position,
+        click_count: 2,
+        ..Default::default()
+    });
+    cx.simulate_event(gpui::MouseUpEvent {
+        position,
+        click_count: 2,
+        ..Default::default()
+    });
+    wait_for(&launcher, cx, |v| v.activating.is_empty());
+    cx.read(|app| assert_eq!(app.global::<Fixture>().launches.try_iter().count(), 1));
+}

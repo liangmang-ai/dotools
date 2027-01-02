@@ -80,6 +80,7 @@ pub struct LauncherWindow {
     _activation_sub: Subscription,
     window_pinned: bool,
     activation_epoch: u64,
+    activating: HashSet<dotools_protocol::ItemId>,
     state: LauncherState,
     tab_inputs: HashMap<LauncherView, String>,
     reminder_busy: bool,
@@ -179,6 +180,7 @@ impl LauncherWindow {
             _activation_sub: activation_sub,
             window_pinned: false,
             activation_epoch: 0,
+            activating: HashSet::new(),
             state: LauncherState::default(),
             tab_inputs: HashMap::new(),
             reminder_busy: false,
@@ -841,6 +843,10 @@ impl LauncherWindow {
 
     /// Non-blocking item activation off GPUI UI thread (fixes P1-04).
     fn activate_item(&mut self, item: SearchItem, cx: &mut Context<Self>) {
+        let id = item.id.clone();
+        if !self.is_visible() || !self.activating.insert(id.clone()) {
+            return;
+        }
         // A late completion must not dismiss a new query or a reopened window.
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
         let epoch = self.activation_epoch;
@@ -855,27 +861,28 @@ impl LauncherWindow {
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(result) = rx.await {
-                let _ = this.update_in(cx, |this, window, cx| {
-                    if this.activation_epoch != epoch {
-                        return;
-                    }
-                    match result {
-                        Ok(res) => {
-                            this.state.status_message = Some(res.message);
-                            let q = this.search_input.read(cx).text().to_string();
-                            this.refresh_search(&q);
-                            if res.outcome == dotools_protocol::ExecutionOutcome::Succeeded {
-                                this.auto_hide(window, cx);
-                            }
-                        }
-                        Err(e) => {
-                            this.state.status_message = Some(format!("执行失败: {}", e.message));
+            let result = rx.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.activating.remove(&id);
+                if this.activation_epoch != epoch {
+                    return;
+                }
+                match result {
+                    Ok(Ok(res)) => {
+                        this.state.status_message = Some(res.message);
+                        let q = this.search_input.read(cx).text().to_string();
+                        this.refresh_search(&q);
+                        if res.outcome == dotools_protocol::ExecutionOutcome::Succeeded {
+                            this.auto_hide(window, cx);
                         }
                     }
-                    cx.notify();
-                });
-            }
+                    Err(_) => this.state.status_message = Some("执行任务已中断".into()),
+                    Ok(Err(e)) => {
+                        this.state.status_message = Some(format!("执行失败: {}", e.message));
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -1100,6 +1107,13 @@ impl LauncherWindow {
         }
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
+        if event.is_held
+            && (key == "enter"
+                || ((mods.control || mods.platform) && matches!(key.as_bytes(), [b'1'..=b'9'])))
+        {
+            cx.stop_propagation();
+            return;
+        }
 
         // The editor is single-line. Don't also insert a newline or tab after
         // dispatching one of these keys to the launcher.
@@ -1350,9 +1364,13 @@ impl LauncherWindow {
                         } else {
                             rgb(0x16181d)
                         })
-                        .on_click(cx.listener(move |this, _, _window, cx| {
-                            this.activate_item(item_clone.clone(), cx);
-                        }))
+                        .on_click(cx.listener(
+                            move |this, event: &gpui::ClickEvent, _window, cx| {
+                                if event.click_count() == 1 {
+                                    this.activate_item(item_clone.clone(), cx);
+                                }
+                            },
+                        ))
                         .child(
                             div()
                                 .flex()
