@@ -199,7 +199,8 @@ impl AppService {
         if state.epoch != epoch || state.seen.as_ref() == Some(&stamp) {
             return Ok(None);
         }
-        if state.seen.replace(stamp).is_none() {
+        let previous = state.seen.replace(stamp);
+        if previous.is_none() {
             return Ok(None);
         }
         let Some(text) = text else {
@@ -214,7 +215,16 @@ impl AppService {
         {
             return Ok(None);
         }
-        self.storage
-            .record_text_clipboard(&state.policy, &text, source_app.map(|app| app.app_name))
+        let result = self.storage.record_text_clipboard(
+            &state.policy,
+            &text,
+            source_app.map(|app| app.app_name),
+        );
+        // A single-item limit is permanent for this copy. Disk pressure and
+        // failed commits must leave this generation eligible for another poll.
+        if result.is_err() && text.len() as u64 <= state.policy.max_single_item_bytes {
+            state.seen = previous;
+        }
+        result
     }
 }

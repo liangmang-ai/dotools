@@ -7,6 +7,33 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 #[test]
+fn disk_pressure_retries_the_same_copy_but_oversized_items_are_skipped_once() {
+    let (svc, _, _) = make_service(false);
+    let mut policy = svc.clipboard_policy();
+    policy.enabled = true;
+    policy.min_free_disk_bytes = u64::MAX;
+    svc.set_clipboard_policy(policy.clone()).unwrap();
+    svc.clipboard.write_text("retry").unwrap();
+    assert!(svc.poll_clipboard_once().is_err());
+    policy.min_free_disk_bytes = 0;
+    svc.set_clipboard_policy(policy.clone()).unwrap();
+    assert_eq!(
+        svc.poll_clipboard_once()
+            .unwrap()
+            .unwrap()
+            .text_content
+            .as_deref(),
+        Some("retry")
+    );
+    assert!(svc.poll_clipboard_once().unwrap().is_none());
+    policy.max_single_item_bytes = 6;
+    svc.set_clipboard_policy(policy).unwrap();
+    svc.clipboard.write_text("oversized").unwrap();
+    assert!(svc.poll_clipboard_once().is_err());
+    assert!(svc.poll_clipboard_once().unwrap().is_none());
+}
+
+#[test]
 fn enabling_and_resuming_skip_current_contents_but_capture_the_next_copy() {
     let (svc, _, _) = make_service(false);
     let root = svc.storage.paths().root.clone();
