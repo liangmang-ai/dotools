@@ -1,4 +1,4 @@
-use crate::builtins::evaluate_search_builtins;
+use crate::builtins::{LauncherSearch, evaluate_search_builtins};
 use crate::reminders::ReminderService;
 use chrono::Utc;
 use dotools_platform::{
@@ -459,7 +459,7 @@ impl AppService {
         allow: impl Fn(ItemKind) -> bool,
     ) -> DomainResult<Vec<SearchItem>> {
         self.search_with_context(query, limit, include_history, allow, false)
-            .map(|(items, _)| items)
+            .map(|(search, _)| search.items)
     }
 
     /// Only native launcher queries get the disabled-keyword signal. IPC
@@ -468,7 +468,7 @@ impl AppService {
         &self,
         query: &str,
         limit: usize,
-    ) -> DomainResult<(Vec<SearchItem>, bool)> {
+    ) -> DomainResult<(LauncherSearch, bool)> {
         self.search_with_context(query, limit, true, |_| true, true)
     }
 
@@ -479,11 +479,17 @@ impl AppService {
         include_history: bool,
         allow: impl Fn(ItemKind) -> bool,
         launcher: bool,
-    ) -> DomainResult<(Vec<SearchItem>, bool)> {
+    ) -> DomainResult<(LauncherSearch, bool)> {
         if limit == 0 {
-            return Ok((Vec::new(), false));
+            return Ok((LauncherSearch::default(), false));
         }
-        let (mut results, files_first) = evaluate_search_builtins(query);
+        let (
+            LauncherSearch {
+                items: mut results,
+                calculation,
+            },
+            files_first,
+        ) = evaluate_search_builtins(query);
         results.retain(|item| allow(item.kind));
         results.truncate(limit);
         let idx = self
@@ -497,7 +503,13 @@ impl AppService {
                     .into_iter()
                     .take(limit.saturating_sub(indexed.len())),
             );
-            return Ok((indexed, false));
+            return Ok((
+                LauncherSearch {
+                    items: indexed,
+                    calculation,
+                },
+                false,
+            ));
         }
         let remaining = limit.saturating_sub(results.len());
         if remaining > 0 {
@@ -505,7 +517,13 @@ impl AppService {
         }
         let guard =
             launcher && remaining == limit && idx.guard_disabled_keyword(query, &mut results);
-        Ok((results, guard))
+        Ok((
+            LauncherSearch {
+                items: results,
+                calculation,
+            },
+            guard,
+        ))
     }
 
     /// Activates a selected launcher item from the native UI and records history ONLY on success (PRD §7.2).

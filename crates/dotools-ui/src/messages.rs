@@ -118,6 +118,11 @@ labels! {
     results => "搜索结果", "Search results";
     searching => "正在搜索…", "Searching…";
     no_matches => "暂无匹配结果", "No matches";
+    calc_zero => "除数不能为零", "Cannot divide by zero";
+    calc_incomplete => "请继续输入算式", "Continue entering the expression";
+    calc_parentheses => "括号不匹配", "Unmatched parentheses";
+    calc_unsupported => "不支持的运算或格式，请使用 + − × ÷ 和括号", "Unsupported operator or format. Use + − × ÷ and parentheses.";
+    calc_limit => "算式过长或括号嵌套过深", "The expression is too long or has too many nested parentheses.";
     pinned_prefix => "已固定 ", "Pinned ";
     unpin => "取消固定", "Unpin";
     pin => "固定到「已固定」", "Pin to home";
