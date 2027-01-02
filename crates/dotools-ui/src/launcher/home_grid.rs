@@ -91,6 +91,35 @@ impl LauncherWindow {
         }
     }
 
+    fn apply_loaded_icons(
+        &mut self,
+        load_gen: u64,
+        icons: impl IntoIterator<Item = (String, Option<Arc<Image>>)>,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Instant::now();
+        let mut changed = false;
+        let mut evicted = Vec::new();
+        for (path, icon) in icons {
+            if self.pending_icon_paths.get(&path).copied() == Some(load_gen) {
+                self.pending_icon_paths.remove(&path);
+            }
+            // Discard stale worker results without invalidating the active
+            // view's decoded asset if the two happen to have the same bytes.
+            if self.view_generation != load_gen {
+                continue;
+            }
+            changed |= self.icon_cache.peek_image(&path).map(|img| img.id())
+                != icon.as_ref().map(|img| img.id());
+            evicted.extend(self.icon_cache.insert(path, icon, now));
+        }
+        evicted.retain(|img| !self.icon_cache.contains_image(img));
+        Self::evict_gpui_icon_assets(evicted, cx);
+        if changed {
+            cx.notify();
+        }
+    }
+
     /// Enqueues off-UI-thread icon extraction ONLY for currently visible items (`state.items`),
     /// performing zero synchronous filesystem metadata calls on the GPUI UI thread.
     pub(super) fn schedule_icon_loads_for_visible_items(&mut self, cx: &mut Context<Self>) {
@@ -114,22 +143,11 @@ impl LauncherWindow {
         #[cfg(test)]
         if let Some(loader) = self.test_icon_loader.clone() {
             let cache_root = self.service.cache_dir_ui();
-            let mut changed = false;
-            let mut evicted = Vec::new();
-            for path in to_load {
-                if self.pending_icon_paths.get(&path).copied() == Some(load_gen) {
-                    self.pending_icon_paths.remove(&path);
-                }
-                let loaded = loader(&cache_root, std::path::Path::new(&path));
-                if loaded.is_some() {
-                    changed = true;
-                }
-                evicted.extend(self.icon_cache.insert(path, loaded, Instant::now()));
-            }
-            Self::evict_gpui_icon_assets(evicted, cx);
-            if changed {
-                cx.notify();
-            }
+            let loaded = to_load.into_iter().map(|path| {
+                let icon = loader(&cache_root, std::path::Path::new(&path));
+                (path, icon)
+            });
+            self.apply_loaded_icons(load_gen, loaded, cx);
             return;
         }
 
@@ -160,28 +178,7 @@ impl LauncherWindow {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                let now = Instant::now();
-                let mut changed = false;
-                let mut evicted = Vec::new();
-                for (path, icon) in loaded {
-                    if this.pending_icon_paths.get(&path).copied() == Some(load_gen) {
-                        this.pending_icon_paths.remove(&path);
-                    }
-                    if this.view_generation != load_gen {
-                        if let Some(img) = icon {
-                            evicted.push(img);
-                        }
-                        continue;
-                    }
-                    if icon.is_some() {
-                        changed = true;
-                    }
-                    evicted.extend(this.icon_cache.insert(path, icon, now));
-                }
-                Self::evict_gpui_icon_assets(evicted, cx);
-                if changed {
-                    cx.notify();
-                }
+                this.apply_loaded_icons(load_gen, loaded, cx);
             });
         })
         .detach();

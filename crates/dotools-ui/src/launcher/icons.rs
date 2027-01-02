@@ -68,6 +68,16 @@ impl IconMemoryCache {
         self.entries.get(app_path)?.image.as_ref()
     }
 
+    /// Different applications can share the same decoded GPUI asset.
+    pub(super) fn contains_image(&self, image: &Image) -> bool {
+        self.entries.values().any(|entry| {
+            entry
+                .image
+                .as_ref()
+                .is_some_and(|cached| cached.id() == image.id())
+        })
+    }
+
     /// Inserts or updates a cache entry and returns any evicted `Arc<Image>` assets so callers
     /// can drop their decoded GPUI textures immediately.
     pub fn insert(
@@ -76,15 +86,23 @@ impl IconMemoryCache {
         image: Option<Arc<Image>>,
         now: Instant,
     ) -> Vec<Arc<Image>> {
+        // GPUI caches decoded images by content. Refreshing an identical
+        // PNG must retain the old Arc and its decoded texture.
+        if let Some(entry) = self.entries.get_mut(&app_path)
+            && entry.image == image
+        {
+            entry.recorded_at = now;
+            self.touch(&app_path);
+            return Vec::new();
+        }
         let mut evicted = Vec::new();
         if let Some(prev) = self.entries.insert(
             app_path.clone(),
             CachedIconEntry {
-                image: image.clone(),
+                image,
                 recorded_at: now,
             },
         ) && let Some(old_img) = prev.image
-            && !image.as_ref().is_some_and(|new| Arc::ptr_eq(new, &old_img))
         {
             evicted.push(old_img);
         }
@@ -1196,6 +1214,26 @@ mod tests {
             decoded.size(0),
             gpui::size(gpui::DevicePixels(2), gpui::DevicePixels(2))
         );
+    }
+
+    #[test]
+    fn replacing_one_icon_keeps_assets_shared_by_other_paths() {
+        let mut cache = IconMemoryCache::default();
+        let now = Instant::now();
+        let icon = |channel| {
+            Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                encode_rgba32_png(2, 2, &[channel; 16]).unwrap(),
+            ))
+        };
+        cache.insert("a".into(), Some(icon(255)), now);
+        cache.insert("b".into(), Some(icon(255)), now);
+        let old = cache.insert("a".into(), Some(icon(128)), now);
+        assert_eq!(old.len(), 1);
+        assert!(cache.contains_image(&old[0]));
+        let last = cache.insert("b".into(), None, now);
+        assert_eq!(last, old);
+        assert!(!cache.contains_image(&old[0]));
     }
 
     #[test]

@@ -101,6 +101,42 @@ fn seed_recent_apps(
 }
 
 #[gpui::test]
+fn rechecking_identical_icons_preserves_the_gpui_decoded_asset(cx: &mut TestAppContext) {
+    use gpui::{Image, ImageFormat, ImageSource};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let (launcher, cx) = setup(cx);
+    let path = "/Applications/App01.app";
+    let png = super::icons::encode_rgba32_png(2, 2, &[255; 16]).unwrap();
+    launcher.update(cx, |view, _| {
+        view.test_icon_loader = Some(Arc::new(move |_, _| {
+            Some(Arc::new(Image::from_bytes(ImageFormat::Png, png.clone())))
+        }));
+    });
+    seed_recent_apps(&launcher, cx, 1);
+    launcher.update(cx, |view, cx| {
+        let original = view.icon_cache.peek_image(path).unwrap().clone();
+        let source = ImageSource::Image(original.clone());
+        assert!(source.is_asset_cached(cx));
+        let expired = Instant::now() - Duration::from_secs(61);
+        view.icon_cache
+            .insert(path.into(), Some(original.clone()), expired);
+        assert!(view.icon_cache.needs_load(path, Instant::now()));
+        view.schedule_icon_loads_for_visible_items(cx);
+        assert!(
+            source.is_asset_cached(cx),
+            "recheck evicted the decoded icon"
+        );
+        assert!(Arc::ptr_eq(
+            view.icon_cache.peek_image(path).unwrap(),
+            &original
+        ));
+        assert!(!view.icon_cache.needs_load(path, Instant::now()));
+    });
+}
+
+#[gpui::test]
 fn reopen_resumes_a_shortcut_draft_but_resets_search_and_stale_status(cx: &mut TestAppContext) {
     let (launcher, cx) = setup(cx);
     cx.update(|window, _| window.activate_window());
