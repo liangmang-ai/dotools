@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 mod launch_policy;
 pub use launch_policy::{plugin_launch_path, validate_document_path};
+#[cfg(any(target_os = "macos", test))]
+mod mac_apps;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredApp {
@@ -303,20 +305,15 @@ pub fn launch_app_native(app_id_or_path: &str, args: &[String]) -> DomainResult<
 
 /// Checks whether a visible application/window matching `app_or_title` is currently running.
 pub fn is_window_or_app_running(app_or_title: &str) -> DomainResult<bool> {
-    let needle = app_or_title.trim().to_ascii_lowercase();
+    let needle = app_or_title.trim();
     if needle.is_empty() {
         return Ok(false);
     }
     #[cfg(target_os = "macos")]
     {
-        let output = std::process::Command::new("pgrep")
-            .arg("-if")
-            .arg(&needle)
-            .output()
-            .map_err(|e| {
-                DomainError::new(ErrorCode::Internal, format!("process check failed: {e}"))
-            })?;
-        Ok(output.status.success())
+        Ok(objc2::rc::autoreleasepool(|_| {
+            mac_apps::find(needle).is_some()
+        }))
     }
     #[cfg(target_os = "windows")]
     {
@@ -329,7 +326,7 @@ pub fn is_window_or_app_running(app_or_title: &str) -> DomainResult<bool> {
                 DomainError::new(ErrorCode::Internal, format!("tasklist check failed: {e}"))
             })?;
         let text = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
-        Ok(text.contains(&needle))
+        Ok(text.contains(&needle.to_ascii_lowercase()))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
