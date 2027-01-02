@@ -11,6 +11,18 @@ use std::{
 pub struct AppCatalog(Arc<RwLock<HashMap<String, DiscoveredApp>>>);
 
 impl AppCatalog {
+    pub fn conflicts(&self, manifest: &PluginManifest) -> DomainResult<bool> {
+        let mut bindings = crate::TriggerBindings::default();
+        bindings.add(manifest);
+        bindings.reserve_keyword(&manifest.name);
+        let apps = self.0.read().map_err(|_| unavailable())?;
+        Ok(apps.values().any(|app| {
+            app.search_names()
+                .iter()
+                .any(|name| bindings.contains(name))
+        }))
+    }
+
     pub fn replace(&self, apps: &[DiscoveredApp]) -> DomainResult<()> {
         let mut entries = HashMap::new();
         for app in apps {
@@ -29,7 +41,8 @@ impl AppCatalog {
     }
 
     pub fn lookup(&self, id: &str) -> DomainResult<DiscoveredApp> {
-        self.0
+        let mut app = self
+            .0
             .read()
             .map_err(|_| unavailable())?
             .get(id)
@@ -39,10 +52,19 @@ impl AppCatalog {
                     ErrorCode::NotFound,
                     "unknown application ID, search for the installed app again",
                 )
-            })
+            })?;
+        app.path = app.plugin_target()?;
+        Ok(app)
     }
 
     pub(crate) fn validate(&self, manifest: &PluginManifest) -> DomainResult<()> {
+        for grant in &manifest.permissions {
+            if let dotools_protocol::Permission::LaunchApp { allowed_apps, .. } = grant {
+                for id in allowed_apps {
+                    self.lookup(id)?;
+                }
+            }
+        }
         for action in crate::policy::actions(manifest) {
             if let ActionSpec::LaunchApp { app_id, .. } = action {
                 self.lookup(app_id)?;

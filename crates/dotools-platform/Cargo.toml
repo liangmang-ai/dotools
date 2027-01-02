@@ -18,13 +18,14 @@ dirs = { workspace = true }
 chrono = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSFileManager", "NSString"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSFileManager", "NSString", "NSBundle"] }
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "NSPasteboard", "NSWorkspace", "NSRunningApplication"] }
 
 [target.'cfg(windows)'.dependencies]
 interprocess = { workspace = true }
 widestring = "1"
+windows = { version = "0.62", features = ["Win32_System_Com","Win32_Storage_FileSystem","Win32_UI_Shell"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security_Authorization",

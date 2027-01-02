@@ -16,6 +16,7 @@ pub const CRATE_NAME: &str = "dotools-core";
 mod tests {
     mod app_launch;
     mod clipboard;
+    mod url_safety;
 
     use super::*;
     use async_trait::async_trait;
@@ -35,6 +36,8 @@ mod tests {
     struct TestActions {
         opened_urls: Mutex<Vec<String>>,
         launched: Mutex<Vec<String>>,
+        running: std::sync::atomic::AtomicBool,
+        controls: Mutex<Vec<(String, String)>>,
     }
 
     impl PlatformActions for TestActions {
@@ -50,7 +53,29 @@ mod tests {
             Ok(())
         }
         fn is_window_running(&self, _app_or_title: &str) -> DomainResult<bool> {
-            Ok(false)
+            Ok(self.running.load(std::sync::atomic::Ordering::Relaxed))
+        }
+        fn running_app_control(
+            self: Arc<Self>,
+        ) -> Option<Arc<dyn dotools_platform::RunningAppControl>> {
+            Some(self)
+        }
+    }
+
+    impl dotools_platform::RunningAppControl for TestActions {
+        fn focus(&self, path: &str) -> DomainResult<()> {
+            self.controls
+                .lock()
+                .unwrap()
+                .push(("focus".into(), path.into()));
+            Ok(())
+        }
+        fn launch_new(&self, path: &str, _: &[String]) -> DomainResult<()> {
+            self.controls
+                .lock()
+                .unwrap()
+                .push(("new".into(), path.into()));
+            Ok(())
         }
     }
 

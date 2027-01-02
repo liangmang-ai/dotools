@@ -29,12 +29,7 @@ impl ActionSink for MockActionSink {
     }
 }
 
-/// Optional native operations missing from the basic PlatformActions interface.
-/// If unavailable, hand over instead of accidentally launching a second instance.
-pub trait RunningAppControl: Send + Sync {
-    fn focus(&self, app_id: &str) -> DomainResult<()>;
-    fn launch_new(&self, app_id: &str, args: &[String]) -> DomainResult<()>;
-}
+pub use dotools_platform::RunningAppControl;
 
 pub struct PlatformActionSink {
     apps: crate::AppCatalog,
@@ -105,6 +100,8 @@ fn scoped_path(path: &str, grants: &[Permission]) -> DomainResult<String> {
     }
     let resolved = std::fs::canonicalize(path)
         .map_err(|_| DomainError::new(ErrorCode::NotFound, "path unavailable"))?;
+    dotools_platform::apps::validate_document_path(path)?;
+    dotools_platform::apps::validate_document_path(&resolved.to_string_lossy())?;
     let permitted = grants.iter().any(|p| match p {
         Permission::OpenPath { allowed_roots } => allowed_roots.iter().any(|root| {
             Path::new(root).is_absolute()
@@ -149,19 +146,23 @@ impl ActionSink for PlatformActionSink {
                 if_running,
             } => {
                 let app = self.apps.lookup(app_id)?;
-                let (id, args, policy) = (app.path, args.clone(), *if_running);
-                let (probe, key) = (platform.clone(), app.name);
-                if !blocking(move || probe.is_window_running(&key)).await? {
+                let (id, args, policy) = (app.path.clone(), args.clone(), *if_running);
+                let probe = platform.clone();
+                if !blocking(move || probe.is_app_running(&app)).await? {
                     blocking(move || platform.launch_app(&id, &args)).await?;
                 } else if policy == IfRunningPolicy::Skip {
                     return Ok(StepResult::Skipped);
                 } else if let Some(control) = self.running.clone() {
-                    blocking(move || match policy {
+                    let result = blocking(move || match policy {
                         IfRunningPolicy::Focus => control.focus(&id),
                         IfRunningPolicy::LaunchNew => control.launch_new(&id, &args),
                         IfRunningPolicy::Skip => unreachable!(),
                     })
-                    .await?;
+                    .await;
+                    if matches!(&result, Err(e) if e.code == ErrorCode::PlatformUnsupported) {
+                        return Ok(StepResult::Finished(ExecutionOutcome::HandoverRequired));
+                    }
+                    result?;
                 } else {
                     return Ok(StepResult::Finished(ExecutionOutcome::HandoverRequired));
                 }

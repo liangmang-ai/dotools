@@ -1,15 +1,15 @@
 //! JSON-RPC over a platform-verified local stream. A connection owns its
 //! authenticated identity. Never accept a client ID or grants from a command.
-use crate::service::{AppService, HOST_VERSION, is_read_only_ipc_command};
+use crate::service::{AppService, HOST_VERSION};
 use dotools_platform::{
     VerifiedPeerIdentity, read_jsonrpc_request, transport::LocalIpcListener, write_jsonrpc_response,
 };
 use dotools_protocol::{
     ActionSpec, ClientPrivacyGrants, DEFAULT_IPC_TIMEOUT_MS, DomainError, DomainResult, ErrorCode,
     HelloReply, IPC_PROTOCOL_VERSION, IpcCommand, IpcParams, IpcPayload, IpcResult, ItemId,
-    ItemKind, ItemTarget, JsonRpcRequest, JsonRpcResponse, MAX_STRING_LEN,
-    MAX_WORKFLOW_DURATION_MS, OperationRecord, Permission, PluginManifest, PluginRecord,
-    PreferenceType, ReminderDefinition, RequestMeta, sha256_hex,
+    ItemKind, ItemTarget, JsonRpcRequest, JsonRpcResponse, MAX_STRING_LEN, OperationRecord,
+    Permission, PluginManifest, PluginRecord, PreferenceType, ReminderDefinition, RequestMeta,
+    sha256_hex,
 };
 use std::{collections::HashSet, sync::Arc, time::Duration};
 use tokio::{
@@ -194,21 +194,8 @@ impl Host {
         command: IpcCommand,
         slot: Arc<OwnedSemaphorePermit>,
     ) -> DomainResult<IpcPayload> {
-        let ms = meta.timeout_ms.unwrap_or(DEFAULT_IPC_TIMEOUT_MS);
-        if !(1..=MAX_WORKFLOW_DURATION_MS).contains(&ms)
-            || meta.request_id.trim().is_empty()
-            || meta
-                .idempotency_key
-                .as_ref()
-                .is_some_and(|k| k.trim().is_empty())
-        {
-            return Err(DomainError::new(
-                ErrorCode::ValidationFailed,
-                "invalid IPC request metadata",
-            ));
-        }
-        let deadline = Instant::now() + Duration::from_millis(ms);
-        let read_only = is_read_only_ipc_command(&command);
+        let deadline = Instant::now() + meta.command_budget(&command)?;
+        let read_only = command.is_read_only();
         // Dropping dispatch mid-mutation could strand a Running operation or a
         // half-rescheduled reminder. Keep its slot until it finalizes, even if
         // the client times out or disconnects. Never replay a timed-out write.
@@ -255,7 +242,7 @@ impl Host {
             }
             Err(_) => Err(DomainError::new(
                 ErrorCode::OutcomeUnknown,
-                "command is still finalizing, check operation status before retrying",
+                "Command is still finalizing. Check list_pending_operations / get_operation before retrying.",
             )),
         }
     }
@@ -363,7 +350,13 @@ fn project_permissions(permissions: &mut [Permission], grants: &ClientPrivacyGra
                 Permission::OpenPath { allowed_roots }
                 | Permission::FsRead { allowed_roots }
                 | Permission::FsWrite { allowed_roots } => allowed_roots.clear(),
-                Permission::LaunchApp { allowed_apps } => allowed_apps.clear(),
+                Permission::LaunchApp {
+                    allowed_apps,
+                    allowed_args,
+                } => {
+                    allowed_apps.clear();
+                    allowed_args.clear();
+                }
                 _ => (),
             }
         }
@@ -924,6 +917,45 @@ mod tests {
                 .candidate_snapshot_path
                 .is_some()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn default_run_deadline_allows_a_long_workflow_within_its_manifest_limit() {
+        let f = Fixture::new();
+        let workflow = json!({
+            "schema_version":1, "api_version":1, "id":"long-workflow", "name":"long",
+            "version":"1", "kind":"workflow", "runtime":"declarative",
+            "triggers":[{"type":"keyword", "keywords":["long"]}],
+            "workflow":{"max_duration_ms": 30000, "steps":[
+                {"id":"wait", "action":{"type":"delay", "duration_ms":20000}}
+            ]}
+        });
+        f.command(
+            "owner",
+            IpcCommand::CreatePlugin {
+                manifest_json: workflow.to_string(),
+                as_draft: false,
+            },
+        )
+        .await
+        .unwrap();
+        let result = f
+            .command(
+                "owner",
+                IpcCommand::RunPlugin {
+                    plugin_id: "long-workflow".into(),
+                    input: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            result,
+            IpcPayload::RunResult {
+                outcome: dotools_protocol::ExecutionOutcome::Succeeded,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]

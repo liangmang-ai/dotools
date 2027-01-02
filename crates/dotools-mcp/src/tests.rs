@@ -374,7 +374,7 @@ async fn command_deadline_does_not_block_cancel_or_retry_a_write() {
         .await
         .unwrap();
         assert!(
-            timeout(Duration::from_millis(180), listener.accept())
+            timeout(Duration::from_millis(1350), listener.accept())
                 .await
                 .is_err()
         );
@@ -399,7 +399,9 @@ async fn command_deadline_does_not_block_cancel_or_retry_a_write() {
             .await
     };
     let ((), run, cancel) = tokio::join!(serve, run, cancel);
-    assert_eq!(run.unwrap_err().code, ErrorCode::Timeout);
+    let err = run.unwrap_err();
+    assert_eq!(err.code, ErrorCode::OutcomeUnknown);
+    assert!(err.message.contains("list_pending_operations"));
     assert_eq!(cancel.unwrap_err().code, ErrorCode::NotFound);
 }
 
@@ -410,6 +412,7 @@ fn cases() -> Vec<(&'static str, Value)> {
             "list_plugins",
             json!({"runtime":"declarative","status":"active","keyword":"项目"}),
         ),
+        ("get_plugin_schema", json!({})),
         ("get_plugin", json!({"plugin_id":"xj"})),
         (
             "create_plugin",
@@ -517,11 +520,49 @@ async fn start_server(host: HostClient) -> BufReader<DuplexStream> {
         "protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"untrusted-name","version":"1"}
     })).await;
     assert_eq!(init["result"]["serverInfo"]["name"], "dotools");
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("get_plugin_schema"));
+    assert!(instructions.contains("dotools://schema/plugin"));
     io.get_mut()
         .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
         .await
         .unwrap();
     io
+}
+
+#[tokio::test]
+async fn schema_guidance_works_for_clients_with_tools_only() {
+    let root = Root::new();
+    let listener = root.listen();
+    let mut io = start_server(root.client()).await;
+    let list = rpc(&mut io, 2, "tools/list", json!({})).await;
+    let listed = list["result"]["tools"].as_array().unwrap();
+    for name in ["create_plugin", "test_plugin"] {
+        let tool = listed.iter().find(|t| t["name"] == name).unwrap();
+        let description = tool["description"].as_str().unwrap();
+        assert!(description.contains("get_plugin_schema"));
+        let (_, example) = description.split_once("Example manifest_json: ").unwrap();
+        parse_strict_plugin_str(example).expect("example must pass full host validation");
+    }
+    assert!(listed.iter().any(|t| t["name"] == "get_plugin_schema"));
+    let payload = IpcPayload::Schema {
+        json_schema: PLUGIN_JSON_SCHEMA_2020_12.into(),
+    };
+    let serve = async {
+        let (mut stream, meta, command) = receive(&listener).await;
+        assert_eq!(command, IpcCommand::GetPluginSchema);
+        reply(&mut stream, meta, payload.clone()).await;
+    };
+    let call = rpc(
+        &mut io,
+        3,
+        "tools/call",
+        json!({"name":"get_plugin_schema","arguments":{}}),
+    );
+    let ((), frame) = timeout(Duration::from_secs(5), async { tokio::join!(serve, call) })
+        .await
+        .unwrap();
+    assert_eq!(frame["result"]["structuredContent"], json!(payload));
 }
 
 #[tokio::test]
@@ -531,7 +572,7 @@ async fn every_tool_routes_over_rmcp_and_local_ipc_with_lossless_errors() {
     let mut io = start_server(root.client()).await;
     let list = rpc(&mut io, 2, "tools/list", json!({})).await;
     let listed = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(listed.len(), 23);
+    assert_eq!(listed.len(), 24);
     assert_eq!(
         listed
             .iter()
@@ -748,7 +789,7 @@ async fn stateless_mcp_without_initialize_returns_structured_tool_success() {
         "io.modelcontextprotocol/clientCapabilities":{}
     });
     let list = rpc(&mut io, 1, "tools/list", json!({"_meta":meta})).await;
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 23);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 24);
     let serve = async {
         let (mut stream, meta, command) = receive(&listener).await;
         assert_eq!(
@@ -906,4 +947,77 @@ async fn auto_wake_host_survives_proxy_shutdown() {
     fs::write(root.0.join("proxy-exited"), []).unwrap();
     wait_for(root.0.join("survived")).await;
     assert_eq!(fs::read_to_string(root.0.join("ready")).unwrap(), "true");
+}
+
+#[tokio::test]
+async fn auto_wake_reports_early_host_failure_before_the_poll_deadline() {
+    let root = Root::new();
+    let host = root.with_policy(AutoWakeConfig::Enabled {
+        binary: std::env::current_exe().unwrap(),
+        args: vec!["--invalid-host-startup-argument".into()],
+        timeout: Duration::from_secs(10),
+        poll_interval: Duration::from_secs(5),
+    });
+    let failed = timeout(Duration::from_secs(3), host.command(IpcCommand::Ping))
+        .await
+        .expect("early failure should wake the client immediately")
+        .unwrap_err();
+    assert_eq!(failed.code, ErrorCode::HostNotRunning);
+    assert!(failed.message.contains("exited"), "{failed:?}");
+    assert!(!root.0.exists());
+}
+
+#[tokio::test]
+async fn host_timeout_details_survive_the_client_deadline() {
+    let root = Root::new();
+    let listener = root.listen();
+    let client = root.client();
+    let mut expected = DomainError::new(ErrorCode::OutcomeUnknown, "host is finalizing");
+    expected.operation_id = Some("op-42".into());
+    let serve = async {
+        let (mut stream, meta, cmd) = receive(&listener).await;
+        assert!(matches!(cmd, IpcCommand::RunPlugin { .. }));
+        assert_eq!(meta.timeout_ms, Some(40));
+        sleep(Duration::from_millis(90)).await;
+        let _ = write_jsonrpc_response(
+            &mut stream,
+            &JsonRpcResponse::err(meta.request_id, expected.clone()),
+        )
+        .await;
+    };
+    let run = client.send(
+        RequestMeta {
+            request_id: "run".into(),
+            idempotency_key: None,
+            timeout_ms: Some(40),
+        },
+        IpcCommand::RunPlugin {
+            plugin_id: "wf".into(),
+            input: None,
+        },
+    );
+    let ((), result) = tokio::join!(serve, run);
+    assert_eq!(result.unwrap_err(), expected);
+}
+
+#[tokio::test]
+async fn silent_read_only_command_still_reports_timeout() {
+    let root = Root::new();
+    let listener = root.listen();
+    let client = root.client();
+    let serve = async {
+        let (_stream, _, cmd) = receive(&listener).await;
+        assert_eq!(cmd, IpcCommand::Ping);
+        sleep(Duration::from_millis(1300)).await;
+    };
+    let ping = client.send(
+        RequestMeta {
+            request_id: "read".into(),
+            idempotency_key: None,
+            timeout_ms: Some(20),
+        },
+        IpcCommand::Ping,
+    );
+    let ((), result) = tokio::join!(serve, ping);
+    assert_eq!(result.unwrap_err().code, ErrorCode::Timeout);
 }

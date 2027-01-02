@@ -2,6 +2,84 @@ use dotools_protocol::{DomainError, DomainResult, ErrorCode};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+mod launch_policy;
+pub use launch_policy::{plugin_launch_path, validate_document_path};
+#[cfg(any(target_os = "macos", test))]
+mod mac_apps;
+#[cfg(windows)]
+mod win_apps;
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn is_app_running(path: &str) -> DomainResult<bool> {
+    #[cfg(windows)]
+    {
+        Ok(win_apps::find(path)?.is_some())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(objc2::rc::autoreleasepool(|_| {
+            mac_apps::find(path).is_some()
+        }))
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+impl crate::RunningAppControl for crate::OsPlatformActions {
+    fn focus(&self, path: &str) -> DomainResult<()> {
+        #[cfg(windows)]
+        let activated = win_apps::focus(path)?;
+        #[cfg(target_os = "macos")]
+        let activated = mac_apps::focus(path);
+        if activated {
+            Ok(())
+        } else {
+            Err(DomainError::new(
+                ErrorCode::PlatformUnsupported,
+                "application closed or the OS refused foreground activation",
+            ))
+        }
+    }
+
+    fn launch_new(&self, path: &str, args: &[String]) -> DomainResult<()> {
+        #[cfg(windows)]
+        {
+            // The workflow passes the catalog-resolved executable. Windows
+            // applications may enforce their own single-instance policy.
+            std::process::Command::new(path)
+                .args(args)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| {
+                    DomainError::new(
+                        ErrorCode::Internal,
+                        format!("application launch failed: {e}"),
+                    )
+                })
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut open = std::process::Command::new("/usr/bin/open");
+            open.arg("-n").arg(path);
+            if !args.is_empty() {
+                open.arg("--args").args(args);
+            }
+            let status = open.status().map_err(|e| {
+                DomainError::new(
+                    ErrorCode::Internal,
+                    format!("application launch failed: {e}"),
+                )
+            })?;
+            if !status.success() {
+                return Err(DomainError::new(
+                    ErrorCode::PlatformUnsupported,
+                    "macOS refused to launch another instance",
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredApp {
     pub app_id: String,
@@ -17,7 +95,62 @@ pub struct DiscoveredApp {
 fn discovery_id(path: &str) -> String {
     // Two shortcuts with the same name may launch entirely different targets.
     // IDs must also work for clients without permission to see file paths.
+    #[cfg(windows)]
+    if path.to_ascii_lowercase().ends_with(".lnk")
+        && let Ok(target) = plugin_launch_path(path)
+    {
+        // Bind approval to the resolved executable even if a shortcut is edited
+        // in place. Never store the resolved path in the public ID.
+        return link_id(path, &target);
+    }
     format!("app:{}", dotools_protocol::sha256_hex(path.as_bytes()))
+}
+
+#[cfg(windows)]
+fn link_id(path: &str, target: &str) -> String {
+    format!(
+        "app:{}",
+        dotools_protocol::sha256_hex(format!("{path}\0{target}").as_bytes())
+    )
+}
+
+impl DiscoveredApp {
+    /// Names protected from automated keyword registration and used by search.
+    pub fn search_names(&self) -> Vec<String> {
+        let mut names = vec![self.name.clone()];
+        if let Some(label) = &self.localized_name
+            && label != &self.name
+        {
+            names.push(label.clone());
+        }
+        let chinese = match self.name.to_ascii_lowercase().as_str() {
+            "wechat" | "weixin" => Some("微信"),
+            "notes" => Some("备忘录"),
+            "system settings" | "system preferences" => Some("系统设置"),
+            _ => None,
+        };
+        if let Some(alias) = chinese
+            && !names.iter().any(|name| name == alias)
+        {
+            names.push(alias.to_owned());
+        }
+        names
+    }
+
+    /// Resolve the approved launch target again, without following an edited shortcut.
+    pub fn plugin_target(&self) -> DomainResult<String> {
+        let target = plugin_launch_path(&self.path)?;
+        #[cfg(windows)]
+        if self.path.to_ascii_lowercase().ends_with(".lnk")
+            && self.app_id != link_id(&self.path, &target)
+        {
+            return Err(DomainError::new(
+                ErrorCode::PermissionDenied,
+                "shortcut target changed",
+            ));
+        }
+        Ok(target)
+    }
 }
 
 /// Discovers installed desktop applications on macOS and Windows.
@@ -245,24 +378,23 @@ pub fn launch_app_native(app_id_or_path: &str, args: &[String]) -> DomainResult<
 
 /// Checks whether a visible application/window matching `app_or_title` is currently running.
 pub fn is_window_or_app_running(app_or_title: &str) -> DomainResult<bool> {
-    let needle = app_or_title.trim().to_ascii_lowercase();
+    let needle = app_or_title.trim();
     if needle.is_empty() {
         return Ok(false);
     }
     #[cfg(target_os = "macos")]
     {
-        let output = std::process::Command::new("pgrep")
-            .arg("-if")
-            .arg(&needle)
-            .output()
-            .map_err(|e| {
-                DomainError::new(ErrorCode::Internal, format!("process check failed: {e}"))
-            })?;
-        Ok(output.status.success())
+        Ok(objc2::rc::autoreleasepool(|_| {
+            mac_apps::find(needle).is_some()
+        }))
     }
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
         let output = std::process::Command::new("tasklist")
+            .creation_flags(CREATE_NO_WINDOW)
             .arg("/FO")
             .arg("CSV")
             .arg("/NH")
@@ -271,7 +403,7 @@ pub fn is_window_or_app_running(app_or_title: &str) -> DomainResult<bool> {
                 DomainError::new(ErrorCode::Internal, format!("tasklist check failed: {e}"))
             })?;
         let text = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
-        Ok(text.contains(&needle))
+        Ok(text.contains(&needle.to_ascii_lowercase()))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {

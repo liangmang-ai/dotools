@@ -81,3 +81,112 @@ fn unknown_app_never_reaches_the_approval_queue() {
     );
     assert!(service.list_pending_approvals_ui().unwrap().is_empty());
 }
+
+#[test]
+fn interpreter_and_script_targets_are_rejected_before_approval() {
+    let (service, _, _) = make_service(false);
+    let mut interpreter = manifest("app:terminal");
+    let app = DiscoveredApp {
+        app_id: "app:terminal".into(),
+        name: "Terminal".into(),
+        localized_name: None,
+        path: "/System/Applications/Utilities/Terminal.app".into(),
+        icon: None,
+    };
+    service.index_discovered_apps(&[app]).unwrap();
+    let create = |json: &str| {
+        service
+            .plugins
+            .create_plugin(MutationContext::new("client"), json, false)
+    };
+    assert!(create(&interpreter).is_err());
+    for ext in ["command", "bat", "Ps1", "lnk", "vbs", "exe", "app", "sh"] {
+        let path = std::env::temp_dir().join(format!("test.{ext}"));
+        let mut value: serde_json::Value = serde_json::from_str(&interpreter).unwrap();
+        value["action"] = serde_json::json!({"type":"open_path","path":path});
+        value["permissions"] =
+            serde_json::json!([{"kind":"open_path","allowed_roots":[std::env::temp_dir()]}]);
+        interpreter = value.to_string();
+        assert!(create(&interpreter).is_err(), "{ext}");
+    }
+    assert!(service.list_pending_approvals_ui().unwrap().is_empty());
+}
+
+#[test]
+fn application_arguments_are_part_of_the_exact_grant() {
+    let mut value: serde_json::Value = serde_json::from_str(&manifest("app:notes")).unwrap();
+    value["action"]["args"] = serde_json::json!(["two words", "a"]);
+    let parse = |v: &serde_json::Value| dotools_protocol::parse_strict_plugin_str(&v.to_string());
+    assert!(parse(&value).is_err());
+    value["permissions"][0]["allowed_args"] = serde_json::json!(["two words", "a"]);
+    assert!(parse(&value).is_ok());
+    value["action"]["args"] = serde_json::json!(["a", "two words"]);
+    assert!(parse(&value).is_err());
+}
+
+#[tokio::test]
+async fn running_app_policies_continue_to_the_next_workflow_step() {
+    for (policy, expected) in [
+        (None, Some("focus")),
+        (Some("launch_new"), Some("new")),
+        (Some("skip"), None),
+    ] {
+        let (service, desktop, notifier) = make_service(false);
+        desktop
+            .running
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let app = DiscoveredApp {
+            app_id: "app:notes".into(),
+            name: "Notes".into(),
+            localized_name: None,
+            path: if cfg!(windows) {
+                std::env::current_exe()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                "/System/Applications/Notes.app".into()
+            },
+            icon: None,
+        };
+        service
+            .index_discovered_apps(std::slice::from_ref(&app))
+            .unwrap();
+        let mut m: serde_json::Value = serde_json::from_str(&manifest(&app.app_id)).unwrap();
+        let mut launch = m.as_object_mut().unwrap().remove("action").unwrap();
+        if let Some(policy) = policy {
+            launch["if_running"] = serde_json::json!(policy);
+        }
+        m["permissions"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"kind":"notify"}));
+        m["kind"] = serde_json::json!("workflow");
+        m["workflow"] = serde_json::json!({"steps":[
+            {"id":"launch", "action":launch},
+            {"id":"continue", "action":{"type":"notify","title":"ready","body":"ok"}}
+        ]});
+        let IpcPayload::ApprovalPending { approval, .. } = service
+            .plugins
+            .create_plugin(MutationContext::new("client"), &m.to_string(), false)
+            .unwrap()
+        else {
+            panic!("approval required")
+        };
+        service
+            .decide_approval_ui(&approval.operation_id, true)
+            .unwrap();
+        let (_, outcome, _) = service
+            .run_plugin_by_id("host_ui", "quick-notes", "")
+            .await
+            .unwrap();
+        assert_eq!(outcome, ExecutionOutcome::Succeeded, "{policy:?}");
+        assert!(desktop.launched.lock().unwrap().is_empty());
+        let calls = expected
+            .map(|method| (method.to_string(), app.path))
+            .into_iter()
+            .collect::<Vec<_>>();
+        assert_eq!(*desktop.controls.lock().unwrap(), calls);
+        assert_eq!(notifier.sent.lock().unwrap().len(), 1);
+    }
+}

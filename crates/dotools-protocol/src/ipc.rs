@@ -45,6 +45,35 @@ pub struct RequestMeta {
     pub timeout_ms: Option<u64>,
 }
 
+impl RequestMeta {
+    /// Shared host deadline. With no explicit deadline the workflow executor
+    /// enforces the active revision's max_duration_ms. The IPC watchdog must
+    /// allow even the longest valid workflow time to commit its final status.
+    pub fn command_budget(&self, command: &IpcCommand) -> DomainResult<std::time::Duration> {
+        if self.request_id.trim().is_empty()
+            || self
+                .idempotency_key
+                .as_ref()
+                .is_some_and(|key| key.trim().is_empty())
+            || self
+                .timeout_ms
+                .is_some_and(|ms| !(1..=crate::MAX_WORKFLOW_DURATION_MS).contains(&ms))
+        {
+            return Err(DomainError::new(
+                ErrorCode::ValidationFailed,
+                "invalid IPC request metadata",
+            ));
+        }
+        let default = match command {
+            IpcCommand::RunPlugin { .. } => crate::MAX_WORKFLOW_DURATION_MS + 1_000,
+            _ => DEFAULT_IPC_TIMEOUT_MS,
+        };
+        Ok(std::time::Duration::from_millis(
+            self.timeout_ms.unwrap_or(default),
+        ))
+    }
+}
+
 /// Standard JSON-RPC 2.0 request frame over newline-delimited local IPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JsonRpcRequest {
@@ -519,6 +548,38 @@ pub enum IpcCommand {
 }
 
 impl IpcCommand {
+    /// Exhaustive classification shared by the host write guard and both IPC deadlines.
+    pub fn is_read_only(&self) -> bool {
+        match self {
+            Self::Ping
+            | Self::GetPluginSchema
+            | Self::GetPlugin { .. }
+            | Self::ListPlugins { .. }
+            | Self::TestPlugin { .. }
+            | Self::GetPluginLogs { .. }
+            | Self::GetOperation { .. }
+            | Self::ListPendingOperations
+            | Self::ListReminders { .. }
+            | Self::SearchItems { .. }
+            | Self::ListRecentHistory { .. }
+            | Self::ListPinnedItems
+            | Self::ClipboardRead { .. }
+            | Self::GetDiagnostics => true,
+            Self::CreatePlugin { .. }
+            | Self::UpdatePlugin { .. }
+            | Self::CommitDraft { .. }
+            | Self::TogglePlugin { .. }
+            | Self::DeletePlugin { .. }
+            | Self::RestorePlugin { .. }
+            | Self::RunPlugin { .. }
+            | Self::CancelOperation { .. }
+            | Self::CreateReminder { .. }
+            | Self::UpdateReminder { .. }
+            | Self::DeleteReminder { .. }
+            | Self::SendNotification { .. }
+            | Self::ClipboardWrite { .. } => false,
+        }
+    }
     pub fn method_name(&self) -> &'static str {
         match self {
             Self::Ping => "ping",

@@ -182,21 +182,7 @@ impl SearchIndex {
             target,
         );
         item.icon = app.icon.clone();
-        // Keep the file stem searchable even when Finder/Shell localizes the
-        // title. Some vendors also ship an English-only display name.
-        let mut aliases = vec![app.name.clone()];
-        let chinese = match app.name.to_ascii_lowercase().as_str() {
-            "wechat" | "weixin" => Some("微信"),
-            "notes" => Some("备忘录"),
-            "system settings" | "system preferences" => Some("系统设置"),
-            _ => None,
-        };
-        if let Some(alias) = chinese
-            && item.title != alias
-        {
-            aliases.push(alias.to_owned());
-        }
-        self.upsert(item, &aliases);
+        self.upsert(item, &app.search_names());
         id
     }
 
@@ -391,11 +377,11 @@ impl SearchIndex {
             }
         }
         let mut files = Vec::new();
-        for (path, terms) in &self.files.hot {
+        for (path, (terms, is_dir)) in &self.files.hot {
             if let Some(score) = query.score(terms)
                 && !paths.contains(path.as_path())
             {
-                files.push((Reverse(score), path.as_os_str()));
+                files.push((Reverse(score), path, *is_dir));
             }
         }
         if files.len() > limit {
@@ -405,7 +391,7 @@ impl SearchIndex {
         rows.extend(
             files
                 .into_iter()
-                .map(|(Reverse(score), path)| ((1, score), file_item(Path::new(path), false))),
+                .map(|(Reverse(score), path, is_dir)| ((1, score), file_item(path, is_dir))),
         );
         sort_rows(&mut rows);
         dedup(&mut rows);
@@ -432,11 +418,11 @@ impl SearchIndex {
         if !query.text.is_empty() {
             // Rank borrowed filenames, then allocate UI models for only the top K.
             let mut files = Vec::new();
-            for (path, terms) in &self.files.hot {
+            for (path, (terms, is_dir)) in &self.files.hot {
                 if let Some(score) = query.score(terms)
                     && !paths.contains(path.as_path())
                 {
-                    files.push((Reverse(score), path.as_os_str()));
+                    files.push((Reverse(score), path, *is_dir));
                 }
             }
             if files.len() > limit {
@@ -446,7 +432,7 @@ impl SearchIndex {
             rows.extend(
                 files
                     .into_iter()
-                    .map(|(Reverse(score), path)| ((1, score), file_item(Path::new(path), false))),
+                    .map(|(Reverse(score), path, is_dir)| ((1, score), file_item(path, is_dir))),
             );
         }
         sort_rows(&mut rows);

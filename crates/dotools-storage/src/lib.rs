@@ -56,6 +56,7 @@ pub trait PluginStore: Send + Sync {
     ) -> DomainResult<()>;
     fn get_approval(&self, operation_id: &str) -> DomainResult<Option<ApprovalRecord>>;
     fn list_pending_approvals(&self) -> DomainResult<Vec<ApprovalRecord>>;
+    fn url_run_approved(&self, client: &str, record: &PluginRecord) -> DomainResult<bool>;
     fn upsert_operation(&self, op: &OperationRecord) -> DomainResult<()>;
     fn get_operation(&self, operation_id: &str) -> DomainResult<Option<OperationRecord>>;
     fn list_pending_operations(
@@ -589,6 +590,11 @@ impl PluginStore for Storage {
     fn list_pending_approvals(&self) -> DomainResult<Vec<ApprovalRecord>> {
         let conn = self.lock_conn()?;
         plugins::list_pending_approvals(&conn)
+    }
+
+    fn url_run_approved(&self, client: &str, record: &PluginRecord) -> DomainResult<bool> {
+        let conn = self.lock_conn()?;
+        plugins::url_run_approved(&conn, client, record)
     }
 
     fn upsert_operation(&self, op: &OperationRecord) -> DomainResult<()> {

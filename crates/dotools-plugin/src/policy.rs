@@ -9,6 +9,10 @@ pub struct TriggerBindings {
 }
 
 impl TriggerBindings {
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.keywords.contains(&name.trim().to_lowercase())
+    }
+
     pub fn reserve_keyword(&mut self, keyword: &str) {
         let normalized = keyword.trim().to_lowercase();
         if !normalized.is_empty() {
@@ -106,6 +110,14 @@ pub(crate) fn runnable_runtime(m: &PluginManifest) -> DomainResult<()> {
 }
 
 pub(crate) fn allowed(m: &PluginManifest) -> DomainResult<()> {
+    for action in actions(m) {
+        if let ActionSpec::OpenPath { path } = action {
+            dotools_platform::apps::validate_document_path(path)?;
+            if let Ok(resolved) = std::fs::canonicalize(path) {
+                dotools_platform::apps::validate_document_path(&resolved.to_string_lossy())?;
+            }
+        }
+    }
     if m.runtime == PluginRuntime::Stdio
         || m.permissions
             .iter()

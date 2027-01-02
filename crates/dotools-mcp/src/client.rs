@@ -4,15 +4,10 @@ use dotools_platform::{
 use dotools_protocol::{
     DEFAULT_IPC_TIMEOUT_MS, DomainError, DomainResult, ErrorCode, HelloReply, HelloRequest,
     IPC_PROTOCOL_VERSION, IpcCommand, IpcParams, IpcPayload, IpcResult, JsonRpcRequest,
-    JsonRpcResponse, MAX_WORKFLOW_DURATION_MS, RequestMeta,
+    JsonRpcResponse, RequestMeta,
 };
 use std::{
-    ffi::OsString,
-    fs::{File, TryLockError},
-    io::ErrorKind,
-    path::PathBuf,
-    process::Stdio,
-    sync::Arc,
+    ffi::OsString, fs::File, io::ErrorKind, path::PathBuf, process::Stdio, sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -122,9 +117,12 @@ impl HostClient {
             })
     }
 
-    // Check for a host that already holds the lock but has not bound its
-    // socket yet. Never create, truncate or hold the host's lock during spawn.
+    // This is a hint only: the host's exclusive lock remains authoritative.
+    // Never acquire a shared lock here, even briefly, as it can cause a
+    // concurrent host's nonblocking exclusive lock to fail.
     fn host_starting(&self) -> DomainResult<bool> {
+        use std::io::Read;
+
         let lock_path = self.data_root.join("run/host.lock");
         if let Ok(meta) = lock_path.symlink_metadata()
             && !meta.is_file()
@@ -134,23 +132,47 @@ impl HostClient {
                 "invalid host lock",
             ));
         }
-        let file = match File::open(lock_path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
-            Err(_) => {
-                return Err(DomainError::new(
-                    ErrorCode::PermissionDenied,
-                    "cannot inspect host lock",
-                ));
+        let mut pid = [0u8; 16];
+        match File::open(lock_path).and_then(|mut file| file.read(&mut pid)) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            // LockFileEx denies reads of an exclusively locked region.
+            #[cfg(windows)]
+            Err(e)
+                if e.raw_os_error()
+                    == Some(windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION as i32) =>
+            {
+                Ok(true)
             }
-        };
-        match file.try_lock_shared() {
-            Ok(()) => Ok(false),
-            Err(TryLockError::WouldBlock) => Ok(true),
-            Err(TryLockError::Error(_)) => Err(DomainError::new(
-                ErrorCode::Internal,
-                "cannot check host lock",
+            #[cfg(windows)]
+            Ok(_) => Ok(false),
+            #[cfg(unix)]
+            Ok(len) => {
+                // Unix flock is advisory. The PID is written only after
+                // acquisition, cleared on release and may be stale after a crash.
+                let Some(pid) = std::str::from_utf8(&pid[..len])
+                    .ok()
+                    .and_then(|raw| raw.trim().parse::<libc::pid_t>().ok())
+                    .filter(|pid| *pid > 0)
+                else {
+                    return Ok(false);
+                };
+                // SAFETY: signal 0 checks for a live positive PID without delivering a signal.
+                Ok(unsafe { libc::kill(pid, 0) } == 0)
+            }
+            Err(_) => Err(DomainError::new(
+                ErrorCode::PermissionDenied,
+                "cannot inspect host lock",
             )),
+        }
+    }
+
+    async fn wait_for_host(&self, interval: Duration) -> DomainResult<Box<dyn Stream>> {
+        loop {
+            sleep(interval.max(Duration::from_millis(1))).await;
+            match self.open().await {
+                Err(e) if e.code == ErrorCode::HostNotRunning => continue,
+                result => return result,
+            }
         }
     }
 
@@ -173,50 +195,63 @@ impl HostClient {
             Err(e) if e.code == ErrorCode::HostNotRunning => (),
             result => return result,
         }
-        if !self.host_starting()? {
-            if !binary.is_absolute() {
-                return Err(DomainError::new(
-                    ErrorCode::ValidationFailed,
-                    "host binary path must be absolute",
-                ));
-            }
-            let mut command = Command::new(binary);
-            command
-                .args(args)
-                .env("DOTOOLS_DATA_DIR", &self.data_root)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            #[cfg(unix)]
-            // SAFETY: after fork, setsid and errno access are async-signal-safe.
-            // No allocation, logging or other runtime activity before exec.
-            unsafe {
-                command.pre_exec(|| {
-                    if libc::setsid() == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-            #[cfg(windows)]
-            {
-                use windows_sys::Win32::System::Threading::{
-                    CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
-                };
-                command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-            }
-            let mut child = command.spawn().map_err(|_| unavailable())?;
-            // Reap a short-lived launcher without tying the host's lifetime
-            // to an MCP request or the stdio proxy.
-            tokio::spawn(async move {
-                let _ = child.wait().await;
+        if self.host_starting()? {
+            return self.wait_for_host(*poll_interval).await;
+        }
+        if !binary.is_absolute() {
+            return Err(DomainError::new(
+                ErrorCode::ValidationFailed,
+                "host binary path must be absolute",
+            ));
+        }
+        let mut command = Command::new(binary);
+        command
+            .args(args)
+            .env("DOTOOLS_DATA_DIR", &self.data_root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        // SAFETY: after fork, setsid and errno access are async-signal-safe.
+        // No allocation, logging or other runtime activity before exec.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
             });
         }
-        loop {
-            sleep((*poll_interval).max(Duration::from_millis(1))).await;
-            match self.open().await {
-                Err(e) if e.code == ErrorCode::HostNotRunning => continue,
-                result => return result,
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{
+                CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
+            };
+            command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        }
+        let mut child = command.spawn().map_err(|e| {
+            DomainError::new(
+                ErrorCode::HostNotRunning,
+                format!("failed to start DoTools host: {e}"),
+            )
+        })?;
+        // Keep reaping the child if this request completes or is cancelled.
+        let exit = tokio::spawn(async move { child.wait().await });
+        let ready = self.wait_for_host(*poll_interval);
+        tokio::pin!(ready);
+        tokio::select! {
+            result = &mut ready => result,
+            status = exit => {
+                let status = status.map_err(|_| unavailable())?.map_err(|_| unavailable())?;
+                // A second launcher may lose the exclusive lock to a real host.
+                // Successful wrapper processes can also exit before it binds.
+                if !status.success() && !self.host_starting()? {
+                    return Err(DomainError::new(
+                        ErrorCode::HostNotRunning,
+                        format!("DoTools host exited before becoming ready ({status})"),
+                    ));
+                }
+                ready.await
             }
         }
     }
@@ -292,21 +327,10 @@ impl HostSession {
         meta: RequestMeta,
         command: IpcCommand,
     ) -> DomainResult<IpcPayload> {
-        let ms = meta.timeout_ms.unwrap_or(DEFAULT_IPC_TIMEOUT_MS);
-        if !(1..=MAX_WORKFLOW_DURATION_MS).contains(&ms)
-            || meta.request_id.trim().is_empty()
-            || meta
-                .idempotency_key
-                .as_ref()
-                .is_some_and(|key| key.trim().is_empty())
-        {
-            return Err(DomainError::new(
-                ErrorCode::ValidationFailed,
-                "invalid IPC request ID or timeout",
-            ));
-        }
+        // Leave the host time to deliver a structured timeout or operation ID.
+        let budget = meta.command_budget(&command)? + Duration::from_secs(1);
         let req = JsonRpcRequest::command(meta, command);
-        match exchange(&mut self.stream, &req, Duration::from_millis(ms)).await? {
+        match exchange(&mut self.stream, &req, budget).await? {
             IpcResult::Payload(payload) if matches!(&req.params, IpcParams::Command {command,..} if accepts(command, &payload)) => {
                 Ok(*payload)
             }
@@ -371,18 +395,59 @@ async fn exchange(
     req: &JsonRpcRequest,
     budget: Duration,
 ) -> DomainResult<IpcResult> {
-    timeout(budget, async {
+    let response = timeout(budget, async {
         write_jsonrpc_request(stream.get_mut(), req).await?;
-        match read_jsonrpc_response_timeout(stream, budget).await? {
-            JsonRpcResponse::Ok { id, result, .. } if id == req.id => Ok(*result),
-            JsonRpcResponse::Err { id, error, .. }
-                if id == req.id && error.code == error.data.code.to_jsonrpc_code() =>
-            {
-                Err(error.data)
-            }
-            _ => Err(mismatch()),
-        }
+        read_jsonrpc_response_timeout(stream, budget).await
     })
     .await
-    .map_err(|_| timed_out())?
+    .unwrap_or_else(|_| Err(timed_out()))
+    .map_err(|err| {
+        // Only a transport failure is ambiguous. Preserve an explicit host
+        // response (including a definitive timeout before dispatch) intact.
+        if matches!(err.code, ErrorCode::Timeout | ErrorCode::HostNotRunning)
+            && matches!(&req.params, IpcParams::Command { command, .. } if !command.is_read_only())
+        {
+            DomainError::new(
+                ErrorCode::OutcomeUnknown,
+                "Write may have taken effect. Check list_pending_operations / get_operation before retrying.",
+            )
+        } else {
+            err
+        }
+    })?;
+    match response {
+        JsonRpcResponse::Ok { id, result, .. } if id == req.id => Ok(*result),
+        JsonRpcResponse::Err { id, error, .. }
+            if id == req.id && error.code == error.data.code.to_jsonrpc_code() =>
+        {
+            Err(error.data)
+        }
+        _ => Err(mismatch()),
+    }
+}
+
+#[test]
+fn startup_probe_never_prevents_an_exclusive_host_lock() {
+    use dotools_platform::SingleInstanceLock;
+    use std::sync::Barrier;
+    let root = std::env::temp_dir().join(format!("host-probe-{}", Uuid::new_v4()));
+    let client = HostClient::new(&root, "probe", AutoWakeConfig::Disabled);
+    let gate = Barrier::new(2);
+    std::thread::scope(|scope| {
+        let probe = scope.spawn(|| {
+            gate.wait();
+            for _ in 0..300 {
+                let _ = client.host_starting().unwrap();
+            }
+        });
+        gate.wait();
+        for _ in 0..100 {
+            let lock = SingleInstanceLock::try_acquire(&root).expect("probe must not hold a lock");
+            assert!(client.host_starting().unwrap());
+            drop(lock);
+            assert!(!client.host_starting().unwrap());
+        }
+        probe.join().unwrap();
+    });
+    std::fs::remove_dir_all(root).unwrap();
 }

@@ -287,6 +287,12 @@ pub fn activate_plugin(
     let status_str = serde_json::to_string(&plan.status).map_err(ser_err)?;
     let perms_str = serde_json::to_string(&plan.approved_permissions).map_err(ser_err)?;
 
+    // Re-creation must not inherit a previous user's manual search priority
+    // or charge automatic activations to a previous owner.
+    let creating = matches!(
+        plan.audit_action.as_str(),
+        "ui_create_shortcut" | "create_plugin"
+    );
     tx.execute(
         "INSERT INTO plugins (
             id, name, kind, runtime, origin, status, locked,
@@ -294,6 +300,8 @@ pub fn activate_plugin(
             approved_permissions_json, created_by_client, created_at, updated_at
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
          ON CONFLICT(id) DO UPDATE SET
+            origin = CASE WHEN ?15 AND plugins.status = ?16 THEN ?17 ELSE plugins.origin END,
+            created_by_client = CASE WHEN ?15 AND plugins.status = ?16 THEN excluded.created_by_client ELSE plugins.created_by_client END,
             name = excluded.name,
             kind = excluded.kind,
             runtime = excluded.runtime,
@@ -318,6 +326,9 @@ pub fn activate_plugin(
             plan.actor_client_id,
             created_at_str,
             now_str,
+            creating,
+            serde_json::to_string(&PluginStatus::Deleted).map_err(ser_err)?,
+            serde_json::to_string(&plan.origin).map_err(ser_err)?,
         ],
     )
     .map_err(storage_err)?;
@@ -917,6 +928,20 @@ pub fn get_approval(conn: &Connection, operation_id: &str) -> DomainResult<Optio
     )
     .optional()
     .map_err(storage_err)
+}
+
+pub(crate) fn url_run_approved(
+    conn: &Connection,
+    client: &str,
+    record: &PluginRecord,
+) -> DomainResult<bool> {
+    let action = serde_json::to_string(&dotools_protocol::ApprovalAction::AuthorizeUrlRun)
+        .map_err(ser_err)?;
+    let approved = serde_json::to_string(&ApprovalStatus::Approved).map_err(ser_err)?;
+    conn.query_row("SELECT EXISTS(SELECT 1 FROM approvals WHERE client_id=?1 AND plugin_id=?2
+         AND base_revision=?3 AND content_hash=?4 AND action=?5 AND status=?6 AND decided_at IS NOT NULL)",
+        params![client, record.id, record.active_revision as i64,record.content_hash,action,approved], |row|row.get(0))
+        .map_err(storage_err)
 }
 
 pub fn list_pending_approvals(conn: &Connection) -> DomainResult<Vec<ApprovalRecord>> {

@@ -106,7 +106,7 @@ args = ["mcp", "--client-name", "codex", "--auto-wake"]
 1. **Create a Persistent Shortcut (`dt` → GitHub Repo)**  
    Ask your assistant:
    > *"Create a persistent DoTools shortcut with keyword `dt` named `DoTools GitHub` that opens `https://github.com/liangmang-ai/dotools`."*  
-   Close your AI client, press `Alt + Space`, type **`dt`** (or search **`dotools`** by title) and press `Enter` to open the repository in your browser. (`dotools` itself is reserved as a system keyword to prevent third-party hijacking.) See [`examples/plugins/dotools-repo/plugin.json`](./examples/plugins/dotools-repo/plugin.json).
+   Your assistant can call `get_plugin_schema` or read `dotools://schema/plugin` for the manifest format, then use `test_plugin` before `create_plugin`. Close your AI client, press `Alt + Space`, type **`dt`** (or search **`dotools`** by title) and press `Enter` to open the repository in your browser. (`dotools` itself is reserved as a system keyword to prevent third-party hijacking.) See [`examples/plugins/dotools-repo/plugin.json`](./examples/plugins/dotools-repo/plugin.json).
 
 2. **Create a Scheduled Local Reminder**  
    Ask your assistant:
@@ -141,7 +141,7 @@ dotools plugin pack ./my-shortcut --out ./my-shortcut.bundle.json
 |---|:---:|:---:|:---:|---|
 | Native GPUI launcher, tray, event-driven hotkey & CJK IME | Available | Verified | CI builds; desktop feedback welcome | Win32 `ShowWindow` hide/restore on Windows |
 | App & Desktop file search, recent history & instant calculator | Available | ✅ | ✅ | Spotlight / Windows Search bridges planned in M2 |
-| Local authoritative MCP (`4 Resources + 23 Tools`) | Available | ✅ | ✅ | 11 portable MCP tests run on both OSes |
+| Local authoritative MCP (`4 Resources + 24 Tools`) | Available | ✅ | ✅ | 11 portable MCP tests run on both OSes |
 | L1 shortcuts, declarative workflows & native approval UI | Available | ✅ | ✅ | Zero-side-effect `test_plugin` + immutable snapshots |
 | Local reminders (`jiff` IANA TZDB/DST) | Available | ✅ | ✅ | Polled every 5s while host runs; OS offline schedule in M2 |
 | Clipboard history (opt-in, sensitive marker filtering) | Available | ✅ | ✅ | Source-app attribution is best-effort |

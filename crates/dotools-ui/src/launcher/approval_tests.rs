@@ -189,6 +189,35 @@ fn shortcut(keyword: &str, url: &str) -> String {
 }
 
 #[gpui::test]
+async fn auto_created_shortcut_can_be_undone_from_the_banner(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let service = view.read_with(cx, |view, _| view.service.clone());
+    service
+        .dispatch_ipc_command(
+            "agent",
+            &RequestMeta {
+                request_id: "create".into(),
+                idempotency_key: None,
+                timeout_ms: None,
+            },
+            IpcCommand::CreatePlugin {
+                manifest_json: shortcut("docs-added", "https://example.org"),
+                as_draft: false,
+            },
+        )
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    assert!(!service.search_local("docs-added", 5).unwrap().is_empty());
+    let undo = cx.debug_bounds("undo-shortcut").unwrap();
+    cx.simulate_click(undo.center(), Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("undo-shortcut").is_none());
+    assert!(service.search_local("docs-added", 5).unwrap().is_empty());
+    assert!(service.undo_auto_shortcut_ui("approval-review", 1).is_err());
+}
+
+#[gpui::test]
 async fn same_version_approval_shows_old_and_new_targets_and_keywords(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx);
     let service = view.read_with(cx, |view, _| view.service.clone());

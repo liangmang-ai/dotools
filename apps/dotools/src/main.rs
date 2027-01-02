@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use clap::{Parser, Subcommand, ValueEnum};
 use dotools_core::{AppService, ipc::serve_local_ipc};
 use dotools_mcp::{AutoWakeConfig, HostClient, run_stdio_server};
@@ -148,9 +150,37 @@ fn build_auto_wake(enabled: bool, headless: bool, data_dir: &Path) -> AutoWakeCo
     }
 }
 
+#[cfg(windows)]
+fn attach_cli_console() {
+    use windows_sys::Win32::System::{
+        Console::{ATTACH_PARENT_PROCESS, AttachConsole},
+        Threading::{GetStartupInfoW, STARTF_USESTDHANDLES, STARTUPINFOW},
+    };
+    let mut startup = STARTUPINFOW::default();
+    // SAFETY: the output buffer is a writable STARTUPINFOW with the expected layout.
+    unsafe { GetStartupInfoW(&mut startup) };
+    if startup.dwFlags & STARTF_USESTDHANDLES == 0 {
+        // SAFETY: use only the calling shell's existing console. An MCP client
+        // with inherited pipes or a detached host with null handles skips this.
+        unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    }
+}
+
 fn main() -> ExitCode {
+    let parsed = Cli::try_parse();
+    #[cfg(windows)]
+    if !matches!(
+        &parsed,
+        Ok(Cli {
+            headless: false,
+            command: None,
+            ..
+        })
+    ) {
+        attach_cli_console();
+    }
     init_stderr_logging();
-    let cli = Cli::parse();
+    let cli = parsed.unwrap_or_else(|err| err.exit());
     let data_dir = resolve_data_dir(cli.data_dir);
 
     let rt = match tokio::runtime::Builder::new_multi_thread()

@@ -3,13 +3,14 @@ use crate::plugin::{
     ActionSpec, CURRENT_API_VERSION, CURRENT_SCHEMA_VERSION, MAX_RETRY_ATTEMPTS, Permission,
     PluginManifest, PluginRuntime, StepCondition, StepErrorPolicy, TriggerSpec,
 };
+use jsonschema::{ValidationError, error::ValidationErrorKind};
 use regex::Regex;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 use url::Url;
 
 pub const MAX_PLUGIN_JSON_BYTES: usize = 256 * 1024;
@@ -84,7 +85,7 @@ pub const PLUGIN_JSON_SCHEMA_2020_12: &str = r##"{
           "required": ["type", "keywords"],
           "properties": {
             "type": { "const": "keyword" },
-            "keywords": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }
+            "keywords": { "type": "array", "minItems": 1, "maxItems": 16, "items": { "type": "string", "minLength": 1, "maxLength": 64 } }
           }
         },
         {
@@ -93,7 +94,7 @@ pub const PLUGIN_JSON_SCHEMA_2020_12: &str = r##"{
           "required": ["type", "keywords"],
           "properties": {
             "type": { "const": "prefix" },
-            "keywords": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } },
+            "keywords": { "type": "array", "minItems": 1, "maxItems": 16, "items": { "type": "string", "minLength": 1, "maxLength": 64 } },
             "placeholder": { "type": "string" }
           }
         },
@@ -152,7 +153,8 @@ pub const PLUGIN_JSON_SCHEMA_2020_12: &str = r##"{
           "required": ["kind"],
           "properties": {
             "kind": { "const": "launch_app" },
-            "allowed_apps": { "type": "array", "items": { "type": "string", "minLength": 1 } }
+            "allowed_apps": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+            "allowed_args": { "type": "array", "items": { "type": "string" } }
           }
         },
         { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "notify" } } },
@@ -388,14 +390,59 @@ pub const PLUGIN_JSON_SCHEMA_2020_12: &str = r##"{
   }
 }"##;
 
-static COMPILED_SCHEMA: OnceLock<jsonschema::Validator> = OnceLock::new();
+static SCHEMA: LazyLock<Value> = LazyLock::new(|| {
+    serde_json::from_str(PLUGIN_JSON_SCHEMA_2020_12).expect("valid embedded schema")
+});
+static COMPILED_SCHEMA: LazyLock<jsonschema::Validator> =
+    LazyLock::new(|| jsonschema::draft202012::new(&SCHEMA).expect("valid draft2020-12 validator"));
 
-fn validator() -> &'static jsonschema::Validator {
-    COMPILED_SCHEMA.get_or_init(|| {
-        let schema_val: Value =
-            serde_json::from_str(PLUGIN_JSON_SCHEMA_2020_12).expect("valid embedded schema");
-        jsonschema::draft202012::new(&schema_val).expect("valid draft2020-12 validator")
-    })
+fn schema_issue(error: &ValidationError<'_>) -> ValidationIssue {
+    let mut path = error.instance_path().to_string();
+    if let ValidationErrorKind::Required {
+        property: Value::String(field),
+    } = error.kind()
+    {
+        path.push('/');
+        path.push_str(field);
+    }
+    ValidationIssue::new(
+        path,
+        "schema_violation",
+        error.masked().to_string(),
+        Some(
+            "Use get_plugin_schema or dotools://schema/plugin for exact field constraints.".into(),
+        ),
+    )
+}
+
+// Resolve the discriminator from the same schema the host serves. Reporting every
+// failing branch would suggest contradictory fields from unrelated variants.
+fn variant_issues(error: &ValidationError<'_>) -> Option<Vec<ValidationIssue>> {
+    let ValidationErrorKind::OneOfNotValid { context } = error.kind() else {
+        return None;
+    };
+    let variants = SCHEMA.pointer(error.schema_path().as_str())?.as_array()?;
+    let tag = ["type", "kind"].into_iter().find(|field| {
+        variants
+            .iter()
+            .all(|variant| variant["properties"][*field]["const"].is_string())
+    })?;
+    let names: Vec<_> = variants
+        .iter()
+        .filter_map(|v| v["properties"][tag]["const"].as_str())
+        .collect();
+    if let Some(index) = names.iter().position(|&name| error.instance()[tag] == name) {
+        let details = context.get(index).filter(|details| !details.is_empty())?;
+        return Some(details.iter().map(schema_issue).collect());
+    }
+    Some(vec![ValidationIssue::new(
+        format!("{}/{tag}", error.instance_path()),
+        "schema_violation",
+        format!("Expected {tag} to be one of {}", names.join(", ")),
+        Some(
+            "Use get_plugin_schema or dotools://schema/plugin to check the required fields.".into(),
+        ),
+    )])
 }
 
 /// Custom recursive JSON deserializer enforcing max nesting depth and rejecting duplicate object keys.
@@ -609,16 +656,9 @@ pub fn parse_strict_plugin_str(text: &str) -> DomainResult<PluginManifest> {
         )
     })?;
 
-    let schema_errors: Vec<ValidationIssue> = validator()
+    let schema_errors: Vec<ValidationIssue> = COMPILED_SCHEMA
         .iter_errors(&value)
-        .map(|err| {
-            ValidationIssue::new(
-                err.instance_path().to_string(),
-                "schema_violation",
-                err.to_string(),
-                Some("Check dotools://schema/plugin for exact field constraints.".into()),
-            )
-        })
+        .flat_map(|err| variant_issues(&err).unwrap_or_else(|| vec![schema_issue(&err)]))
         .collect();
     if !schema_errors.is_empty() {
         return Err(DomainError::validation(
@@ -666,8 +706,9 @@ pub fn derive_action_permissions(action: &ActionSpec) -> Vec<Permission> {
         ActionSpec::OpenPath { path } => vec![Permission::OpenPath {
             allowed_roots: vec![path.clone()],
         }],
-        ActionSpec::LaunchApp { app_id, .. } => vec![Permission::LaunchApp {
+        ActionSpec::LaunchApp { app_id, args, .. } => vec![Permission::LaunchApp {
             allowed_apps: vec![app_id.clone()],
+            allowed_args: args.clone(),
         }],
         ActionSpec::WaitWindow { .. } => vec![Permission::WindowInspect],
         ActionSpec::Notify { .. } => vec![Permission::Notify],
@@ -736,19 +777,17 @@ pub fn permissions_cover_action(
                 ));
             }
         }
-        ActionSpec::LaunchApp { app_id, .. } => {
+        ActionSpec::LaunchApp { app_id, args, .. } => {
             let ok = declared.iter().any(|p| match p {
-                Permission::LaunchApp { allowed_apps } => {
-                    !allowed_apps.is_empty()
-                        && allowed_apps
-                            .iter()
-                            .any(|a| a == app_id || a.eq_ignore_ascii_case(app_id))
-                }
+                Permission::LaunchApp {
+                    allowed_apps,
+                    allowed_args,
+                } => allowed_args == args && allowed_apps.contains(app_id),
                 _ => false,
             });
             if !ok {
                 return Err(format!(
-                    "missing permission `launch_app` allowing `{app_id}`"
+                    "missing permission `launch_app` allowing `{app_id}` with these exact arguments"
                 ));
             }
         }
@@ -898,6 +937,36 @@ pub fn validate_manifest(manifest: &PluginManifest) -> DomainResult<()> {
         },
     }
 
+    // Alias metadata and prefixes reserve the same names as keywords.
+    let bindings = manifest
+        .triggers
+        .iter()
+        .filter_map(|trigger| match trigger {
+            TriggerSpec::Keyword { keywords } | TriggerSpec::Prefix { keywords, .. } => {
+                Some(keywords)
+            }
+            _ => None,
+        })
+        .flatten()
+        .map(String::as_str)
+        .chain(
+            ["alias", "aliases"]
+                .into_iter()
+                .filter_map(|key| manifest.metadata.get(key))
+                .flat_map(|value| value.split(','))
+                .filter(|name| !name.trim().is_empty()),
+        );
+    if bindings
+        .enumerate()
+        .any(|(index, key)| index >= 16 || key.chars().count() > 64)
+    {
+        issues.push(ValidationIssue::new(
+            "/triggers",
+            "keyword_limit",
+            "at most 16 keywords, prefixes and aliases combined, each at most 64 characters",
+            Some("Reduce the total across triggers, metadata.alias and metadata.aliases.".into()),
+        ));
+    }
     for (idx, trigger) in manifest.triggers.iter().enumerate() {
         let base = format!("/triggers/{idx}");
         match trigger {
@@ -1156,8 +1225,16 @@ fn validate_action(
         ActionSpec::OpenPath { path } => {
             validate_safe_target_path(&format!("{base}/path"), path, issues);
         }
-        ActionSpec::LaunchApp { app_id, .. } => {
-            if app_id.trim().is_empty() || app_id.contains('\0') {
+        ActionSpec::LaunchApp { app_id, args, .. } => {
+            if args.iter().any(|arg| arg.chars().any(char::is_control)) {
+                issues.push(ValidationIssue::new(
+                    format!("{base}/args"),
+                    "unsafe_arguments",
+                    "launch arguments may not contain control characters",
+                    None,
+                ));
+            }
+            if app_id.trim().is_empty() || app_id.chars().any(char::is_control) {
                 issues.push(ValidationIssue::new(
                     format!("{base}/app_id"),
                     "empty_app_id",
@@ -1254,6 +1331,14 @@ fn validate_action(
 fn validate_url_syntax_and_scheme(path: &str, raw: &str, issues: &mut Vec<ValidationIssue>) {
     match Url::parse(raw) {
         Ok(parsed) => {
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                issues.push(ValidationIssue::new(
+                    path,
+                    "url_credentials",
+                    "URLs with user information are not permitted",
+                    Some("Remove credentials from the URL.".into()),
+                ));
+            }
             let scheme = parsed.scheme().to_ascii_lowercase();
             let allowed_syntax = matches!(scheme.as_str(), "https" | "http")
                 || (scheme.len() >= 2
