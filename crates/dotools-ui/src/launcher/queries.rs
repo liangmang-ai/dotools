@@ -122,6 +122,8 @@ impl LauncherWindow {
                     return;
                 }
                 view.queries.pending = false;
+                // Do not leave a menu open on a replaced or reordered result.
+                view.item_menu = None;
                 match result {
                     Ok(Results::HomeGrid { recent, pinned }) => {
                         view.home_recent = recent;

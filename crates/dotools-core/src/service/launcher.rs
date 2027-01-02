@@ -9,7 +9,6 @@ use dotools_protocol::{
 const HOTKEY_SETTING: &str = "launcher.hotkey";
 const LOGIN_PROMPT_DISMISSED: &str = "launcher.dismissed-login-prompt";
 const THEME_MODE_SETTING: &str = "launcher.theme-mode";
-const SHOW_RECENT_ON_HOME_SETTING: &str = "launcher.show-recent-on-home";
 
 fn synthesize_home_item(
     id: ItemId,
@@ -77,23 +76,6 @@ impl AppService {
     /// Persists the launcher theme mode preference.
     pub fn set_launcher_theme_mode_ui(&self, mode: &str) -> DomainResult<()> {
         self.storage.set_host_setting(THEME_MODE_SETTING, mode)
-    }
-
-    /// Reports whether the "最近使用" section is shown on the empty-state launcher home grid.
-    pub fn show_recent_on_home_ui(&self) -> DomainResult<bool> {
-        Ok(self
-            .storage
-            .get_host_setting(SHOW_RECENT_ON_HOME_SETTING)?
-            .map(|raw| raw != "false")
-            .unwrap_or(true))
-    }
-
-    /// Persists whether the "最近使用" section is shown on the empty-state launcher home grid.
-    pub fn set_show_recent_on_home_ui(&self, show: bool) -> DomainResult<()> {
-        self.storage.set_host_setting(
-            SHOW_RECENT_ON_HOME_SETTING,
-            if show { "true" } else { "false" },
-        )
     }
 
     /// Returns a complete, policy-filtered `(recent, pinned)` snapshot for the empty-state

@@ -249,7 +249,7 @@ fn backspace_then_escape_clears_the_query_before_hiding(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
-fn blur_hides_the_window_except_during_composition_or_when_pinned(cx: &mut TestAppContext) {
+fn blur_hides_the_window_except_during_composition(cx: &mut TestAppContext) {
     let (launcher, cx) = setup(cx);
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
@@ -260,13 +260,6 @@ fn blur_hides_the_window_except_during_composition_or_when_pinned(cx: &mut TestA
         launcher.update(cx, |view, cx| view.on_window_shown(window, cx));
     });
     cx.run_until_parked();
-    let pin = cx.debug_bounds("pin-window").unwrap().center();
-    cx.simulate_click(pin, Default::default());
-    cx.deactivate_window();
-    assert!(launcher.read_with(cx, |view, _| view.is_visible()));
-    cx.update(|window, _| window.activate_window());
-    cx.run_until_parked();
-    cx.simulate_click(pin, Default::default());
     launcher.update(cx, |view, cx| {
         view.search_input.update(cx, |input, _| {
             input
@@ -279,14 +272,12 @@ fn blur_hides_the_window_except_during_composition_or_when_pinned(cx: &mut TestA
 }
 
 #[gpui::test]
-fn toggle_raises_an_inactive_pinned_window_then_hides_it_once_active(cx: &mut TestAppContext) {
+fn toggle_raises_a_hidden_window_then_hides_it_once_active(cx: &mut TestAppContext) {
     let (launcher, cx) = setup(cx);
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
-    let pin = cx.debug_bounds("pin-window").unwrap().center();
-    cx.simulate_click(pin, Default::default());
     cx.deactivate_window();
-    assert!(launcher.read_with(cx, |view, _| view.is_visible()));
+    assert!(!launcher.read_with(cx, |view, _| view.is_visible()));
     assert!(!cx.update(|window, _| window.is_window_active()));
     let toggle = |cx: &mut VisualTestContext| {
         cx.update(|window, cx| {
@@ -368,7 +359,7 @@ fn a_matching_foreground_window_does_not_authorize_synthetic_input() {
 }
 
 #[gpui::test]
-fn pinned_success_and_failed_activation_keep_the_window_open(cx: &mut TestAppContext) {
+fn failed_activation_keeps_the_window_open(cx: &mut TestAppContext) {
     let (launcher, cx) = setup(cx);
     launcher.read_with(cx, |view, _| {
         view.service
@@ -383,20 +374,8 @@ fn pinned_success_and_failed_activation_keep_the_window_open(cx: &mut TestAppCon
     });
     cx.simulate_input("edit");
     settle_query(cx);
-    let pin = cx.debug_bounds("pin-window").unwrap().center();
-    cx.simulate_click(pin, Default::default());
-    cx.simulate_keystrokes("enter");
-    wait_for(&launcher, cx, |view| {
-        view.state
-            .status_message
-            .as_deref()
-            .is_some_and(|s| s.starts_with("已启动"))
-    });
-    assert!(launcher.read_with(cx, |view, _| view.is_visible()));
-
-    cx.simulate_click(pin, Default::default());
+    assert!(cx.debug_bounds("pin-window").is_none());
     launcher.update(cx, |view, _| {
-        assert!(!view.window_pinned);
         view.state.items[0].primary_action = dotools_protocol::ActionSpec::RunPlugin {
             plugin_id: "missing".into(),
             input: None,
@@ -652,7 +631,6 @@ async fn service_updates_pins_and_history_without_a_manual_refresh(cx: &mut Test
 fn held_enter_repeated_submits_and_double_clicks_do_not_relaunch(cx: &mut TestAppContext) {
     let (launcher, cx) = setup(cx);
     launcher.update(cx, |view, _| {
-        view.window_pinned = true;
         view.service
             .index_discovered_apps(&[DiscoveredApp {
                 app_id: "Note".into(),
@@ -674,6 +652,12 @@ fn held_enter_repeated_submits_and_double_clicks_do_not_relaunch(cx: &mut TestAp
     cx.simulate_keystrokes("enter enter enter");
     wait_for(&launcher, cx, |v| v.activating.is_empty());
     cx.read(|app| assert_eq!(app.global::<Fixture>().launches.try_iter().count(), 1));
+    assert!(!launcher.read_with(cx, |view, _| view.is_visible()));
+    cx.update(|window, cx| {
+        launcher.update(cx, |view, cx| view.on_window_shown(window, cx));
+    });
+    cx.simulate_input("note");
+    settle_query(cx);
     let position = cx.debug_bounds("search-row-0").unwrap().center();
     cx.simulate_click(position, Default::default());
     wait_for(&launcher, cx, |v| v.activating.is_empty());
@@ -736,7 +720,7 @@ fn old_calculator_pins_are_excluded_when_reloading_the_index(cx: &mut TestAppCon
 }
 
 #[gpui::test]
-fn invalid_form_and_long_status_keep_localized_keys_visible(cx: &mut TestAppContext) {
+fn invalid_form_and_long_search_feedback_fit_the_window(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx);
     view.update(cx, |v, cx| {
         v.switch_view(LauncherView::QuickShortcutForm, cx)
@@ -757,19 +741,10 @@ fn invalid_form_and_long_status_keep_localized_keys_visible(cx: &mut TestAppCont
         cx.notify();
     });
     cx.run_until_parked();
-    let footer = cx.debug_bounds("status-bar").unwrap();
-    let message = cx.debug_bounds("footer-message").unwrap();
-    let keys = cx.debug_bounds("footer-keys").unwrap();
-    assert!(message.right() <= keys.left());
-    assert!(keys.right() <= footer.right() && keys.bottom() <= footer.bottom());
-    assert!(footer.bottom() <= px(480.));
-    let expected = if cfg!(target_os = "macos") {
-        "⌘1"
-    } else {
-        "Ctrl+1"
-    };
-    assert_eq!(crate::labels::quick_key("1"), expected);
-    assert!(crate::labels::footer(LauncherView::Search).contains(expected));
+    assert!(cx.debug_bounds("status-bar").is_none());
+    assert!(cx.debug_bounds("footer-keys").is_none());
+    let message = cx.debug_bounds("search-feedback").unwrap();
+    assert!(message.right() <= px(720.) && message.bottom() <= px(480.));
 }
 
 #[gpui::test]

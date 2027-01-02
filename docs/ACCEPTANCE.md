@@ -4,8 +4,8 @@
 
 | 编号 | 自动化测试函数 | 验收缺口 |
 | --- | --- | --- |
-| S01 | `toggle_raises_an_inactive_pinned_window_then_hides_it_once_active` `hotkey_forwarding_latency_sample` <a id="s01"></a> | 双平台实测热键到首帧及输入可用延迟 |
-| S02 | `ime_composition_blocks_enter_and_esc_clears_composition_first` `blur_hides_the_window_except_during_composition_or_when_pinned` <a id="s02"></a> | 实机逐项确认输入法候选框跟随、组合态和七项规则 |
+| S01 | `toggle_raises_a_hidden_window_then_hides_it_once_active` `hotkey_forwarding_latency_sample` <a id="s01"></a> | 双平台实测热键到首帧及输入可用延迟 |
+| S02 | `ime_composition_blocks_enter_and_esc_clears_composition_first` `blur_hides_the_window_except_during_composition` <a id="s02"></a> | 实机逐项确认输入法候选框跟随、组合态和七项规则 |
 | S03 | `centers_in_the_target_work_area_including_negative_monitor_origins` `centers_appkit_points_without_double_scaling_and_fits_small_displays` <a id="s03"></a> | 双屏负坐标、跨屏移动与 100–200% 混合缩放 |
 | S04 | `s04_scan_to_search_uses_display_name_and_original_stem` `s04_dispatched_application_only_enters_recents_after_success` <a id="s04"></a> | 在安装微信的桌面确认 wx 实际启动或聚焦 |
 | S05 | `s05_custom_directory_pinyin_and_system_fusion` <a id="s05"></a> | 系统索引提供方及桌面异步结果融合 |

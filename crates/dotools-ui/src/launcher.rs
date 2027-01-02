@@ -75,7 +75,6 @@ pub struct LauncherWindow {
     search_input: Entity<SearchInputView>,
     _input_sub: Subscription,
     _activation_sub: Subscription,
-    window_pinned: bool,
     activation_epoch: u64,
     view_generation: u64,
     activating: HashSet<dotools_protocol::ItemId>,
@@ -84,14 +83,13 @@ pub struct LauncherWindow {
     home_pinned: Vec<SearchItem>,
     home_scroll: gpui::ScrollHandle,
     nav_menu_open: bool,
-    recent_expanded: bool,
-    show_recent_on_home: bool,
+    item_menu: Option<(gpui::Point<gpui::Pixels>, SearchItem)>,
+    search_feedback: Option<(String, gpui::Task<()>)>,
     icon_cache: icons::IconMemoryCache,
     #[cfg(target_os = "macos")]
     icon_cache_fd: Option<Arc<std::os::fd::OwnedFd>>,
     pending_icon_paths: HashMap<String, u64>,
     pin_busy_ids: HashSet<dotools_protocol::ItemId>,
-    recent_pref_writing: bool,
     theme_pref_writing: bool,
     #[allow(dead_code)]
     last_applied_height: f32,
@@ -124,12 +122,8 @@ impl LauncherWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search_input = cx.new(|input_cx| {
-            SearchInputView::new(
-                "搜索应用、文件、快捷指令、算式 (=1+1) 或输入指令…",
-                input_cx,
-            )
-        });
+        let search_input =
+            cx.new(|input_cx| SearchInputView::new("搜索应用、文件、快捷指令...", input_cx));
         // Subscribe asynchronously via GPUI EventEmitter instead of synchronous parent re-entry
         let input_sub = cx.subscribe(&search_input, |this, _input, ev: &InputChanged, cx| {
             this.on_query_updated(&ev.0, cx);
@@ -153,7 +147,6 @@ impl LauncherWindow {
             .flatten()
             .map(|raw| crate::theme::LauncherThemeMode::parse(&raw))
             .unwrap_or_default();
-        let show_recent_on_home = service.show_recent_on_home_ui().unwrap_or(true);
         #[cfg(target_os = "macos")]
         let icon_cache_fd = icons::open_icon_cache_dir_fd(&service.cache_dir_ui()).map(Arc::new);
         search_input.update(cx, |inp, _| inp.set_theme_mode(theme_mode));
@@ -216,7 +209,6 @@ impl LauncherWindow {
             search_input,
             _input_sub: input_sub,
             _activation_sub: activation_sub,
-            window_pinned: false,
             activation_epoch: 0,
             view_generation: 0,
             activating: HashSet::new(),
@@ -225,14 +217,13 @@ impl LauncherWindow {
             home_pinned: Vec::new(),
             home_scroll: gpui::ScrollHandle::new(),
             nav_menu_open: false,
-            recent_expanded: false,
-            show_recent_on_home,
+            item_menu: None,
+            search_feedback: None,
             icon_cache: icons::IconMemoryCache::default(),
             #[cfg(target_os = "macos")]
             icon_cache_fd,
             pending_icon_paths: HashMap::new(),
             pin_busy_ids: HashSet::new(),
-            recent_pref_writing: false,
             theme_pref_writing: false,
             last_applied_height: 480.0,
             #[cfg(test)]
@@ -288,14 +279,13 @@ impl LauncherWindow {
         self.update_approval_badge(cx);
         self.mcp.guard = self.service.mcp_write_guard();
 
-        if !was_visible && !self.window_pinned {
+        if !was_visible {
             // Issue #134: Clean reopen reset — land on a fresh Search home screen without stale
             // query text, leftover `Launched ...` status, or an unsubmitted shortcut form.
             self.queries.cancel();
             self.navigation.clear();
             self.pending_removal = None;
             self.nav_menu_open = false;
-            self.recent_expanded = false;
             self.reminder_page.editor = None;
             self.activation_epoch = self.activation_epoch.wrapping_add(1);
             self.view_generation = self.view_generation.wrapping_add(1);
@@ -317,7 +307,7 @@ impl LauncherWindow {
     }
 
     fn auto_hide(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.is_visible() && !self.window_pinned && !self.search_input.read(cx).is_composing() {
+        if self.is_visible() && !self.search_input.read(cx).is_composing() {
             self.on_window_hidden(cx);
             crate::hide_native_window(window, cx);
         }
@@ -328,6 +318,8 @@ impl LauncherWindow {
         self.navigation.clear();
         self.pending_removal = None;
         self.nav_menu_open = false;
+        self.item_menu = None;
+        self.search_feedback = None;
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
         self.view_generation = self.view_generation.wrapping_add(1);
         self.state.on_hide(Instant::now());
@@ -368,6 +360,11 @@ impl LauncherWindow {
         self.pending_removal = None;
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
         self.state.on_query_changed();
+        if self.state.view == LauncherView::Search {
+            self.state.status_message = None;
+            self.search_feedback = None;
+            self.item_menu = None;
+        }
         if self.state.view == LauncherView::Reminders
             && let Some(editor) = self.reminder_page.editor.as_mut()
         {
@@ -451,6 +448,8 @@ impl LauncherWindow {
         self.navigation.clear();
         self.pending_removal = None;
         self.nav_menu_open = false;
+        self.item_menu = None;
+        self.search_feedback = None;
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
         self.view_generation = self.view_generation.wrapping_add(1);
         if self.state.view != view {
@@ -537,6 +536,12 @@ impl LauncherWindow {
             return;
         }
 
+        if self.item_menu.take().is_some() {
+            cx.notify();
+            if matches!(key, "escape" | "enter") {
+                return;
+            }
+        }
         if key == "tab" && mods.control {
             self.move_tab(mods.shift, cx);
             return;
@@ -706,21 +711,16 @@ impl Render for LauncherWindow {
             self.search_input
                 .update(cx, |inp, _| inp.set_theme_mode(mode));
         }
-        let is_home_grid = self.is_home_grid_active(cx);
+        self.update_search_feedback(cx);
         #[cfg(not(test))]
         {
-            let desired = self.desired_window_height(is_home_grid);
+            let desired = self.desired_window_height(self.is_home_grid_active(cx));
             if (desired - self.last_applied_height).abs() >= 1.0 {
                 self.last_applied_height = desired;
                 window.resize(gpui::size(px(720.0), px(desired)));
             }
         }
 
-        let status_text = self
-            .state
-            .status_message
-            .clone()
-            .unwrap_or_else(|| "DoTools · 纯本地 Rust 原生引擎".into());
         let show_nav_drawer = self.nav_menu_open || self.state.view != LauncherView::Search;
 
         // Only the editor tracks focus. A focusable wrapper would take it on
@@ -814,58 +814,50 @@ impl Render for LauncherWindow {
                     }
                 }
             })
-            .child(
-                // Footer status bar
-                div()
-                    .debug_selector(|| "status-bar".into())
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .px(px(14.0))
-                    .py(px(6.0))
-                    .border_t_1()
-                    .border_color(rgb(self.theme.border))
-                    .bg(rgb(self.theme.footer))
-                    .when(self.state.view == LauncherView::Search, |footer| {
-                        footer.child(
+            .when(self.state.view != LauncherView::Search, |root| {
+                root.child(
+                    div()
+                        .debug_selector(|| "status-bar".into())
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .px(px(14.0))
+                        .py(px(6.0))
+                        .border_t_1()
+                        .border_color(rgb(self.theme.border))
+                        .bg(rgb(self.theme.footer))
+                        .child(
                             div()
-                                .flex_shrink_0()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .text_xs()
-                                .text_color(rgb(self.theme.accent))
-                                .child(format!("本页 {} 条", self.state.items.len())),
+                                .text_color(rgb(self.theme.secondary))
+                                .debug_selector(|| "footer-message".into())
+                                .child(single_line(
+                                    self.state.status_message.as_deref().unwrap_or_default(),
+                                )),
                         )
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(rgb(self.theme.secondary))
-                            .debug_selector(|| "footer-message".into())
-                            .child(single_line(&status_text)),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(|| "footer-keys".into())
-                            .flex_shrink_0()
-                            .max_w(gpui::relative(0.68))
-                            .truncate()
-                            .text_xs()
-                            .text_color(rgb(self.theme.secondary))
-                            .child(if self.pending_removal.is_some() {
-                                "Ctrl+回车 确认 · Esc 返回".into()
-                            } else if self.navigation.review.is_some() {
-                                "Ctrl+回车 批准 · Ctrl+Shift+回车 拒绝 · Esc 返回".into()
-                            } else if self.state.view == LauncherView::Search {
-                                home_grid::footer_shortcut_hint(is_home_grid)
-                            } else {
-                                labels::footer(self.state.view)
-                            }),
-                    ),
-            )
+                        .child(
+                            div()
+                                .debug_selector(|| "footer-keys".into())
+                                .flex_shrink_0()
+                                .max_w(gpui::relative(0.68))
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgb(self.theme.secondary))
+                                .child(if self.pending_removal.is_some() {
+                                    "Ctrl+回车 确认 · Esc 返回".into()
+                                } else if self.navigation.review.is_some() {
+                                    "Ctrl+回车 批准 · Ctrl+Shift+回车 拒绝 · Esc 返回".into()
+                                } else {
+                                    labels::footer(self.state.view)
+                                }),
+                        ),
+                )
+            })
     }
 }
 

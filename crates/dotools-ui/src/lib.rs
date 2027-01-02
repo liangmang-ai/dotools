@@ -228,8 +228,7 @@ fn handle_launcher_event(
     win: &mut gpui::Window,
     cx: &mut gpui::Context<LauncherWindow>,
 ) {
-    // Pinning, IME composition and an OS-level hide can leave the view marked
-    // visible after the launcher loses activation. Raise it on the first press.
+    // A native hide can precede the activation callback. Raise an inactive window.
     if event == ShellEvent::Toggle && view.is_visible() && win.is_window_active() {
         view.on_window_hidden(cx);
         hide_native_window(win, cx);

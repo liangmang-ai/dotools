@@ -16,7 +16,7 @@ fn scroll_to_end(cx: &mut VisualTestContext, panel: &'static str) {
 }
 
 #[gpui::test]
-fn keyboard_selection_and_actions_stay_visible_above_the_footer(cx: &mut TestAppContext) {
+fn keyboard_selection_and_actions_stay_visible_without_footer(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx);
     let apps: Vec<_> = (1..=9)
         .map(|i| DiscoveredApp {
@@ -36,13 +36,12 @@ fn keyboard_selection_and_actions_stay_visible_above_the_footer(cx: &mut TestApp
     view.read_with(cx, |view, _| assert_eq!(view.state.selected_index, 8));
     let last = cx.debug_bounds("search-row-8").unwrap();
     let actions = cx.debug_bounds("search-actions").unwrap();
-    let footer = cx.debug_bounds("status-bar").unwrap();
+    assert!(cx.debug_bounds("status-bar").is_none());
     assert!(
         last.bottom() <= actions.top(),
         "last {last:?} actions {actions:?}"
     );
-    assert!(actions.bottom() <= footer.top(), "{actions:?} {footer:?}");
-    assert!(footer.bottom() <= px(480.));
+    assert!(actions.bottom() <= px(480.));
     cx.simulate_keystrokes("escape down");
     let first = cx.debug_bounds("search-row-0").unwrap();
     assert!(first.top() >= cx.debug_bounds("search-scroll").unwrap().top());
