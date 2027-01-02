@@ -130,3 +130,29 @@ fn clipboard_paging_preserves_the_query_and_reaches_older_matches(cx: &mut TestA
     cx.simulate_click(prev, Default::default());
     assert_eq!(view.read_with(cx, |v, _| v.clipboard_items.clone()), first);
 }
+
+#[gpui::test]
+fn clipboard_pin_and_capture_toggle_keep_the_current_filter(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let storage = super::window_tests::fixture_storage(cx);
+    let policy = ClipboardPolicy {
+        enabled: true,
+        min_free_disk_bytes: 0,
+        ..Default::default()
+    };
+    for text in ["alpha", "beta"] {
+        storage.record_text_clipboard(&policy, text, None).unwrap();
+    }
+    view.update(cx, |v, cx| v.switch_view(LauncherView::Clipboard, cx));
+    cx.simulate_input("alpha");
+    for (selector, pinned) in [("cb-pin-0", true), ("cb-toggle", true), ("cb-pin-0", false)] {
+        let target = cx.debug_bounds(selector).unwrap().center();
+        cx.simulate_click(target, Default::default());
+        view.read_with(cx, |v, app| {
+            assert_eq!(v.search_input.read(app).text(), "alpha");
+            assert_eq!(v.clipboard_total, 1);
+            assert_eq!(v.clipboard_items[0].text_content.as_deref(), Some("alpha"));
+            assert_eq!(v.clipboard_items[0].pinned, pinned);
+        });
+    }
+}

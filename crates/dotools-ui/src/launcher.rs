@@ -293,7 +293,7 @@ impl LauncherWindow {
         }
         match self.state.view {
             LauncherView::Search => self.refresh_search(query),
-            LauncherView::Clipboard => self.refresh_clipboard(Some(query)),
+            LauncherView::Clipboard => self.load_clipboard_page(Some(query), 0),
             LauncherView::QuickShortcutForm => match self.state.shortcut_form.active_field {
                 0 => self.state.shortcut_form.name = query.to_string(),
                 1 => self.state.shortcut_form.keyword = query.to_string(),
@@ -314,8 +314,9 @@ impl LauncherWindow {
         }
     }
 
-    fn refresh_clipboard(&mut self, query: Option<&str>) {
-        self.load_clipboard_page(query, 0);
+    fn refresh_clipboard(&mut self, cx: &App) {
+        let query = self.search_input.read(cx).text().to_owned();
+        self.load_clipboard_page(Some(&query), self.clipboard_offset);
     }
 
     fn load_clipboard_page(&mut self, query: Option<&str>, offset: usize) {
@@ -822,10 +823,7 @@ impl LauncherWindow {
                 let q = self.search_input.read(cx).text().to_string();
                 self.refresh_search(&q);
             }
-            LauncherView::Clipboard => {
-                let q = self.search_input.read(cx).text().to_string();
-                self.load_clipboard_page(Some(&q), self.clipboard_offset);
-            }
+            LauncherView::Clipboard => self.refresh_clipboard(cx),
             LauncherView::Reminders => self.refresh_reminders_async(cx),
             LauncherView::Mcp => self.refresh_mcp_state_async(cx),
             LauncherView::Diagnostics => self.refresh_diagnostics_async(cx),
@@ -971,7 +969,7 @@ impl LauncherWindow {
                 self.state.status_message = Some(format!("更新剪贴板策略失败: {}", e.message));
             }
         }
-        self.refresh_clipboard(None);
+        self.refresh_clipboard(cx);
         cx.notify();
     }
 
@@ -1631,7 +1629,7 @@ impl LauncherWindow {
                                         Ok(n) => {
                                             this.state.status_message =
                                                 Some(format!("已清空 {n} 条非置顶剪贴板记录"));
-                                            this.refresh_clipboard(None);
+                                            this.refresh_clipboard(cx);
                                         }
                                         Err(e) => {
                                             this.state.status_message =
@@ -1645,6 +1643,7 @@ impl LauncherWindow {
                         .child(
                             div()
                                 .id("cb-toggle")
+                                .debug_selector(|| "cb-toggle".into())
                                 .px(px(10.0))
                                 .py(px(4.0))
                                 .rounded(px(6.0))
@@ -1782,6 +1781,7 @@ impl LauncherWindow {
                     .child(
                         div()
                             .id(("cb-pin", idx))
+                            .debug_selector(|| format!("cb-pin-{idx}"))
                             .flex_shrink_0()
                             .px(px(6.0))
                             .py(px(2.0))
@@ -1797,7 +1797,7 @@ impl LauncherWindow {
                             .on_click(cx.listener(move |this, _, _window, cx| {
                                 let _ =
                                     this.service.set_clipboard_pinned_ui(&entry_id, next_pinned);
-                                this.refresh_clipboard(None);
+                                this.refresh_clipboard(cx);
                                 cx.notify();
                             }))
                             .child(if entry.pinned {
