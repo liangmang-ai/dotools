@@ -788,7 +788,8 @@ pub(crate) fn finalize_occurrence_and_schedule_next(
         .query_row(
             r#"SELECT EXISTS(SELECT 1 FROM reminder_occurrences
            WHERE occurrence_id=?1 AND reminder_id=?2 AND definition_revision=?3
-           AND status='"outcome_unknown"' AND error_message='claimed for delivery')"#,
+           AND status='"outcome_unknown"' AND error_message='claimed for delivery'
+           AND EXISTS (SELECT 1 FROM reminders WHERE id=?2 AND status <> '"cancelled"'))"#,
             params![
                 occ.occurrence_id,
                 occ.reminder_id,
