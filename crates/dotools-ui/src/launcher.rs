@@ -560,6 +560,9 @@ impl LauncherWindow {
     }
 
     fn on_query_updated(&mut self, query: &str, cx: &mut Context<Self>) {
+        if self.state.view == LauncherView::Search && query.is_empty() {
+            self.content.clear_template();
+        }
         self.content.reset();
         if !self.shows_search_input() {
             return;

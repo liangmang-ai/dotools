@@ -136,6 +136,9 @@ pub(super) struct ContentTools {
     pub(super) busy: bool,
 }
 impl ContentTools {
+    pub(super) fn clear_template(&mut self) {
+        self.reviewed_template = None;
+    }
     pub(super) fn restrict_template(
         &mut self,
         query: &str,

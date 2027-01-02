@@ -421,4 +421,11 @@ fn filled_catalog_template_cannot_be_shadowed_by_a_longer_prefix(cx: &mut TestAp
         assert!(v.state.status_message.is_some());
     });
     cx.read(|app| assert!(app.global::<Fixture>().launches.try_recv().is_err()));
+    // Clearing the entire draft releases its binding. A manually typed
+    // query is a new choice, even if it begins with the same words.
+    cx.simulate_keystrokes("escape");
+    settle_query(cx);
+    cx.simulate_input("ghfind rust public");
+    settle_query(cx);
+    view.read_with(cx, |v, _| assert!(!v.state.items.is_empty()));
 }
