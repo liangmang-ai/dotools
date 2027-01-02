@@ -15,6 +15,8 @@ use std::{
 #[derive(Default)]
 pub struct SearchIndex {
     catalog: HashMap<ItemId, Entry>,
+    app_targets: HashMap<String, String>,
+    ai_launches: HashMap<ItemId, Vec<ActionSpec>>,
     pub(crate) files: FileIndex,
 }
 
@@ -149,6 +151,8 @@ impl SearchIndex {
     pub fn new(config: IndexConfig) -> Self {
         Self {
             catalog: HashMap::new(),
+            app_targets: HashMap::new(),
+            ai_launches: HashMap::new(),
             files: FileIndex::new(config),
         }
     }
@@ -158,6 +162,7 @@ impl SearchIndex {
         if private(item.kind) {
             return;
         }
+        self.ai_launches.remove(&item.id);
         let mut entry = Entry::new(item);
         entry.registered = true;
         entry.aliases = aliases
@@ -190,6 +195,7 @@ impl SearchIndex {
                 entry.app_bindings.clear();
             }
         }
+        self.app_targets = snapshot.app_targets;
         for entry in snapshot.catalog.into_values() {
             if entry.item.kind == ItemKind::Application && entry.registered {
                 self.insert_registered(entry);
@@ -212,6 +218,8 @@ impl SearchIndex {
             target,
         );
         item.icon = app.icon.clone();
+        self.app_targets
+            .insert(app.app_id.clone(), format!("{} ({})", item.title, app.path));
         let names = app.search_names();
         self.upsert(item, &names);
         self.catalog.get_mut(&id).expect("indexed app").app_bindings = names
@@ -277,6 +285,30 @@ impl SearchIndex {
             }
         }
         self.upsert(item, &aliases);
+        if origin == PluginOrigin::AiCreated && m.has_high_risk_permissions() {
+            let launches: Vec<_> = m
+                .action
+                .iter()
+                .chain(
+                    m.workflow
+                        .iter()
+                        .flat_map(|w| w.steps.iter().map(|s| &s.action)),
+                )
+                .filter(|action| {
+                    matches!(
+                        action,
+                        ActionSpec::LaunchApp { .. }
+                            | ActionSpec::OpenPath { .. }
+                            | ActionSpec::OpenUrl { .. }
+                            | ActionSpec::SearchTemplate { .. }
+                    )
+                })
+                .cloned()
+                .collect();
+            if !launches.is_empty() {
+                self.ai_launches.insert(id.clone(), launches);
+            }
+        }
         let entry = self.catalog.get_mut(&id).expect("indexed plugin");
         entry.prefixes = prefixes;
         entry.user_keywords = user_keywords;
@@ -284,6 +316,7 @@ impl SearchIndex {
     }
 
     pub fn remove(&mut self, id: &ItemId) {
+        self.ai_launches.remove(id);
         if let Some(entry) = self.catalog.get_mut(id) {
             entry.registered = false;
             entry.item.stale = true;
@@ -296,6 +329,7 @@ impl SearchIndex {
 
     /// Removes all registered plugin/shortcut/workflow entries before a clean re-index.
     pub fn clear_plugins(&mut self) {
+        self.ai_launches.clear();
         for entry in self.catalog.values_mut() {
             if matches!(
                 entry.item.kind,
@@ -429,7 +463,31 @@ impl SearchIndex {
     ) -> Vec<SearchItem> {
         self.ranked_filtered(text, limit, history, allow)
             .into_iter()
-            .map(|(_, item)| item)
+            .map(|(_, mut item)| {
+                // Resolve against the current app snapshot, including apps
+                // discovered after plugin indexing. Never read files here.
+                if let Some(actions) = self.ai_launches.get(&item.id) {
+                    let targets = actions
+                        .iter()
+                        .map(|action| match action {
+                            ActionSpec::LaunchApp { app_id, args, .. } => {
+                                let target = self.app_targets.get(app_id).unwrap_or(app_id);
+                                if args.is_empty() {
+                                    target.clone()
+                                } else {
+                                    format!("{target} {args:?}")
+                                }
+                            }
+                            ActionSpec::OpenPath { path } => path.clone(),
+                            ActionSpec::OpenUrl { url } => url.clone(),
+                            ActionSpec::SearchTemplate { url_template, .. } => url_template.clone(),
+                            _ => unreachable!("only launch actions are retained"),
+                        })
+                        .collect::<Vec<_>>();
+                    item.launch_preview = Some(format!("AI · {}", targets.join(" → ")));
+                }
+                item
+            })
             .collect()
     }
 
@@ -600,6 +658,7 @@ fn make_item(
         title,
         subtitle,
         source_hint,
+        launch_preview: None,
         icon: None,
         badge: None,
         pinned: false,

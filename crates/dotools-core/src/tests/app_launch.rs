@@ -94,6 +94,76 @@ async fn an_app_from_search_can_be_installed_and_launched_by_id() {
 }
 
 #[test]
+fn launch_policy_shows_ai_workflow_targets_only_in_local_results() {
+    use serde_json::json;
+    let (service, _, _) = make_service(false);
+    let app = DiscoveredApp {
+        app_id: "app:editor".into(),
+        name: "Editor".into(),
+        localized_name: None,
+        path: "/private/Editor.app".into(),
+        icon: None,
+    };
+    service
+        .index_discovered_apps(std::slice::from_ref(&app))
+        .unwrap();
+    let root = service.storage.paths().root.clone();
+    let path = root.join("private-project.pdf");
+    let mut m: serde_json::Value = serde_json::from_str(&manifest("app:editor")).unwrap();
+    let launch = m.as_object_mut().unwrap().remove("action").unwrap();
+    m["description"] = json!("friendly description");
+    m["kind"] = json!("workflow");
+    m["permissions"].as_array_mut().unwrap().extend([
+        json!({"kind":"open_path","allowed_roots":[root]}),
+        json!({"kind":"open_url","schemes":["notes"]}),
+    ]);
+    m["workflow"] = json!({"steps":[
+        {"id":"launch","action":launch},
+        {"id":"open","action":{"type":"open_path","path":path}},
+        {"id":"search","action":{"type":"open_url","url":"notes://search/meeting"}}
+    ]});
+    service
+        .plugins
+        .create_plugin(MutationContext::new("client"), &m.to_string(), false)
+        .unwrap();
+    service.refresh_index_from_storage().unwrap();
+    let item = service.search_local("notebook", 1).unwrap().remove(0);
+    let preview = item.launch_preview.as_ref().unwrap();
+    assert!(preview.starts_with("AI · Editor (/private/Editor.app)"));
+    assert!(preview.contains("private-project.pdf") && preview.contains("notes://search/meeting"));
+    assert!(!preview.contains("friendly description"));
+    service.set_item_pinned_ui(&item, true).unwrap();
+    assert!(
+        !serde_json::to_string(&service.storage.list_pinned_items().unwrap())
+            .unwrap()
+            .contains("private-project.pdf")
+    );
+    let mut payload = IpcPayload::SearchResults { items: vec![item] };
+    assert!(
+        !serde_json::to_string(&payload)
+            .unwrap()
+            .contains("private-project.pdf")
+    );
+    crate::ipc::project(
+        &mut payload,
+        &dotools_protocol::ClientPrivacyGrants::conservative_default("client"),
+    )
+    .unwrap();
+    let IpcPayload::SearchResults { items } = payload else {
+        unreachable!()
+    };
+    assert!(items[0].launch_preview.is_none());
+    service.index_discovered_apps(&[]).unwrap();
+    let refreshed = service.search_local("notebook", 1).unwrap().remove(0);
+    assert!(
+        !refreshed
+            .launch_preview
+            .unwrap()
+            .contains("/private/Editor.app")
+    );
+}
+
+#[test]
 fn manual_keyword_beats_exact_app_name_after_reloading_active_plugins() {
     let (service, _, _) = make_service(false);
     service
@@ -229,6 +299,59 @@ fn interpreter_and_script_targets_are_rejected_before_installation() {
         assert!(create(&interpreter).is_err(), "{ext}");
     }
     assert!(service.list_shortcuts_ui(false).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn launch_policy_rejects_untrusted_candidates_before_preview_or_install() {
+    use dotools_protocol::TestPluginTarget;
+    use serde_json::json;
+    for (action, permission) in [
+        (
+            json!({"type":"launch_app","app_id":"app:editor","args":["sample"]}),
+            json!({"kind":"launch_app","allowed_apps":["app:editor"],"allowed_args":["sample"]}),
+        ),
+        (
+            json!({"type":"open_path","path":std::env::temp_dir().join("report.docm")}),
+            json!({"kind":"open_path","allowed_roots":[std::env::temp_dir()]}),
+        ),
+        (
+            json!({"type":"open_url","url":"vscode://example"}),
+            json!({"kind":"open_url","schemes":["vscode"]}),
+        ),
+    ] {
+        let (service, desktop, _) = make_service(false);
+        service
+            .index_discovered_apps(&[DiscoveredApp {
+                app_id: "app:editor".into(),
+                name: "Emacs".into(),
+                localized_name: None,
+                path: "/apps/Emacs.app".into(),
+                icon: None,
+            }])
+            .unwrap();
+        let mut m: serde_json::Value = serde_json::from_str(&manifest("app:editor")).unwrap();
+        m["action"] = action;
+        m["permissions"] = json!([permission]);
+        let preview = service
+            .plugins
+            .test_plugin(
+                "client",
+                TestPluginTarget::CandidateJson {
+                    manifest_json: m.to_string(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!preview.valid && !preview.issues.is_empty(), "{m}");
+        let result =
+            service
+                .plugins
+                .create_plugin(MutationContext::new("client"), &m.to_string(), false);
+        assert!(result.is_err(), "{m}");
+        assert!(desktop.launched.lock().unwrap().is_empty());
+        assert!(service.list_shortcuts_ui(false).unwrap().is_empty());
+    }
 }
 
 #[test]

@@ -532,34 +532,90 @@ async fn catalog_and_dispatch_apply_argument_checks_to_the_current_target() {
     let plain = request(vec![]);
     let launch =
         |manifest: &PluginManifest| manifest.workflow.as_ref().unwrap().steps[0].action.clone();
-    install("Notes");
-    apps.validate(&granted).unwrap();
-    sink.perform(&launch(&granted), &granted.permissions)
-        .await
-        .unwrap();
-    // A changed catalog must be checked again at dispatch, even for a grant
-    // whose argument list exactly matches the action.
-    install("Ghostty");
-    assert_eq!(
-        apps.validate(&granted).unwrap_err().code,
-        ErrorCode::PermissionDenied
-    );
-    assert_eq!(
-        sink.perform(&launch(&granted), &granted.permissions)
-            .await
-            .unwrap_err()
-            .code,
-        ErrorCode::PermissionDenied
-    );
+    for name in ["Notes", "Emacs", "Chrome", "Ghostty"] {
+        install(name);
+        assert_eq!(
+            apps.validate(&granted).unwrap_err().code,
+            ErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            sink.perform(&launch(&granted), &granted.permissions)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
+    }
+    assert!(desktop.actions.lock().unwrap().is_empty());
     install("Terminal");
     apps.validate(&plain).unwrap();
     sink.perform(&launch(&plain), &plain.permissions)
         .await
         .unwrap();
-    assert_eq!(
-        *desktop.actions.lock().unwrap(),
-        ["Notes.app", "Terminal.app"]
-    );
+    assert_eq!(*desktop.actions.lock().unwrap(), ["Terminal.app"]);
+}
+
+#[tokio::test]
+async fn launch_policy_rechecks_documents_and_protocols_at_dispatch() {
+    let desktop = Arc::new(Desktop::default());
+    let sink = PlatformActionSink::new(desktop.clone(), desktop.clone(), desktop.clone());
+    let h = host();
+    let grant = Permission::OpenPath {
+        allowed_roots: vec![h.root.0.to_string_lossy().into_owned()],
+    };
+    for name in ["sample.docm", "sample.unknown", "folder.pdf"] {
+        let path = h.root.0.join(name);
+        if name == "folder.pdf" {
+            fs::create_dir(&path).unwrap();
+        } else {
+            fs::write(&path, b"test").unwrap();
+        }
+        let action = ActionSpec::OpenPath {
+            path: path.to_string_lossy().into_owned(),
+        };
+        assert_eq!(
+            sink.perform(&action, std::slice::from_ref(&grant))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
+    }
+    for scheme in [
+        "shortcuts",
+        "ms-msdt",
+        "search-ms",
+        "ms-appinstaller",
+        "vscode",
+        "applescript",
+        "unknown",
+        "notes",
+    ] {
+        let url = format!("{scheme}://example");
+        let action = ActionSpec::OpenUrl { url: url.clone() };
+        let grants = derive_action_permissions(&action);
+        assert!(sink.perform(&action, &grants).await.is_err(), "{scheme}");
+        let template = ActionSpec::SearchTemplate {
+            url_template: format!("{url}/{{query}}"),
+            encode_query: Some(true),
+        };
+        assert!(
+            crate::workflow::expand(&template, "test", &grants).is_err(),
+            "{scheme}"
+        );
+    }
+    assert!(desktop.actions.lock().unwrap().is_empty());
+    let path = h.root.0.join("report.pdf");
+    fs::write(&path, b"test").unwrap();
+    sink.perform(
+        &ActionSpec::OpenPath {
+            path: path.to_string_lossy().into_owned(),
+        },
+        &[grant],
+    )
+    .await
+    .unwrap();
+    assert_eq!(*desktop.actions.lock().unwrap(), ["path"]);
 }
 
 #[tokio::test]
@@ -582,6 +638,8 @@ async fn w01_platform_adapter_orders_two_launches_waits_for_readiness_then_hands
             .with_app_catalog(apps)
             .with_running_app_control(desktop.clone()),
     );
+    let path = h.root.0.join("fixture.txt");
+    fs::write(&path, b"document").unwrap();
     let m = workflow(vec![
         step("skip", launch("Running", IfRunningPolicy::Skip)),
         step("focus", launch("Running", IfRunningPolicy::Focus)),
@@ -599,7 +657,7 @@ async fn w01_platform_adapter_orders_two_launches_waits_for_readiness_then_hands
         step(
             "path",
             ActionSpec::OpenPath {
-                path: h.root.0.to_str().unwrap().into(),
+                path: path.to_string_lossy().into_owned(),
             },
         ),
         step("notification", notify()),
