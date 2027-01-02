@@ -36,29 +36,51 @@ impl Terms {
 
 pub(crate) struct Query {
     pub text: String,
-    needle: Utf32String,
+    words: Vec<Utf32String>,
     matcher: Matcher,
 }
 
 impl Query {
     pub fn new(text: &str) -> Self {
         let text = text.trim().to_lowercase();
-        let needle = Utf32String::from(text.as_str());
+        // Keep the full query for exact keywords and prefix arguments. Matching
+        // can switch between Han and phonetic forms even without spaces.
+        let mut words = Vec::new();
+        for word in text.split_whitespace() {
+            let mut start = 0;
+            let mut previous = ' ';
+            for (i, current) in word.char_indices() {
+                if (previous.is_ascii_alphabetic() && current.to_pinyin().is_some())
+                    || (current.is_ascii_alphabetic() && previous.to_pinyin().is_some())
+                {
+                    words.push(Utf32String::from(&word[start..i]));
+                    start = i;
+                }
+                previous = current;
+            }
+            words.push(Utf32String::from(&word[start..]));
+        }
         let mut matcher = Matcher::default();
         matcher.config.normalize = false;
         matcher.config.prefer_prefix = true;
         Self {
             text,
-            needle,
+            words,
             matcher,
         }
     }
 
     pub fn score(&mut self, terms: &Terms) -> Option<i64> {
-        let needle = self.needle.slice(..);
-        if needle.is_empty() {
+        if self.words.is_empty() {
             return None;
         }
+        self.words.iter().try_fold(0, |sum, word| {
+            let score = Self::score_word(&mut self.matcher, terms, word.slice(..))?;
+            Some(sum + score)
+        })
+    }
+
+    fn score_word(matcher: &mut Matcher, terms: &Terms, needle: Utf32Str<'_>) -> Option<i64> {
         let title = terms.title.slice(..);
         let forms = terms
             .phonetic
@@ -75,7 +97,7 @@ impl Query {
         }
         std::iter::once(title)
             .chain(forms)
-            .filter_map(|haystack| self.matcher.fuzzy_match(haystack, needle))
+            .filter_map(|haystack| matcher.fuzzy_match(haystack, needle))
             .max()
             .map(i64::from)
     }

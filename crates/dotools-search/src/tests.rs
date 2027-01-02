@@ -66,6 +66,40 @@ fn s04_chinese_pinyin_initials_resolve_distinct_launch_targets() {
 }
 
 #[test]
+fn multiword_queries_require_every_word_across_chinese_pinyin_and_initials() {
+    let mut index = SearchIndex::default();
+    index.upsert(file_item(Path::new("项目预算明细.xlsx"), false), &[]);
+    index.upsert(file_item(Path::new("项目清单.xlsx"), false), &[]);
+    index.index_app(&DiscoveredApp {
+        app_id: "vscode".into(),
+        name: "Visual Studio Code".into(),
+        localized_name: None,
+        path: "/apps/Code.app".into(),
+        icon: None,
+    });
+    for query in [
+        "项目 预算",
+        "xiangmu yusuan",
+        "xm ys",
+        "项目ys",
+        "xm预算",
+        "预算\t  xiangmu",
+        "xm　预算 mingxi",
+        "ys 项目 xlsx",
+    ] {
+        let hits = index.search(query, 5);
+        assert_eq!(hits.len(), 1, "{query}");
+        assert_eq!(hits[0].title, "项目预算明细.xlsx");
+        assert_eq!(index.search_without_history(query, 5), hits);
+    }
+    assert!(index.search("项目 absent", 5).is_empty());
+    assert_eq!(
+        index.search("code VISUAL", 1)[0].title,
+        "Visual Studio Code"
+    );
+}
+
+#[test]
 fn shortcuts_aliases_prefixes_win_over_pins_and_frecency() {
     let mut index = SearchIndex::default();
     let mut m = parse_strict_plugin_str(r#"{
