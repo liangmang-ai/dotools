@@ -1263,6 +1263,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hidden_file_matches_never_consume_the_approved_application_limit() {
+        let f = Fixture::new();
+        let svc = &f.0.service;
+        let dir = svc.storage.paths().root.join("documents");
+        std::fs::create_dir(&dir).unwrap();
+        for n in 0..125 {
+            std::fs::write(dir.join(format!("Report {n}.pdf")), []).unwrap();
+        }
+        svc.scan_user_directory(&dir).unwrap();
+        svc.index_discovered_apps(&[DiscoveredApp {
+            app_id: "app:report".into(),
+            name: "Create Report".into(),
+            localized_name: None,
+            path: "/private/Report.app".into(),
+            icon: None,
+        }])
+        .unwrap();
+        let search = || IpcCommand::SearchItems {
+            query: "report".into(),
+            limit: Some(1),
+        };
+        for history in [false, true] {
+            let mut grants = ClientPrivacyGrants::conservative_default("client");
+            grants.allow_history_read = history;
+            svc.set_client_grants_ui(&grants).unwrap();
+            let IpcPayload::SearchResults { items } = f.command("client", search()).await.unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].title, "Create Report");
+            assert!(items[0].source_hint.is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn hides_application_paths_and_blocks_unsafe_input_before_dispatch() {
         let f = Fixture::new();
         f.0.service

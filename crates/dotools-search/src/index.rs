@@ -392,54 +392,41 @@ impl SearchIndex {
     }
 
     pub fn search(&self, text: &str, limit: usize) -> Vec<SearchItem> {
-        self.ranked(text, limit)
-            .into_iter()
-            .map(|(_, item)| item)
-            .collect()
+        self.search_filtered(text, limit, true, |_| true)
     }
 
     /// Searches ONLY registered catalog entries and indexed files WITHOUT using history
     /// frecency or pin weights (P0-07: zero history leakage for unauthorized MCP clients).
     pub fn search_without_history(&self, text: &str, limit: usize) -> Vec<SearchItem> {
-        if limit == 0 || text.trim().is_empty() {
-            return Vec::new();
-        }
-        let mut query = Query::new(text);
-        let mut rows = Vec::new();
-        let mut paths = HashSet::new();
-        for entry in self.catalog.values() {
-            if let Some(rank) = entry.rank_without_history(&mut query) {
-                if let Some(path) = file_target(&entry.item) {
-                    paths.insert(path);
-                }
-                rows.push((rank, entry.render_without_history(text)));
-            }
-        }
-        let mut files = Vec::new();
-        for (path, (terms, is_dir)) in self.files.hot.iter() {
-            if let Some(score) = query.score(terms)
-                && !paths.contains(path.as_path())
-            {
-                files.push((Reverse(score), path, *is_dir));
-            }
-        }
-        if files.len() > limit {
-            files.select_nth_unstable(limit);
-            files.truncate(limit);
-        }
-        rows.extend(
-            files
-                .into_iter()
-                .map(|(Reverse(score), path, is_dir)| ((1, score), file_item(path, is_dir))),
-        );
-        sort_rows(&mut rows);
-        dedup(&mut rows);
-        rows.truncate(limit);
-        rows.into_iter().map(|(_, item)| item).collect()
+        self.search_filtered(text, limit, false, |_| true)
+    }
+
+    /// Exclude unavailable kinds before scoring, deduplication and top-K selection.
+    pub fn search_filtered(
+        &self,
+        text: &str,
+        limit: usize,
+        history: bool,
+        allow: impl Fn(ItemKind) -> bool,
+    ) -> Vec<SearchItem> {
+        self.ranked_filtered(text, limit, history, allow)
+            .into_iter()
+            .map(|(_, item)| item)
+            .collect()
     }
 
     pub(crate) fn ranked(&self, text: &str, limit: usize) -> Vec<Ranked> {
-        if limit == 0 {
+        self.ranked_filtered(text, limit, true, |_| true)
+    }
+
+    fn ranked_filtered(
+        &self,
+        text: &str,
+        limit: usize,
+        history: bool,
+        allow: impl Fn(ItemKind) -> bool,
+    ) -> Vec<Ranked> {
+        if limit == 0 || (!history && text.trim().is_empty()) {
             return Vec::new();
         }
         let mut query = Query::new(text);
@@ -447,17 +434,35 @@ impl SearchIndex {
         let mut rows = Vec::new();
         let mut paths = HashSet::new();
         for entry in self.catalog.values() {
-            if let Some(rank) = entry.rank(&mut query, now) {
+            if !allow(entry.item.kind) {
+                continue;
+            }
+            let rank = if history {
+                entry.rank(&mut query, now)
+            } else {
+                entry.rank_without_history(&mut query)
+            };
+            if let Some(rank) = rank {
                 if let Some(path) = file_target(&entry.item) {
                     paths.insert(path);
                 }
-                rows.push((rank, entry.render(text)));
+                let item = if history {
+                    entry.render(text)
+                } else {
+                    entry.render_without_history(text)
+                };
+                rows.push((rank, item));
             }
         }
-        if !query.text.is_empty() {
+        let include_files = allow(ItemKind::File);
+        let include_dirs = allow(ItemKind::Directory);
+        if !query.text.is_empty() && (include_files || include_dirs) {
             // Rank borrowed filenames, then allocate UI models for only the top K.
             let mut files = Vec::new();
             for (path, (terms, is_dir)) in self.files.hot.iter() {
+                if (*is_dir && !include_dirs) || (!is_dir && !include_files) {
+                    continue;
+                }
                 if let Some(score) = query.score(terms)
                     && !paths.contains(path.as_path())
                 {

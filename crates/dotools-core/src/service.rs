@@ -310,10 +310,21 @@ impl AppService {
         limit: usize,
         include_history: bool,
     ) -> DomainResult<Vec<SearchItem>> {
+        self.search_filtered(query, limit, include_history, |_| true)
+    }
+
+    fn search_filtered(
+        &self,
+        query: &str,
+        limit: usize,
+        include_history: bool,
+        allow: impl Fn(ItemKind) -> bool,
+    ) -> DomainResult<Vec<SearchItem>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
         let mut results = evaluate_instant_builtins(query);
+        results.retain(|item| allow(item.kind));
         results.truncate(limit);
         let idx = self
             .search_index
@@ -321,11 +332,7 @@ impl AppService {
             .map_err(|_| DomainError::new(ErrorCode::Internal, "search index lock poisoned"))?;
         let remaining = limit.saturating_sub(results.len());
         if remaining > 0 {
-            if include_history {
-                results.extend(idx.search(query, remaining));
-            } else {
-                results.extend(idx.search_without_history(query, remaining));
-            }
+            results.extend(idx.search_filtered(query, remaining, include_history, allow));
         }
         Ok(results)
     }
@@ -1229,25 +1236,19 @@ impl AppService {
                         "empty search returns recent history which requires `allow_history_read` grant",
                     ));
                 }
-                let req_limit = limit.unwrap_or(20);
-                // P0-07 & P1-07: Isolate history/pin weights at recall & ranking time AND over-fetch before filtering
-                let raw = self.search_local_with_history(
+                let items = self.search_filtered(
                     &query,
-                    req_limit.saturating_mul(4).max(100),
+                    limit.unwrap_or(20),
                     grants.allow_history_read,
-                )?;
-                let filtered = raw
-                    .into_iter()
-                    .filter(|item| match item.kind {
+                    |kind| match kind {
                         ItemKind::Application => grants.allow_search_apps,
                         ItemKind::File | ItemKind::Directory => grants.allow_search_files,
                         ItemKind::Clipboard => grants.allow_clipboard_read,
                         ItemKind::Reminder => grants.allow_reminders_summary_read,
                         _ => true,
-                    })
-                    .take(req_limit)
-                    .collect();
-                Ok(IpcPayload::SearchResults { items: filtered })
+                    },
+                )?;
+                Ok(IpcPayload::SearchResults { items })
             }
             IpcCommand::ListRecentHistory { limit } => {
                 if !grants.allow_history_read {
