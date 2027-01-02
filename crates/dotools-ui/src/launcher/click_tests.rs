@@ -84,6 +84,7 @@ fn consecutive_reminder_clicks_create_only_one_and_clear_input(cx: &mut TestAppC
     let (launcher, cx) = setup(cx);
     cx.simulate_input("weixin");
     click(cx, "tab-reminders");
+    cx.simulate_input("站起来喝水休息");
     click(cx, "rem-quick-add");
     click(cx, "rem-quick-add");
     wait_for(&launcher, cx, |v| !v.reminder_page.items.is_empty());
@@ -286,9 +287,12 @@ fn reminder_form_validates_saves_and_cancels_in_place(cx: &mut TestAppContext) {
         assert_eq!(v.state.status_message.as_deref(), Some("请填写提醒标题"))
     });
     cx.simulate_input("午餐");
-    cx.simulate_keystrokes("shift-tab");
+    cx.simulate_keystrokes("tab tab");
     launcher.read_with(cx, |v, app| {
-        assert_eq!(v.active_input().unwrap().read(app).accessible_label, "时区");
+        assert_eq!(
+            v.active_input().unwrap().read(app).accessible_label,
+            crate::messages::timezone()
+        );
     });
     cx.simulate_keystrokes("shift-tab ctrl-a");
     cx.simulate_input("12:30");

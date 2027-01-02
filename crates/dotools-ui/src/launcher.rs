@@ -63,6 +63,8 @@ mod plugin_details;
 mod queries;
 mod quick_shortcut;
 mod reminder_details;
+#[cfg(all(test, debug_assertions))]
+mod reminder_tests;
 mod reminders;
 mod removals;
 mod search;
@@ -1045,6 +1047,8 @@ impl Render for LauncherWindow {
                                 .text_color(rgb(self.theme.secondary))
                                 .child(if self.pending_removal.is_some() {
                                     crate::messages::confirm_keys().into()
+                                } else if self.state.view == LauncherView::Reminders {
+                                    self.reminder_footer().into()
                                 } else {
                                     labels::footer(self.state.view)
                                 }),

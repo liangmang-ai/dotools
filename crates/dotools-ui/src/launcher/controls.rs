@@ -7,11 +7,12 @@ use gpui::{
 
 pub(super) fn button(
     id: impl Into<String>,
-    label: &'static str,
+    label: impl Into<gpui::SharedString>,
     cx: &Context<LauncherWindow>,
     on_click: impl Fn(&mut LauncherWindow, &mut Context<LauncherWindow>) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
     let id = id.into();
+    let label = label.into();
     let on_click = std::rc::Rc::new(on_click);
     let keyboard = on_click.clone();
     div()
@@ -19,14 +20,16 @@ pub(super) fn button(
         .tab_index(0)
         .focus_visible(|s| s.bg(rgb(0xffdc69)).text_color(rgb(0x142038)))
         .role(gpui::Role::Button)
-        .aria_label(label)
+        .aria_label(label.clone())
         .debug_selector(|| id)
         .flex_shrink_0()
         .rounded(px(5.))
         .px(px(9.))
         .py(px(5.))
         .bg(rgb(
-            if label == crate::messages::delete() || label == crate::messages::confirm_delete() {
+            if label.as_ref() == crate::messages::delete()
+                || label.as_ref() == crate::messages::confirm_delete()
+            {
                 crate::theme::DANGER_BUTTON
             } else {
                 crate::theme::BUTTON

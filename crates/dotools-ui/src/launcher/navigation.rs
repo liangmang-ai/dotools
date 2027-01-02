@@ -1,5 +1,5 @@
-use super::{LauncherView, LauncherWindow, Removal, plugin_details};
-use gpui::{Context, KeyDownEvent, ScrollHandle};
+use super::{LauncherView, LauncherWindow};
+use gpui::{Context, KeyDownEvent};
 
 const TABS: [LauncherView; 5] = [
     LauncherView::Search,
@@ -12,7 +12,6 @@ const TABS: [LauncherView; 5] = [
 #[derive(Default)]
 pub(super) struct ListNavigation {
     selected: Option<String>,
-    pub(super) reminders: ScrollHandle,
 }
 
 impl ListNavigation {
@@ -102,14 +101,7 @@ impl LauncherWindow {
         if !matches!(key, "up" | "down" | "enter") {
             return;
         }
-        if view == LauncherView::Reminders
-            && key == "enter"
-            && self.navigation.selected.is_none()
-            && self
-                .tab_inputs
-                .get(&view)
-                .is_some_and(|draft| !draft.trim().is_empty())
-        {
+        if view == LauncherView::Reminders && key == "enter" && self.navigation.selected.is_none() {
             self.create_quick_reminder(cx);
             return;
         }
@@ -128,7 +120,7 @@ impl LauncherWindow {
                     .iter()
                     .map(|r| r.id.as_str())
                     .collect(),
-                &self.navigation.reminders,
+                &self.reminder_page.focus.scroll,
             ),
             _ => return,
         };
@@ -150,21 +142,15 @@ impl LauncherWindow {
                 LauncherView::Clipboard => self.copy_history_item(&id, cx),
                 LauncherView::Reminders => {
                     let rem = &self.reminder_page.items[index];
-                    if rem.status == super::ReminderDefinitionStatus::Completed {
-                        return;
-                    }
-                    if mods.control {
+                    if matches!(
+                        rem.status,
+                        super::ReminderDefinitionStatus::Enabled
+                            | super::ReminderDefinitionStatus::Paused
+                    ) {
                         self.open_reminder_editor(Some(&rem.clone()), cx);
-                        return;
+                    } else {
+                        self.state.status_message = self.reminder_page.info.get(&id).cloned();
                     }
-                    self.request_removal(
-                        Removal::Reminder {
-                            id,
-                            title: plugin_details::quote(&rem.title),
-                            revision: rem.revision,
-                        },
-                        cx,
-                    );
                 }
                 _ => {}
             }

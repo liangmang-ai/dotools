@@ -99,6 +99,11 @@ fn daily_tools_advertise_and_honor_named_timezone_by_default() {
         let choices = tool.input_schema["properties"]["schedule"]["oneOf"]
             .as_array()
             .unwrap();
+        assert!(
+            choices
+                .iter()
+                .any(|s| s["properties"]["kind"]["const"] == "weekdays")
+        );
         let daily = choices
             .iter()
             .find(|s| s["properties"]["kind"]["const"] == "daily")
@@ -108,7 +113,20 @@ fn daily_tools_advertise_and_honor_named_timezone_by_default() {
             false
         );
     }
-    let args = json!({"title":"report","schedule":{"kind":"daily","hour":18,"minute":0,"timezone":"Asia/Shanghai"}});
+    let mut args = json!({"title":"report","schedule":{"kind":"weekdays","hour":18,"minute":0,"timezone":"Asia/Shanghai"}});
+    let (_, command) =
+        crate::tools::route("create_reminder", args.as_object().unwrap().clone()).unwrap();
+    assert!(matches!(
+        command,
+        IpcCommand::CreateReminder {
+            schedule: ScheduleSpec::Weekdays {
+                follow_current_timezone: false,
+                ..
+            },
+            ..
+        }
+    ));
+    args["schedule"]["kind"] = json!("daily");
     let (_, command) =
         crate::tools::route("create_reminder", args.as_object().unwrap().clone()).unwrap();
     assert!(matches!(

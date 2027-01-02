@@ -72,9 +72,21 @@ pub enum ScheduleSpec {
         #[serde(default)]
         follow_current_timezone: bool,
     },
+    /// Monday through Friday in the selected time zone, without holiday adjustments.
+    Weekdays {
+        hour: u8,
+        minute: u8,
+        timezone: String,
+        #[serde(default)]
+        follow_current_timezone: bool,
+    },
 }
 
 impl ScheduleSpec {
+    pub fn is_recurring(&self) -> bool {
+        matches!(self, Self::Daily { .. } | Self::Weekdays { .. })
+    }
+
     pub fn validate(&self, now: DateTime<Utc>) -> DomainResult<()> {
         let mut issues = Vec::new();
         match self {
@@ -115,6 +127,12 @@ impl ScheduleSpec {
                 validate_timezone("/schedule/timezone", timezone, &mut issues);
             }
             Self::Daily {
+                hour,
+                minute,
+                timezone,
+                ..
+            }
+            | Self::Weekdays {
                 hour,
                 minute,
                 timezone,

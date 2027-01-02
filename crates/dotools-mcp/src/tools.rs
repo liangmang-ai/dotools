@@ -15,6 +15,17 @@ fn object(properties: Value, required: &[&str]) -> Value {
 
 fn schedule() -> Value {
     let timezone = json!({"type":"string","description":"IANA timezone, UTC or Local"});
+    let recurring = |kind: &str, description: &str| {
+        object(
+            json!({
+                "kind":{"const":kind, "description":description}, "hour":{"type":"integer","minimum":0,"maximum":23},
+                "minute":{"type":"integer","minimum":0,"maximum":59}, "timezone":timezone,
+                "follow_current_timezone":{"type":"boolean","default":false,
+                    "description":"Set true to follow the system time zone. Otherwise timezone is honored. Local always follows the system."}
+            }),
+            &["kind", "hour", "minute", "timezone"],
+        )
+    };
     json!({"oneOf":[
         object(json!({
             "kind":{"const":"relative_seconds"},
@@ -24,12 +35,8 @@ fn schedule() -> Value {
             "kind":{"const":"absolute"}, "fire_at":{"type":"string","format":"date-time"},
             "timezone":timezone
         }), &["kind","fire_at","timezone"]),
-        object(json!({
-            "kind":{"const":"daily"}, "hour":{"type":"integer","minimum":0,"maximum":23},
-            "minute":{"type":"integer","minimum":0,"maximum":59}, "timezone":timezone,
-            "follow_current_timezone":{"type":"boolean","default":false,
-                "description":"Set true to follow the system time zone. Otherwise timezone is honored. Local always follows the system."}
-        }), &["kind","hour","minute","timezone"])
+        recurring("daily", "Every day, including weekends."),
+        recurring("weekdays", "Monday through Friday in the selected time zone. No holiday adjustments.")
     ]})
 }
 
