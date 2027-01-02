@@ -45,8 +45,7 @@ impl crate::RunningAppControl for crate::OsPlatformActions {
         {
             // The workflow passes the catalog-resolved executable. Windows
             // applications may enforce their own single-instance policy.
-            std::process::Command::new(path)
-                .args(args)
+            windows_app_command(path, args)?
                 .spawn()
                 .map(|_| ())
                 .map_err(|e| {
@@ -326,6 +325,20 @@ pub fn open_path_native(path: &str) -> DomainResult<()> {
     })
 }
 
+#[cfg(windows)]
+fn windows_app_command(path: &str, args: &[String]) -> DomainResult<std::process::Command> {
+    // Workflow targets have already passed the catalog and argument grant
+    // checks. Direct native calls can still supply a raw shortcut. Reuse the
+    // same resolver, which rejects shell interpreters and embedded arguments.
+    let mut command = if path.to_ascii_lowercase().ends_with(".lnk") {
+        std::process::Command::new(plugin_launch_path(path)?)
+    } else {
+        std::process::Command::new(path)
+    };
+    command.args(args);
+    Ok(command)
+}
+
 pub fn launch_app_native(app_id_or_path: &str, args: &[String]) -> DomainResult<()> {
     #[cfg(target_os = "macos")]
     {
@@ -366,8 +379,7 @@ pub fn launch_app_native(app_id_or_path: &str, args: &[String]) -> DomainResult<
                 )
             })
         } else {
-            std::process::Command::new(app_id_or_path)
-                .args(args)
+            windows_app_command(app_id_or_path, args)?
                 .spawn()
                 .map(|_| ())
                 .map_err(|e| {
