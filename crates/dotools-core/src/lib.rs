@@ -26,6 +26,7 @@ pub const CRATE_NAME: &str = "dotools-core";
 mod tests {
     mod app_launch;
     mod clipboard;
+    mod direct_input;
     mod plugin_notifications;
     mod storage_recovery;
     mod url_safety;

@@ -26,7 +26,22 @@ pub(super) fn disabled_notice() -> SearchItem {
     }
 }
 
+pub(super) fn requires_enter(item: &SearchItem) -> bool {
+    item.id.0.starts_with("builtin:direct:") || item.badge.as_deref() == Some("direct-directory")
+}
+
 pub(super) fn search_title(item: &SearchItem) -> String {
+    use crate::messages as m;
+    match item.id.0.as_str() {
+        "builtin:direct:https" => return m::open_website().into(),
+        "builtin:direct:bluetooth" => return m::bluetooth_settings().into(),
+        "builtin:direct:nightlight" => return m::night_settings().into(),
+        "builtin:direct:sound" => return m::sound_settings().into(),
+        _ if item.badge.as_deref() == Some("direct-directory") => {
+            return m::open_directory().into();
+        }
+        _ => {}
+    }
     if let Some(label) = &item.shortcut_label
         && !label.keywords.is_empty()
     {
@@ -137,7 +152,12 @@ impl LauncherWindow {
         let epoch = self.activation_epoch;
         let input = self.search_input.read(cx).text().to_string();
         let svc = self.service.clone();
-        let title = item.title.clone();
+        let direct = requires_enter(&item);
+        let setting = matches!(
+            item.id.0.as_str(),
+            "builtin:direct:bluetooth" | "builtin:direct:nightlight" | "builtin:direct:sound"
+        );
+        let title = search_title(&item);
         let kind = item.kind;
         let file_path = match &item.primary_action {
             dotools_protocol::ActionSpec::OpenPath { path }
@@ -165,7 +185,13 @@ impl LauncherWindow {
                 }
                 match result {
                     Ok(Ok(res)) => {
-                        let message = labels::activation(kind, &title, res.outcome, &res.message);
+                        let message = if direct
+                            && res.outcome == dotools_protocol::ExecutionOutcome::Succeeded
+                        {
+                            crate::messages::file_action_requested().into()
+                        } else {
+                            labels::activation(kind, &title, res.outcome, &res.message)
+                        };
                         if res.outcome == dotools_protocol::ExecutionOutcome::Succeeded {
                             this.show_success(message, cx);
                         } else {
@@ -182,6 +208,10 @@ impl LauncherWindow {
                     }
                     Err(_) => {
                         this.state.status_message = Some(crate::messages::run_interrupted().into())
+                    }
+                    Ok(Err(_)) if setting => {
+                        this.state.status_message =
+                            Some(crate::messages::settings_unavailable().into());
                     }
                     Ok(Err(e))
                         if e.code == dotools_protocol::ErrorCode::NotFound

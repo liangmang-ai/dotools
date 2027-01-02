@@ -81,8 +81,9 @@ impl PlatformActions for LaunchRecorder {
         }
         Ok(())
     }
-    fn open_url(&self, _: &str) -> DomainResult<()> {
-        panic!("unexpected URL activation")
+    fn open_url(&self, url: &str) -> DomainResult<()> {
+        self.0.send(format!("url:{url}")).unwrap();
+        Ok(())
     }
     fn is_window_running(&self, _: &str) -> DomainResult<bool> {
         Ok(false)
@@ -1746,4 +1747,63 @@ fn file_refresh_f5_repairs_a_missed_event_and_waits_for_fresh_results(cx: &mut T
         assert_eq!(v.queries.displayed_query, "xcxmcw");
         assert_eq!(v.state.items.len(), 1);
     });
+}
+
+#[gpui::test]
+fn direct_input_requires_enter_on_the_visible_https_destination(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    cx.simulate_input("example.org");
+    settle_query(cx);
+    view.read_with(cx, |v, _| {
+        assert!(v.state.items.is_empty());
+        assert_eq!(
+            v.queries.direct_hint,
+            Some(dotools_core::builtins::DirectHint::Https)
+        );
+    });
+    cx.simulate_keystrokes("escape");
+    settle_query(cx);
+    let pending = view.read_with(cx, |v, _| v.queries.hold_search());
+    cx.simulate_input("https://example.org/private?secret=1");
+    cx.simulate_keystrokes("enter");
+    drop(pending);
+    settle_query(cx);
+    view.read_with(cx, |v, _| {
+        let item = v.state.selected_item().unwrap();
+        assert_eq!(
+            super::search::search_title(item),
+            crate::messages::open_website()
+        );
+        assert_eq!(super::search::search_subtitle(item), "example.org/private");
+        assert_eq!(
+            v.state.status_message.as_deref(),
+            Some(crate::messages::check_destination())
+        );
+    });
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-1"
+    } else {
+        "ctrl-1"
+    });
+    let pos = cx.debug_bounds("search-row-0").unwrap().center();
+    cx.simulate_click(pos, Default::default());
+    settle_query(cx);
+    view.read_with(cx, |v, _| assert!(v.activating.is_empty()));
+    cx.read(|app| assert!(app.global::<Fixture>().launches.try_recv().is_err()));
+    cx.simulate_keystrokes("enter");
+    wait_for(&view, cx, |v| !v.is_visible());
+    cx.read(|app| {
+        let launches = &app.global::<Fixture>().launches;
+        assert_eq!(
+            launches.try_recv().unwrap(),
+            "url:https://example.org/private?secret=1"
+        );
+        assert!(launches.try_recv().is_err());
+    });
+    assert!(
+        fixture_storage(cx)
+            .list_recent_history(10)
+            .unwrap()
+            .is_empty()
+    );
 }
