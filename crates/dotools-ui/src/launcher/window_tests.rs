@@ -867,7 +867,7 @@ pub(super) fn settle_query(cx: &mut VisualTestContext) {
 }
 
 #[gpui::test]
-fn search_debounce_supersedes_prior_input_and_prevents_stale_activation(cx: &mut TestAppContext) {
+fn changing_tabs_cancels_enter_queued_during_search_debounce(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx);
     cx.simulate_input("=1+2");
     assert!(view.read_with(cx, |v, _| v.state.items.is_empty()));
@@ -887,8 +887,10 @@ fn search_debounce_supersedes_prior_input_and_prevents_stale_activation(cx: &mut
     cx.executor().advance_clock(Duration::from_millis(100));
     cx.run_until_parked();
     view.read_with(cx, |v, _| {
-        assert!(v.state.items.is_empty() && v.state.view == LauncherView::Clipboard)
+        assert!(v.state.items.is_empty() && v.state.view == LauncherView::Clipboard);
+        assert!(v.activating.is_empty());
     });
+    cx.read(|app| assert_eq!(app.global::<Fixture>().clipboard.read_text().unwrap(), None));
 }
 
 #[gpui::test]

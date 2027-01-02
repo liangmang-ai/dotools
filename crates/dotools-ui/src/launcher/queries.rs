@@ -2,11 +2,18 @@
 //! refreshes use the same background path without waiting for a typing pause.
 use super::{CLIPBOARD_PAGE_SIZE, LauncherView, LauncherWindow, MAX_VISIBLE_SEARCH_ITEMS, labels};
 use dotools_core::ClipboardPreview;
-use dotools_protocol::{DomainResult, SearchItem};
+use dotools_protocol::{DomainResult, ItemId, SearchItem};
 use gpui::{Context, Task};
 use std::time::Duration;
 
 const INPUT_PAUSE: Duration = Duration::from_millis(40);
+
+struct PendingEnter {
+    query: String,
+    // A background refresh may reorder the results. Never substitute a
+    // different item for the row the user could see when pressing Enter.
+    selected: Option<ItemId>,
+}
 
 #[derive(Default)]
 pub(super) struct Queries {
@@ -14,6 +21,7 @@ pub(super) struct Queries {
     request: Option<Task<()>>,
     copy: Option<Task<()>>,
     pub(super) pending: bool,
+    enter: Option<PendingEnter>,
 }
 
 impl Queries {
@@ -24,6 +32,11 @@ impl Queries {
         self.request = None;
         self.copy = None;
         self.pending = false;
+        self.cancel_enter();
+    }
+
+    pub(super) fn cancel_enter(&mut self) {
+        self.enter = None;
     }
 }
 
@@ -42,6 +55,18 @@ enum Results {
 }
 
 impl LauncherWindow {
+    pub(super) fn enter_search(&mut self, cx: &mut Context<Self>) {
+        if self.queries.pending {
+            // There is only one activation intent per request, even for key repeats.
+            self.queries.enter = Some(PendingEnter {
+                query: self.search_input.read(cx).committed_text().to_owned(),
+                selected: self.state.selected_item().map(|item| item.id.clone()),
+            });
+        } else {
+            self.activate_visible_selection(cx);
+        }
+    }
+
     pub(super) fn refresh_search(&mut self, cx: &mut Context<Self>) {
         if self.state.view == LauncherView::Search {
             let query = self.search_input.read(cx).committed_text().to_owned();
@@ -70,7 +95,15 @@ impl LauncherWindow {
         let tab = self.state.view;
         let clipboard = tab == LauncherView::Clipboard;
         let is_home_query = !clipboard && query.is_empty();
+        // A same-query index refresh can supersede the in-flight search.
+        // Explicit edits, even back to the same text, always cancel Enter.
+        let enter = self
+            .queries
+            .enter
+            .take()
+            .filter(|intent| !typed && !clipboard && intent.query == query);
         self.queries.cancel();
+        self.queries.enter = enter;
         let epoch = self.queries.epoch;
         self.queries.pending = true;
         // Never allow a key or delayed click to activate a stale or invisible previous query.
@@ -122,6 +155,8 @@ impl LauncherWindow {
                     return;
                 }
                 view.queries.pending = false;
+                let enter = view.queries.enter.take();
+                let succeeded = result.is_ok();
                 // Do not leave a menu open on a replaced or reordered result.
                 view.item_menu = None;
                 match result {
@@ -170,6 +205,21 @@ impl LauncherWindow {
                         };
                         view.state.status_message =
                             Some(format!("{action}失败 · {}", labels::error(&error)));
+                    }
+                }
+                // New results have not been laid out yet. Resolve directly from
+                // this request, never from a previous frame's scroll bounds.
+                if succeeded
+                    && let Some(intent) = enter
+                    && !view.search_input.read(cx).is_composing()
+                    && view.search_input.read(cx).committed_text() == intent.query
+                {
+                    let target = match intent.selected {
+                        Some(id) => view.state.items.iter().find(|item| item.id == id),
+                        None => view.state.items.first(),
+                    };
+                    if let Some(item) = target.cloned() {
+                        view.activate_item(item, cx);
                     }
                 }
                 cx.notify();

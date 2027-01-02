@@ -467,6 +467,9 @@ impl LauncherWindow {
         }
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
+        if key != "enter" {
+            self.queries.cancel_enter();
+        }
         if event.is_held
             && (key == "enter"
                 || ((mods.control || mods.platform) && matches!(key.as_bytes(), [b'1'..=b'9'])))
@@ -653,7 +656,7 @@ impl LauncherWindow {
             return;
         }
         if key == "enter" {
-            self.activate_visible_selection(cx);
+            self.enter_search(cx);
         }
     }
 }

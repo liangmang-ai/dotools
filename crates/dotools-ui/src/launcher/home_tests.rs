@@ -1174,3 +1174,81 @@ fn quick_launch_last_of_nine_subtitled_results_on_first_keypress(cx: &mut TestAp
         assert!(view.state.status_message.as_ref().unwrap().contains(&last));
     });
 }
+
+#[gpui::test]
+fn fast_enter_activates_once_after_the_same_debounced_query(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    seed_recent_apps(&launcher, cx, 3);
+    for delay in [0, 20, 39] {
+        cx.simulate_input("App02");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(delay));
+        cx.simulate_keystrokes("enter enter");
+        assert_no_launches(cx);
+        settle_query(cx);
+        wait_for(&launcher, cx, |view| !view.is_visible());
+        cx.read(|app| {
+            let launches = &app.global::<Fixture>().launches;
+            assert_eq!(launches.try_recv().unwrap(), "/Applications/App02.app");
+            assert!(launches.try_recv().is_err());
+        });
+        cx.update(|window, cx| launcher.update(cx, |view, cx| view.on_window_shown(window, cx)));
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn pending_enter_does_not_survive_edits_escape_or_hiding(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    seed_recent_apps(&launcher, cx, 3);
+    cx.simulate_input("App");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("01");
+    settle_query(cx);
+    assert_no_launches(cx);
+    cx.simulate_keystrokes("escape");
+    cx.simulate_input("App02");
+    cx.simulate_keystrokes("enter escape");
+    settle_query(cx);
+    assert_no_launches(cx);
+    cx.simulate_input("App03");
+    cx.simulate_keystrokes("enter");
+    launcher.update(cx, |view, cx| view.on_window_hidden(cx));
+    settle_query(cx);
+    assert_no_launches(cx);
+}
+
+#[gpui::test]
+fn enter_during_index_refresh_keeps_the_selected_target(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    seed_recent_apps(&launcher, cx, 3);
+    cx.simulate_input("App");
+    settle_query(cx);
+    cx.simulate_keystrokes("down");
+    let expected = launcher.read_with(cx, |view, _| view.state.items[1].title.clone());
+    cx.update(|window, cx| {
+        launcher.update(cx, |view, cx| {
+            view.refresh_search(cx);
+            view.on_key_down(
+                &KeyDownEvent {
+                    keystroke: Keystroke::parse("enter").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                },
+                window,
+                cx,
+            );
+            view.refresh_search(cx);
+        })
+    });
+    wait_for(&launcher, cx, |view| !view.is_visible());
+    launcher.read_with(cx, |view, _| {
+        assert!(
+            view.state
+                .status_message
+                .as_ref()
+                .unwrap()
+                .contains(&expected)
+        );
+    });
+}
