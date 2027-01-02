@@ -116,6 +116,40 @@ fn common_polyphones_resolve_in_compound_titles_and_umlaut_input_variants() {
 }
 
 #[test]
+fn office_filenames_preserve_word_boundaries_in_pinyin() {
+    let corpus = [
+        ("项目执行情况.xlsx", "zhixing", "zxqk"),
+        ("年会计划.docx", "nianhui", "nhjh"),
+        ("出行业务.docx", "chuxing", "cxyw"),
+        ("严重复杂问题.md", "yanzhong", "yzfz"),
+        ("快乐队伍.txt", "kuaile", "kldw"),
+        ("成长沙龙.pptx", "chengzhang", "czsl"),
+        ("会计报告.pdf", "kuaiji", "kjbg"),
+        ("重庆银行.txt", "chongqingyinhang", "cqyh"),
+    ];
+    let mut index = SearchIndex::default();
+    for (title, ..) in corpus {
+        index.upsert(file_item(Path::new(title), false), &[]);
+    }
+    for (title, full, initials) in corpus {
+        for query in [full, initials] {
+            let hits = index.search(query, corpus.len());
+            assert_eq!(
+                hits.first().map(|r| r.title.as_str()),
+                Some(title),
+                "{query}"
+            );
+        }
+    }
+    assert!(
+        index
+            .search("kuaiji", 10)
+            .iter()
+            .all(|r| r.title != "年会计划.docx")
+    );
+}
+
+#[test]
 fn multiword_queries_require_every_word_across_chinese_pinyin_and_initials() {
     let mut index = SearchIndex::default();
     index.upsert(file_item(Path::new("项目预算明细.xlsx"), false), &[]);

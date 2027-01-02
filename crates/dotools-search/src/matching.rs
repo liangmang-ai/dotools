@@ -33,6 +33,14 @@ fn unaccented(text: &str) -> Option<Utf32String> {
 // Resolve common polyphonic phrases as a unit. This keeps the number of
 // indexed forms bounded even for long names with many ambiguous characters.
 const READINGS: &[(&str, &str, &str)] = &[
+    // Prefer an earlier complete word over an overlapping phrase, e.g.
+    // 年会 + 计划 must not produce the 会计 reading.
+    ("执行", "zhixing", "zx"),
+    ("年会", "nianhui", "nh"),
+    ("出行", "chuxing", "cx"),
+    ("严重", "yanzhong", "yz"),
+    ("快乐", "kuaile", "kl"),
+    ("成长", "chengzhang", "cz"),
     ("重庆", "chongqing", "cq"),
     ("重启", "chongqi", "cq"),
     ("重复", "chongfu", "cf"),
@@ -57,43 +65,62 @@ pub(crate) struct Terms {
     alternatives: Box<[Utf32String]>,
 }
 
+// Index two complete readings at most. Never enumerate combinations of
+// ambiguous words. The character reading covers unrecognized word boundaries.
+fn phonetics(lower: &str, phrases: bool) -> (String, String, bool) {
+    let mut full = String::new();
+    let mut initials = String::new();
+    let mut used_phrase = false;
+    let mut rest = lower;
+    while let Some(c) = rest.chars().next() {
+        if phrases
+            && !c.is_ascii()
+            && let Some(&(phrase, reading, letters)) = READINGS
+                .iter()
+                .find(|(phrase, _, _)| rest.starts_with(phrase))
+        {
+            used_phrase = true;
+            full.push_str(reading);
+            initials.push_str(letters);
+            rest = &rest[phrase.len()..];
+            continue;
+        }
+        rest = &rest[c.len_utf8()..];
+        if let Some(py) = c.to_pinyin() {
+            full.push_str(py.plain());
+            initials.push_str(py.first_letter());
+        } else {
+            full.push(c);
+            initials.push(c);
+        }
+    }
+    (full, initials, used_phrase)
+}
+
 impl Terms {
     pub fn new(text: &str) -> Self {
         let lower = normalized(text);
-        let mut full = String::new();
-        let mut initials = String::new();
-        if !lower.is_ascii() {
-            let mut rest = lower.as_str();
-            while let Some(c) = rest.chars().next() {
-                if !c.is_ascii()
-                    && let Some(&(phrase, reading, letters)) = READINGS
-                        .iter()
-                        .find(|(phrase, _, _)| rest.starts_with(phrase))
-                {
-                    full.push_str(reading);
-                    initials.push_str(letters);
-                    rest = &rest[phrase.len()..];
-                    continue;
-                }
-                rest = &rest[c.len_utf8()..];
-                if let Some(py) = c.to_pinyin() {
-                    full.push_str(py.plain());
-                    initials.push_str(py.first_letter());
-                } else {
-                    full.push(c);
-                    initials.push(c);
-                }
-            }
-        }
         let mut alternatives = Vec::new();
         alternatives.extend(unaccented(&lower));
-        if !full.is_empty() && full != lower {
-            if full.contains('ü') {
-                alternatives.push(full.replace('ü', "v").into());
-                alternatives.push(full.replace('ü', "u").into());
+        if !lower.is_ascii() {
+            let (full, initials, used_phrase) = phonetics(&lower, true);
+            if used_phrase {
+                let (plain, letters, _) = phonetics(&lower, false);
+                if plain != full {
+                    alternatives.push(plain.into());
+                }
+                if letters != initials {
+                    alternatives.push(letters.into());
+                }
             }
-            alternatives.push(full.into());
-            alternatives.push(initials.into());
+            if full != lower {
+                if full.contains('ü') {
+                    alternatives.push(full.replace('ü', "v").into());
+                    alternatives.push(full.replace('ü', "u").into());
+                }
+                alternatives.push(full.into());
+                alternatives.push(initials.into());
+            }
         }
         Self {
             title: lower.into(),
