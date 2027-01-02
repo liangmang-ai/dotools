@@ -89,6 +89,9 @@ pub enum Permission {
     LaunchApp {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         allowed_apps: Vec<String>,
+        /// Exact ordered argv for this grant. Legacy grants authorize no arguments.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allowed_args: Vec<String>,
     },
     Notify,
     ClipboardRead,

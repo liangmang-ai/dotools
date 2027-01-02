@@ -2,6 +2,9 @@ use dotools_protocol::{DomainError, DomainResult, ErrorCode};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+mod launch_policy;
+pub use launch_policy::{plugin_launch_path, validate_document_path};
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredApp {
     pub app_id: String,
@@ -17,7 +20,40 @@ pub struct DiscoveredApp {
 fn discovery_id(path: &str) -> String {
     // Two shortcuts with the same name may launch entirely different targets.
     // IDs must also work for clients without permission to see file paths.
+    #[cfg(windows)]
+    if path.to_ascii_lowercase().ends_with(".lnk")
+        && let Ok(target) = plugin_launch_path(path)
+    {
+        // Bind approval to the resolved executable even if a shortcut is edited
+        // in place. Never store the resolved path in the public ID.
+        return link_id(path, &target);
+    }
     format!("app:{}", dotools_protocol::sha256_hex(path.as_bytes()))
+}
+
+#[cfg(windows)]
+fn link_id(path: &str, target: &str) -> String {
+    format!(
+        "app:{}",
+        dotools_protocol::sha256_hex(format!("{path}\0{target}").as_bytes())
+    )
+}
+
+impl DiscoveredApp {
+    /// Resolve the approved launch target again, without following an edited shortcut.
+    pub fn plugin_target(&self) -> DomainResult<String> {
+        let target = plugin_launch_path(&self.path)?;
+        #[cfg(windows)]
+        if self.path.to_ascii_lowercase().ends_with(".lnk")
+            && self.app_id != link_id(&self.path, &target)
+        {
+            return Err(DomainError::new(
+                ErrorCode::PermissionDenied,
+                "shortcut target changed",
+            ));
+        }
+        Ok(target)
+    }
 }
 
 /// Discovers installed desktop applications on macOS and Windows.

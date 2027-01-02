@@ -363,7 +363,13 @@ fn project_permissions(permissions: &mut [Permission], grants: &ClientPrivacyGra
                 Permission::OpenPath { allowed_roots }
                 | Permission::FsRead { allowed_roots }
                 | Permission::FsWrite { allowed_roots } => allowed_roots.clear(),
-                Permission::LaunchApp { allowed_apps } => allowed_apps.clear(),
+                Permission::LaunchApp {
+                    allowed_apps,
+                    allowed_args,
+                } => {
+                    allowed_apps.clear();
+                    allowed_args.clear();
+                }
                 _ => (),
             }
         }

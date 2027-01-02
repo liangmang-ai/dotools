@@ -105,6 +105,8 @@ fn scoped_path(path: &str, grants: &[Permission]) -> DomainResult<String> {
     }
     let resolved = std::fs::canonicalize(path)
         .map_err(|_| DomainError::new(ErrorCode::NotFound, "path unavailable"))?;
+    dotools_platform::apps::validate_document_path(path)?;
+    dotools_platform::apps::validate_document_path(&resolved.to_string_lossy())?;
     let permitted = grants.iter().any(|p| match p {
         Permission::OpenPath { allowed_roots } => allowed_roots.iter().any(|root| {
             Path::new(root).is_absolute()

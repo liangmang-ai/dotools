@@ -81,3 +81,45 @@ fn unknown_app_never_reaches_the_approval_queue() {
     );
     assert!(service.list_pending_approvals_ui().unwrap().is_empty());
 }
+
+#[test]
+fn interpreter_and_script_targets_are_rejected_before_approval() {
+    let (service, _, _) = make_service(false);
+    let mut interpreter = manifest("app:terminal");
+    let app = DiscoveredApp {
+        app_id: "app:terminal".into(),
+        name: "Terminal".into(),
+        localized_name: None,
+        path: "/System/Applications/Utilities/Terminal.app".into(),
+        icon: None,
+    };
+    service.index_discovered_apps(&[app]).unwrap();
+    let create = |json: &str| {
+        service
+            .plugins
+            .create_plugin(MutationContext::new("client"), json, false)
+    };
+    assert!(create(&interpreter).is_err());
+    for ext in ["command", "bat", "Ps1", "lnk", "vbs", "exe", "app", "sh"] {
+        let path = std::env::temp_dir().join(format!("test.{ext}"));
+        let mut value: serde_json::Value = serde_json::from_str(&interpreter).unwrap();
+        value["action"] = serde_json::json!({"type":"open_path","path":path});
+        value["permissions"] =
+            serde_json::json!([{"kind":"open_path","allowed_roots":[std::env::temp_dir()]}]);
+        interpreter = value.to_string();
+        assert!(create(&interpreter).is_err(), "{ext}");
+    }
+    assert!(service.list_pending_approvals_ui().unwrap().is_empty());
+}
+
+#[test]
+fn application_arguments_are_part_of_the_exact_grant() {
+    let mut value: serde_json::Value = serde_json::from_str(&manifest("app:notes")).unwrap();
+    value["action"]["args"] = serde_json::json!(["two words", "a"]);
+    let parse = |v: &serde_json::Value| dotools_protocol::parse_strict_plugin_str(&v.to_string());
+    assert!(parse(&value).is_err());
+    value["permissions"][0]["allowed_args"] = serde_json::json!(["two words", "a"]);
+    assert!(parse(&value).is_ok());
+    value["action"]["args"] = serde_json::json!(["a", "two words"]);
+    assert!(parse(&value).is_err());
+}

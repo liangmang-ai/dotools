@@ -234,7 +234,8 @@ mod tests {
         assert!(Permission::WindowInspect.is_high_risk());
         assert!(
             Permission::LaunchApp {
-                allowed_apps: vec!["steam".into()]
+                allowed_apps: vec!["steam".into()],
+                allowed_args: vec![],
             }
             .is_high_risk()
         );

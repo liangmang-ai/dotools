@@ -152,7 +152,8 @@ pub const PLUGIN_JSON_SCHEMA_2020_12: &str = r##"{
           "required": ["kind"],
           "properties": {
             "kind": { "const": "launch_app" },
-            "allowed_apps": { "type": "array", "items": { "type": "string", "minLength": 1 } }
+            "allowed_apps": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+            "allowed_args": { "type": "array", "items": { "type": "string" } }
           }
         },
         { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "notify" } } },
@@ -666,8 +667,9 @@ pub fn derive_action_permissions(action: &ActionSpec) -> Vec<Permission> {
         ActionSpec::OpenPath { path } => vec![Permission::OpenPath {
             allowed_roots: vec![path.clone()],
         }],
-        ActionSpec::LaunchApp { app_id, .. } => vec![Permission::LaunchApp {
+        ActionSpec::LaunchApp { app_id, args, .. } => vec![Permission::LaunchApp {
             allowed_apps: vec![app_id.clone()],
+            allowed_args: args.clone(),
         }],
         ActionSpec::WaitWindow { .. } => vec![Permission::WindowInspect],
         ActionSpec::Notify { .. } => vec![Permission::Notify],
@@ -736,19 +738,17 @@ pub fn permissions_cover_action(
                 ));
             }
         }
-        ActionSpec::LaunchApp { app_id, .. } => {
+        ActionSpec::LaunchApp { app_id, args, .. } => {
             let ok = declared.iter().any(|p| match p {
-                Permission::LaunchApp { allowed_apps } => {
-                    !allowed_apps.is_empty()
-                        && allowed_apps
-                            .iter()
-                            .any(|a| a == app_id || a.eq_ignore_ascii_case(app_id))
-                }
+                Permission::LaunchApp {
+                    allowed_apps,
+                    allowed_args,
+                } => allowed_args == args && allowed_apps.contains(app_id),
                 _ => false,
             });
             if !ok {
                 return Err(format!(
-                    "missing permission `launch_app` allowing `{app_id}`"
+                    "missing permission `launch_app` allowing `{app_id}` with these exact arguments"
                 ));
             }
         }
@@ -1156,8 +1156,16 @@ fn validate_action(
         ActionSpec::OpenPath { path } => {
             validate_safe_target_path(&format!("{base}/path"), path, issues);
         }
-        ActionSpec::LaunchApp { app_id, .. } => {
-            if app_id.trim().is_empty() || app_id.contains('\0') {
+        ActionSpec::LaunchApp { app_id, args, .. } => {
+            if args.iter().any(|arg| arg.chars().any(char::is_control)) {
+                issues.push(ValidationIssue::new(
+                    format!("{base}/args"),
+                    "unsafe_arguments",
+                    "launch arguments may not contain control characters",
+                    None,
+                ));
+            }
+            if app_id.trim().is_empty() || app_id.chars().any(char::is_control) {
                 issues.push(ValidationIssue::new(
                     format!("{base}/app_id"),
                     "empty_app_id",

@@ -51,11 +51,26 @@ impl ApprovalDisplayItem {
             quote(&record.plugin_id),
             record.target_revision
         );
+        let mut preview_summary = describe(before, after);
+        for permission in &after.permissions {
+            if let Permission::LaunchApp { allowed_apps, .. } = permission {
+                for id in allowed_apps {
+                    if let Ok(app) = service.plugins.app_catalog().lookup(id) {
+                        preview_summary.push_str(&format!(
+                            "\n本机应用 {} · {} · {}",
+                            quote(id),
+                            quote(&app.name),
+                            quote(&app.path)
+                        ));
+                    }
+                }
+            }
+        }
         Self {
             record,
             headline,
             permissions_label: field("权限", before, after, permissions),
-            preview_summary: describe(before, after),
+            preview_summary,
             verified: true,
         }
     }
@@ -96,7 +111,20 @@ fn permissions(m: &PluginManifest) -> String {
             Permission::OpenPath { allowed_roots } => {
                 format!("打开本地路径 {}", list(allowed_roots))
             }
-            Permission::LaunchApp { allowed_apps } => format!("启动应用 {}", list(allowed_apps)),
+            Permission::LaunchApp {
+                allowed_apps,
+                allowed_args,
+            } => {
+                let args = if allowed_args.is_empty() {
+                    "无".into()
+                } else {
+                    list(allowed_args)
+                };
+                format!(
+                    "启动应用 {}，仅允许以下启动参数：{args}",
+                    list(allowed_apps)
+                )
+            }
             Permission::Notify => "发送通知".into(),
             Permission::ClipboardRead => "读取剪贴板".into(),
             Permission::ClipboardWrite => "写入剪贴板".into(),

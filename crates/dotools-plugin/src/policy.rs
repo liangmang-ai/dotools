@@ -106,6 +106,14 @@ pub(crate) fn runnable_runtime(m: &PluginManifest) -> DomainResult<()> {
 }
 
 pub(crate) fn allowed(m: &PluginManifest) -> DomainResult<()> {
+    for action in actions(m) {
+        if let ActionSpec::OpenPath { path } = action {
+            dotools_platform::apps::validate_document_path(path)?;
+            if let Ok(resolved) = std::fs::canonicalize(path) {
+                dotools_platform::apps::validate_document_path(&resolved.to_string_lossy())?;
+            }
+        }
+    }
     if m.runtime == PluginRuntime::Stdio
         || m.permissions
             .iter()

@@ -29,7 +29,8 @@ impl AppCatalog {
     }
 
     pub fn lookup(&self, id: &str) -> DomainResult<DiscoveredApp> {
-        self.0
+        let mut app = self
+            .0
             .read()
             .map_err(|_| unavailable())?
             .get(id)
@@ -39,10 +40,19 @@ impl AppCatalog {
                     ErrorCode::NotFound,
                     "unknown application ID, search for the installed app again",
                 )
-            })
+            })?;
+        app.path = app.plugin_target()?;
+        Ok(app)
     }
 
     pub(crate) fn validate(&self, manifest: &PluginManifest) -> DomainResult<()> {
+        for grant in &manifest.permissions {
+            if let dotools_protocol::Permission::LaunchApp { allowed_apps, .. } = grant {
+                for id in allowed_apps {
+                    self.lookup(id)?;
+                }
+            }
+        }
         for action in crate::policy::actions(manifest) {
             if let ActionSpec::LaunchApp { app_id, .. } = action {
                 self.lookup(app_id)?;
