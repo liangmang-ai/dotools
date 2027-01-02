@@ -234,6 +234,9 @@ fn check_mcp_controls(cx: &mut TestAppContext) {
 
     click(cx, "mcp-remove-0");
     assert!(launcher.read_with(cx, |view, _| matches!(&view.pending_removal, Some(super::Removal::Mcp { options, .. }) if !options.delete_backups)));
+    assert!(launcher.read_with(cx, |view, _| matches!(&view.pending_removal, Some(super::Removal::Mcp { options, .. }) if !options.forget_identity)));
+    click(cx, "remove-mcp-identity");
+    assert!(launcher.read_with(cx, |view, _| matches!(&view.pending_removal, Some(super::Removal::Mcp { options, .. }) if options.forget_identity && !options.delete_backups)));
     click(cx, "remove-mcp-backups");
     assert!(launcher.read_with(cx, |view, _| matches!(&view.pending_removal, Some(super::Removal::Mcp { options, .. }) if options.delete_backups)));
     click(cx, "removal-cancel");

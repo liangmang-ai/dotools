@@ -752,6 +752,7 @@ impl AppService {
             &serde_json::json!({
                 "config_path": outcome.config_path,
                 "delete_backups": options.delete_backups,
+                "forget_identity": options.forget_identity,
                 "changed": outcome.changed,
             }),
         )?;

@@ -204,6 +204,8 @@ labels! {
     not_detected => "未检测到", "Not detected";
     update_config => "更新配置", "Update";
     connect => "一键接入", "Connect";
+    keep_identity => "保留身份，再次接入时沿用", "Keep identity for reconnection";
+    forget_identity => "删除系统凭据，下次使用新身份", "Delete credential and start with a new identity";
     keep_backups => "保留配置备份", "Keep configuration backups";
     delete_backups => "删除已核实的配置备份", "Delete verified configuration backups";
     copy_snippet => "复制片段", "Copy snippet";
@@ -492,7 +494,7 @@ messages! {
     grant_changed(client_id, arg1, arg2) => "已{arg1} `{client_id}` 的{arg2}权限", "{arg1} {arg2} for `{client_id}`";
     grant_error(arg1) => "保存客户端权限失败: {arg1}", "Cannot save client permissions · {arg1}";
     copy_client(arg1) => "复制 {arg1} 配置片段", "Copy configuration for {arg1}";
-    remove_mcp_warning(client) => "移除 {client} 的 DoTools 接入？配置备份可能包含其他服务的密钥。可同时删除由 DoTools 创建且内容未变的备份。", "Remove DoTools from {client}? Backups may contain keys for other services. You can also delete verified, unmodified DoTools backups.";
+    remove_mcp_warning(client) => "移除 {client} 的 DoTools 接入？删除凭据后，重新接入将无法直接访问原身份的提醒和授权。配置备份可能包含其他服务的密钥。", "Remove DoTools from {client}? Deleting the credential loses direct access to existing reminders and grants. Backups may contain keys for other services.";
     remove_client(arg1) => "移除 {arg1} 配置", "Remove configuration for {arg1}";
     unlink_ids(id, owner) => "解除 {id} 与 {owner} 的关联", "Unlink {id} from {owner}";
     using_identity(owner) => "正在使用 {owner} 的身份与权限 · 解除关联", "Using {owner} and its permissions · Unlink";

@@ -96,6 +96,10 @@ enum McpAction {
         /// Also remove verified, unmodified DoTools backups for this client.
         #[arg(long, requires = "uninstall")]
         delete_backups: bool,
+
+        /// Delete this connection's OS credential instead of remembering its identity.
+        #[arg(long, requires = "uninstall")]
+        forget_identity: bool,
     },
     /// Show detected AI clients, their config paths, and current DoTools MCP installation status.
     Status,
@@ -167,6 +171,10 @@ fn backup_deletion_requires_explicit_client_removal() {
         "codex",
         "--delete-backups",
     ];
+    let mut forget = args;
+    forget[5] = "--forget-identity";
+    assert!(Cli::try_parse_from(forget).is_err());
+    assert!(Cli::try_parse_from(forget.into_iter().chain(["--uninstall"])).is_ok());
     assert!(Cli::try_parse_from(args).is_err());
     assert!(Cli::try_parse_from(args.into_iter().chain(["--uninstall", "--dry-run"])).is_ok());
 }
@@ -324,6 +332,7 @@ fn main() -> ExitCode {
                     dry_run,
                     uninstall,
                     delete_backups,
+                    forget_identity,
                 } => {
                     let res = if uninstall {
                         uninstall_client_config_with_options(
@@ -331,7 +340,10 @@ fn main() -> ExitCode {
                             &binary,
                             custom_data_dir_ref,
                             dry_run,
-                            McpRemovalOptions { delete_backups },
+                            McpRemovalOptions {
+                                delete_backups,
+                                forget_identity,
+                            },
                         )
                     } else {
                         install_client_config(target.into(), &binary, custom_data_dir_ref, dry_run)

@@ -90,6 +90,28 @@ impl LauncherWindow {
                 crate::messages::confirm_cancel(),
             ),
         };
+        let identity_choice = if let Removal::Mcp { options, .. } = target {
+            Some(
+                controls::button(
+                    "remove-mcp-identity",
+                    if options.forget_identity {
+                        crate::messages::forget_identity()
+                    } else {
+                        crate::messages::keep_identity()
+                    },
+                    cx,
+                    |view, cx| {
+                        if let Some(Removal::Mcp { options, .. }) = &mut view.pending_removal {
+                            options.forget_identity = !options.forget_identity;
+                            cx.notify();
+                        }
+                    },
+                )
+                .aria_selected(options.forget_identity),
+            )
+        } else {
+            None
+        };
         let backup_choice = if let Removal::Mcp { options, .. } = target {
             Some(
                 controls::button(
@@ -128,6 +150,7 @@ impl LauncherWindow {
                     .text_color(rgb(self.theme.warning))
                     .child(warning),
             )
+            .children(identity_choice)
             .children(backup_choice)
             .child(
                 div()

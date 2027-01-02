@@ -18,6 +18,32 @@ struct Ledger {
     format: String,
     original: Option<String>,
     recent: Vec<CopyRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retained: Option<RetainedIdentity>,
+}
+
+// This is the same public reference used in the client configuration, never a
+// capability. Bind it to this client and profile, including after a binary move.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetainedIdentity {
+    scope: String,
+    slot: Uuid,
+}
+
+fn scope(config: &Path, target: McpClientTarget, profile: Option<&Path>) -> String {
+    let profile = profile
+        .map(crate::normalize_path_absolute)
+        .unwrap_or_default();
+    sha256_hex(
+        format!(
+            "{}\0{}\0{}",
+            target.id(),
+            config.display(),
+            profile.display()
+        )
+        .as_bytes(),
+    )
 }
 
 pub(super) fn ledger_path(config: &Path) -> PathBuf {
@@ -70,6 +96,7 @@ impl Installation {
                     format: FORMAT.into(),
                     original: None,
                     recent: Vec::new(),
+                    retained: None,
                 },
                 None,
             ),
@@ -79,6 +106,26 @@ impl Installation {
             previous,
             ledger,
         })
+    }
+
+    pub(super) fn retained(&self, target: McpClientTarget, profile: Option<&Path>) -> Option<Uuid> {
+        let identity = self.ledger.retained.as_ref()?;
+        (identity.scope == scope(&self.config, target, profile)
+            && identity.slot.get_version_num() == 4)
+            .then_some(identity.slot)
+    }
+
+    pub(super) fn remember(
+        &mut self,
+        target: McpClientTarget,
+        profile: Option<&Path>,
+        slot: Option<Uuid>,
+    ) -> DomainResult<()> {
+        self.ledger.retained = slot.map(|slot| RetainedIdentity {
+            scope: scope(&self.config, target, profile),
+            slot,
+        });
+        self.save()
     }
 
     pub(super) fn exists(&self) -> bool {
