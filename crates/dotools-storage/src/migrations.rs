@@ -214,6 +214,18 @@ mod tests {
             )
             .unwrap();
             assert!(crate::operations::list_mcp_client_access(db).is_err());
+            assert!(crate::operations::get_or_create_client_grants(db, "other").is_err());
+            assert!(crate::operations::list_all_client_grants(db).is_err());
+            assert!(
+                crate::operations::mutate_client_grants_with_audit(
+                    db,
+                    "other",
+                    "host_ui",
+                    "test",
+                    |_| panic!("mismatched grants should not reach the editor")
+                )
+                .is_err()
+            );
         });
     }
 

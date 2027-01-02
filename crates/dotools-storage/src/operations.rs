@@ -221,7 +221,19 @@ pub fn get_or_create_client_grants(
             |r| r.get(0),
         )
         .map_err(storage_err)?;
-    serde_json::from_str(&raw).map_err(crate::storage_decode_error)
+    decode_grants(&raw, client_id).map_err(storage_err)
+}
+
+fn decode_grants(json: &str, expected_id: &str) -> rusqlite::Result<ClientPrivacyGrants> {
+    let grants: ClientPrivacyGrants =
+        serde_json::from_str(json).map_err(|e| decode_sql_err(0, e))?;
+    if grants.client_id != expected_id {
+        return Err(decode_sql_err(
+            0,
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "client grant ID mismatch"),
+        ));
+    }
+    Ok(grants)
 }
 
 /// Metadata for native consent UI only. The peer's label is never an authorization key.
@@ -347,17 +359,7 @@ pub fn list_mcp_client_access(conn: &Connection) -> DomainResult<Vec<McpClientAc
         .query_map([], |row| {
             let json: String = row.get(0)?;
             let timestamp: Option<String> = row.get(2)?;
-            let grants: ClientPrivacyGrants =
-                serde_json::from_str(&json).map_err(|e| decode_sql_err(0, e))?;
-            if grants.client_id != row.get::<_, String>(3)? {
-                return Err(decode_sql_err(
-                    0,
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "client grant ID mismatch",
-                    ),
-                ));
-            }
+            let grants = decode_grants(&json, &row.get::<_, String>(3)?)?;
             Ok(McpClientAccess {
                 grants,
                 display_label: row.get(1)?,
@@ -403,19 +405,14 @@ pub fn list_mcp_clients(conn: &Connection) -> DomainResult<Vec<String>> {
 /// Returns persisted privacy grants for every registered client.
 pub fn list_all_client_grants(conn: &Connection) -> DomainResult<Vec<ClientPrivacyGrants>> {
     let mut stmt = conn
-        .prepare("SELECT grants_json FROM mcp_clients ORDER BY updated_at DESC")
+        .prepare("SELECT grants_json, client_id FROM mcp_clients ORDER BY updated_at DESC")
         .map_err(storage_err)?;
     let rows = stmt
-        .query_map([], |r| r.get::<_, String>(0))
+        .query_map([], |r| {
+            decode_grants(&r.get::<_, String>(0)?, &r.get::<_, String>(1)?)
+        })
         .map_err(storage_err)?;
-    let mut out = Vec::new();
-    for raw in rows {
-        let json = raw.map_err(storage_err)?;
-        let grants: ClientPrivacyGrants =
-            serde_json::from_str(&json).map_err(crate::storage_decode_error)?;
-        out.push(grants);
-    }
-    Ok(out)
+    rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)
 }
 
 /// Looks up a host setting by key. `None` means no value has been saved.
@@ -490,9 +487,14 @@ where
             format!("MCP client `{client_id}` not found"),
         )
     })?;
-    let mut grants: ClientPrivacyGrants =
-        serde_json::from_str(&raw).map_err(crate::storage_decode_error)?;
+    let mut grants = decode_grants(&raw, client_id).map_err(storage_err)?;
     mutate(&mut grants);
+    if grants.client_id != client_id {
+        return Err(DomainError::new(
+            ErrorCode::PermissionDenied,
+            "cannot change grant owner",
+        ));
+    }
     save_client_grants(&tx, &grants)?;
     let detail = serde_json::to_value(&grants).map_err(ser_err)?;
     append_audit_log(&tx, actor_client_id, audit_action, Some(client_id), &detail)?;
