@@ -406,19 +406,6 @@ fn check_command(service: &AppService, cid: &str, command: &IpcCommand) -> Domai
                 ));
             }
         }
-        IpcCommand::UpdateReminder { reminder_id, .. }
-        | IpcCommand::DeleteReminder { reminder_id, .. } => {
-            if service
-                .storage
-                .get_reminder(reminder_id)?
-                .is_none_or(|r| r.created_by_client.as_deref() != Some(cid))
-            {
-                return Err(DomainError::new(
-                    ErrorCode::PermissionDenied,
-                    "cannot change another owner's reminder",
-                ));
-            }
-        }
         IpcCommand::RunPlugin { plugin_id, .. } => {
             // Activation grants are not a per-call user confirmation.
             if service
@@ -596,6 +583,7 @@ pub(crate) fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) ->
         IpcPayload::ApprovalPending {
             operation,
             approval,
+            ..
         } => {
             approval.candidate_snapshot_path = None;
             project_permissions(&mut approval.requested_permissions, grants);
@@ -623,7 +611,7 @@ pub(crate) fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) ->
                 None
             };
         }
-        IpcPayload::DraftCreated { draft } => {
+        IpcPayload::DraftCreated { draft, .. } => {
             let mut manifest: PluginManifest = serde_json::from_str(&draft.manifest_json)
                 .map_err(|_| DomainError::new(ErrorCode::StorageError, "invalid draft"))?;
             project_manifest(&mut manifest, grants);
@@ -1109,6 +1097,33 @@ mod tests {
             );
         }
         assert!(f.0.service.storage.list_reminders(true).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reminder_ownership_is_consistent_for_missing_records_at_both_boundaries() {
+        let f = Fixture::new();
+        for cmd in [
+            IpcCommand::UpdateReminder {
+                reminder_id: "missing".into(),
+                expected_revision: 1,
+                title: Some("changed".into()),
+                body: None,
+                schedule: None,
+            },
+            IpcCommand::DeleteReminder {
+                reminder_id: "missing".into(),
+                expected_revision: 1,
+            },
+        ] {
+            let direct =
+                f.0.service
+                    .dispatch_ipc_command("owner", &meta(), cmd.clone())
+                    .await
+                    .unwrap_err();
+            let ipc = f.command("owner", cmd).await.unwrap_err();
+            assert_eq!(direct.code, ipc.code);
+            assert_eq!(ipc.code, ErrorCode::PermissionDenied);
+        }
     }
 
     #[tokio::test]

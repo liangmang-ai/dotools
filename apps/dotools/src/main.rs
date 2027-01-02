@@ -171,10 +171,34 @@ fn supervised_host_options_are_opt_in() {
 }
 
 fn resolve_data_dir(cli_dir: Option<PathBuf>) -> PathBuf {
-    let raw = cli_dir
-        .or_else(|| std::env::var_os("DOTOOLS_DATA_DIR").map(PathBuf::from))
-        .unwrap_or_else(default_data_dir);
+    let raw = cli_dir.unwrap_or_else(default_data_dir);
     normalize_path_absolute(&raw)
+}
+
+#[test]
+fn empty_profile_env_never_selects_the_working_directory() {
+    // Test each environment in its own process without mutating other tests.
+    if std::env::var_os("DOTOOLS_TEST_EMPTY_PROFILE").is_some() {
+        assert_eq!(
+            resolve_data_dir(None),
+            normalize_path_absolute(&dotools_platform::unconfigured_default_data_dir())
+        );
+        return;
+    }
+    for value in ["", "  \t"] {
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "empty_profile_env_never_selects_the_working_directory"
+                ])
+                .env("DOTOOLS_TEST_EMPTY_PROFILE", "1")
+                .env("DOTOOLS_DATA_DIR", value)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
 }
 
 fn build_auto_wake(enabled: bool, headless: bool, data_dir: &Path) -> AutoWakeConfig {
@@ -442,6 +466,9 @@ fn run_host(
                 tokio::select! {
                     _ = shutdown_rx.changed() => break,
                     _ = rem_tick.tick() => {
+                        if let Err(e) = svc.expire_approvals() {
+                            tracing::warn!("approval expiry failed: {e}");
+                        }
                         if let Err(e) = svc.reminders.reconcile_due(chrono::Utc::now()).await {
                             tracing::warn!("reminder reconcile error: {e}");
                         }

@@ -35,10 +35,25 @@ pub fn unconfigured_default_data_dir() -> PathBuf {
         .join(".dotools")
 }
 
+#[test]
+fn both_readmes_document_the_actual_user_data_root() {
+    let default_dir = unconfigured_default_data_dir();
+    let suffix = default_dir.file_name().unwrap().to_str().unwrap();
+    for guide in [
+        include_str!("../../../README.md"),
+        include_str!("../../../README_EN.md"),
+    ] {
+        assert!(guide.contains(&format!(r"%USERPROFILE%\{suffix}")));
+        assert!(guide.contains(&format!("~/{suffix}")));
+        assert!(!guide.contains(r"%APPDATA%\DoTools"));
+        assert!(guide.contains("DOTOOLS_DATA_DIR") && guide.contains("--data-dir"));
+    }
+}
+
 /// Returns the default per-user DoTools local data root (`~/.dotools` or `DOTOOLS_DATA_DIR`).
 pub fn default_data_dir() -> PathBuf {
-    if let Ok(custom) = std::env::var("DOTOOLS_DATA_DIR")
-        && !custom.trim().is_empty()
+    if let Some(custom) = std::env::var_os("DOTOOLS_DATA_DIR")
+        && !custom.to_string_lossy().trim().is_empty()
     {
         return PathBuf::from(custom);
     }
@@ -111,6 +126,10 @@ pub fn normalize_path_absolute(path: &Path) -> PathBuf {
             out.push(part);
         }
     }
+    // Canonicalize adds a verbatim prefix even for ordinary drive paths.
+    // Keep it for long, UNC, reserved or otherwise non-portable paths.
+    #[cfg(windows)]
+    let out = dunce::simplified(&out).to_path_buf();
     out
 }
 
@@ -188,6 +207,23 @@ mod tests {
     };
     use tokio::io::BufReader;
     use uuid::Uuid;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_local_paths_simplify_only_when_safe() {
+        let local = std::env::current_dir().unwrap();
+        let normalized = normalize_path_absolute(&local);
+        assert!(!normalized.to_string_lossy().starts_with(r"\\?\"));
+        let verbatim = std::fs::canonicalize(&local).unwrap();
+        assert_eq!(normalize_path_absolute(&verbatim), normalized);
+        for suffix in ["x".repeat(290), "literal.".into()] {
+            assert!(
+                normalize_path_absolute(&verbatim.join(suffix))
+                    .to_string_lossy()
+                    .starts_with(r"\\?\")
+            );
+        }
+    }
 
     #[test]
     fn single_instance_lock_prevents_duplicate_hosts() {

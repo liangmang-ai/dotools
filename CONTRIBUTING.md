@@ -29,10 +29,16 @@ python3 -m unittest benchmarks/test_benchmark.py
 
 ## Submitting Community Plugins
 
+Read the [plugin author guide](./docs/PLUGIN_DEVELOPMENT.md) for the v1 manifest,
+examples, permissions, approval rules, runtime limits and error codes. Editors can
+use [schema/plugin.v1.json](./schema/plugin.v1.json) directly. The CLI, host and
+MCP schema resource use this same file. Run `cargo test --locked -p dotools-protocol`
+after changing the schema or examples.
+
 Use the built-in CLI to scaffold, validate, and test your plugin:
 
 ```bash
-dotools plugin init ./my-plugin --kind shortcut   # or workflow / js
+dotools plugin init ./my-plugin --kind shortcut   # workflow is also supported, js is offline only
 dotools plugin validate ./my-plugin
 dotools plugin pack ./my-plugin --out ./my-plugin.bundle.json
 ```

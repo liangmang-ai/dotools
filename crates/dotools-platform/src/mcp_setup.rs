@@ -81,7 +81,16 @@ impl McpClientTarget {
         match self {
             Self::Codex => {
                 let root = codex_home
-                    .map(Path::to_path_buf)
+                    .filter(|path| !path.as_os_str().is_empty())
+                    // Canonicalize the working directory only. Resolving the
+                    // override itself could hide symlinks from the safety check.
+                    .map(|path| {
+                        if path.has_root() {
+                            path.to_path_buf()
+                        } else {
+                            crate::normalize_path_absolute(Path::new(".")).join(path)
+                        }
+                    })
                     .unwrap_or_else(|| home.join(".codex"));
                 root.join("config.toml")
             }
@@ -102,19 +111,14 @@ impl McpClientTarget {
 
     /// Returns the trusted base root above which OS-level symlinks (such as macOS `/var -> /private/var`)
     /// are expected, and below which every path component must be free of symlinks/reparse points.
-    fn trusted_base_root(self) -> Option<PathBuf> {
+    fn trusted_base_root(self, config: &Path) -> Option<PathBuf> {
         let home = dirs::home_dir()?;
         match self {
-            Self::Codex => {
-                if let Some(ch) = std::env::var_os("CODEX_HOME")
-                    .filter(|v| !v.is_empty())
-                    .map(PathBuf::from)
-                {
-                    ch.parent().map(Path::to_path_buf).or(Some(home))
-                } else {
-                    Some(home)
-                }
-            }
+            Self::Codex => config
+                .parent()?
+                .parent()
+                .map(Path::to_path_buf)
+                .or(Some(home)),
             Self::ClaudeDesktop => dirs::config_dir().or_else(|| {
                 Some(if cfg!(target_os = "macos") {
                     home.join("Library").join("Application Support")
@@ -168,7 +172,7 @@ pub fn resolve_dotools_binary() -> DomainResult<PathBuf> {
             format!("unable to resolve current dotools executable path: {e}"),
         )
     })?;
-    Ok(fs::canonicalize(&exe).unwrap_or(exe))
+    Ok(crate::normalize_path_absolute(&exe))
 }
 
 /// Builds the CLI `args` list for a client's MCP server entry.
@@ -601,7 +605,7 @@ pub fn install_client_config(
             ),
         )
     })?;
-    let base_root = target.trusted_base_root();
+    let base_root = target.trusted_base_root(&config_path);
     install_client_config_at_path_with_root(
         target,
         &config_path,
@@ -731,7 +735,7 @@ pub fn uninstall_client_config(
             ),
         )
     })?;
-    let base_root = target.trusted_base_root();
+    let base_root = target.trusted_base_root(&config_path);
     uninstall_client_config_at_path_with_root(
         target,
         &config_path,
@@ -1739,6 +1743,18 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relative_codex_home_has_a_nonempty_trusted_parent() {
+        let path = McpClientTarget::Codex.config_path_with_env(
+            Path::new("dummy"),
+            None,
+            Some(Path::new(".codex")),
+        );
+        let cwd = crate::normalize_path_absolute(Path::new("."));
+        assert_eq!(path, cwd.join(".codex/config.toml"));
+        assert_eq!(McpClientTarget::Codex.trusted_base_root(&path), Some(cwd));
     }
 
     #[test]

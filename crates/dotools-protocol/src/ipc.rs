@@ -314,6 +314,8 @@ pub enum IpcResult {
 pub enum OperationStatus {
     PendingApproval,
     Running,
+    /// Cancellation was requested, but an external action may already be in flight.
+    Cancelling,
     Succeeded,
     /// Execution stopped and further action is required from the user.
     HandoverRequired,
@@ -327,7 +329,10 @@ pub enum OperationStatus {
 impl OperationStatus {
     /// A terminal operation cannot be cancelled, restarted or approved again.
     pub fn is_terminal(self) -> bool {
-        !matches!(self, Self::PendingApproval | Self::Running)
+        !matches!(
+            self,
+            Self::PendingApproval | Self::Running | Self::Cancelling
+        )
     }
 }
 
@@ -666,15 +671,21 @@ pub enum IpcPayload {
     },
     DraftCreated {
         draft: DraftRecord,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<String>,
     },
     PluginMutated {
         record: PluginRecord,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         operation_id: Option<String>,
     },
     ApprovalPending {
         operation: OperationRecord,
         approval: ApprovalRecord,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<String>,
     },
     TestResult {
         result: TestPluginResult,

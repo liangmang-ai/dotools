@@ -488,7 +488,12 @@ impl AppService {
     }
 
     pub fn list_pending_approvals_ui(&self) -> DomainResult<Vec<ApprovalRecord>> {
+        self.expire_approvals()?;
         self.storage.list_pending_approvals()
+    }
+
+    pub fn expire_approvals(&self) -> DomainResult<()> {
+        self.plugins.expire_approvals_internal()
     }
 
     pub fn preview_approval_ui(&self, operation_id: &str) -> DomainResult<ApprovalPreview> {
@@ -812,6 +817,21 @@ impl AppService {
         }
     }
 
+    fn require_reminder_owner(&self, id: &str, client: &str) -> DomainResult<()> {
+        if self
+            .storage
+            .get_reminder(id)?
+            .is_some_and(|r| r.created_by_client.as_deref() == Some(client))
+        {
+            return Ok(());
+        }
+        // Don't disclose whether a reminder owned by another client exists.
+        Err(DomainError::new(
+            ErrorCode::PermissionDenied,
+            "cannot change another owner's reminder",
+        ))
+    }
+
     fn append_plugin_log(&self, plugin_id: &str, line: String) {
         if let Ok(mut logs) = self.plugin_logs.lock() {
             let entry = logs.entry(plugin_id.to_string()).or_default();
@@ -994,6 +1014,7 @@ impl AppService {
                 Ok(IpcPayload::Logs { lines })
             }
             IpcCommand::GetOperation { operation_id } => {
+                self.expire_approvals()?;
                 let op = self.storage.get_operation(&operation_id)?.ok_or_else(|| {
                     DomainError::new(
                         ErrorCode::NotFound,
@@ -1009,6 +1030,7 @@ impl AppService {
                 Ok(IpcPayload::Operation { operation: op })
             }
             IpcCommand::ListPendingOperations => {
+                self.expire_approvals()?;
                 let operations = self
                     .storage
                     .list_pending_operations(Some(authenticated_client_id))?;
@@ -1162,19 +1184,7 @@ impl AppService {
                         "client is not authorized to update reminders",
                     ));
                 }
-                // P0-03: Enforce ownership before mutating another client's or user's reminder
-                let existing = self.storage.get_reminder(&reminder_id)?.ok_or_else(|| {
-                    DomainError::new(
-                        ErrorCode::NotFound,
-                        format!("reminder `{reminder_id}` not found"),
-                    )
-                })?;
-                if existing.created_by_client.as_deref() != Some(authenticated_client_id) {
-                    return Err(DomainError::new(
-                        ErrorCode::PermissionDenied,
-                        "cannot modify a reminder created by another client or user without approval",
-                    ));
-                }
+                self.require_reminder_owner(&reminder_id, authenticated_client_id)?;
                 let (mut reminder, occurrence, permission_status) = self
                     .reminders
                     .update_reminder(&reminder_id, expected_revision, title, body, schedule)
@@ -1198,18 +1208,7 @@ impl AppService {
                         "client is not authorized to delete reminders",
                     ));
                 }
-                let existing = self.storage.get_reminder(&reminder_id)?.ok_or_else(|| {
-                    DomainError::new(
-                        ErrorCode::NotFound,
-                        format!("reminder `{reminder_id}` not found"),
-                    )
-                })?;
-                if existing.created_by_client.as_deref() != Some(authenticated_client_id) {
-                    return Err(DomainError::new(
-                        ErrorCode::PermissionDenied,
-                        "cannot delete a reminder created by another client or user without approval",
-                    ));
-                }
+                self.require_reminder_owner(&reminder_id, authenticated_client_id)?;
                 self.reminders
                     .delete_reminder(&reminder_id, expected_revision)?;
                 Ok(IpcPayload::ReminderDeleted { reminder_id })
@@ -1350,7 +1349,7 @@ impl AppService {
             .plugins
             .list_plugins(None, Some(PluginStatus::Active), None)?
             .len();
-        let pending_approvals = self.storage.list_pending_approvals()?.len();
+        let pending_approvals = self.list_pending_approvals_ui()?.len();
         let active_reminders = self.storage.list_reminders(false)?.len();
         let connected_mcp_clients = self.storage.list_mcp_clients()?;
         let notification_permission = self.notifier.permission_status().await;

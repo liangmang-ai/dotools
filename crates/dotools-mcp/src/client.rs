@@ -331,7 +331,7 @@ impl HostSession {
         let budget = meta.command_budget(&command)? + Duration::from_secs(1);
         let req = JsonRpcRequest::command(meta, command);
         match exchange(&mut self.stream, &req, budget).await? {
-            IpcResult::Payload(payload) if matches!(&req.params, IpcParams::Command {command,..} if accepts(command, &payload)) => {
+            IpcResult::Payload(payload) if matches!(&req.params, IpcParams::Command {command, meta} if accepts(command, &payload, meta, self.assigned_client_id())) => {
                 Ok(*payload)
             }
             _ => Err(mismatch()),
@@ -341,9 +341,14 @@ impl HostSession {
 
 // A valid response for a different command must never become a resource or
 // tool result merely because its JSON-RPC id matches.
-fn accepts(command: &IpcCommand, payload: &IpcPayload) -> bool {
+fn accepts(command: &IpcCommand, payload: &IpcPayload, meta: &RequestMeta, client: &str) -> bool {
     use IpcCommand as C;
     use IpcPayload as P;
+    let replay = matches!(payload, P::Operation { operation }
+        if meta.idempotency_key.is_some()
+            && operation.client_id == client
+            && operation.kind == command.method_name()
+            && operation.status.is_terminal());
     match command {
         C::Ping => matches!(payload, P::Pong { .. }),
         C::GetPluginSchema => matches!(payload, P::Schema { .. }),
@@ -352,14 +357,14 @@ fn accepts(command: &IpcCommand, payload: &IpcPayload) -> bool {
         C::CreatePlugin { as_draft: true, .. } => matches!(payload, P::DraftCreated { .. }),
         C::UpdatePlugin {
             draft_id: Some(_), ..
-        } => matches!(payload, P::DraftCreated { .. } | P::ApprovalPending { .. }),
+        } => replay || matches!(payload, P::DraftCreated { .. } | P::ApprovalPending { .. }),
         C::CreatePlugin { .. }
         | C::UpdatePlugin { .. }
         | C::CommitDraft { .. }
         | C::TogglePlugin { .. }
         | C::DeletePlugin { .. }
         | C::RestorePlugin { .. } => {
-            matches!(payload, P::PluginMutated { .. } | P::ApprovalPending { .. })
+            replay || matches!(payload, P::PluginMutated { .. } | P::ApprovalPending { .. })
         }
         C::TestPlugin { .. } => matches!(payload, P::TestResult { result } if result.dry_run),
         C::RunPlugin { .. } => matches!(payload, P::RunResult { .. } | P::ApprovalPending { .. }),
@@ -385,6 +390,31 @@ fn accepts(command: &IpcCommand, payload: &IpcPayload) -> bool {
         C::ClipboardWrite { .. } => matches!(payload, P::ClipboardWritten),
         C::GetDiagnostics => matches!(payload, P::Diagnostics { .. }),
     }
+}
+
+#[test]
+fn terminal_replays_require_matching_lifecycle_request_and_identity() {
+    let command = IpcCommand::TogglePlugin {
+        plugin_id: "test".into(),
+        enabled: true,
+        expected_revision: 1,
+    };
+    let payload: IpcPayload = IpcPayload::Operation {
+        operation: serde_json::from_value(serde_json::json!({
+            "operation_id": "op", "client_id": "a", "kind": "toggle_plugin",
+            "status": "rejected", "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:01Z"
+        })).unwrap()
+    };
+    let mut meta = RequestMeta {
+        request_id: "test".into(),
+        idempotency_key: Some("key".into()),
+        timeout_ms: None,
+    };
+    assert!(accepts(&command, &payload, &meta, "a"));
+    assert!(!accepts(&command, &payload, &meta, "b"));
+    assert!(!accepts(&IpcCommand::Ping, &payload, &meta, "a"));
+    meta.idempotency_key = None;
+    assert!(!accepts(&command, &payload, &meta, "a"));
 }
 
 // A single deadline includes both writes (even when a peer stops reading)

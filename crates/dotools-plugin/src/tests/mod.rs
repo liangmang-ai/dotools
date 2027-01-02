@@ -7,6 +7,7 @@ use std::{fs, path::PathBuf, sync::Arc};
 use uuid::Uuid;
 
 mod execution;
+mod preview;
 mod quotas;
 mod recreate;
 
@@ -52,6 +53,68 @@ fn shortcut(id: &str, key: &str) -> Value {
 fn low() -> String {
     shortcut("repo", "dt").to_string()
 }
+
+#[tokio::test]
+async fn unsupported_manifest_features_warn_on_preview_draft_and_submission() {
+    let h = host();
+    let mut m = shortcut("preview", "dt");
+    m["permissions"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"kind":"clipboard_read"}));
+    m["preferences"] =
+        json!([{"key":"token","label":"Token","type":"secret","default":"sensitive"}]);
+    m["triggers"] = json!([
+        {"type":"hotkey","accelerator":"Ctrl+K"},
+        {"type":"regex","pattern":"^dt"},
+        {"type":"regex","pattern":"^abc"},
+        {"type":"clipboard","content_types":["text"]}
+    ]);
+    let manifest_json = m.to_string();
+    let preview = h
+        .manager
+        .test_plugin(
+            A.client_id,
+            TestPluginTarget::CandidateJson {
+                manifest_json: manifest_json.clone(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(preview.valid, "{:?}", preview.issues);
+    assert_eq!(
+        preview
+            .warnings
+            .iter()
+            .filter(|msg| msg.contains("regex"))
+            .count(),
+        1
+    );
+    for field in ["preferences", "hotkey", "regex", "clipboard"] {
+        assert!(preview.warnings.iter().any(|msg| msg.contains(field)));
+    }
+    assert!(!preview.warnings.join(" ").contains("sensitive"));
+    for as_draft in [true, false] {
+        let h = host();
+        let response = h
+            .manager
+            .create_plugin(A, &manifest_json, as_draft)
+            .unwrap();
+        let warnings = json!(response)["warnings"].as_array().unwrap().clone();
+        assert_eq!(warnings.len(), 4);
+        assert!(
+            warnings
+                .iter()
+                .all(|msg| preview.warnings.iter().any(|w| msg == w))
+        );
+    }
+    m["permissions"].as_array_mut().unwrap().pop();
+    m["triggers"] = json!([{"type":"hotkey","accelerator":"Ctrl+K"}]);
+    let response = h.manager.create_plugin(A, &m.to_string(), false).unwrap();
+    assert!(matches!(response, IpcPayload::PluginMutated { .. }));
+    assert_eq!(json!(response)["warnings"].as_array().unwrap().len(), 2);
+}
 fn high() -> String {
     let mut m = shortcut("repo", "dt");
     m["permissions"] = json!([{"kind":"clipboard_write"}]);
@@ -62,6 +125,7 @@ fn pending(payload: IpcPayload) -> ApprovalRecord {
     let IpcPayload::ApprovalPending {
         operation,
         approval,
+        ..
     } = payload
     else {
         panic!("approval required")
@@ -89,7 +153,7 @@ fn approved(manager: &PluginManager, payload: IpcPayload) -> PluginRecord {
     r
 }
 fn draft(payload: IpcPayload) -> DraftRecord {
-    let IpcPayload::DraftCreated { draft } = payload else {
+    let IpcPayload::DraftCreated { draft, .. } = payload else {
         panic!("draft expected")
     };
     draft
@@ -432,6 +496,45 @@ fn a05_lock_applies_during_approval_and_builtins_are_protected() {
             .code,
         ErrorCode::PermissionDenied
     );
+}
+
+#[test]
+fn idempotent_approval_replays_return_current_terminal_operation() {
+    for accept in [false, true] {
+        let h = host();
+        let m = &h.manager;
+        let ctx = MutationContext {
+            idempotency_key: Some("approval"),
+            ..A
+        };
+        let request = || m.create_plugin(ctx, &high(), false).unwrap();
+        let approval = pending(request());
+        assert_eq!(pending(request()).operation_id, approval.operation_id);
+        let decided = m
+            .decide_approval_internal(&approval.operation_id, accept)
+            .unwrap();
+        let IpcPayload::Operation { operation } = request() else {
+            panic!("stale approval")
+        };
+        assert_eq!(operation.status, decided.status);
+        assert_eq!(operation.operation_id, decided.operation_id);
+        assert!(h.store.list_pending_approvals().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn default_restore_skips_status_only_revisions() {
+    let h = host();
+    let m = &h.manager;
+    let first = approved(m, m.create_plugin(A, &high(), false).unwrap());
+    let updated = approved(m, m.update_plugin(B, "repo", &low(), 1, None).unwrap());
+    approved(m, m.toggle_plugin(A, "repo", false, 2).unwrap());
+    approved(m, m.toggle_plugin(A, "repo", true, 3).unwrap());
+    let restored = approved(m, m.restore_plugin(A, "repo", 4, None).unwrap());
+    assert_eq!(restored.content_hash, first.content_hash);
+    assert_eq!(restored.approved_permissions, first.approved_permissions);
+    let explicit = approved(m, m.restore_plugin(A, "repo", 5, Some(3)).unwrap());
+    assert_eq!(explicit.content_hash, updated.content_hash);
 }
 
 #[test]

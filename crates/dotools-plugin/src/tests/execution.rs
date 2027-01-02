@@ -116,7 +116,7 @@ async fn single_action_and_encoded_urls_require_exact_grants_and_second_validati
         .unwrap();
     let expanded = sink.calls.lock().unwrap()[1].clone();
     assert!(
-        matches!(expanded,ActionSpec::OpenUrl{url} if url == "https://example.org/?q=a+%26%E4%B8%AD%E6%96%87")
+        matches!(expanded,ActionSpec::OpenUrl{url} if url == "https://example.org/?q=a%20%26%E4%B8%AD%E6%96%87")
     );
     m.action = Some(ActionSpec::SearchTemplate {
         url_template: "https://{query}/search".into(),
@@ -139,6 +139,29 @@ async fn single_action_and_encoded_urls_require_exact_grants_and_second_validati
         ErrorCode::PlatformUnsupported
     );
     assert_eq!(sink.calls.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn search_paths_and_custom_urls_distinguish_spaces_from_literal_plus_signs() {
+    for (scheme, template) in [
+        ("https", "https://zh.wikipedia.org/wiki/{query}"),
+        ("notes", "notes://search/{query}"),
+    ] {
+        let grants = [Permission::OpenUrl {
+            schemes: vec![scheme.into()],
+        }];
+        let action = ActionSpec::SearchTemplate {
+            url_template: template.into(),
+            encode_query: Some(true),
+        };
+        let expanded = crate::workflow::expand(&action, "New York+C++/A", &grants).unwrap();
+        assert_eq!(
+            expanded,
+            ActionSpec::OpenUrl {
+                url: template.replace("{query}", "New%20York%2BC%2B%2B%2FA")
+            }
+        );
+    }
 }
 
 #[tokio::test]

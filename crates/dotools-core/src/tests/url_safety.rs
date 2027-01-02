@@ -151,3 +151,45 @@ fn later_app_discovery_removes_ai_conflicts_from_search() {
         .unwrap();
     assert!(service.search_local("webex", 10).unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn expired_approval_disappears_before_the_next_query_without_restart() {
+    use dotools_storage::PluginStore;
+    let (svc, _, _) = make_service(false);
+    svc.create_local_shortcut_ui(&shortcut().to_string())
+        .unwrap();
+    let Some(IpcPayload::ApprovalPending {
+        mut approval,
+        mut operation,
+        ..
+    }) = svc.plugins.request_url_run("agent", "tools-url").unwrap()
+    else {
+        panic!()
+    };
+    let expired = uuid::Uuid::new_v4().to_string();
+    approval.operation_id = expired.clone();
+    operation.operation_id = expired.clone();
+    approval.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+    svc.storage
+        .save_approval_and_operation(&approval, &operation)
+        .unwrap();
+    let result = svc
+        .dispatch_ipc_command(
+            "agent",
+            &RequestMeta {
+                request_id: "expiry".into(),
+                idempotency_key: None,
+                timeout_ms: None,
+            },
+            IpcCommand::GetOperation {
+                operation_id: expired,
+            },
+        )
+        .await
+        .unwrap();
+    let IpcPayload::Operation { operation } = result else {
+        panic!()
+    };
+    assert_eq!(operation.status, dotools_protocol::OperationStatus::Expired);
+    assert_eq!(svc.list_pending_approvals_ui().unwrap().len(), 1);
+}

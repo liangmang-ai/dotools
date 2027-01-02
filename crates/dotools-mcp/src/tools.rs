@@ -240,16 +240,128 @@ pub(crate) static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     tools
 });
 
-fn invalid(path: &str) -> DomainError {
+fn invalid(path: &str, reason: &str, hint: impl Into<String>) -> DomainError {
     DomainError::validation(
         "Invalid tool arguments",
         vec![ValidationIssue::new(
             path,
             "invalid_argument",
-            "Missing, unknown or incorrectly typed argument",
-            Some("Check the tool input schema. Pass plugin manifests as raw JSON strings.".into()),
+            reason,
+            Some(hint.into()),
         )],
     )
+}
+
+/// Validate the fields used by the tool catalog before decoding tagged IPC
+/// commands. Never echo submitted values (e.g. raw plugin text) in diagnostics.
+fn validate_object(schema: &JsonObject, args: &JsonObject, prefix: &str) -> DomainResult<()> {
+    let props = &schema["properties"];
+    for field in schema["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+    {
+        if !args.contains_key(field) {
+            return Err(invalid(
+                &format!("{prefix}/{field}"),
+                "Missing required argument",
+                format!("Supply {field} according to the tool input schema."),
+            ));
+        }
+    }
+    for (field, value) in args {
+        let pointer = field.replace('~', "~0").replace('/', "~1");
+        let path = format!("{prefix}/{pointer}");
+        let Some(spec) = props.get(field) else {
+            return Err(invalid(&path, "Unknown argument", "Remove this field."));
+        };
+        if let Some(variants) = spec["oneOf"].as_array() {
+            let object = value.as_object().ok_or_else(|| {
+                invalid(
+                    &path,
+                    "Expected an object",
+                    "Supply an object matching one of the listed alternatives.",
+                )
+            })?;
+            let tag = if field == "schedule" {
+                "kind"
+            } else {
+                "target"
+            };
+            let variant = variants
+                .iter()
+                .find(|schema| schema["properties"][tag]["const"] == value[tag])
+                .ok_or_else(|| {
+                    invalid(
+                        &format!("{path}/{tag}"),
+                        "Missing or invalid discriminator",
+                        format!("Set {tag} to one of the values listed in the tool input schema."),
+                    )
+                })?;
+            validate_object(variant.as_object().unwrap(), object, &path)?;
+            continue;
+        }
+        if let Some(options) = spec["enum"].as_array()
+            && !options.contains(value)
+        {
+            return Err(invalid(
+                &path,
+                "Unexpected argument value",
+                format!("Choose one of {}.", spec["enum"]),
+            ));
+        }
+        match spec["type"].as_str() {
+            Some("integer") => {
+                let min = spec["minimum"].as_u64().unwrap_or(0);
+                let max = spec["maximum"].as_u64().unwrap_or(u64::MAX);
+                if value.as_u64().is_none_or(|n| !(min..=max).contains(&n)) {
+                    return Err(invalid(
+                        &path,
+                        "Invalid integer",
+                        format!("Use an integer between {min} and {max}."),
+                    ));
+                }
+            }
+            Some("boolean") if !value.is_boolean() => {
+                return Err(invalid(&path, "Expected a boolean", "Use true or false."));
+            }
+            Some("string") => {
+                let text = value.as_str().ok_or_else(|| {
+                    invalid(
+                        &path,
+                        "Expected a string",
+                        if field == "manifest_json" {
+                            "Pass the raw plugin manifest as a JSON string."
+                        } else {
+                            "Use a string."
+                        },
+                    )
+                })?;
+                if spec.get("minLength").is_some() && text.trim().is_empty() {
+                    return Err(invalid(
+                        &path,
+                        "Blank argument",
+                        "Provide a non-empty string.",
+                    ));
+                }
+                if spec["format"] == "date-time"
+                    && chrono::DateTime::parse_from_rfc3339(text).is_err()
+                {
+                    return Err(invalid(
+                        &path,
+                        "Invalid timestamp",
+                        "Use RFC 3339 with a timezone, e.g. 2030-01-01T09:00:00Z.",
+                    ));
+                }
+                if spec["pattern"] == "^https://" && !text.starts_with("https://") {
+                    return Err(invalid(&path, "Invalid URL", "Use an https:// URL."));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn route(name: &str, mut args: JsonObject) -> DomainResult<(RequestMeta, IpcCommand)> {
@@ -264,40 +376,7 @@ pub(crate) fn route(name: &str, mut args: JsonObject) -> DomainResult<(RequestMe
             "on_click_url is unavailable; omit it to send a plain notification",
         ));
     }
-    let props = &tool.input_schema["properties"];
-    for (field, value) in &args {
-        let Some(schema) = props.get(field) else {
-            return Err(invalid("$"));
-        };
-        if value.is_null()
-            || (schema.get("minLength").is_some()
-                && value.as_str().is_none_or(|s| s.trim().is_empty()))
-            || (schema.get("minimum").is_some()
-                && value.as_u64().is_none_or(|n| {
-                    n < schema["minimum"].as_u64().unwrap()
-                        || n > schema["maximum"].as_u64().unwrap_or(u64::MAX)
-                }))
-        {
-            return Err(invalid(&format!("/{field}")));
-        }
-    }
-    // The protocol's internally tagged enums ignore unknown fields by
-    // default. Do not let a target combine a draft and a different candidate.
-    if let Some(target) = args.get("target") {
-        let field = match target["target"].as_str() {
-            Some("active_plugin") => "plugin_id",
-            Some("draft") => "draft_id",
-            Some("candidate_json") => "manifest_json",
-            _ => return Err(invalid("/target/target")),
-        };
-        if target.as_object().is_none_or(|o| o.len() != 2)
-            || target[field]
-                .as_str()
-                .is_none_or(|s| field != "manifest_json" && s.trim().is_empty())
-        {
-            return Err(invalid(&format!("/target/{field}")));
-        }
-    }
+    validate_object(&tool.input_schema, &args, "")?;
     let meta = RequestMeta {
         request_id: Uuid::new_v4().to_string(),
         idempotency_key: args
@@ -306,6 +385,12 @@ pub(crate) fn route(name: &str, mut args: JsonObject) -> DomainResult<(RequestMe
         timeout_ms: args.remove("timeout_ms").and_then(|v| v.as_u64()),
     };
     args.insert("op".into(), Value::String(name.into()));
-    let command = serde_json::from_value(Value::Object(args)).map_err(|_| invalid("$"))?;
+    let command = serde_json::from_value(Value::Object(args)).map_err(|_| {
+        invalid(
+            "$",
+            "Invalid command arguments",
+            format!("Check the input schema for {name}."),
+        )
+    })?;
     Ok((meta, command))
 }

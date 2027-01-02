@@ -58,7 +58,8 @@ def render(request_id, source, value):
     request = {"jsonrpc": "2.0", "id": request_id, "method": "render",
                "params": {"source": source, "input": value}}
     output = subprocess.check_output(
-        [worker], input=json.dumps(request) + "\n", encoding="utf-8", timeout=10,
+        # Kill and reap the child if its 3 s watchdog fails. Allow for startup.
+        [worker], input=json.dumps(request) + "\n", encoding="utf-8", timeout=4,
     )
     check(output.endswith("\n") and len(output.splitlines()) == 1,
           f"{request_id}: expected exactly one worker frame")

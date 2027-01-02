@@ -204,7 +204,7 @@ flowchart LR
 
 ## 数据存储、排障与卸载
 
-- **本地数据目录**：默认位于 `~/.dotools`（Windows 为 `%APPDATA%\DoTools` 或 `%USERPROFILE%\.dotools`，可通过 `--data-dir` 或 `DOTOOLS_DATA_DIR` 覆盖）。
+- **本地数据目录**在 Windows 上默认为 `%USERPROFILE%\.dotools`，在 macOS 上默认为 `~/.dotools`。命令行参数 `--data-dir` 优先于非空的环境变量 `DOTOOLS_DATA_DIR`。备份或卸载前，请先退出 DoTools 并确认实际使用的目录。
 - **常用诊断命令**：
   - `./dotools --safe-mode`：以安全模式启动（禁用所有第三方插件）；
   - `./dotools diag`：输出本地宿主诊断 JSON。

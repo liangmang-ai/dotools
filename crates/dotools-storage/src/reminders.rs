@@ -743,48 +743,6 @@ pub fn finalize_occurrence_and_schedule_next(
     Ok(())
 }
 
-/// Atomically claims due occurrences by transitioning them to `OutcomeUnknown` inside an
-/// IMMEDIATE transaction so concurrent reconcilers can never deliver twice and crashes during
-/// OS delivery leave an honest `OutcomeUnknown` state (P1-02).
-pub fn claim_due_occurrences(
-    conn: &mut Connection,
-    now: DateTime<Utc>,
-) -> DomainResult<Vec<(ReminderDefinition, ReminderOccurrence)>> {
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(storage_err)?;
-    let due = list_due_occurrences(&tx, now)?;
-    let unknown_s = serde_json::to_string(&OccurrenceStatus::OutcomeUnknown).map_err(ser_err)?;
-    let scheduled_s = serde_json::to_string(&OccurrenceStatus::Scheduled).map_err(ser_err)?;
-    let pending_s = serde_json::to_string(&OccurrenceStatus::PendingSchedule).map_err(ser_err)?;
-    let now_s = now.to_rfc3339();
-
-    let mut claimed = Vec::with_capacity(due.len());
-    for mut occ in due {
-        let Some(def) = readable(query_reminder(&tx, &occ.reminder_id))?.flatten() else {
-            continue;
-        };
-        let affected = tx
-            .execute(
-                "UPDATE reminder_occurrences
-                 SET status = ?1, error_message = 'claimed for delivery', updated_at = ?2
-                 WHERE occurrence_id = ?3 AND status IN (?4, ?5)",
-                params![unknown_s, now_s, occ.occurrence_id, scheduled_s, pending_s],
-            )
-            .map_err(storage_err)?;
-        if affected == 1
-            && def.status == ReminderDefinitionStatus::Enabled
-            && def.revision == occ.definition_revision
-        {
-            occ.status = OccurrenceStatus::OutcomeUnknown;
-            occ.updated_at = now;
-            claimed.push((def, occ));
-        }
-    }
-    tx.commit().map_err(storage_err)?;
-    Ok(claimed)
-}
-
 /// Queries due occurrences by JOINing `reminders` and enforcing `Enabled` + matching `revision` (fixes ST-08).
 pub fn list_due_occurrences(
     conn: &Connection,

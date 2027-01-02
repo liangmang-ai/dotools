@@ -20,375 +20,8 @@ pub const MAX_STEP_TIMEOUT_MS: u64 = 120_000;
 pub const MAX_WORKFLOW_DURATION_MS: u64 = 300_000;
 pub const MAX_STRING_LEN: usize = 16 * 1024;
 
-/// Authoritative JSON Schema Draft 2020-12 for `plugin.json` (served via `dotools://schema/plugin`).
-/// Fully specifies nested `$defs`, `oneOf` variants, required fields, and `additionalProperties: false`.
-pub const PLUGIN_JSON_SCHEMA_2020_12: &str = r##"{
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "dotools://schema/plugin/v1",
-  "title": "DoTools Plugin Manifest v1",
-  "type": "object",
-  "additionalProperties": false,
-  "required": ["schema_version", "api_version", "id", "name", "version", "runtime", "triggers"],
-  "properties": {
-    "schema_version": { "type": "integer", "const": 1 },
-    "api_version": { "type": "integer", "const": 1 },
-    "id": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$" },
-    "name": { "type": "string", "minLength": 1, "maxLength": 120 },
-    "version": { "type": "string", "minLength": 1, "maxLength": 32 },
-    "description": { "type": "string", "maxLength": 512 },
-    "author": { "type": "string", "maxLength": 120 },
-    "icon": { "type": "string", "maxLength": 256 },
-    "kind": { "type": "string", "enum": ["shortcut", "workflow", "plugin"] },
-    "runtime": { "type": "string", "enum": ["declarative", "js", "stdio"] },
-    "entry": { "type": "string", "minLength": 1, "maxLength": 256 },
-    "platforms": {
-      "type": "array",
-      "minItems": 1,
-      "uniqueItems": true,
-      "items": { "$ref": "#/$defs/platform" }
-    },
-    "triggers": {
-      "type": "array",
-      "minItems": 1,
-      "maxItems": 32,
-      "items": { "$ref": "#/$defs/trigger" }
-    },
-    "permissions": {
-      "type": "array",
-      "maxItems": 64,
-      "items": { "$ref": "#/$defs/permission" }
-    },
-    "preferences": {
-      "type": "array",
-      "maxItems": 32,
-      "items": { "$ref": "#/$defs/preference" }
-    },
-    "targets": {
-      "type": "array",
-      "maxItems": 32,
-      "items": { "$ref": "#/$defs/target" }
-    },
-    "action": { "$ref": "#/$defs/action" },
-    "workflow": { "$ref": "#/$defs/workflow" },
-    "metadata": {
-      "type": "object",
-      "additionalProperties": { "type": "string", "maxLength": 1024 }
-    }
-  },
-  "$defs": {
-    "platform": { "type": "string", "enum": ["macos", "windows"] },
-    "trigger": {
-      "oneOf": [
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["type", "keywords"],
-          "properties": {
-            "type": { "const": "keyword" },
-            "keywords": { "type": "array", "minItems": 1, "maxItems": 16, "items": { "type": "string", "minLength": 1, "maxLength": 64 } }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["type", "keywords"],
-          "properties": {
-            "type": { "const": "prefix" },
-            "keywords": { "type": "array", "minItems": 1, "maxItems": 16, "items": { "type": "string", "minLength": 1, "maxLength": 64 } },
-            "placeholder": { "type": "string" }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["type", "pattern"],
-          "properties": {
-            "type": { "const": "regex" },
-            "pattern": { "type": "string", "minLength": 1, "maxLength": 256 }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["type", "content_types"],
-          "properties": {
-            "type": { "const": "clipboard" },
-            "content_types": { "type": "array", "minItems": 1, "items": { "type": "string", "enum": ["text", "image", "files"] } }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["type", "accelerator"],
-          "properties": {
-            "type": { "const": "hotkey" },
-            "accelerator": { "type": "string", "minLength": 1 }
-          }
-        }
-      ]
-    },
-    "permission": {
-      "oneOf": [
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "schemes"],
-          "properties": {
-            "kind": { "const": "open_url" },
-            "schemes": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind"],
-          "properties": {
-            "kind": { "const": "open_path" },
-            "allowed_roots": { "type": "array", "items": { "type": "string", "minLength": 1 } }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind"],
-          "properties": {
-            "kind": { "const": "launch_app" },
-            "allowed_apps": { "type": "array", "items": { "type": "string", "minLength": 1 } },
-            "allowed_args": { "type": "array", "items": { "type": "string" } }
-          }
-        },
-        { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "notify" } } },
-        { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "clipboard_read" } } },
-        { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "clipboard_write" } } },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "allowed_domains"],
-          "properties": {
-            "kind": { "const": "http" },
-            "allowed_domains": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "allowed_roots"],
-          "properties": {
-            "kind": { "const": "fs_read" },
-            "allowed_roots": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "allowed_roots"],
-          "properties": {
-            "kind": { "const": "fs_write" },
-            "allowed_roots": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }
-          }
-        },
-        { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "window_inspect" } } },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "target_ids"],
-          "properties": {
-            "kind": { "const": "gui_automation" },
-            "target_ids": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }
-          }
-        },
-        { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "shell_exec" } } },
-        { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "local_program" } } }
-      ]
-    },
-    "preference": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["key", "label", "type"],
-      "properties": {
-        "key": { "type": "string", "minLength": 1 },
-        "label": { "type": "string", "minLength": 1 },
-        "type": { "type": "string", "enum": ["text", "secret", "select", "boolean", "path"] },
-        "required": { "type": "boolean" },
-        "options": { "type": "array", "items": { "type": "string" } },
-        "default": { "type": "string" },
-        "description": { "type": "string" }
-      }
-    },
-    "target": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["id", "description", "platforms", "expected_kind", "allowed_actions"],
-      "properties": {
-        "id": { "type": "string", "minLength": 1 },
-        "description": { "type": "string", "minLength": 1 },
-        "platforms": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/platform" } },
-        "expected_kind": { "type": "string", "enum": ["semantic_control", "visual_region"] },
-        "allowed_actions": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } },
-        "requires_binding": { "type": "boolean" }
-      }
-    },
-    "action": {
-      "oneOf": [
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["type", "url"],
-          "properties": { "type": { "const": "open_url" }, "url": { "type": "string", "minLength": 1 } }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["type", "path"],
-          "properties": { "type": { "const": "open_path" }, "path": { "type": "string", "minLength": 1 } }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["type", "app_id"],
-          "properties": {
-            "type": { "const": "launch_app" },
-            "app_id": { "type": "string", "minLength": 1 },
-            "args": { "type": "array", "items": { "type": "string" } },
-            "if_running": { "type": "string", "enum": ["focus", "skip", "launch_new"] }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["type", "url_template"],
-          "properties": {
-            "type": { "const": "search_template" },
-            "url_template": { "type": "string", "minLength": 1 },
-            "encode_query": { "type": "boolean" }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["type", "duration_ms"],
-          "properties": { "type": { "const": "delay" }, "duration_ms": { "type": "integer", "minimum": 1 } }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["type", "app_or_title", "timeout_ms"],
-          "properties": {
-            "type": { "const": "wait_window" },
-            "app_or_title": { "type": "string", "minLength": 1 },
-            "timeout_ms": { "type": "integer", "minimum": 1 }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["type", "title", "body"],
-          "properties": {
-            "type": { "const": "notify" },
-            "title": { "type": "string", "minLength": 1 },
-            "body": { "type": "string" }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["type", "text"],
-          "properties": { "type": { "const": "clipboard_set" }, "text": { "type": "string" } }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["type", "message"],
-          "properties": { "type": { "const": "prompt_handover" }, "message": { "type": "string", "minLength": 1 } }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["type", "target_id", "action"],
-          "properties": {
-            "type": { "const": "invoke_target" },
-            "target_id": { "type": "string", "minLength": 1 },
-            "action": { "type": "string", "minLength": 1 }
-          }
-        }
-      ]
-    },
-    "step_condition": {
-      "oneOf": [
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "platform"],
-          "properties": { "kind": { "const": "platform" }, "platform": { "$ref": "#/$defs/platform" } }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "step_id"],
-          "properties": { "kind": { "const": "step_succeeded" }, "step_id": { "type": "string", "minLength": 1 } }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "step_id"],
-          "properties": { "kind": { "const": "step_failed" }, "step_id": { "type": "string", "minLength": 1 } }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "step_id"],
-          "properties": { "kind": { "const": "step_skipped" }, "step_id": { "type": "string", "minLength": 1 } }
-        }
-      ]
-    },
-    "step_error_policy": {
-      "oneOf": [
-        { "type": "string", "enum": ["stop", "skip", "handover"] },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["retry"],
-          "properties": {
-            "retry": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["max_attempts"],
-              "properties": { "max_attempts": { "type": "integer", "minimum": 1, "maximum": 3 } }
-            }
-          }
-        }
-      ]
-    },
-    "workflow": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["steps"],
-      "properties": {
-        "max_duration_ms": { "type": "integer", "minimum": 1 },
-        "concurrency": { "type": "string", "enum": ["reject", "queue"] },
-        "steps": {
-          "type": "array",
-          "minItems": 1,
-          "maxItems": 32,
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["id", "action"],
-            "properties": {
-              "id": { "type": "string", "minLength": 1 },
-              "name": { "type": "string" },
-              "action": { "$ref": "#/$defs/action" },
-              "timeout_ms": { "type": "integer", "minimum": 1 },
-              "on_error": { "$ref": "#/$defs/step_error_policy" },
-              "irreversible": { "type": "boolean" },
-              "when": { "$ref": "#/$defs/step_condition" }
-            }
-          }
-        }
-      }
-    }
-  }
-}"##;
+/// Published schema and MCP resource use the same checked-in bytes.
+pub const PLUGIN_JSON_SCHEMA_2020_12: &str = include_str!("../../../schema/plugin.v1.json");
 
 static SCHEMA: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(PLUGIN_JSON_SCHEMA_2020_12).expect("valid embedded schema")
@@ -603,7 +236,7 @@ pub fn parse_strict_plugin_str(text: &str) -> DomainResult<PluginManifest> {
     }
 
     let mut de = serde_json::Deserializer::from_str(text);
-    let value = StrictJsonSeed {
+    let mut value = StrictJsonSeed {
         depth: 0,
         max_depth: MAX_JSON_DEPTH,
     }
@@ -667,6 +300,11 @@ pub fn parse_strict_plugin_str(text: &str) -> DomainResult<PluginManifest> {
         ));
     }
 
+    // Editor metadata is never resolved, fetched, persisted or hashed. Remove
+    // it only after strict syntax, resource limits and schema validation.
+    if let Some(object) = value.as_object_mut() {
+        object.remove("$schema");
+    }
     let manifest: PluginManifest = serde_json::from_value(value).map_err(|e| {
         DomainError::validation(
             format!("manifest structural decode error: {e}"),
@@ -877,6 +515,20 @@ pub fn is_unsafe_display_char(c: char) -> bool {
 pub fn validate_manifest(manifest: &PluginManifest) -> DomainResult<()> {
     let mut issues = Vec::new();
 
+    if !(2..=64).contains(&manifest.id.len())
+        || !manifest.id.as_bytes()[0].is_ascii_alphanumeric()
+        || manifest.id.contains("..")
+        || manifest.id.ends_with('.')
+        || !manifest.id.bytes().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-')
+        })
+    {
+        issues.push(ValidationIssue::new(
+            "/id", "unsafe_plugin_id", "plugin id cannot be used as a snapshot directory",
+            Some("Use 2–64 lowercase letters, digits, underscores, hyphens or single internal dots. Begin with a letter or digit.".into()),
+        ));
+    }
+
     if manifest.name.trim().is_empty()
         || manifest.name.chars().count() > 120
         || manifest.name.chars().any(is_unsafe_display_char)
@@ -1078,8 +730,32 @@ pub fn validate_manifest(manifest: &PluginManifest) -> DomainResult<()> {
         }
 
         let mut seen_step_ids = HashSet::new();
+        let mut mandatory_delay = 0_u64;
+        let workflow_budget = wf.max_duration_ms.unwrap_or(MAX_WORKFLOW_DURATION_MS);
         for (idx, step) in wf.steps.iter().enumerate() {
             let base = format!("/workflow/steps/{idx}");
+            if let ActionSpec::Delay { duration_ms } = step.action {
+                // The executor checks the deadline before polling the action. A tie
+                // also times out. Do not add mutually exclusive branches together.
+                if duration_ms >= step.timeout_ms.unwrap_or(MAX_STEP_TIMEOUT_MS) {
+                    issues.push(ValidationIssue::new(
+                        format!("{base}/action/duration_ms"),
+                        "delay_exceeds_step_budget",
+                        "delay must leave time before the step deadline",
+                        Some("Reduce the delay or increase timeout_ms.".into()),
+                    ));
+                }
+                if step.when.is_none() {
+                    mandatory_delay = mandatory_delay.saturating_add(duration_ms);
+                } else if duration_ms >= workflow_budget {
+                    issues.push(ValidationIssue::new(
+                        format!("{base}/action/duration_ms"),
+                        "delay_exceeds_workflow_budget",
+                        "conditional delay must fit within the workflow deadline",
+                        None,
+                    ));
+                }
+            }
             if !seen_step_ids.insert(step.id.as_str()) {
                 issues.push(ValidationIssue::new(
                     format!("{base}/id"),
@@ -1145,6 +821,14 @@ pub fn validate_manifest(manifest: &PluginManifest) -> DomainResult<()> {
                 &mut issues,
             );
         }
+        if mandatory_delay >= workflow_budget {
+            issues.push(ValidationIssue::new(
+                "/workflow/max_duration_ms",
+                "delay_exceeds_workflow_budget",
+                "unconditional delays must leave time before the workflow deadline",
+                Some("Reduce delays or increase max_duration_ms.".into()),
+            ));
+        }
     }
 
     if manifest.runtime == PluginRuntime::Stdio
@@ -1189,6 +873,22 @@ fn validate_relative_path(path_ptr: &str, rel: &str, issues: &mut Vec<Validation
 }
 
 fn validate_safe_target_path(path_ptr: &str, path: &str, issues: &mut Vec<ValidationIssue>) {
+    // Manifest validation must work offline on either platform. The host still
+    // checks canonical paths and permission roots on the actual target OS.
+    let windows_drive =
+        matches!(path.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic());
+    let windows_unc = path.strip_prefix(r"\\").is_some_and(|rest| {
+        rest.split_once(['\\', '/'])
+            .is_some_and(|(server, share)| !server.is_empty() && !share.is_empty())
+    });
+    if !path.starts_with('/') && !windows_drive && !windows_unc {
+        issues.push(ValidationIssue::new(
+            path_ptr,
+            "absolute_path_required",
+            "open_path requires an absolute path. Home-directory expansion is unavailable.",
+            Some("Use a full path within an approved root.".into()),
+        ));
+    }
     if path.trim().is_empty() || path.contains('\0') || path.contains("..") {
         issues.push(ValidationIssue::new(
             path_ptr,

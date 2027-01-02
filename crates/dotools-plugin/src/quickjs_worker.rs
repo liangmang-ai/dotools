@@ -27,6 +27,8 @@ fn invalid() -> DomainError {
 
 /// The script defines a synchronous main(input: string) returning a ViewSpec.
 /// Each invocation has its own globals, heap, stack and interrupt handler.
+/// This callback cooperatively interrupts bytecode only. The standalone binary
+/// enforces the wall deadline independently, including time in native functions.
 pub fn execute(source: &str, input: &str, timeout: Duration) -> DomainResult<ViewSpec> {
     if source.len() > MAX_PLUGIN_JSON_BYTES || input.len() > MAX_STRING_LEN {
         return Err(DomainError::new(
@@ -78,8 +80,8 @@ struct Params {
     input: String,
 }
 
-/// One bounded JSON-RPC line in, one JSON-RPC line out. A binary can call
-/// `run_once(std::io::stdin().lock(), std::io::stdout().lock())` and exit.
+/// One bounded JSON-RPC line in, one JSON-RPC line out. Use only in a dedicated
+/// worker with an independent watchdog and a parent-side process deadline.
 pub fn run_once(reader: impl BufRead, mut writer: impl Write) -> io::Result<()> {
     let mut buf = Vec::new();
     reader

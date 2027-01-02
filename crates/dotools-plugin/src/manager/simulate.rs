@@ -44,9 +44,14 @@ impl PluginManager {
                             .issues
                             .iter()
                             .any(|i| i.code == "undeclared_permission")
-                            && let Ok(m) = serde_json::from_str::<PluginManifest>(&manifest_json)
+                            && let Ok(mut value) =
+                                serde_json::from_str::<serde_json::Value>(&manifest_json)
+                            && let Some(object) = value.as_object_mut()
                         {
-                            detect(&mut result, &m);
+                            object.remove("$schema");
+                            if let Ok(m) = serde_json::from_value::<PluginManifest>(value) {
+                                detect(&mut result, &m);
+                            }
                         }
                         issue(&mut result, error);
                         return Ok(result);
@@ -80,6 +85,19 @@ impl PluginManager {
             );
         }
         let platform = PlatformTarget::current().unwrap_or(m.platforms[0]);
+        let failure_branch = |index: usize| {
+            m.workflow
+                .as_ref()
+                .and_then(|wf| wf.steps.get(index))
+                .is_some_and(|step| matches!(step.when, Some(StepCondition::StepFailed { .. })))
+        };
+        const UNSIMULATED: &str = "step_failed branches are not simulated. Mock actions do not reproduce runtime failures.";
+        if m.workflow
+            .as_ref()
+            .is_some_and(|wf| (0..wf.steps.len()).any(failure_branch))
+        {
+            result.warnings.push(UNSIMULATED.into());
+        }
         let executor = WorkflowExecutor::new(Arc::new(MockActionSink), platform);
         let (_sender, cancel) = tokio::sync::watch::channel(false);
         match executor
@@ -88,13 +106,17 @@ impl PluginManager {
         {
             Err(e) => issue(&mut result, e),
             Ok(report) => {
-                for (step, action) in report.steps.into_iter().zip(actions(&m)) {
+                for (idx, (step, action)) in report.steps.into_iter().zip(actions(&m)).enumerate() {
                     let required_permissions = derive_action_permissions(action);
                     let mut warnings = Vec::new();
                     if required_permissions.iter().any(Permission::is_high_risk) {
                         warnings.push("Requires explicit authorization".into());
                     }
                     let simulated_effect = match step.result {
+                        StepResult::Skipped if failure_branch(idx) => {
+                            warnings.push(UNSIMULATED.into());
+                            "failure branch not simulated"
+                        }
                         StepResult::Skipped => "skipped by condition",
                         StepResult::Finished(ExecutionOutcome::HandoverRequired) => {
                             "would request manual handover"
@@ -126,6 +148,7 @@ impl PluginManager {
 }
 
 fn detect(result: &mut TestPluginResult, m: &PluginManifest) {
+    result.warnings.extend(m.runtime_warnings());
     let mut permissions = actions(m)
         .flat_map(derive_action_permissions)
         .collect::<Vec<_>>();

@@ -391,11 +391,36 @@ impl PluginManager {
                 // Storage persists the PluginRecord for activation, not an IPC envelope.
                 if let Ok(record) = serde_json::from_str::<PluginRecord>(&json) {
                     return Ok(IpcPayload::PluginMutated {
+                        warnings: self
+                            .current_manifest(&record)
+                            .map(|m| m.runtime_warnings())
+                            .unwrap_or_default(),
                         record,
                         operation_id: None,
                     });
                 }
-                return serde_json::from_str(&json).map_err(|_| corrupt());
+                let cached = serde_json::from_str(&json).map_err(|_| corrupt())?;
+                if let IpcPayload::ApprovalPending { approval, .. } = &cached {
+                    let id = &approval.operation_id;
+                    let mut operation = self.store.get_operation(id)?.ok_or_else(corrupt)?;
+                    if operation.operation_id != *id
+                        || operation.client_id != ctx.client_id
+                        || operation.kind != action_key(approval.action)?
+                    {
+                        return Err(corrupt());
+                    }
+                    if operation.status == OperationStatus::PendingApproval
+                        && Utc::now() >= approval.expires_at
+                    {
+                        // The writer lock is already held. Reconcile overdue approvals
+                        // even if the periodic expiry sweep has not run yet.
+                        operation = self.decide(id, false)?;
+                    }
+                    if operation.status.is_terminal() {
+                        return Ok(IpcPayload::Operation { operation });
+                    }
+                }
+                return Ok(cached);
             }
             Some(hash)
         } else {
@@ -422,6 +447,7 @@ impl PluginManager {
             let m = parse_candidate(json)?;
             self.apps.validate(&m)?;
             if as_draft {
+                let warnings = m.runtime_warnings();
                 self.unclaimed(&m.id)?;
                 let (manifest_json, content_hash) = canonical_manifest_json_and_hash(&m)?;
                 let now = Utc::now();
@@ -443,7 +469,7 @@ impl PluginManager {
                     updated_at: now,
                 };
                 self.store.save_draft(&draft)?;
-                return Ok(IpcPayload::DraftCreated { draft });
+                return Ok(IpcPayload::DraftCreated { draft, warnings });
             }
             let base = self.creation_base(&m.id)?;
             self.submit(
@@ -516,7 +542,10 @@ impl PluginManager {
         draft.draft_revision = draft.draft_revision.checked_add(1).ok_or_else(corrupt)?;
         draft.updated_at = Utc::now();
         self.store.save_draft(&draft)?;
-        Ok(IpcPayload::DraftCreated { draft })
+        Ok(IpcPayload::DraftCreated {
+            draft,
+            warnings: m.runtime_warnings(),
+        })
     }
 
     pub fn commit_draft(
@@ -597,13 +626,26 @@ impl PluginManager {
     ) -> DomainResult<IpcPayload> {
         self.write(ctx, ("restore_plugin", id, expected, target), |intent| {
             let r = self.existing(id, expected)?;
-            let number = target.unwrap_or_else(|| {
-                if r.status == PluginStatus::Deleted {
-                    expected
-                } else {
-                    expected.saturating_sub(1)
+            let number = match target {
+                Some(number) => number,
+                None if r.status == PluginStatus::Deleted => expected,
+                None => {
+                    let mut previous = expected;
+                    loop {
+                        previous = previous
+                            .checked_sub(1)
+                            .filter(|n| *n > 0)
+                            .ok_or_else(missing)?;
+                        let revision = self
+                            .store
+                            .get_plugin_revision(id, previous)?
+                            .ok_or_else(missing)?;
+                        if revision.content_hash != r.content_hash {
+                            break previous;
+                        }
+                    }
                 }
-            });
+            };
             if number == 0 || number > expected {
                 return Err(missing());
             }
@@ -637,6 +679,7 @@ impl PluginManager {
             return Err(conflict());
         }
         let client = intent.ctx.client_id;
+        let warnings = m.runtime_warnings();
         if base.is_none()
             && low_risk(&m)
             && matches!(
@@ -683,6 +726,7 @@ impl PluginManager {
             }
             self.notify_approval_change();
             return Ok(IpcPayload::PluginMutated {
+                warnings,
                 record,
                 operation_id: None,
             });
@@ -755,6 +799,7 @@ impl PluginManager {
         }
         self.notify_approval_change();
         Ok(IpcPayload::ApprovalPending {
+            warnings,
             operation,
             approval,
         })
@@ -1013,7 +1058,20 @@ impl PluginManager {
         Ok(op)
     }
 
-    /// Run during host startup and periodically to reconcile interrupted decisions and expiry.
+    /// Called under the same writer as a decision. Skip the startup-only
+    /// candidate directory scan during regular queries.
+    pub fn expire_approvals_internal(&self) -> DomainResult<()> {
+        let _guard = writer()?;
+        let now = Utc::now();
+        for approval in self.store.list_pending_approvals()? {
+            if approval.expires_at <= now {
+                self.decide(&approval.operation_id, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reconcile interrupted decisions and sweep orphan candidates at startup.
     pub fn reconcile_approvals_internal(&self) -> DomainResult<usize> {
         let _guard = writer()?;
         let mut count = 0;

@@ -94,7 +94,11 @@ pub fn cancel_operation_and_approval(
         ));
     }
 
-    let cancelled_op_s = serde_json::to_string(&OperationStatus::Cancelled).map_err(ser_err)?;
+    let requested = match op.status {
+        OperationStatus::Running | OperationStatus::Cancelling => OperationStatus::Cancelling,
+        _ => OperationStatus::Cancelled,
+    };
+    let cancelled_op_s = serde_json::to_string(&requested).map_err(ser_err)?;
     let pending_app_s = serde_json::to_string(&ApprovalStatus::Pending).map_err(ser_err)?;
     let cancelled_app_s = serde_json::to_string(&ApprovalStatus::Cancelled).map_err(ser_err)?;
 
@@ -117,16 +121,17 @@ pub fn cancel_operation_and_approval(
     Ok(updated)
 }
 
-/// Transitions any leftover `Running` operations from a previous crash into `OutcomeUnknown` (P1-06, PRD §10).
+/// The host cannot infer the result of an interrupted action, even after a cancel request.
 pub fn recover_interrupted_operations(conn: &mut Connection) -> DomainResult<usize> {
+    let cancelling_s = serde_json::to_string(&OperationStatus::Cancelling).map_err(ser_err)?;
     let running_s = serde_json::to_string(&OperationStatus::Running).map_err(ser_err)?;
     let unknown_s = serde_json::to_string(&OperationStatus::OutcomeUnknown).map_err(ser_err)?;
     let now_s = Utc::now().to_rfc3339();
     let changed = conn
         .execute(
             "UPDATE operations SET status = ?1, summary = summary || ' (host restarted before completion)', updated_at = ?2
-             WHERE status = ?3",
-            params![unknown_s, now_s, running_s],
+             WHERE status IN (?3, ?4)",
+            params![unknown_s, now_s, running_s, cancelling_s],
         )
         .map_err(storage_err)?;
     Ok(changed)
@@ -151,17 +156,21 @@ pub fn list_pending_operations_for_client(
     client_id: Option<&str>,
 ) -> DomainResult<Vec<OperationRecord>> {
     let pending_s = serde_json::to_string(&OperationStatus::PendingApproval).map_err(ser_err)?;
+    let cancelling_s = serde_json::to_string(&OperationStatus::Cancelling).map_err(ser_err)?;
     let running_s = serde_json::to_string(&OperationStatus::Running).map_err(ser_err)?;
     let mut out = Vec::new();
     if let Some(cid) = client_id {
         let mut stmt = conn
             .prepare(
                 "SELECT operation_id, client_id, kind, status, summary, result_json, error_json, created_at, updated_at
-                 FROM operations WHERE client_id = ?1 AND status IN (?2, ?3) ORDER BY updated_at DESC",
+                 FROM operations WHERE client_id = ?1 AND status IN (?2, ?3, ?4) ORDER BY updated_at DESC",
             )
             .map_err(storage_err)?;
         for r in stmt
-            .query_map(params![cid, pending_s, running_s], row_to_operation)
+            .query_map(
+                params![cid, pending_s, running_s, cancelling_s],
+                row_to_operation,
+            )
             .map_err(storage_err)?
         {
             out.push(r.map_err(storage_err)?);
@@ -170,11 +179,14 @@ pub fn list_pending_operations_for_client(
         let mut stmt = conn
             .prepare(
                 "SELECT operation_id, client_id, kind, status, summary, result_json, error_json, created_at, updated_at
-                 FROM operations WHERE status IN (?1, ?2) ORDER BY updated_at DESC",
+                 FROM operations WHERE status IN (?1, ?2, ?3) ORDER BY updated_at DESC",
             )
             .map_err(storage_err)?;
         for r in stmt
-            .query_map(params![pending_s, running_s], row_to_operation)
+            .query_map(
+                params![pending_s, running_s, cancelling_s],
+                row_to_operation,
+            )
             .map_err(storage_err)?
         {
             out.push(r.map_err(storage_err)?);

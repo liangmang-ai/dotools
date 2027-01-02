@@ -1,12 +1,13 @@
 /**
  * DoTools L2 QuickJS Plugin SDK Type Definitions (API v1)
  *
- * Matches `crates/dotools-protocol/src/ui.rs` and `crates/dotools-protocol/src/plugin.rs` 1:1.
- * Runtime Sandbox Guarantees (PRD §9.2):
- * - Executed inside isolated `dotools-plugin-worker` subprocess (QuickJS)
- * - Hard memory cap: 32 MiB; hard CPU/wall timeout: 3,000 ms
- * - Zero direct filesystem, network, shell, or OS APIs inside JS;
- *   return typed `ViewSpec` objects rendered natively by the Rust GPUI host.
+ * Offline development only. The host does not activate or run JS plugins.
+ * - Run one request per dotools-plugin-worker subprocess (QuickJS).
+ * - The QuickJS heap is limited to 32 MiB. The process watchdog covers
+ *   stdin, rendering and stdout for 3 seconds. Exit 124 may omit a response.
+ * - Callers must also set a process timeout and kill and reap stalled workers.
+ * - JS receives no filesystem, network, shell or OS APIs. Returned ViewSpec
+ *   actions are untrusted requests and do not authorize execution.
  */
 
 export type ItemKind =
@@ -136,6 +137,6 @@ export type ViewSpec =
  * Synchronous entrypoint invoked by `dotools-plugin-worker`.
  *
  * @param input User query text after the plugin trigger prefix/keyword.
- * @returns A typed `ViewSpec` rendered natively by DoTools GPUI.
+ * @returns A typed `ViewSpec` serialized in the worker response.
  */
 declare function main(input: string): ViewSpec;
