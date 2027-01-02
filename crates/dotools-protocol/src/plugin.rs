@@ -368,6 +368,30 @@ pub struct PluginManifest {
 }
 
 impl PluginManifest {
+    /// Stable, non-sensitive diagnostics shared by CLI validation and IPC responses.
+    pub fn runtime_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for trigger in &self.triggers {
+            let warning = match trigger {
+                TriggerSpec::Keyword { .. } | TriggerSpec::Prefix { .. } => continue,
+                TriggerSpec::Hotkey { .. } => {
+                    "hotkey is unsupported. No shortcut will be registered."
+                }
+                TriggerSpec::Regex { .. } => "regex is unsupported. No pattern will be matched.",
+                TriggerSpec::Clipboard { .. } => {
+                    "clipboard triggers are unsupported. No clipboard events will be monitored."
+                }
+            };
+            if !warnings.iter().any(|msg| msg == warning) {
+                warnings.push(warning.to_owned());
+            }
+        }
+        if !self.preferences.is_empty() {
+            warnings.push("preferences are unsupported. No settings UI or runtime values are available. Do not store secrets in manifests.".into());
+        }
+        warnings
+    }
+
     pub fn has_high_risk_permissions(&self) -> bool {
         self.permissions.iter().any(Permission::is_high_risk)
             || self.runtime != PluginRuntime::Declarative

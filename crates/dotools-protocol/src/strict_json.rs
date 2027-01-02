@@ -59,6 +59,7 @@ pub const PLUGIN_JSON_SCHEMA_2020_12: &str = r##"{
       "items": { "$ref": "#/$defs/permission" }
     },
     "preferences": {
+      "description": "Reserved. No settings UI or runtime values are available. Do not store secrets here.",
       "type": "array",
       "maxItems": 32,
       "items": { "$ref": "#/$defs/preference" }
@@ -102,6 +103,7 @@ pub const PLUGIN_JSON_SCHEMA_2020_12: &str = r##"{
           "type": "object",
           "additionalProperties": false,
           "required": ["type", "pattern"],
+          "description": "Reserved. Regex triggers do not run. Use keyword or prefix.",
           "properties": {
             "type": { "const": "regex" },
             "pattern": { "type": "string", "minLength": 1, "maxLength": 256 }
@@ -111,6 +113,7 @@ pub const PLUGIN_JSON_SCHEMA_2020_12: &str = r##"{
           "type": "object",
           "additionalProperties": false,
           "required": ["type", "content_types"],
+          "description": "Reserved. Clipboard events do not trigger plugins. Use keyword or prefix.",
           "properties": {
             "type": { "const": "clipboard" },
             "content_types": { "type": "array", "minItems": 1, "items": { "type": "string", "enum": ["text", "image", "files"] } }
@@ -120,6 +123,7 @@ pub const PLUGIN_JSON_SCHEMA_2020_12: &str = r##"{
           "type": "object",
           "additionalProperties": false,
           "required": ["type", "accelerator"],
+          "description": "Reserved. Hotkeys are checked for conflicts but no shortcut is registered. Use keyword or prefix.",
           "properties": {
             "type": { "const": "hotkey" },
             "accelerator": { "type": "string", "minLength": 1 }

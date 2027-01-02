@@ -391,6 +391,10 @@ impl PluginManager {
                 // Storage persists the PluginRecord for activation, not an IPC envelope.
                 if let Ok(record) = serde_json::from_str::<PluginRecord>(&json) {
                     return Ok(IpcPayload::PluginMutated {
+                        warnings: self
+                            .current_manifest(&record)
+                            .map(|m| m.runtime_warnings())
+                            .unwrap_or_default(),
                         record,
                         operation_id: None,
                     });
@@ -443,6 +447,7 @@ impl PluginManager {
             let m = parse_candidate(json)?;
             self.apps.validate(&m)?;
             if as_draft {
+                let warnings = m.runtime_warnings();
                 self.unclaimed(&m.id)?;
                 let (manifest_json, content_hash) = canonical_manifest_json_and_hash(&m)?;
                 let now = Utc::now();
@@ -464,7 +469,7 @@ impl PluginManager {
                     updated_at: now,
                 };
                 self.store.save_draft(&draft)?;
-                return Ok(IpcPayload::DraftCreated { draft });
+                return Ok(IpcPayload::DraftCreated { draft, warnings });
             }
             let base = self.creation_base(&m.id)?;
             self.submit(
@@ -537,7 +542,10 @@ impl PluginManager {
         draft.draft_revision = draft.draft_revision.checked_add(1).ok_or_else(corrupt)?;
         draft.updated_at = Utc::now();
         self.store.save_draft(&draft)?;
-        Ok(IpcPayload::DraftCreated { draft })
+        Ok(IpcPayload::DraftCreated {
+            draft,
+            warnings: m.runtime_warnings(),
+        })
     }
 
     pub fn commit_draft(
@@ -671,6 +679,7 @@ impl PluginManager {
             return Err(conflict());
         }
         let client = intent.ctx.client_id;
+        let warnings = m.runtime_warnings();
         if base.is_none()
             && low_risk(&m)
             && matches!(
@@ -717,6 +726,7 @@ impl PluginManager {
             }
             self.notify_approval_change();
             return Ok(IpcPayload::PluginMutated {
+                warnings,
                 record,
                 operation_id: None,
             });
@@ -789,6 +799,7 @@ impl PluginManager {
         }
         self.notify_approval_change();
         Ok(IpcPayload::ApprovalPending {
+            warnings,
             operation,
             approval,
         })

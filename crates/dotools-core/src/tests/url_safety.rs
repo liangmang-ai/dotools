@@ -161,6 +161,7 @@ async fn expired_approval_disappears_before_the_next_query_without_restart() {
     let Some(IpcPayload::ApprovalPending {
         mut approval,
         mut operation,
+        ..
     }) = svc.plugins.request_url_run("agent", "tools-url").unwrap()
     else {
         panic!()

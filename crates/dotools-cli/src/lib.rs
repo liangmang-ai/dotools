@@ -241,9 +241,9 @@ pub async fn run_plugin_command(
 ) -> DomainResult<()> {
     let result = match command {
         PluginCommand::Init { dir, kind } => init(&dir, kind).map(|path| json!({"created":path})),
-        PluginCommand::Validate { path } => {
-            validate(&path).map(|m| json!({"valid":true,"id":m.id,"version":m.version}))
-        }
+        PluginCommand::Validate { path } => validate(&path).map(
+            |m| json!({"valid":true,"id":m.id,"version":m.version,"warnings":m.runtime_warnings()}),
+        ),
         PluginCommand::Pack { dir, out } => {
             pack(&dir, &out).map(|hash| json!({"out":out,"sha256":hash}))
         }

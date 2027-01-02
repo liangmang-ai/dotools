@@ -32,6 +32,7 @@ impl PluginManager {
             {
                 let (approval, operation) = self.approval_pair(&approval.operation_id)?;
                 return Ok(Some(IpcPayload::ApprovalPending {
+                    warnings: m.runtime_warnings(),
                     approval,
                     operation,
                 }));

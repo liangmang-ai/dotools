@@ -583,6 +583,7 @@ pub(crate) fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) ->
         IpcPayload::ApprovalPending {
             operation,
             approval,
+            ..
         } => {
             approval.candidate_snapshot_path = None;
             project_permissions(&mut approval.requested_permissions, grants);
@@ -610,7 +611,7 @@ pub(crate) fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) ->
                 None
             };
         }
-        IpcPayload::DraftCreated { draft } => {
+        IpcPayload::DraftCreated { draft, .. } => {
             let mut manifest: PluginManifest = serde_json::from_str(&draft.manifest_json)
                 .map_err(|_| DomainError::new(ErrorCode::StorageError, "invalid draft"))?;
             project_manifest(&mut manifest, grants);

@@ -126,6 +126,7 @@ impl PluginManager {
 }
 
 fn detect(result: &mut TestPluginResult, m: &PluginManifest) {
+    result.warnings.extend(m.runtime_warnings());
     let mut permissions = actions(m)
         .flat_map(derive_action_permissions)
         .collect::<Vec<_>>();

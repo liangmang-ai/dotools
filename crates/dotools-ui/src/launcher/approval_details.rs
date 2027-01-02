@@ -273,9 +273,13 @@ fn triggers(m: &PluginManifest) -> String {
                 list(keywords),
                 placeholder.as_deref().map(quote).unwrap_or_default()
             ),
-            TriggerSpec::Regex { pattern } => format!("正则表达式 {}", quote(pattern)),
-            TriggerSpec::Clipboard { content_types } => format!("剪贴板 {}", list(content_types)),
-            TriggerSpec::Hotkey { accelerator } => format!("快捷键 {}", quote(accelerator)),
+            TriggerSpec::Regex { pattern } => format!("正则表达式（暂不生效） {}", quote(pattern)),
+            TriggerSpec::Clipboard { content_types } => {
+                format!("剪贴板（暂不触发） {}", list(content_types))
+            }
+            TriggerSpec::Hotkey { accelerator } => {
+                format!("快捷键（暂不注册） {}", quote(accelerator))
+            }
         })
         .collect::<Vec<_>>();
     for name in ["alias", "aliases"] {
@@ -363,7 +367,7 @@ pub(super) fn describe(before: Option<&PluginManifest>, after: &PluginManifest) 
     // changes without copying their values into an approval window.
     for (label, changed) in [
         (
-            "偏好设置",
+            "偏好设置（暂不生效）",
             before.map_or(!after.preferences.is_empty(), |m| {
                 m.preferences != after.preferences
             }),
