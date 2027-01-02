@@ -330,6 +330,17 @@ impl Storage {
         clipboard::list_clipboard(&conn, query, limit)
     }
 
+    /// Returns a stable page ordered by pin and recency, plus its matching count.
+    pub fn clipboard_page(
+        &self,
+        query: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> DomainResult<(Vec<ClipboardEntry>, usize)> {
+        let conn = self.lock_conn()?;
+        clipboard::clipboard_page(&conn, query, offset, limit)
+    }
+
     pub fn set_clipboard_pinned(&self, id: &str, pinned: bool) -> DomainResult<()> {
         let conn = self.lock_conn()?;
         clipboard::set_clipboard_pinned(&conn, id, pinned)

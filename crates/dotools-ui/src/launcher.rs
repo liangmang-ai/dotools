@@ -9,6 +9,7 @@ use dotools_protocol::{
     NotificationPermissionStatus, OperationStatus, ReminderDefinition, ReminderDefinitionStatus,
     ScheduleSpec, SearchItem,
 };
+use gpui::prelude::FluentBuilder;
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
     KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window,
@@ -23,10 +24,13 @@ use tokio::runtime::Handle as TokioHandle;
 mod click_tests;
 
 const MAX_VISIBLE_SEARCH_ITEMS: usize = 9;
+const CLIPBOARD_PAGE_SIZE: usize = 30;
 const APPROVAL_NOTIFICATION_TAG: &str = "approvals";
 
 #[cfg(all(test, debug_assertions))]
 mod approval_tests;
+#[cfg(all(test, debug_assertions))]
+mod list_tests;
 
 mod approval_details;
 use approval_details::ApprovalDisplayItem;
@@ -40,8 +44,12 @@ pub struct LauncherWindow {
     window_pinned: bool,
     activation_epoch: u64,
     state: LauncherState,
+    search_scroll: gpui::ScrollHandle,
+    clipboard_scroll: gpui::ScrollHandle,
     trim_task: Option<gpui::Task<()>>,
     clipboard_items: Vec<ClipboardEntry>,
+    clipboard_offset: usize,
+    clipboard_total: usize,
     reminders: Vec<ReminderDefinition>,
     reminder_perm: NotificationPermissionStatus,
     approvals: Vec<ApprovalDisplayItem>,
@@ -121,8 +129,12 @@ impl LauncherWindow {
             window_pinned: false,
             activation_epoch: 0,
             state: LauncherState::default(),
+            search_scroll: gpui::ScrollHandle::new(),
+            clipboard_scroll: gpui::ScrollHandle::new(),
             trim_task: None,
             clipboard_items: Vec::new(),
+            clipboard_offset: 0,
+            clipboard_total: 0,
             reminders: Vec::new(),
             reminder_perm: NotificationPermissionStatus::NotDetermined,
             approvals: Vec::new(),
@@ -218,14 +230,33 @@ impl LauncherWindow {
 
     fn refresh_search(&mut self, query: &str) {
         match self.service.search_local(query, MAX_VISIBLE_SEARCH_ITEMS) {
-            Ok(items) => self.state.set_results(items),
+            Ok(items) => {
+                self.state.set_results(items);
+                self.search_scroll.scroll_to_item(self.state.selected_index);
+            }
             Err(e) => self.state.status_message = Some(format!("搜索失败: {}", e.message)),
         }
     }
 
     fn refresh_clipboard(&mut self, query: Option<&str>) {
-        match self.service.storage.list_clipboard(query, 30) {
-            Ok(items) => self.clipboard_items = items,
+        self.load_clipboard_page(query, 0);
+    }
+
+    fn load_clipboard_page(&mut self, query: Option<&str>, offset: usize) {
+        match self
+            .service
+            .clipboard_page_ui(query, offset, CLIPBOARD_PAGE_SIZE)
+        {
+            Ok((items, total)) => {
+                if offset > 0 && offset >= total {
+                    self.load_clipboard_page(query, 0);
+                    return;
+                }
+                self.clipboard_items = items;
+                self.clipboard_offset = offset;
+                self.clipboard_total = total;
+                self.clipboard_scroll.scroll_to_top_of_item(0);
+            }
             Err(e) => self.state.status_message = Some(format!("读取剪贴板失败: {}", e.message)),
         }
     }
@@ -965,16 +996,19 @@ impl LauncherWindow {
 
         if key == "down" || (mods.control && key == "n") {
             self.state.move_selection(1);
+            self.search_scroll.scroll_to_item(self.state.selected_index);
             cx.notify();
             return;
         }
         if key == "up" || (mods.control && key == "p") {
             self.state.move_selection(-1);
+            self.search_scroll.scroll_to_item(self.state.selected_index);
             cx.notify();
             return;
         }
         if key == "tab" || ((mods.platform || mods.control) && key == "k") {
             self.state.toggle_actions_panel();
+            self.search_scroll.scroll_to_item(self.state.selected_index);
             cx.notify();
             return;
         }
@@ -982,15 +1016,36 @@ impl LauncherWindow {
             && let Some(digit) = key.chars().next().filter(|c| ('1'..='9').contains(c))
         {
             let idx = (digit as u8 - b'0') as usize;
-            if let Some(item) = self.state.quick_select(idx).cloned() {
-                self.activate_item(item, cx);
+            if self.state.quick_select(idx).is_some() {
+                self.activate_visible_selection(cx);
             }
             return;
         }
-        if key == "enter"
-            && let Some(item) = self.state.selected_item().cloned()
-        {
+        if key == "enter" {
+            self.activate_visible_selection(cx);
+        }
+    }
+
+    fn activate_visible_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.state.selected_item().cloned() else {
+            return;
+        };
+        // A manual scroll or a number shortcut may target a hidden row.
+        // Reveal the whole selection before accepting an activation.
+        let index = self.state.selected_index;
+        let viewport = self.search_scroll.bounds();
+        let visible = self
+            .search_scroll
+            .bounds_for_item(index)
+            .is_some_and(|mut row| {
+                row.origin += self.search_scroll.offset();
+                row.top() >= viewport.top() && row.bottom() <= viewport.bottom()
+            });
+        self.search_scroll.scroll_to_item(index);
+        if visible {
             self.activate_item(item, cx);
+        } else {
+            cx.notify();
         }
     }
 
@@ -1075,12 +1130,16 @@ impl LauncherWindow {
 
     fn render_search_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut list = div()
+            .id("search-scroll")
+            .debug_selector(|| "search-scroll".into())
+            .track_scroll(&self.search_scroll)
+            .min_h_0()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .flex_1()
             .p(px(8.0))
-            .gap(px(4.0))
-            .overflow_hidden();
+            .gap(px(4.0));
 
         if self.state.items.is_empty() {
             list = list.child(
@@ -1105,6 +1164,8 @@ impl LauncherWindow {
                 list = list.child(
                     div()
                         .id(("search-row", idx))
+                        .debug_selector(|| format!("search-row-{idx}"))
+                        .flex_shrink_0()
                         .flex()
                         .items_center()
                         .justify_between()
@@ -1124,24 +1185,28 @@ impl LauncherWindow {
                             div()
                                 .flex()
                                 .flex_col()
+                                .flex_1()
+                                .min_w_0()
                                 .gap(px(2.0))
                                 .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(rgb(0xf9fafb))
-                                        .child(format!("{title_prefix}{}", item.title)),
+                                    div().truncate().text_sm().text_color(rgb(0xf9fafb)).child(
+                                        format!("{title_prefix}{}", single_line(&item.title)),
+                                    ),
                                 )
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(0x9ca3af))
-                                        .child(item.subtitle.clone().unwrap_or_default()),
+                                    div().truncate().text_xs().text_color(rgb(0x9ca3af)).child(
+                                        item.subtitle
+                                            .as_deref()
+                                            .map(single_line)
+                                            .unwrap_or_default(),
+                                    ),
                                 ),
                         )
                         .child(
                             div()
                                 .flex()
                                 .items_center()
+                                .flex_shrink_0()
                                 .gap(px(6.0))
                                 .child(
                                     div()
@@ -1164,7 +1229,8 @@ impl LauncherWindow {
             }
         }
 
-        // P1-08: Render real Actions Panel when toggled via Tab / Cmd+K
+        let mut body = div().flex().flex_col().flex_1().min_h_0().child(list);
+        // Keep the panel outside the scrolling region so it cannot cover the selection.
         if self.state.actions_panel_open
             && let Some(selected) = self.state.selected_item().cloned()
         {
@@ -1173,8 +1239,12 @@ impl LauncherWindow {
             } else {
                 "置顶到顶部"
             };
-            list = list.child(
+            body = body.child(
                 div()
+                    .debug_selector(|| "search-actions".into())
+                    .flex_shrink_0()
+                    .mx(px(8.0))
+                    .mb(px(4.0))
                     .mt(px(4.0))
                     .p(px(8.0))
                     .rounded(px(8.0))
@@ -1188,7 +1258,10 @@ impl LauncherWindow {
                         div()
                             .text_xs()
                             .text_color(rgb(0x93c5fd))
-                            .child(format!("操作面板: {}", selected.title)),
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("操作面板 · {}", single_line(&selected.title))),
                     )
                     .child(
                         div()
@@ -1228,7 +1301,7 @@ impl LauncherWindow {
             );
         }
 
-        list
+        body
     }
 
     fn render_quick_shortcut_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1323,11 +1396,18 @@ impl LauncherWindow {
 
     fn render_clipboard_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let policy = self.service.clipboard_policy();
-        let mut container = div().flex().flex_col().flex_1().p(px(12.0)).gap(px(8.0));
+        let mut container = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .p(px(12.0))
+            .gap(px(8.0));
         container = container.child(
             div()
                 .flex()
                 .items_center()
+                .flex_shrink_0()
                 .justify_between()
                 .p(px(8.0))
                 .rounded(px(8.0))
@@ -1336,6 +1416,8 @@ impl LauncherWindow {
                     div()
                         .text_xs()
                         .text_color(rgb(0xd1d5db))
+                        .flex_1()
+                        .min_w_0()
                         .child(if policy.enabled {
                             "剪贴板历史已启用（本地 SQLite 存储，自动跳过敏感密码标记）"
                         } else {
@@ -1346,6 +1428,7 @@ impl LauncherWindow {
                     div()
                         .flex()
                         .gap(px(6.0))
+                        .flex_shrink_0()
                         .child(
                             div()
                                 .id("cb-clear")
@@ -1398,20 +1481,78 @@ impl LauncherWindow {
                 ),
         );
 
-        for (idx, entry) in self.clipboard_items.iter().take(7).enumerate() {
+        let start = self.clipboard_offset;
+        let end = start + self.clipboard_items.len();
+        let mut pager = div()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .gap(px(12.0))
+            .text_xs()
+            .text_color(rgb(0x9ca3af))
+            .child(if self.clipboard_total == 0 {
+                "暂无记录".to_owned()
+            } else {
+                format!(
+                    "第 {}–{} 条，共 {} 条",
+                    start + 1,
+                    end,
+                    self.clipboard_total
+                )
+            });
+        for (id, label, offset, enabled) in [
+            (
+                "clipboard-prev",
+                "上一页",
+                start.saturating_sub(CLIPBOARD_PAGE_SIZE),
+                start > 0,
+            ),
+            ("clipboard-next", "下一页", end, end < self.clipboard_total),
+        ] {
+            if enabled {
+                pager = pager.child(
+                    div()
+                        .id(id)
+                        .debug_selector(|| id.into())
+                        .cursor_pointer()
+                        .text_color(rgb(0x93c5fd))
+                        .child(label)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            let query = view.search_input.read(cx).text().to_owned();
+                            view.load_clipboard_page(Some(&query), offset);
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+        container = container.child(pager);
+        let mut list = div()
+            .id("clipboard-scroll")
+            .debug_selector(|| "clipboard-scroll".into())
+            .track_scroll(&self.clipboard_scroll)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap(px(6.0))
+            .overflow_y_scroll();
+        for (idx, entry) in self.clipboard_items.iter().enumerate() {
             let preview = entry
                 .text_content
                 .as_deref()
                 .unwrap_or("[图片条目]")
                 .chars()
-                .take(64)
+                .take(128)
+                .map(|c| if c.is_whitespace() { ' ' } else { c })
                 .collect::<String>();
-            let text_to_copy = entry.text_content.clone();
+            let copy_id = entry.id.clone();
             let entry_id = entry.id.clone();
             let next_pinned = !entry.pinned;
-            container = container.child(
+            list = list.child(
                 div()
                     .id(("cb-item", idx))
+                    .flex_shrink_0()
+                    .debug_selector(|| format!("clipboard-row-{idx}"))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1422,12 +1563,19 @@ impl LauncherWindow {
                     .child(
                         div()
                             .id(("cb-copy", idx))
+                            .min_w_0()
+                            .truncate()
                             .flex_1()
                             .cursor_pointer()
                             .text_sm()
                             .text_color(rgb(0xe5e7eb))
                             .on_click(cx.listener(move |this, _, _window, cx| {
-                                if let Some(ref txt) = text_to_copy {
+                                if let Some(txt) = this
+                                    .clipboard_items
+                                    .iter()
+                                    .find(|item| item.id == copy_id)
+                                    .and_then(|item| item.text_content.as_deref())
+                                {
                                     match this.service.clipboard.write_text(txt) {
                                         Ok(()) => {
                                             this.state.status_message =
@@ -1446,6 +1594,7 @@ impl LauncherWindow {
                     .child(
                         div()
                             .id(("cb-pin", idx))
+                            .flex_shrink_0()
                             .px(px(6.0))
                             .py(px(2.0))
                             .rounded(px(4.0))
@@ -1473,25 +1622,31 @@ impl LauncherWindow {
                     ),
             );
         }
-        container
+        container.child(list)
     }
 
     fn render_reminders_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut container = div().flex().flex_col().flex_1().p(px(12.0)).gap(px(8.0));
+        let mut container = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .p(px(12.0))
+            .gap(px(8.0));
         container = container.child(
             div()
                 .flex()
                 .items_center()
+                .flex_shrink_0()
                 .justify_between()
                 .p(px(8.0))
                 .rounded(px(8.0))
                 .bg(rgb(0x1e222a))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(0xd1d5db))
-                        .child(format!("系统通知权限状态: {:?}", self.reminder_perm)),
-                )
+                .child(div().text_xs().text_color(rgb(0xd1d5db)).child(format!(
+                    "共 {} 项提醒 · 系统通知权限 {:?}",
+                    self.reminders.len(),
+                    self.reminder_perm
+                )))
                 .child(
                     div()
                         .id("rem-quick-add")
@@ -1518,12 +1673,22 @@ impl LauncherWindow {
                     .child("暂无活跃提醒 — 可在顶部输入标题点「+ 10分钟后提醒」，或直接对话 AI 通过 MCP 创建。"),
             );
         } else {
-            for (idx, rem) in self.reminders.iter().take(7).enumerate() {
+            let mut list = div()
+                .id("reminder-scroll")
+                .debug_selector(|| "reminder-scroll".into())
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .gap(px(6.0))
+                .overflow_y_scroll();
+            for (idx, rem) in self.reminders.iter().enumerate() {
                 let rid = rem.id.clone();
                 let rev = rem.revision;
-                container = container.child(
+                list = list.child(
                     div()
                         .id(("rem-row", idx))
+                        .flex_shrink_0()
                         .flex()
                         .items_center()
                         .justify_between()
@@ -1535,11 +1700,14 @@ impl LauncherWindow {
                             div()
                                 .flex()
                                 .flex_col()
+                                .flex_1()
+                                .min_w_0()
                                 .child(
                                     div()
+                                        .truncate()
                                         .text_sm()
                                         .text_color(rgb(0xf3f4f6))
-                                        .child(rem.title.clone()),
+                                        .child(single_line(&rem.title)),
                                 )
                                 .child(div().text_xs().text_color(rgb(0x9ca3af)).child(
                                     if rem.status == ReminderDefinitionStatus::Failed {
@@ -1552,6 +1720,8 @@ impl LauncherWindow {
                         .child(
                             div()
                                 .id(("rem-del", idx))
+                                .flex_shrink_0()
+                                .debug_selector(|| format!("reminder-delete-{idx}"))
                                 .px(px(8.0))
                                 .py(px(3.0))
                                 .rounded(px(4.0))
@@ -1568,6 +1738,7 @@ impl LauncherWindow {
                         ),
                 );
             }
+            container = container.child(list);
         }
         container
     }
@@ -2221,6 +2392,8 @@ impl Render for LauncherWindow {
             .child(
                 // Footer status bar
                 div()
+                    .debug_selector(|| "status-bar".into())
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -2229,7 +2402,25 @@ impl Render for LauncherWindow {
                     .border_t_1()
                     .border_color(rgb(0x262b36))
                     .bg(rgb(0x121419))
-                    .child(div().text_xs().text_color(rgb(0x9ca3af)).child(status_text))
+                    .when(self.state.view == LauncherView::Search, |footer| {
+                        footer.child(
+                            div()
+                                .flex_shrink_0()
+                                .mr(px(8.0))
+                                .text_xs()
+                                .text_color(rgb(0x93c5fd))
+                                .child(format!("本页 {} 条", self.state.items.len())),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(0x9ca3af))
+                            .child(single_line(&status_text)),
+                    )
                     .child(
                         div()
                             .text_xs()
@@ -2238,6 +2429,10 @@ impl Render for LauncherWindow {
                     ),
             )
     }
+}
+
+fn single_line(text: &str) -> String {
+    text.replace(['\r', '\n'], " ")
 }
 
 fn kind_badge(kind: ItemKind) -> &'static str {
