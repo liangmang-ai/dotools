@@ -981,21 +981,6 @@ impl AppService {
         }
     }
 
-    fn require_reminder_owner(&self, id: &str, client: &str) -> DomainResult<()> {
-        if self
-            .storage
-            .get_reminder(id)?
-            .is_some_and(|r| r.created_by_client.as_deref() == Some(client))
-        {
-            return Ok(());
-        }
-        // Don't disclose whether a reminder owned by another client exists.
-        Err(DomainError::new(
-            ErrorCode::PermissionDenied,
-            "cannot change another owner's reminder",
-        ))
-    }
-
     /// Formats recent execution statuses, step outcomes and attempt counts for the UI.
     pub fn recent_plugin_runs_ui(&self) -> DomainResult<Vec<dotools_protocol::OperationRecord>> {
         self.storage.recent_plugin_runs()

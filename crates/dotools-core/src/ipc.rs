@@ -303,7 +303,12 @@ async fn handle_connection(
     // Returning a storage error without a response would look like a dead host.
     let storage = &host.service.storage;
     let cid = match storage.mcp_identity(&session_id).and_then(|cid| {
-        storage.record_mcp_connection(&cid, &label)?;
+        if cid != session_id {
+            // A link grants access, not proof that the target originally used
+            // this label. Keep legacy identities unlabelled across reconnects.
+            storage.get_or_create_client_grants(&cid)?;
+        }
+        storage.record_mcp_connection(&session_id, &label)?;
         Ok(cid)
     }) {
         Ok(cid) => cid,
@@ -387,7 +392,7 @@ impl Host {
             check_command(&self.service, &session.client, &command)?;
             let result = self
                 .service
-                .dispatch_and_recheck_grants(&session.client, &meta, command)
+                .dispatch_and_recheck_grants(&session.client, &session.id, &meta, command)
                 .await;
             // Reconfirm the actual proxy, not just its former owner's grants.
             if let Err(error) = session.check_pairing(&self.service) {

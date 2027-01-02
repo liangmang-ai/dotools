@@ -498,9 +498,10 @@ messages! {
     remove_client(arg1) => "移除 {arg1} 配置", "Remove configuration for {arg1}";
     unlink_ids(id, owner) => "解除 {id} 与 {owner} 的关联", "Unlink {id} from {owner}";
     using_identity(owner) => "正在使用 {owner} 的身份与权限 · 解除关联", "Using {owner} and its permissions · Unlink";
-    link_warning(id) => "确认下方旧身份后，{id} 将获得其全部权限并可访问其草稿、提醒等数据。请先核对两个 ID。", "Check both IDs. Linking gives {id} all permissions of the previous identity and access to its drafts, reminders and other data.";
+    link_warning(id) => "确认下方旧身份后，{id} 将获得其全部权限并可访问其草稿、提醒等数据。原会话创建的提醒仍然可见。请先核对两个 ID。", "Check both IDs. Linking gives {id} all permissions of the previous identity and access to its drafts, reminders and other data. This session keeps access to its original reminders.";
     confirm_link(id, owner) => "确认 {id} 使用旧身份 {owner}", "Confirm linking {id} to {owner}";
     use_existing(owner) => "确认使用旧身份 {owner}", "Use previous identity {owner}";
+    confirm_legacy_link(id, owner) => "旧身份 {owner} 没有名称。已核对两个 ID，确认将 {id} 关联到该身份", "No name on record for {owner}. I verified both IDs and confirm linking {id} to this identity";
     open_links(arg1) => "打开链接，协议 {arg1}", "Open links with schemes {arg1}";
     local_paths(arg1) => "打开本地路径 {arg1}", "Open local paths {arg1}";
     argument_note(arg1) => "{arg1}。启动参数可能改变应用行为，请核对每项内容", "{arg1}. Launch arguments can change behavior. Check each one.";

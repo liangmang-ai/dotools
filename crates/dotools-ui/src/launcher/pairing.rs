@@ -114,17 +114,26 @@ impl LauncherWindow {
                 let session = id.clone();
                 let owner = &candidate.grants.client_id;
                 let account = owner.clone();
+                let (label, text) = if candidate.display_label.is_none() {
+                    let warning = crate::messages::confirm_legacy_link(id, owner);
+                    (warning.clone(), warning)
+                } else {
+                    (
+                        crate::messages::confirm_link(id, owner),
+                        crate::messages::use_existing(owner),
+                    )
+                };
                 panel = panel.child(
                     div()
                         .id(("pair-confirm", n))
                         .role(gpui::Role::Button)
-                        .aria_label(crate::messages::confirm_link(id, owner))
+                        .aria_label(label)
                         .cursor_pointer()
                         .debug_selector(|| format!("mcp-confirm-{id}-{owner}"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.save_mcp_pairing(session.clone(), account.clone(), true, cx);
                         }))
-                        .child(crate::messages::use_existing(owner)),
+                        .child(text),
                 );
             }
         }
