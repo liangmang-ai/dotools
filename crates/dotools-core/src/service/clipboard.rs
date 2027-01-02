@@ -13,6 +13,36 @@ pub(super) struct Capture {
     policy: ClipboardPolicy,
     epoch: u64,
     seen: Option<Stamp>,
+    retry: Option<Retry>,
+}
+
+// Never keep failed clipboard contents in memory between polls.
+struct Retry {
+    stamp: Stamp,
+    reason: (ErrorCode, Option<dotools_protocol::StorageErrorKind>),
+    wait: Wait,
+}
+
+enum Wait {
+    Quota(u64),
+    Backoff {
+        until: tokio::time::Instant,
+        seconds: u64,
+    },
+}
+
+impl Retry {
+    fn waiting(&self, count: Option<u64>, quota_epoch: u64) -> bool {
+        if let Stamp::Generation(n) = self.stamp
+            && count != Some(n)
+        {
+            return false;
+        }
+        match self.wait {
+            Wait::Quota(epoch) => epoch == quota_epoch,
+            Wait::Backoff { until, .. } => tokio::time::Instant::now() < until,
+        }
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -73,6 +103,7 @@ impl Capture {
     fn update(&mut self, policy: ClipboardPolicy, clipboard: &dyn ClipboardBackend) {
         let was_active = self.active();
         self.policy = policy;
+        self.retry = None;
         self.epoch = self.epoch.wrapping_add(1);
         if !self.active() {
             self.seen = None;
@@ -190,6 +221,15 @@ impl AppService {
         if count.is_some() && count == last_count {
             return Ok(None);
         }
+        let quota_epoch = self.storage.clipboard_quota_epoch();
+        if self
+            .capture()?
+            .retry
+            .as_ref()
+            .is_some_and(|r| r.waiting(count, quota_epoch))
+        {
+            return Ok(None);
+        }
         let (source_app, text, switched) = if self.clipboard.has_sensitive_exclusion_marker() {
             (None, None, false)
         } else {
@@ -213,6 +253,7 @@ impl AppService {
         if state.epoch != epoch || state.seen.as_ref() == Some(&stamp) {
             return Ok(None);
         }
+        let retry = state.retry.take().filter(|r| r.stamp == stamp);
         let previous = state.seen.replace(stamp);
         // Consume an ambiguous generation without storing it. Retrying it
         // later would incorrectly attribute it to the newly focused app.
@@ -236,10 +277,44 @@ impl AppService {
             &text,
             source_app.map(|app| app.app_name),
         );
-        // A single-item limit is permanent for this copy. Disk pressure and
-        // failed commits must leave this generation eligible for another poll.
-        if result.is_err() && text.len() as u64 <= state.policy.max_single_item_bytes {
+        // A single-item limit is permanent for this copy. Other failures keep
+        // the generation eligible without rereading it at polling frequency.
+        if let Err(error) = &result
+            && text.len() as u64 <= state.policy.max_single_item_bytes
+        {
+            let reason = (error.code, error.storage.as_ref().map(|d| d.storage_kind));
+            let retry = retry.filter(|old| old.reason == reason);
+            let blocked = error.code == ErrorCode::QuotaExceeded
+                && self
+                    .storage
+                    .clipboard_stats(&state.policy)
+                    .is_ok_and(|stats| {
+                        stats.pinned_bytes.saturating_add(text.len() as u64)
+                            > state.policy.max_storage_bytes
+                    });
+            let wait = if blocked {
+                Wait::Quota(quota_epoch)
+            } else {
+                let seconds = match retry.as_ref().map(|r| &r.wait) {
+                    Some(Wait::Backoff { seconds, .. }) => (seconds * 2).min(60),
+                    _ => 1,
+                };
+                Wait::Backoff {
+                    until: tokio::time::Instant::now() + std::time::Duration::from_secs(seconds),
+                    seconds,
+                }
+            };
+            let stamp = state.seen.take().expect("installed clipboard stamp");
+            state.retry = Some(Retry {
+                stamp,
+                reason,
+                wait,
+            });
             state.seen = previous;
+            // The monitor already logged this failure for the same copy.
+            if retry.is_some() {
+                return Ok(None);
+            }
         }
         result
     }

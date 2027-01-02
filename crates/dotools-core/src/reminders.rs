@@ -47,11 +47,15 @@ impl ReminderService {
         }) {
             tracing::warn!("daily reminder recovery failed: {error}");
         }
-        Self {
+        let service = Self {
             storage,
             notifier,
             last_zone: Mutex::new(None),
+        };
+        if let Err(error) = service.retime_daily_schedules(Utc::now(), None) {
+            tracing::warn!("initial daily schedule reconciliation failed: {error}");
         }
+        service
     }
 
     /// Reads the operating system's current notification permission.
@@ -130,6 +134,7 @@ impl ReminderService {
             occurrence_id: Uuid::new_v4().to_string(),
             reminder_id: def.id.clone(),
             definition_revision: def.revision,
+            daily_retry: 0,
             scheduled_for: next_fire,
             status: occ_status,
             permission_status: perm,
@@ -279,6 +284,7 @@ impl ReminderService {
                     occurrence_id: Uuid::new_v4().to_string(),
                     reminder_id: updated_def.id.clone(),
                     definition_revision: updated_def.revision,
+                    daily_retry: 0,
                     scheduled_for: next_fire,
                     status: occurrence_status_for_permission(perm),
                     permission_status: perm,
@@ -321,6 +327,18 @@ impl ReminderService {
         if previous.as_ref() == Some(&zone) {
             return Ok(());
         }
+        self.retime_daily_schedules(now, Some(&zone))?;
+        *previous = Some(zone);
+        Ok(())
+    }
+
+    // At startup, reconcile fixed-zone schedules migrated from v1. Local
+    // schedules use the zone observed by the scheduler on its first tick.
+    fn retime_daily_schedules(
+        &self,
+        now: DateTime<Utc>,
+        local: Option<&TimeZone>,
+    ) -> DomainResult<()> {
         self.storage.retime_pending_reminders(|schedule, old| {
             let ScheduleSpec::Daily {
                 hour,
@@ -331,19 +349,20 @@ impl ReminderService {
             else {
                 return Ok(None);
             };
-            if !follow_current_timezone && !timezone.trim().eq_ignore_ascii_case("local") {
-                return Ok(None);
-            }
+            let follows = *follow_current_timezone || timezone.trim().eq_ignore_ascii_case("local");
+            let target = match (follows, local) {
+                (true, Some(zone)) => zone,
+                (false, None) => &resolve_jiff_timezone(timezone, false)?,
+                _ => return Ok(None),
+            };
             // On restart a legitimate missed occurrence still belongs to the
             // configured wall time. Keep it for the normal missed policy.
             let before = old - Duration::nanoseconds(1);
-            if next_daily_fire_time(*hour, *minute, &zone, before)? == old {
+            if next_daily_fire_time(*hour, *minute, target, before)? == old {
                 return Ok(None);
             }
-            next_daily_fire_time(*hour, *minute, &zone, now - Duration::nanoseconds(1)).map(Some)
-        })?;
-        *previous = Some(zone);
-        Ok(())
+            next_daily_fire_time(*hour, *minute, target, now - Duration::nanoseconds(1)).map(Some)
+        })
     }
 
     /// Processes due occurrences one claim at a time. Persists any daily successor
@@ -364,7 +383,7 @@ impl ReminderService {
         let mut summary_items: Vec<(ReminderDefinition, ReminderOccurrence)> = Vec::new();
 
         while let Some((def, mut occ)) = self.storage.claim_and_reschedule(now, |def, occ| {
-            matches!(def.schedule, ScheduleSpec::Daily { .. })
+            (occ.daily_retry == 0 && matches!(def.schedule, ScheduleSpec::Daily { .. }))
                 .then(|| daily_successor(def, now, occ.permission_status))
                 .transpose()
         })? {
@@ -433,29 +452,29 @@ impl ReminderService {
         occ: &ReminderOccurrence,
         now: DateTime<Utc>,
     ) -> DomainResult<()> {
-        if matches!(def.schedule, ScheduleSpec::Daily { .. }) {
-            return self
-                .storage
-                .finalize_occurrence_and_schedule_next(occ, None, None);
-        }
+        let daily = matches!(def.schedule, ScheduleSpec::Daily { .. });
         // Only a definite failure is safe to retry. Count persisted attempts
         // for this revision so a restart cannot reset the backoff budget.
         if occ.status == OccurrenceStatus::Failed {
             const RETRY_DELAYS_SECONDS: [i64; 2] = [10, 60];
-            let prior = self
-                .storage
-                .list_occurrences(Some(&def.id))?
-                .into_iter()
-                .filter(|old| {
-                    old.definition_revision == def.revision
-                        && old.status == OccurrenceStatus::Failed
-                })
-                .count();
+            let prior = if daily {
+                usize::from(occ.daily_retry)
+            } else {
+                self.storage
+                    .list_occurrences(Some(&def.id))?
+                    .into_iter()
+                    .filter(|old| {
+                        old.definition_revision == def.revision
+                            && old.status == OccurrenceStatus::Failed
+                    })
+                    .count()
+            };
             if let Some(delay) = RETRY_DELAYS_SECONDS.get(prior) {
                 let retry = ReminderOccurrence {
                     occurrence_id: Uuid::new_v4().to_string(),
                     reminder_id: def.id.clone(),
                     definition_revision: def.revision,
+                    daily_retry: if daily { occ.daily_retry + 1 } else { 0 },
                     scheduled_for: now + Duration::seconds(*delay),
                     status: occurrence_status_for_permission(occ.permission_status),
                     permission_status: occ.permission_status,
@@ -468,8 +487,11 @@ impl ReminderService {
                     .finalize_occurrence_and_schedule_next(occ, Some(&retry), None);
             }
         }
-        self.storage
-            .finalize_occurrence_and_schedule_next(occ, None, Some(def.revision))
+        self.storage.finalize_occurrence_and_schedule_next(
+            occ,
+            None,
+            (!daily).then_some(def.revision),
+        )
     }
 }
 
@@ -482,6 +504,7 @@ fn daily_successor(
         occurrence_id: Uuid::new_v4().to_string(),
         reminder_id: def.id.clone(),
         definition_revision: def.revision,
+        daily_retry: 0,
         scheduled_for: compute_next_fire_time(&def.schedule, now)?,
         status: occurrence_status_for_permission(perm),
         permission_status: perm,
@@ -586,6 +609,7 @@ fn resolve_jiff_timezone(
         return Ok(jiff::tz::TimeZone::UTC);
     }
     if trimmed.len() == 6
+        && trimmed.is_ascii()
         && (trimmed.starts_with('+') || trimmed.starts_with('-'))
         && trimmed.as_bytes()[3] == b':'
         && let (Ok(h), Ok(m)) = (trimmed[1..3].parse::<i32>(), trimmed[4..6].parse::<i32>())

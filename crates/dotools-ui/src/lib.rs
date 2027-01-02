@@ -13,6 +13,8 @@ use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use gpui::{AppContext, Bounds, Global, WindowBounds, WindowKind, WindowOptions, px, size};
 use launcher::LauncherWindow;
 use state::LauncherView;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
@@ -109,14 +111,51 @@ impl Drop for ShellEvents {
     }
 }
 
-/// Launches the native pure-Rust GPUI 0.3.0 floating launcher UI with system tray & global hotkey.
+// On macOS NSApplication.terminate does not return to the caller of app.run.
+// Other backends may return instead. Both paths own the same one-shot action.
+fn once_on_exit(shutdown: impl FnOnce()) -> impl Fn() + Clone {
+    let pending = Rc::new(Cell::new(Some(shutdown)));
+    move || {
+        if let Some(shutdown) = pending.take() {
+            shutdown();
+        }
+    }
+}
+
+fn register_shutdown(cx: &gpui::App, shutdown: impl Fn() + 'static) {
+    cx.on_app_quit(move |_| {
+        // GPUI gives returned futures just 200ms. The host has its own bounded
+        // drain and must release its lock before AppKit terminates the process.
+        shutdown();
+        std::future::ready(())
+    })
+    .detach();
+}
+
+fn abort_startup(
+    error: DomainError,
+    failure: &RefCell<Option<DomainError>>,
+    report: impl FnOnce(&DomainError),
+    quit: impl FnOnce(),
+) {
+    report(&error);
+    failure.replace(Some(error));
+    quit();
+}
+
+/// Launches the native floating launcher. Both callbacks run on the UI thread,
+/// even on platforms that terminate the process without returning from GPUI.
 pub fn run_gui(
     service: Arc<AppService>,
     tokio: TokioHandle,
     start_hidden: bool,
     mut launcher_requests: tokio::sync::watch::Receiver<()>,
+    shutdown: impl FnOnce() + 'static,
+    report_startup_error: impl FnOnce(&DomainError) + 'static,
 ) -> DomainResult<()> {
-    let failure = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let fallback = once_on_exit(shutdown);
+    let on_quit = fallback.clone();
+    let failure = Rc::new(RefCell::new(None));
     let startup_error = failure.clone();
     let app = gpui_platform::application();
     #[cfg(target_os = "macos")]
@@ -127,6 +166,7 @@ pub fn run_gui(
         });
     }
     app.run(move |cx| {
+        register_shutdown(cx, on_quit);
         // Initialize tray & global hotkey AFTER GPUI event loop starts and store in App global
         let configured = service.launcher_hotkey_ui().unwrap_or_default();
         let shell =
@@ -140,11 +180,17 @@ pub fn run_gui(
         ) {
             Ok(events) => events,
             Err(error) => {
-                startup_error.replace(Some(DomainError::new(
+                let error = DomainError::new(
                     ErrorCode::Internal,
                     format!("无法启动托盘事件线程：{error}"),
-                )));
-                cx.quit();
+                );
+                // Show native modal UI outside the GPUI app borrow.
+                cx.spawn(async move |cx| {
+                    abort_startup(error, &startup_error, report_startup_error, || {
+                        cx.update(|cx| cx.quit())
+                    });
+                })
+                .detach();
                 return;
             }
         };
@@ -178,11 +224,13 @@ pub fn run_gui(
             let window_handle = match open_task.await {
                 Ok(handle) => handle,
                 Err(error) => {
-                    startup_error.replace(Some(DomainError::new(
+                    let error = DomainError::new(
                         ErrorCode::Internal,
                         format!("无法创建启动器窗口：{error}"),
-                    )));
-                    cx.update(|cx| cx.quit());
+                    );
+                    abort_startup(error, &startup_error, report_startup_error, || {
+                        cx.update(|cx| cx.quit())
+                    });
                     return;
                 }
             };
@@ -220,6 +268,7 @@ pub fn run_gui(
             cx.activate(true);
         }
     });
+    fallback();
     failure.take().map_or(Ok(()), Err)
 }
 
@@ -330,6 +379,68 @@ mod tests {
     };
     use dotools_protocol::{ActionSpec, ItemId, ItemKind, ItemTarget, SearchItem};
     use std::time::{Duration, Instant};
+
+    #[gpui::test]
+    fn gui_quit_releases_profile_and_ipc_before_the_event_loop_returns(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dotools_platform::{SingleInstanceLock, transport::LocalIpcListener};
+        let profile = tempfile::tempdir().unwrap();
+        let root = profile.path();
+        let lock = SingleInstanceLock::try_acquire(root).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = runtime
+            .block_on(LocalIpcListener::bind_for_startup(root))
+            .unwrap();
+        let count = std::rc::Rc::new(std::cell::Cell::new(0));
+        let done = count.clone();
+        let finish = super::once_on_exit(move || {
+            drop(listener);
+            drop(lock);
+            done.set(done.get() + 1);
+        });
+        cx.update(|cx| super::register_shutdown(cx, finish.clone()));
+        assert!(
+            SingleInstanceLock::try_acquire_or_running(root)
+                .unwrap()
+                .is_none()
+        );
+        cx.quit();
+        assert_eq!(count.get(), 1);
+        #[cfg(unix)]
+        {
+            assert!(!dotools_platform::ipc_socket_path(root).exists());
+            assert!(
+                std::fs::read(root.join("run/host.lock"))
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let _reopened = SingleInstanceLock::try_acquire(root).unwrap();
+        finish();
+        assert_eq!(count.get(), 1);
+    }
+
+    #[test]
+    fn startup_error_is_reported_before_quit() {
+        let failure = std::cell::RefCell::new(None);
+        let reported = std::cell::Cell::new(false);
+        super::abort_startup(
+            super::DomainError::new(super::ErrorCode::Internal, "simulated window failure"),
+            &failure,
+            |error| {
+                assert!(error.to_string().contains("simulated window failure"));
+                reported.set(true);
+            },
+            || {
+                assert!(reported.get());
+                assert!(failure.borrow().is_some());
+            },
+        );
+    }
 
     #[tokio::test]
     async fn hotkey_forwarding_latency_sample() {

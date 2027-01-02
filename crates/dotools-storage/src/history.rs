@@ -37,14 +37,22 @@ pub fn record_history_launch(
 
 /// Returns up to `limit` entries ordered by most recent successful launch.
 pub fn list_recent_history(conn: &Connection, limit: usize) -> DomainResult<Vec<HistoryEntry>> {
+    recent_for_display(conn, limit, None)
+}
+
+pub(crate) fn recent_for_display(
+    conn: &Connection,
+    limit: usize,
+    skipped: Option<&std::sync::atomic::AtomicBool>,
+) -> DomainResult<Vec<HistoryEntry>> {
     let mut stmt = conn
         .prepare(
             "SELECT item_id, kind, title, subtitle, target_json, use_count, last_used_at, stale
-             FROM history_entries ORDER BY last_used_at DESC LIMIT ?1",
+             FROM history_entries ORDER BY last_used_at DESC",
         )
         .map_err(storage_err)?;
     let rows = stmt
-        .query_map(params![limit as i64], |r| {
+        .query_map([], |r| {
             let kind_s: String = r.get(1)?;
             let target_s: String = r.get(4)?;
             let last_s: String = r.get(6)?;
@@ -60,7 +68,9 @@ pub fn list_recent_history(conn: &Connection, limit: usize) -> DomainResult<Vec<
             })
         })
         .map_err(storage_err)?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)
+    crate::storage_error::display_rows(rows, "history_entries", skipped)
+        .take(limit)
+        .collect()
 }
 
 /// Removes one history entry and reports whether it existed. Pins are independent.
@@ -166,6 +176,13 @@ pub fn unpin_item(conn: &Connection, item_id: &str) -> DomainResult<()> {
 
 /// Lists pinned targets in their stored display order.
 pub fn list_pinned_items(conn: &Connection) -> DomainResult<Vec<PinnedItem>> {
+    pins_for_display(conn, None)
+}
+
+pub(crate) fn pins_for_display(
+    conn: &Connection,
+    skipped: Option<&std::sync::atomic::AtomicBool>,
+) -> DomainResult<Vec<PinnedItem>> {
     let mut stmt = conn
         .prepare(
             "SELECT item_id, kind, title, subtitle, target_json, sort_order, pinned_at
@@ -188,5 +205,5 @@ pub fn list_pinned_items(conn: &Connection) -> DomainResult<Vec<PinnedItem>> {
             })
         })
         .map_err(storage_err)?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)
+    crate::storage_error::display_rows(rows, "pinned_items", skipped).collect()
 }

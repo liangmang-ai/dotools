@@ -453,6 +453,16 @@ pub fn list_plugins(
     status: Option<PluginStatus>,
     keyword: Option<&str>,
 ) -> DomainResult<Vec<PluginRecord>> {
+    list_plugins_with_mode(conn, runtime, status, keyword, None)
+}
+
+pub(crate) fn list_plugins_with_mode(
+    conn: &Connection,
+    runtime: Option<PluginRuntime>,
+    status: Option<PluginStatus>,
+    keyword: Option<&str>,
+    skipped: Option<&std::sync::atomic::AtomicBool>,
+) -> DomainResult<Vec<PluginRecord>> {
     let mut stmt = conn
         .prepare(
             "SELECT id, name, kind, runtime, origin, status, locked, active_revision,
@@ -465,8 +475,8 @@ pub fn list_plugins(
         .map_err(storage_err)?;
     let kw_lower = keyword.map(|k| k.to_ascii_lowercase());
     let mut out = Vec::new();
-    for r in rows {
-        let rec = r.map_err(storage_err)?;
+    for r in crate::storage_error::display_rows(rows, "plugins", skipped) {
+        let rec = r?;
         if let Some(rt) = runtime
             && rec.runtime != rt
         {

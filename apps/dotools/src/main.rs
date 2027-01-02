@@ -442,7 +442,7 @@ fn run_host(
 ) -> ExitCode {
     let interactive = !headless && !start_hidden;
     let failure = |details| startup_failure(interactive, details);
-    let _instance_lock = match SingleInstanceLock::try_acquire_or_running(&data_dir) {
+    let instance_lock = match SingleInstanceLock::try_acquire_or_running(&data_dir) {
         Ok(Some(lock)) => lock,
         Ok(None) if interactive => {
             return match rt.block_on(dotools_core::ipc::request_running_launcher(&data_dir)) {
@@ -520,36 +520,47 @@ fn run_host(
         })
     };
 
-    let exit_code = if let Some(requests) = launcher_requests {
-        let handle = rt.handle().clone();
-        match dotools_ui::run_gui(service, handle, start_hidden, requests) {
+    let handle = rt.handle().clone();
+    let finish = move || {
+        // Stop IPC and background workers before releasing the profile lock.
+        let _ = shutdown_tx.send(true);
+        shutdown::drain(rt, Duration::from_secs(2), async {
+            let index = async {
+                if let Some(task) = index_task {
+                    let _ = task.await;
+                }
+            };
+            let _ = tokio::join!(ipc_task, bg_task, clipboard_task, index);
+        });
+        drop(instance_lock);
+    };
+    if let Some(requests) = launcher_requests {
+        match dotools_ui::run_gui(
+            service,
+            handle,
+            start_hidden,
+            requests,
+            finish,
+            move |error| {
+                let _ = startup_failure(interactive, format!("无法启动 DoTools 窗口。{error}"));
+            },
+        ) {
             Ok(()) => ExitCode::SUCCESS,
-            Err(e) => failure(format!("无法启动 DoTools 窗口。{e}")),
+            Err(_) => ExitCode::FAILURE,
         }
     } else {
         tracing::info!(
             "DoTools headless host running (data_dir={})",
             data_dir.display()
         );
-        match rt.block_on(shutdown::wait_for_request(exit_on_stdin_close)) {
+        let exit_code = match handle.block_on(shutdown::wait_for_request(exit_on_stdin_close)) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("headless shutdown signal failed: {error}");
                 ExitCode::FAILURE
             }
-        }
-    };
-
-    // Gracefully stop background workers & IPC before releasing SingleInstanceLock
-    let _ = shutdown_tx.send(true);
-    shutdown::drain(rt, Duration::from_secs(2), async {
-        let index = async {
-            if let Some(task) = index_task {
-                let _ = task.await;
-            }
         };
-        let _ = tokio::join!(ipc_task, bg_task, clipboard_task, index);
-    });
-
-    exit_code
+        finish();
+        exit_code
+    }
 }

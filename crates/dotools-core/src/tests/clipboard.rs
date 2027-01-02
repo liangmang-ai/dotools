@@ -400,3 +400,69 @@ fn reducing_quota_trims_unpinned_data_without_waiting_for_capture() {
     drop(svc);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn pinned_quota_stops_full_reads_until_unpinning_and_recovers_the_same_copy() {
+    let root = std::env::temp_dir().join(format!("clipboard-{}", uuid::Uuid::new_v4()));
+    let clipboard = Arc::new(CountingClipboard::default());
+    let svc = reopen(&root, clipboard.clone());
+    let mut policy = svc.clipboard_policy();
+    policy.enabled = true;
+    policy.min_free_disk_bytes = 0;
+    policy.max_storage_bytes = 6;
+    svc.set_clipboard_policy(policy).unwrap();
+    clipboard.write_text("pinned").unwrap();
+    let pinned = svc.poll_clipboard_once().unwrap().unwrap();
+    svc.set_clipboard_pinned_ui(&pinned.id, true).unwrap();
+    clipboard.write_text("retry").unwrap();
+    let errors = (0..100)
+        .filter(|_| svc.poll_clipboard_once().is_err())
+        .count();
+    assert_eq!(errors, 1);
+    assert_eq!(clipboard.reads.load(Ordering::SeqCst), 2);
+    svc.set_clipboard_pinned_ui(&pinned.id, false).unwrap();
+    assert_eq!(
+        svc.poll_clipboard_once()
+            .unwrap()
+            .unwrap()
+            .text_content
+            .as_deref(),
+        Some("retry")
+    );
+    assert_eq!(clipboard.reads.load(Ordering::SeqCst), 3);
+    drop(svc);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn transient_write_failure_retries_with_backoff_and_resets_on_change() {
+    let root = std::env::temp_dir().join(format!("clipboard-{}", uuid::Uuid::new_v4()));
+    let clipboard = Arc::new(CountingClipboard::default());
+    let svc = reopen(&root, clipboard.clone());
+    let mut policy = svc.clipboard_policy();
+    policy.enabled = true;
+    policy.min_free_disk_bytes = u64::MAX;
+    svc.set_clipboard_policy(policy.clone()).unwrap();
+    clipboard.write_text("first").unwrap();
+    assert!(svc.poll_clipboard_once().is_err());
+    for (elapsed, reads) in [(0, 1), (1, 2), (1, 2), (1, 3), (3, 3), (1, 4)] {
+        tokio::time::advance(std::time::Duration::from_secs(elapsed)).await;
+        assert!(svc.poll_clipboard_once().unwrap().is_none());
+        assert_eq!(clipboard.reads.load(Ordering::SeqCst), reads);
+    }
+    clipboard.write_text("second").unwrap();
+    let _ = svc.poll_clipboard_once();
+    assert_eq!(clipboard.reads.load(Ordering::SeqCst), 5);
+    policy.min_free_disk_bytes = 0;
+    svc.set_clipboard_policy(policy).unwrap();
+    assert_eq!(
+        svc.poll_clipboard_once()
+            .unwrap()
+            .unwrap()
+            .text_content
+            .as_deref(),
+        Some("second")
+    );
+    drop(svc);
+    std::fs::remove_dir_all(root).unwrap();
+}

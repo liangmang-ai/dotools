@@ -252,8 +252,8 @@ impl AppService {
 
     /// Lists every locally managed shortcut, plugin and workflow, or their deleted records.
     pub fn list_shortcuts_ui(&self, deleted: bool) -> DomainResult<Vec<PluginRecord>> {
-        self.plugins
-            .list_plugins(None, deleted.then_some(PluginStatus::Deleted), None)
+        self.storage
+            .list_display_plugins(None, deleted.then_some(PluginStatus::Deleted), None)
     }
 
     /// Looks up the latest plugin record for local inspection.
