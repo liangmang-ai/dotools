@@ -154,10 +154,10 @@ dotools plugin pack ./my-shortcut --out ./my-shortcut.bundle.json
 
 ```mermaid
 flowchart LR
-    AI["AI Agents (Codex / Claude / Cursor)"] -->|stdio MCP| MCP["dotools mcp (dotools-mcp)"]
-    MCP -->|Verified Local IPC (UDS / Named Pipe)| HOST["Single Authoritative Host (dotools-core)"]
+    AI["AI Agents (Codex / Claude / Cursor)"] -->|"stdio MCP"| MCP["dotools mcp (dotools-mcp)"]
+    MCP -->|"Verified Local IPC: UDS / Named Pipe"| HOST["Single Authoritative Host (dotools-core)"]
     UI["GPUI 0.3 Native UI (dotools-ui)"] --> HOST
-    CLI["Developer CLI (dotools-cli)"] -->|dev dry-run| MCP
+    CLI["Developer CLI (dotools-cli)"] -->|"dev dry-run"| MCP
     HOST --> SEARCH["dotools-search (Pinyin / Tier-1)"]
     HOST --> PLUGIN["dotools-plugin (L1 Engine & Approvals)"]
     HOST --> STORAGE["dotools-storage (SQLite WAL + Snapshots)"]
