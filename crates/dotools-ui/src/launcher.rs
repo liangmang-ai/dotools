@@ -710,6 +710,15 @@ impl LauncherWindow {
             return;
         }
 
+        if key == "f5" && mods == gpui::Modifiers::default() {
+            cx.stop_propagation();
+            if !event.is_held {
+                self.refresh_search(cx);
+                cx.notify();
+            }
+            return;
+        }
+
         // The old rows are visual placeholders. In particular, Tab must not
         // lock one of them or intercept Enter for the new query.
         if self.showing_previous_query(cx) {

@@ -428,6 +428,29 @@ impl SearchIndex {
         std::mem::swap(&mut self.files, &mut snapshot.files);
     }
 
+    /// Search rows depend only on the indexed paths and file/directory kind.
+    /// A content-only edit or a rescan in a different order needs no UI work.
+    pub fn file_rows_changed(&self, previous: &Self) -> bool {
+        let next = &self.files.hot;
+        let before = &previous.files.hot;
+        next.len() != before.len()
+            || (!Arc::ptr_eq(next, before)
+                && next.iter().any(|(path, (_, dir))| {
+                    before.get(path).map(|(_, was_dir)| was_dir) != Some(dir)
+                }))
+    }
+
+    /// Repair a missed rename/deletion without extending the configured roots.
+    /// Unknown paths (e.g. old history) are never used to initiate a scan.
+    pub fn refresh_indexed_parent(&mut self, path: &Path) -> io::Result<()> {
+        if self.files.hot.contains_key(path)
+            && let Some(parent) = path.parent()
+        {
+            self.rescan_subtree(parent)?;
+        }
+        Ok(())
+    }
+
     /// Counts visited paths and changed resident file or folder entries since
     /// this update's snapshot was taken. Does not read file contents.
     #[cfg(debug_assertions)]
