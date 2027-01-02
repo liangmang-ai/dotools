@@ -1,4 +1,5 @@
 use crate::input::{InputChanged, SearchInputView};
+use crate::labels;
 use crate::login::LoginState;
 use crate::state::{EscOutcome, LauncherState, LauncherView, LifecycleTier};
 use dotools_core::{
@@ -318,7 +319,7 @@ impl LauncherWindow {
                 self.state.set_results(items);
                 self.search_scroll.scroll_to_item(self.state.selected_index);
             }
-            Err(e) => self.state.status_message = Some(format!("搜索失败: {}", e.message)),
+            Err(e) => self.state.status_message = Some(format!("搜索失败: {}", labels::error(&e))),
         }
     }
 
@@ -342,7 +343,9 @@ impl LauncherWindow {
                 self.clipboard_total = total;
                 self.clipboard_scroll.scroll_to_top_of_item(0);
             }
-            Err(e) => self.state.status_message = Some(format!("读取剪贴板失败: {}", e.message)),
+            Err(e) => {
+                self.state.status_message = Some(format!("读取剪贴板失败: {}", labels::error(&e)))
+            }
         }
     }
 
@@ -373,7 +376,8 @@ impl LauncherWindow {
                                 && matches!(this.service.login_prompt_dismissed_ui(), Ok(false));
                         }
                         Err(e) => {
-                            this.state.status_message = Some(format!("读取提醒失败: {}", e.message))
+                            this.state.status_message =
+                                Some(format!("读取提醒失败: {}", labels::error(&e)))
                         }
                     }
                     cx.notify();
@@ -444,7 +448,8 @@ impl LauncherWindow {
             }
             Err(e) => {
                 self.approvals.clear();
-                self.state.status_message = Some(format!("读取审批列表失败: {}", e.message));
+                self.state.status_message =
+                    Some(format!("读取审批列表失败: {}", labels::error(&e)));
             }
         }
     }
@@ -473,7 +478,8 @@ impl LauncherWindow {
                             this.audit_entries = entries;
                         }
                         Err(e) => {
-                            this.state.status_message = Some(format!("读取诊断失败: {}", e.message))
+                            this.state.status_message =
+                                Some(format!("读取诊断失败: {}", labels::error(&e)))
                         }
                     }
                     cx.notify();
@@ -520,7 +526,7 @@ impl LauncherWindow {
                         Ok(list) => this.mcp_clients = list,
                         Err(e) => {
                             this.state.status_message =
-                                Some(format!("检测 AI 客户端失败: {}", e.message));
+                                Some(format!("检测 AI 客户端失败: {}", labels::error(&e)));
                         }
                     }
                     if grants_were_idle
@@ -531,7 +537,7 @@ impl LauncherWindow {
                             Ok(list) => this.mcp_grants = list,
                             Err(e) => {
                                 this.state.status_message =
-                                    Some(format!("读取 MCP 权限失败: {}", e.message));
+                                    Some(format!("读取 MCP 权限失败: {}", labels::error(&e)));
                             }
                         }
                     }
@@ -584,7 +590,7 @@ impl LauncherWindow {
                         }
                         Err(e) => {
                             this.state.status_message =
-                                Some(format!("切换 MCP 只读保护失败: {}", e.message));
+                                Some(format!("切换 MCP 只读保护失败: {}", labels::error(&e)));
                         }
                     }
                     cx.notify();
@@ -630,7 +636,7 @@ impl LauncherWindow {
                             this.state.status_message = Some(format!(
                                 "写入 {} 配置失败: {}",
                                 target.display_name(),
-                                e.message
+                                labels::error(&e)
                             ));
                         }
                     }
@@ -668,7 +674,7 @@ impl LauncherWindow {
                             this.state.status_message = Some(format!(
                                 "移除 {} 配置失败: {}",
                                 target.display_name(),
-                                e.message
+                                labels::error(&e)
                             ));
                         }
                     }
@@ -696,7 +702,7 @@ impl LauncherWindow {
                         }
                         Err(e) => {
                             this.state.status_message =
-                                Some(format!("复制配置失败: {}", e.message));
+                                Some(format!("复制配置失败: {}", labels::error(&e)));
                         }
                     }
                     cx.notify();
@@ -762,7 +768,7 @@ impl LauncherWindow {
                         }
                         Err(e) => {
                             this.state.status_message =
-                                Some(format!("保存客户端权限失败: {}", e.message));
+                                Some(format!("保存客户端权限失败: {}", labels::error(&e)));
                         }
                     }
                     cx.notify();
@@ -851,7 +857,9 @@ impl LauncherWindow {
         let epoch = self.activation_epoch;
         let input = self.search_input.read(cx).text().to_string();
         let svc = self.service.clone();
-        self.state.status_message = Some(format!("正在执行 {}…", item.title));
+        let title = item.title.clone();
+        let kind = item.kind;
+        self.state.status_message = Some(format!("正在执行 {title}…"));
         cx.notify();
 
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -868,7 +876,8 @@ impl LauncherWindow {
                 }
                 match result {
                     Ok(Ok(res)) => {
-                        this.state.status_message = Some(res.message);
+                        this.state.status_message =
+                            Some(labels::activation(kind, &title, res.outcome, &res.message));
                         let q = this.search_input.read(cx).text().to_string();
                         this.refresh_search(&q);
                         if res.outcome == dotools_protocol::ExecutionOutcome::Succeeded {
@@ -877,7 +886,8 @@ impl LauncherWindow {
                     }
                     Err(_) => this.state.status_message = Some("执行任务已中断".into()),
                     Ok(Err(e)) => {
-                        this.state.status_message = Some(format!("执行失败: {}", e.message));
+                        this.state.status_message =
+                            Some(format!("执行失败: {}", labels::error(&e)));
                     }
                 }
                 cx.notify();
@@ -901,7 +911,9 @@ impl LauncherWindow {
                     format!("已置顶: {}", item.title)
                 });
             }
-            Err(e) => self.state.status_message = Some(format!("置顶操作失败: {}", e.message)),
+            Err(e) => {
+                self.state.status_message = Some(format!("置顶操作失败: {}", labels::error(&e)))
+            }
         }
         cx.notify();
     }
@@ -917,7 +929,9 @@ impl LauncherWindow {
                 self.state.actions_panel_open = false;
                 self.state.status_message = Some(format!("已从最近历史移除: {}", item.title));
             }
-            Err(e) => self.state.status_message = Some(format!("移除历史失败: {}", e.message)),
+            Err(e) => {
+                self.state.status_message = Some(format!("移除历史失败: {}", labels::error(&e)))
+            }
         }
         cx.notify();
     }
@@ -954,14 +968,19 @@ impl LauncherWindow {
                         format!("审批已过期，未能生效: {}", rec.operation_id)
                     }
                     OperationStatus::Cancelled => format!("审批已被取消: {}", rec.operation_id),
-                    other => format!("操作 {} 状态: {:?}", rec.operation_id, other),
+                    OperationStatus::PendingApproval => "等待审批".into(),
+                    OperationStatus::Running => "正在执行".into(),
+                    OperationStatus::Cancelling => "正在取消，等待执行结果".into(),
+                    OperationStatus::HandoverRequired => "需要手动完成操作".into(),
+                    OperationStatus::Failed => "操作失败，请查看诊断信息".into(),
+                    OperationStatus::OutcomeUnknown => "结果未确认，请先检查执行状态再重试".into(),
                 });
                 self.refresh_approvals();
                 let q = self.search_input.read(cx).text().to_string();
                 self.refresh_search(&q);
             }
             Err(e) => {
-                self.state.status_message = Some(format!("审批操作失败: {}", e.message));
+                self.state.status_message = Some(format!("审批操作失败: {}", labels::error(&e)));
             }
         }
         cx.notify();
@@ -979,7 +998,8 @@ impl LauncherWindow {
                 });
             }
             Err(e) => {
-                self.state.status_message = Some(format!("更新剪贴板策略失败: {}", e.message));
+                self.state.status_message =
+                    Some(format!("更新剪贴板策略失败: {}", labels::error(&e)));
             }
         }
         self.refresh_clipboard(cx);
@@ -1027,7 +1047,8 @@ impl LauncherWindow {
                         this.refresh_reminders_async(cx);
                     }
                     Ok(Err(e)) => {
-                        this.state.status_message = Some(format!("创建提醒失败: {}", e.message))
+                        this.state.status_message =
+                            Some(format!("创建提醒失败: {}", labels::error(&e)))
                     }
                     Err(_) => this.state.status_message = Some("创建提醒任务已中断".into()),
                 }
@@ -1054,7 +1075,8 @@ impl LauncherWindow {
         let manifest_json = match submitted.build_manifest_json() {
             Ok(j) => j,
             Err(e) => {
-                self.state.status_message = Some(format!("快捷指令校验失败: {}", e.message));
+                self.state.status_message =
+                    Some(format!("快捷指令校验失败: {}", labels::error(&e)));
                 cx.notify();
                 return;
             }
@@ -1098,7 +1120,7 @@ impl LauncherWindow {
                             {
                                 "关键词或指令已存在，请更换关键词或查看管理指令".into()
                             } else {
-                                format!("创建快捷指令失败: {}", e.message)
+                                format!("创建快捷指令失败: {}", labels::error(&e))
                             },
                         )
                     }
@@ -1445,7 +1467,7 @@ impl LauncherWindow {
                                     div()
                                         .text_xs()
                                         .text_color(rgb(0x6b7280))
-                                        .child(format!("⌘{}", idx + 1)),
+                                        .child(labels::quick_key(&(idx + 1).to_string())),
                                 ),
                         ),
                 );
@@ -1816,7 +1838,7 @@ impl LauncherWindow {
                                         }
                                         Err(e) => {
                                             this.state.status_message =
-                                                Some(format!("复制失败: {}", e.message));
+                                                Some(format!("复制失败: {}", labels::error(&e)));
                                         }
                                     }
                                     cx.notify();
@@ -1893,9 +1915,9 @@ impl LauncherWindow {
                 .rounded(px(8.0))
                 .bg(rgb(0x1e222a))
                 .child(div().text_xs().text_color(rgb(0xd1d5db)).child(format!(
-                    "共 {} 项提醒 · 系统通知权限 {:?}",
+                    "共 {} 项提醒 · 系统通知权限 {}",
                     self.reminders.len(),
-                    self.reminder_perm
+                    labels::notification_permission(self.reminder_perm)
                 )))
                 .child(
                     div()
@@ -2671,7 +2693,6 @@ impl LauncherWindow {
                     "版本 / 平台",
                     format!("v{} ({}/{})", d.version, d.os, d.arch),
                 ),
-                ("安全模式", format!("{}", d.safe_mode)),
                 (
                     "MCP 本地连接",
                     if d.ipc_online {
@@ -2681,7 +2702,19 @@ impl LauncherWindow {
                     }
                     .into(),
                 ),
-                ("通知权限", format!("{:?}", d.notification_permission)),
+                (
+                    "安全模式",
+                    if d.safe_mode {
+                        "已开启"
+                    } else {
+                        "已关闭"
+                    }
+                    .into(),
+                ),
+                (
+                    "通知权限",
+                    labels::notification_permission(d.notification_permission).into(),
+                ),
                 (
                     "索引规模",
                     format!(
@@ -2869,7 +2902,9 @@ impl Render for LauncherWindow {
                                 view.state.status_message =
                                     Some(match view.service.undo_auto_shortcut_ui(&id, revision) {
                                         Ok(()) => "已停用指令".into(),
-                                        Err(error) => format!("撤销失败，{}", error.message),
+                                        Err(error) => {
+                                            format!("撤销失败，{}", labels::error(&error))
+                                        }
                                     });
                                 view.new_shortcut = view.service.take_new_shortcut_ui();
                                 if view.state.view == LauncherView::Search {
@@ -2938,13 +2973,18 @@ impl Render for LauncherWindow {
                             .truncate()
                             .text_xs()
                             .text_color(rgb(0x9ca3af))
+                            .debug_selector(|| "footer-message".into())
                             .child(single_line(&status_text)),
                     )
                     .child(
                         div()
+                            .debug_selector(|| "footer-keys".into())
+                            .flex_shrink_0()
+                            .max_w(gpui::relative(0.68))
+                            .truncate()
                             .text_xs()
-                            .text_color(rgb(0x6b7280))
-                            .child("⏎ 执行 · Tab 操作面板 · ⌘1-9 快选 · Esc 返回/隐藏"),
+                            .text_color(rgb(0xa8b0bd))
+                            .child(labels::footer(self.state.view)),
                     ),
             )
     }
@@ -2955,6 +2995,12 @@ fn single_line(text: &str) -> String {
 }
 
 fn search_subtitle(item: &SearchItem) -> String {
+    if item.kind == ItemKind::Calculator {
+        return "按回车复制计算结果".into();
+    }
+    if item.id.0 == "builtin:uuid" {
+        return "生成 UUID · 按回车复制".into();
+    }
     let subtitle = item
         .subtitle
         .as_deref()

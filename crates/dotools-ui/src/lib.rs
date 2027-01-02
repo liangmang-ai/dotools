@@ -1,4 +1,5 @@
 pub mod input;
+mod labels;
 pub mod launcher;
 mod login;
 pub mod state;

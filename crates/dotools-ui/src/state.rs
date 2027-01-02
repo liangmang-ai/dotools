@@ -315,13 +315,13 @@ impl ShortcutFormState {
         if name.is_empty() || keyword.is_empty() || url.is_empty() {
             return Err(DomainError::new(
                 ErrorCode::ValidationFailed,
-                "name, keyword, and url are all required",
+                crate::labels::MISSING_FIELDS,
             ));
         }
         if !url.starts_with("https://") {
             return Err(DomainError::new(
                 ErrorCode::PermissionDenied,
-                "quick shortcuts only allow https:// URLs",
+                crate::labels::HTTPS_ONLY,
             ));
         }
         // Keep the complete normalized keyword in the digest, including CJK,

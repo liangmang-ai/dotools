@@ -380,7 +380,7 @@ fn pinned_success_and_failed_activation_keep_the_window_open(cx: &mut TestAppCon
         view.state
             .status_message
             .as_deref()
-            .is_some_and(|s| s.starts_with("Launched"))
+            .is_some_and(|s| s.starts_with("已启动"))
     });
     assert!(launcher.read_with(cx, |view, _| view.is_visible()));
 
@@ -700,4 +700,41 @@ fn old_calculator_pins_are_excluded_when_reloading_the_index(cx: &mut TestAppCon
             .iter()
             .any(|row| row.id == item.id)
     );
+}
+
+#[gpui::test]
+fn invalid_form_and_long_status_keep_localized_keys_visible(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    view.update(cx, |v, cx| {
+        v.switch_view(LauncherView::QuickShortcutForm, cx)
+    });
+    cx.simulate_keystrokes("enter");
+    view.read_with(cx, |v, _| {
+        assert!(
+            v.state
+                .status_message
+                .as_ref()
+                .unwrap()
+                .contains("请填写名称")
+        )
+    });
+    view.update(cx, |v, cx| {
+        v.switch_view(LauncherView::Search, cx);
+        v.state.status_message = Some("长错误消息\n".repeat(500));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let footer = cx.debug_bounds("status-bar").unwrap();
+    let message = cx.debug_bounds("footer-message").unwrap();
+    let keys = cx.debug_bounds("footer-keys").unwrap();
+    assert!(message.right() <= keys.left());
+    assert!(keys.right() <= footer.right() && keys.bottom() <= footer.bottom());
+    assert!(footer.bottom() <= px(480.));
+    let expected = if cfg!(target_os = "macos") {
+        "⌘1"
+    } else {
+        "Ctrl+1"
+    };
+    assert_eq!(crate::labels::quick_key("1"), expected);
+    assert!(crate::labels::footer(LauncherView::Search).contains(expected));
 }
