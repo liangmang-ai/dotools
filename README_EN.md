@@ -34,6 +34,29 @@ Connect any MCP-compatible assistant (Codex, Claude Desktop, Cursor) to create l
 
 ---
 
+## Search and approval walkthrough
+
+Type `studio`, select Studio Calendar with the arrow keys, and press Enter to launch it. Then ask your AI assistant for a shortcut.
+
+> Create a shortcut that opens Studio Notes when I type `nt`.
+
+In **审批** (Approvals), check the client, target app and launch arguments before choosing **批准** (Approve). Return to **搜索** (Search), type `nt`, select the shortcut, and press Enter.
+
+![Searching for a Studio app, approving a shortcut and running it with nt](./docs/assets/dotools-demo.gif)
+
+This 16-second demo shows the native **DoTools v0.1.0 development build** on Windows (`2bf0def`). A test harness used a temporary profile and simulated the `demo-ai` request and app launches.
+
+<details>
+<summary>View still images of search and approval</summary>
+
+![Search results and keyboard shortcuts](./docs/assets/dotools-search.png)
+
+![Reviewing the client, permissions and local application path](./docs/assets/dotools-approval.png)
+
+</details>
+
+---
+
 ## Quick start
 
 ### 1. Build and launch DoTools

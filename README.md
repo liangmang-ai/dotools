@@ -34,6 +34,29 @@
 
 ---
 
+## 搜索与审批演示
+
+输入 `studio`，用方向键选中 Studio Calendar，按回车启动。接着试着向 AI 提出这个请求。
+
+> 帮我建一个快捷指令，以后输入 `nt` 就打开 Studio Notes。
+
+在「审批」中核对请求方、目标应用和启动参数，确认后点「批准」。回到「搜索」输入 `nt`，选中「快速打开工作笔记」并按回车。
+
+![搜索 Studio 应用、审批快捷指令并用 nt 运行](./docs/assets/dotools-demo.gif)
+
+这段 16 秒演示来自 **DoTools v0.1.0 开发版**（Windows，`2bf0def`）的实际窗口。使用独立临时资料，`demo-ai` 请求和应用启动均由测试程序模拟。
+
+<details>
+<summary>查看搜索与审批静态截图</summary>
+
+![搜索结果和快捷键](./docs/assets/dotools-search.png)
+
+![审批时核对客户端、权限和本机应用路径](./docs/assets/dotools-approval.png)
+
+</details>
+
+---
+
 ## 快速开始
 
 ### 1. 构建并启动 DoTools
