@@ -440,6 +440,16 @@ impl AppService {
         Ok(result)
     }
 
+    /// One bounded page of native clipboard history and the total matching count.
+    pub fn clipboard_page_ui(
+        &self,
+        query: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> DomainResult<(Vec<ClipboardEntry>, usize)> {
+        self.storage.clipboard_page(query, offset, limit)
+    }
+
     pub fn paste_clipboard_entry_safely(
         &self,
         entry: &ClipboardEntry,
