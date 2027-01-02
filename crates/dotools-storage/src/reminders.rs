@@ -402,10 +402,15 @@ pub fn update_reminder_cas_with_occurrence(
     current.updated_at = now;
 
     let new_occ = new_occurrence_builder(&current, preserved_fire_at)?;
+    // A quarantined time must be replaced explicitly. Never re-enable on a
+    // title-only edit, or before a new occurrence can be committed atomically.
+    if current.status == ReminderDefinitionStatus::Paused && schedule_changed && new_occ.is_some() {
+        current.status = ReminderDefinitionStatus::Enabled;
+    }
 
     let sched_s = serde_json::to_string(&current.schedule).map_err(ser_err)?;
     tx.execute(
-        "UPDATE reminders SET title = ?1, body = ?2, schedule_json = ?3, revision = ?4, updated_at = ?5 WHERE id = ?6",
+        "UPDATE reminders SET title = ?1, body = ?2, schedule_json = ?3, revision = ?4, updated_at = ?5, status = ?7 WHERE id = ?6",
         params![
             current.title,
             current.body,
@@ -413,6 +418,7 @@ pub fn update_reminder_cas_with_occurrence(
             current.revision as i64,
             now_str,
             reminder_id,
+            serde_json::to_string(&current.status).map_err(ser_err)?,
         ],
     )
     .map_err(storage_err)?;

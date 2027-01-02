@@ -103,6 +103,9 @@ pub(super) fn descriptions(
                 ScheduleSpec::Daily { hour, minute, .. } => crate::messages::daily(hour, minute),
                 _ => crate::messages::once().into(),
             };
+            if def.status == ReminderDefinitionStatus::Paused {
+                return (def.id.clone(), crate::messages::invalid_schedule(cycle));
+            }
             let last_time = || {
                 events
                     .last
@@ -235,7 +238,10 @@ impl LauncherWindow {
             active: 0,
         };
         if let Some(def) = def {
-            if def.status != ReminderDefinitionStatus::Enabled {
+            if !matches!(
+                def.status,
+                ReminderDefinitionStatus::Enabled | ReminderDefinitionStatus::Paused
+            ) {
                 return;
             }
             let name = timezone(&def.schedule);
@@ -252,8 +258,12 @@ impl LauncherWindow {
                 }
             };
             editor.existing = Some((def.id.clone(), def.revision));
-            editor.original = Some([time.clone(), name.into()]);
-            editor.fields = [def.title.clone(), time, name.into()];
+            if def.status == ReminderDefinitionStatus::Paused {
+                editor.fields = [def.title.clone(), String::new(), name.into()];
+            } else {
+                editor.original = Some([time.clone(), name.into()]);
+                editor.fields = [def.title.clone(), time, name.into()];
+            }
         }
         self.reminder_page.editor = Some(editor);
         self.restore_tab_input(cx);
@@ -354,7 +364,9 @@ impl LauncherWindow {
             .p(px(14.))
             .text_sm()
             .text_color(rgb(self.theme.primary))
-            .child(if editor.existing.is_some() {
+            .child(if editor.existing.is_some() && editor.original.is_none() {
+                crate::messages::edit_paused()
+            } else if editor.existing.is_some() {
                 crate::messages::edit_reminder()
             } else {
                 crate::messages::new_reminder()
