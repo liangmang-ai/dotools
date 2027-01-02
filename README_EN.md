@@ -165,7 +165,9 @@ dotools diag --activity --client-name codex --identity-slot "<UUID>" --plugin-id
 2. **Create a Scheduled Local Reminder**  
    Ask your assistant:
    > *"Remind me in 10 minutes to take a short break, and add a daily 18:00 standup reminder in `America/Los_Angeles`."*  
-   Powered by `jiff` full IANA TZDB/DST tracking and persisted locally.
+   DoTools stores reminders locally and uses `jiff` for time zones and daylight saving time. Keep DoTools running for timely delivery.
+
+   On macOS, pending authorization leaves reminders queued. If you deny notifications, due reminders are marked **Not delivered**. Daily reminders keep their next occurrence. After you grant access, pending reminders scheduled without permission and overdue by at least a day are grouped into a summary by default.
 
 3. **Declarative Workflows & Plugin CLI**  
    - [`examples/plugins/review-issues`](./examples/plugins/review-issues/plugin.json): Opens project issues and requests manual handover (DoTools never simulates mouse/keyboard input or bypasses login gates).
