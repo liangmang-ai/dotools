@@ -41,18 +41,7 @@ pub(crate) fn quarantine_invalid_times(conn: &mut Connection) -> DomainResult<()
 
 // Isolate malformed field values, but never mask SQL, I/O or transaction failures.
 fn readable<T>(row: rusqlite::Result<T>) -> DomainResult<Option<T>> {
-    match row {
-        Ok(value) => Ok(Some(value)),
-        Err(
-            rusqlite::Error::FromSqlConversionFailure(col, ..)
-            | rusqlite::Error::InvalidColumnType(col, ..)
-            | rusqlite::Error::IntegralValueOutOfRange(col, ..),
-        ) => {
-            tracing::warn!(col, "skipping corrupt reminder row");
-            Ok(None)
-        }
-        Err(error) => Err(storage_err(error)),
-    }
+    crate::storage_error::readable(row, "reminders")
 }
 
 /// Atomically checks idempotency, inserts reminder + initial occurrence, and records the idempotency cache.

@@ -138,6 +138,7 @@ pub struct AppService {
     pub(crate) clipboard: Arc<dyn ClipboardBackend>,
     clipboard_capture: Mutex<clipboard::Capture>,
     pub(crate) ipc_online: AtomicBool,
+    index_degraded: AtomicBool,
     mcp_read_only: AtomicBool,
     launcher_requests: watch::Sender<()>,
     index_changes: watch::Sender<u64>,
@@ -249,6 +250,7 @@ impl AppService {
             clipboard,
             clipboard_capture: Mutex::new(capture),
             ipc_online: AtomicBool::new(false),
+            index_degraded: AtomicBool::new(false),
             mcp_read_only: AtomicBool::new(persisted_read_only),
             launcher_requests: watch::channel(()).0,
             index_changes: watch::channel(0).0,
@@ -258,7 +260,10 @@ impl AppService {
             indexed_apps_count: RwLock::new(0),
         });
 
-        svc.refresh_index_from_storage()?;
+        if svc.refresh_index_from_storage().is_err() {
+            svc.index_degraded.store(true, Ordering::Relaxed);
+            tracing::warn!("initial local search index is unavailable");
+        }
         Ok(svc)
     }
 
@@ -270,8 +275,8 @@ impl AppService {
         let active_plugins = if self.safe_mode {
             Vec::new()
         } else {
-            self.plugins
-                .list_plugins(None, Some(PluginStatus::Active), None)?
+            self.storage
+                .list_display_plugins(None, Some(PluginStatus::Active), None)?
         };
         let mut manifests = Vec::new();
         for rec in active_plugins {
@@ -329,6 +334,7 @@ impl AppService {
         for (manifest, origin) in manifests {
             idx.index_plugin_with_origin(&manifest, origin);
         }
+        self.index_degraded.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -614,7 +620,12 @@ impl AppService {
 
     /// Returns all locally stored client privacy settings.
     pub fn list_mcp_client_grants_ui(&self) -> DomainResult<Vec<ClientPrivacyGrants>> {
-        self.storage.list_all_client_grants()
+        Ok(self
+            .storage
+            .list_mcp_client_access()?
+            .into_iter()
+            .map(|client| client.grants)
+            .collect())
     }
 
     /// Only the native permission panel can associate a new proxy with an existing identity.
@@ -986,12 +997,18 @@ impl AppService {
     pub async fn diagnostics_report(&self) -> DomainResult<DiagnosticReport> {
         let policy = self.clipboard_policy();
         let clipboard_stats = self.storage.clipboard_stats(&policy)?;
-        let active_plugins = self
-            .plugins
-            .list_plugins(None, Some(PluginStatus::Active), None)?
-            .len();
+        let active_plugins =
+            self.storage
+                .list_display_plugins(None, Some(PluginStatus::Active), None);
+        let plugin_query_failed = active_plugins.is_err();
+        let active_plugins = active_plugins.unwrap_or_default().len();
         let active_reminders = self.storage.list_reminders(false)?.len();
-        let connected_mcp_clients = self.storage.list_mcp_clients()?;
+        let connected_mcp_clients = self
+            .storage
+            .list_mcp_client_access()?
+            .into_iter()
+            .map(|client| client.grants.client_id)
+            .collect();
         let notification_permission = self.notifier.permission_status().await;
         let (indexed_files, file_index_truncated) = self
             .search_index
@@ -1002,6 +1019,9 @@ impl AppService {
         let hotkey_registered = self.hotkey_registered.read().map(|b| *b).unwrap_or(false);
 
         Ok(DiagnosticReport {
+            storage_degraded: self.storage.skipped_records()
+                || self.index_degraded.load(Ordering::Relaxed)
+                || plugin_query_failed,
             version: HOST_VERSION.to_string(),
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),

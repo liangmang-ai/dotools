@@ -501,6 +501,9 @@ pub struct TestPluginResult {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnosticReport {
+    /// A local query failed or corrupt rows were skipped since startup.
+    #[serde(default)]
+    pub storage_degraded: bool,
     pub version: String,
     pub os: String,
     pub arch: String,

@@ -384,6 +384,13 @@ pub fn record_mcp_connection(
 
 /// Lists grants and connection metadata for the local consent screen.
 pub fn list_mcp_client_access(conn: &Connection) -> DomainResult<Vec<McpClientAccess>> {
+    client_access_for_display(conn, None)
+}
+
+pub(crate) fn client_access_for_display(
+    conn: &Connection,
+    skipped: Option<&std::sync::atomic::AtomicBool>,
+) -> DomainResult<Vec<McpClientAccess>> {
     let mut stmt = conn
         .prepare(
             "SELECT grants_json, display_label, last_seen_at, client_id, host_settings.value
@@ -408,7 +415,7 @@ pub fn list_mcp_client_access(conn: &Connection) -> DomainResult<Vec<McpClientAc
             })
         })
         .map_err(storage_err)?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)
+    crate::storage_error::display_rows(rows, "mcp_clients", skipped).collect()
 }
 
 /// Replaces the client's complete set of privacy grants.
