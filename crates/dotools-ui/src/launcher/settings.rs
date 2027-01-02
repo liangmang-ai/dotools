@@ -283,6 +283,14 @@ impl LauncherWindow {
             .gap(px(6.))
             .text_color(rgb(self.theme.primary));
         if let Some(ref d) = self.diagnostics {
+            if d.storage_degraded {
+                container = container.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(self.theme.warning))
+                        .child("部分本地数据无法读取，显示结果可能不完整。请检查存储日志。"),
+                );
+            }
             let rows = [
                 (
                     "版本 / 平台",

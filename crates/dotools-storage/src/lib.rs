@@ -38,7 +38,10 @@ use dotools_protocol::{
 };
 use rusqlite::Connection;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 
 /// Persistence contract shared by the plugin manager and the host.
 ///
@@ -144,6 +147,8 @@ pub trait PluginStore: Send + Sync {
 pub struct Storage {
     paths: DataPaths,
     conn: Arc<Mutex<Connection>>,
+    skipped_records: Arc<std::sync::atomic::AtomicBool>,
+    clipboard_quota_epoch: Arc<AtomicU64>,
 }
 
 /// Run only after a committed explicit deletion. A reader can hold a snapshot
@@ -199,12 +204,38 @@ impl Storage {
         Ok(Self {
             paths,
             conn: Arc::new(Mutex::new(conn)),
+            skipped_records: Arc::default(),
+            clipboard_quota_epoch: Arc::default(),
         })
     }
 
     /// Returns this host's local data layout without acquiring the database lock.
     pub fn paths(&self) -> &DataPaths {
         &self.paths
+    }
+
+    /// Whether any display query skipped corrupt rows since opening this database.
+    pub fn skipped_records(&self) -> bool {
+        self.skipped_records
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Read-only listing for search and user-facing lists. The PluginStore
+    /// operation stays strict for all mutation and authorization decisions.
+    pub fn list_display_plugins(
+        &self,
+        runtime: Option<PluginRuntime>,
+        status: Option<PluginStatus>,
+        keyword: Option<&str>,
+    ) -> DomainResult<Vec<PluginRecord>> {
+        let conn = self.lock_conn()?;
+        plugins::list_plugins_with_mode(
+            &conn,
+            runtime,
+            status,
+            keyword,
+            Some(&self.skipped_records),
+        )
     }
 
     fn lock_conn(&self) -> DomainResult<std::sync::MutexGuard<'_, Connection>> {
@@ -479,19 +510,33 @@ impl Storage {
     /// Changes whether an entry is pinned against ordinary cleanup.
     pub fn set_clipboard_pinned(&self, id: &str, pinned: bool) -> DomainResult<()> {
         let conn = self.lock_conn()?;
-        clipboard::set_clipboard_pinned(&conn, id, pinned)
+        clipboard::set_clipboard_pinned(&conn, id, pinned)?;
+        self.clipboard_quota_epoch.fetch_add(1, Ordering::Release);
+        Ok(())
     }
 
     /// Deletes one entry even when pinned and releases its image after commit.
     pub fn delete_clipboard_entry(&self, id: &str) -> DomainResult<()> {
         let mut conn = self.lock_conn()?;
-        clipboard::delete_clipboard_entry(&mut conn, &self.paths, id)
+        clipboard::delete_clipboard_entry(&mut conn, &self.paths, id)?;
+        self.clipboard_quota_epoch.fetch_add(1, Ordering::Release);
+        Ok(())
     }
 
     /// Clears entries, preserving pins unless explicitly included, and returns the deletion count.
     pub fn clear_clipboard(&self, include_pinned: bool) -> DomainResult<usize> {
         let mut conn = self.lock_conn()?;
-        clipboard::clear_clipboard(&mut conn, &self.paths, include_pinned)
+        let removed = clipboard::clear_clipboard(&mut conn, &self.paths, include_pinned)?;
+        if include_pinned && removed > 0 {
+            self.clipboard_quota_epoch.fetch_add(1, Ordering::Release);
+        }
+        Ok(removed)
+    }
+
+    /// Changes after a write that may affect pinned bytes. Shared by all host clones
+    /// so blocked capture can skip both clipboard reads and database queries.
+    pub fn clipboard_quota_epoch(&self) -> u64 {
+        self.clipboard_quota_epoch.load(Ordering::Acquire)
     }
 
     /// Applies the retention policy and returns how many entries were removed.
@@ -524,7 +569,7 @@ impl Storage {
     /// Returns up to `limit` entries ordered by most recent successful launch.
     pub fn list_recent_history(&self, limit: usize) -> DomainResult<Vec<HistoryEntry>> {
         let conn = self.lock_conn()?;
-        history::list_recent_history(&conn, limit)
+        history::recent_for_display(&conn, limit, Some(&self.skipped_records))
     }
 
     /// Removes one history entry and reports whether it existed. Pins are independent.
@@ -567,7 +612,7 @@ impl Storage {
     /// Lists pinned targets in their stored display order.
     pub fn list_pinned_items(&self) -> DomainResult<Vec<PinnedItem>> {
         let conn = self.lock_conn()?;
-        history::list_pinned_items(&conn)
+        history::pins_for_display(&conn, Some(&self.skipped_records))
     }
 
     // --- Privacy Grants & Audit ---
@@ -603,7 +648,7 @@ impl Storage {
     /// Lists grants and connection metadata for the local consent screen.
     pub fn list_mcp_client_access(&self) -> DomainResult<Vec<McpClientAccess>> {
         let conn = self.lock_conn()?;
-        operations::list_mcp_client_access(&conn)
+        operations::client_access_for_display(&conn, Some(&self.skipped_records))
     }
 
     /// Replaces the full grant set and appends a local audit entry atomically.
@@ -1267,6 +1312,7 @@ mod tests {
                 occurrence_id: id.into(),
                 reminder_id: id.into(),
                 definition_revision: 1,
+                daily_retry: 0,
                 scheduled_for: now,
                 status: OccurrenceStatus::Scheduled,
                 permission_status: NotificationPermissionStatus::NotDetermined,
@@ -1329,6 +1375,7 @@ mod tests {
             occurrence_id: "occ-1".into(),
             reminder_id: "rem-1".into(),
             definition_revision: 1,
+            daily_retry: 0,
             scheduled_for: now,
             status: OccurrenceStatus::Scheduled,
             permission_status: NotificationPermissionStatus::Granted,

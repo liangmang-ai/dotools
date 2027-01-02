@@ -1,0 +1,75 @@
+use super::*;
+
+fn start(storage: Storage) -> Arc<AppService> {
+    AppService::with_backends(
+        storage,
+        false,
+        Arc::new(TestActions::default()),
+        Arc::new(NoopPlatformSearch),
+        Arc::new(TestNotifier::default()),
+        Arc::new(TestClipboard::default()),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn corrupt_display_rows_are_isolated_without_granting_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::open(dir.path()).unwrap();
+    storage.record_mcp_connection("valid", "client").unwrap();
+    storage
+        .record_mcp_connection("bad-access", "client")
+        .unwrap();
+    let db = rusqlite::Connection::open(&storage.paths().db_path).unwrap();
+    db.execute_batch(r#"
+        INSERT INTO history_entries (item_id, kind, title, target_json, last_used_at)
+        VALUES ('ok', '"application"', 'Notes', '{"target_kind":"application","app_id":"notes","path":"Notes"}', '2026-01-01T00:00:00Z'),
+               ('bad', '"future"', 'private-marker', 'invalid', '2026-01-02T00:00:00Z');
+        INSERT INTO pinned_items (item_id, kind, title, target_json, sort_order, pinned_at)
+        SELECT item_id, kind, title, target_json, 0, last_used_at FROM history_entries;
+        INSERT INTO plugins (id, name, kind, runtime, origin, status, active_revision, latest_revision,
+                             content_hash, approved_permissions_json, created_at, updated_at)
+        VALUES ('ok', 'valid', '"shortcut"', '"declarative"', '"user_manual"', '"disabled"', 1, 1, 'h', '[]', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+               ('bad', 'private-marker', '"shortcut"', '"declarative"', '"user_manual"', '"future"', 1, 1, 'h', '[]', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+        UPDATE mcp_clients SET grants_json='private-marker' WHERE client_id='bad-access';
+    "#).unwrap();
+    drop(db);
+    drop(storage);
+    let service = start(Storage::open(dir.path()).unwrap());
+    let history = service.list_recent_history_ui(1).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].title, "Notes");
+    let pins = service.list_pinned_ui().unwrap();
+    assert_eq!(pins.len(), 1);
+    assert_eq!(pins[0].title, "Notes");
+    let plugins = service.list_shortcuts_ui(false).unwrap();
+    assert_eq!(plugins.len(), 1);
+    assert_eq!(plugins[0].id, "ok");
+    let grants = service.list_mcp_client_access_ui().unwrap();
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].grants.client_id, "valid");
+    assert!(
+        service
+            .storage
+            .get_or_create_client_grants("bad-access")
+            .is_err()
+    );
+    assert!(service.plugin_record_ui("bad").is_err());
+    let report = serde_json::to_value(service.diagnostics_report().await.unwrap()).unwrap();
+    assert_eq!(report["storage_degraded"], true);
+    assert!(!report.to_string().contains("private-marker"));
+}
+
+#[tokio::test]
+async fn failed_initial_index_query_does_not_prevent_diagnostics_or_hide_sql_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::open(dir.path()).unwrap();
+    rusqlite::Connection::open(&storage.paths().db_path)
+        .unwrap()
+        .execute_batch("DROP TABLE history_entries")
+        .unwrap();
+    let service = start(storage);
+    assert!(service.list_recent_history_ui(5).is_err());
+    let report = serde_json::to_value(service.diagnostics_report().await.unwrap()).unwrap();
+    assert_eq!(report["storage_degraded"], true);
+}

@@ -41,18 +41,7 @@ pub(crate) fn quarantine_invalid_times(conn: &mut Connection) -> DomainResult<()
 
 // Isolate malformed field values, but never mask SQL, I/O or transaction failures.
 fn readable<T>(row: rusqlite::Result<T>) -> DomainResult<Option<T>> {
-    match row {
-        Ok(value) => Ok(Some(value)),
-        Err(
-            rusqlite::Error::FromSqlConversionFailure(col, ..)
-            | rusqlite::Error::InvalidColumnType(col, ..)
-            | rusqlite::Error::IntegralValueOutOfRange(col, ..),
-        ) => {
-            tracing::warn!(col, "skipping corrupt reminder row");
-            Ok(None)
-        }
-        Err(error) => Err(storage_err(error)),
-    }
+    crate::storage_error::readable(row, "reminders")
 }
 
 /// Atomically checks idempotency, inserts reminder + initial occurrence, and records the idempotency cache.
@@ -212,8 +201,8 @@ pub fn upsert_occurrence_in_conn(conn: &Connection, occ: &ReminderOccurrence) ->
     conn.execute(
         "INSERT INTO reminder_occurrences (
             occurrence_id, reminder_id, definition_revision, scheduled_for,
-            status, permission_status, os_notification_id, error_message, updated_at, scheduled_for_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            status, permission_status, os_notification_id, error_message, updated_at, scheduled_for_ms, daily_retry
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
          ON CONFLICT(occurrence_id) DO UPDATE SET
             status = excluded.status,
             permission_status = excluded.permission_status,
@@ -231,6 +220,7 @@ pub fn upsert_occurrence_in_conn(conn: &Connection, occ: &ReminderOccurrence) ->
             occ.error_message,
             occ.updated_at.to_rfc3339(),
             occ.scheduled_for.timestamp_millis(),
+            occ.daily_retry,
         ],
     )
     .map_err(storage_err)?;
@@ -287,7 +277,7 @@ pub fn list_occurrences(
         let mut stmt = conn
             .prepare(
                 "SELECT occurrence_id, reminder_id, definition_revision, scheduled_for,
-                        status, permission_status, os_notification_id, error_message, updated_at
+                        status, permission_status, os_notification_id, error_message, updated_at, daily_retry
                  FROM reminder_occurrences WHERE reminder_id = ?1 ORDER BY scheduled_for_ms ASC",
             )
             .map_err(storage_err)?;
@@ -301,7 +291,7 @@ pub fn list_occurrences(
         let mut stmt = conn
             .prepare(
                 "SELECT occurrence_id, reminder_id, definition_revision, scheduled_for,
-                        status, permission_status, os_notification_id, error_message, updated_at
+                        status, permission_status, os_notification_id, error_message, updated_at, daily_retry
                  FROM reminder_occurrences ORDER BY scheduled_for_ms ASC",
             )
             .map_err(storage_err)?;
@@ -396,6 +386,7 @@ pub fn update_reminder_cas_with_occurrence(
         tx.query_row(
             "SELECT scheduled_for FROM reminder_occurrences
              WHERE reminder_id = ?1 AND definition_revision = ?2 AND status IN (?3, ?4)
+               AND daily_retry = 0
              ORDER BY scheduled_for_ms ASC LIMIT 1",
             params![reminder_id, current.revision as i64, scheduled_s, pending_s],
             |r| r.get::<_, String>(0),
@@ -597,6 +588,22 @@ pub(crate) fn claim_and_reschedule(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage_err)?;
+    // After sleep or a time-zone change, the next normal delivery supersedes
+    // any retry from the previous day. Expire it before either row is claimed.
+    tx.execute(
+        r#"UPDATE reminder_occurrences AS retry SET status = '"missed"', updated_at = ?1
+           WHERE daily_retry > 0 AND status IN ('"scheduled"', '"pending_schedule"')
+           AND EXISTS (
+               SELECT 1 FROM reminder_occurrences regular
+               WHERE regular.reminder_id = retry.reminder_id
+               AND regular.definition_revision = retry.definition_revision
+               AND regular.daily_retry = 0
+               AND regular.status IN ('"scheduled"', '"pending_schedule"')
+               AND regular.scheduled_for_ms <= ?2
+           )"#,
+        params![now.to_rfc3339(), now.timestamp_millis()],
+    )
+    .map_err(storage_err)?;
     let due = list_due_occurrences(&tx, now)?;
     let unknown_s = serde_json::to_string(&OccurrenceStatus::OutcomeUnknown).map_err(ser_err)?;
     let scheduled_s = serde_json::to_string(&OccurrenceStatus::Scheduled).map_err(ser_err)?;
@@ -654,7 +661,7 @@ pub(crate) fn restore_daily_schedules(
                FROM reminders r LEFT JOIN reminder_occurrences o
                  ON o.reminder_id = r.id AND o.definition_revision = r.revision
                WHERE r.status = '"enabled"' GROUP BY r.id
-               HAVING COUNT(*) FILTER (WHERE o.status IN ('"scheduled"', '"pending_schedule"')) = 0"#,
+               HAVING COUNT(*) FILTER (WHERE o.daily_retry = 0 AND o.status IN ('"scheduled"', '"pending_schedule"')) = 0"#,
         ).map_err(storage_err)?;
         let mut missing = Vec::new();
         for row in statement
@@ -701,7 +708,8 @@ pub(crate) fn retime_pending_reminders(
                 r#"SELECT o.occurrence_id, o.scheduled_for, r.schedule_json
                FROM reminder_occurrences o JOIN reminders r
                  ON o.reminder_id = r.id AND o.definition_revision = r.revision
-               WHERE r.status = '"enabled"' AND o.status IN ('"scheduled"', '"pending_schedule"')"#,
+               WHERE r.status = '"enabled"' AND o.daily_retry = 0
+                 AND o.status IN ('"scheduled"', '"pending_schedule"')"#,
             )
             .map_err(storage_err)?;
         let rows = statement
@@ -767,6 +775,21 @@ pub fn finalize_occurrence_and_schedule_next(
         && let Some(def) = get_reminder(&tx, &occ.reminder_id)?
         && def.revision == occ.definition_revision
         && def.status == ReminderDefinitionStatus::Enabled
+        && (next.daily_retry == 0
+            || tx
+                .query_row(
+                    r#"SELECT COALESCE(MIN(scheduled_for_ms) > ?3, 0)
+               FROM reminder_occurrences
+               WHERE reminder_id = ?1 AND definition_revision = ?2 AND daily_retry = 0
+                 AND status IN ('"scheduled"', '"pending_schedule"')"#,
+                    params![
+                        occ.reminder_id,
+                        occ.definition_revision as i64,
+                        next.scheduled_for.timestamp_millis()
+                    ],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(storage_err)?)
     {
         upsert_occurrence_in_conn(&tx, next)?;
     }
@@ -807,7 +830,7 @@ pub fn list_due_occurrences(
     let mut stmt = conn
         .prepare(
             "SELECT o.occurrence_id, o.reminder_id, o.definition_revision, o.scheduled_for,
-                    o.status, o.permission_status, o.os_notification_id, o.error_message, o.updated_at
+                    o.status, o.permission_status, o.os_notification_id, o.error_message, o.updated_at, o.daily_retry
              FROM reminder_occurrences o
              INNER JOIN reminders r ON r.id = o.reminder_id
              WHERE r.status = ?1
@@ -868,6 +891,7 @@ fn row_to_occurrence(r: &rusqlite::Row<'_>) -> rusqlite::Result<ReminderOccurren
         occurrence_id: r.get(0)?,
         reminder_id: r.get(1)?,
         definition_revision: r.get::<_, i64>(2)? as u64,
+        daily_retry: r.get(9)?,
         scheduled_for: parse_ts_strict(&sched_s).map_err(|e| decode_sql_err(3, e))?,
         status: serde_json::from_str(&status_s).map_err(|e| decode_sql_err(4, e))?,
         permission_status: serde_json::from_str(&perm_s).map_err(|e| decode_sql_err(5, e))?,

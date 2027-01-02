@@ -15,10 +15,10 @@ impl Request<'_> {
         status: Option<PluginStatus>,
         keyword: Option<String>,
     ) -> DomainResult<IpcPayload> {
-        let plugins = self
-            .service
-            .plugins
-            .list_plugins(runtime, status, keyword.as_deref())?;
+        let plugins =
+            self.service
+                .storage
+                .list_display_plugins(runtime, status, keyword.as_deref())?;
         Ok(IpcPayload::Plugins { plugins })
     }
 

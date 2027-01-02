@@ -46,6 +46,15 @@ fn timezone(schedule: &ScheduleSpec) -> &str {
 struct Events {
     next: Option<DateTime<Utc>>,
     last: Option<(DateTime<Utc>, OccurrenceStatus)>,
+    pending_retry: bool,
+    failed_daily_at: Option<DateTime<Utc>>,
+}
+
+fn is_today(when: DateTime<Utc>, zone_name: &str) -> bool {
+    let (Ok(zone), Ok(ts)) = (zone(zone_name), Timestamp::new(when.timestamp(), 0)) else {
+        return false;
+    };
+    zone.to_datetime(ts).date() == zone.to_datetime(Timestamp::now()).date()
 }
 
 pub(super) fn descriptions(
@@ -62,6 +71,9 @@ pub(super) fn descriptions(
         };
         match occ.status {
             OccurrenceStatus::PendingSchedule | OccurrenceStatus::Scheduled => {
+                if occ.definition_revision == *revision && occ.daily_retry > 0 {
+                    events.pending_retry = true;
+                }
                 if occ.definition_revision == *revision
                     && events.next.is_none_or(|next| occ.scheduled_for < next)
                 {
@@ -73,6 +85,9 @@ pub(super) fn descriptions(
             OccurrenceStatus::Missed if occ.definition_revision != *revision => {}
             _ if events.last.is_none_or(|(prev, _)| occ.updated_at > prev) => {
                 events.last = Some((occ.updated_at, occ.status));
+                events.failed_daily_at = (occ.definition_revision == *revision
+                    && occ.status == OccurrenceStatus::Failed)
+                    .then_some(occ.scheduled_for);
             }
             _ => {}
         }
@@ -106,7 +121,18 @@ pub(super) fn descriptions(
                 Some(OccurrenceStatus::OutcomeUnknown) => "结果未知",
                 _ => "暂无记录",
             };
-            (def.id.clone(), format!("{cycle} · {next} · 上次{last}"))
+            let outcome = if events.pending_retry {
+                "发送失败，等待重试".to_string()
+            } else if matches!(def.schedule, ScheduleSpec::Daily { .. })
+                && events
+                    .failed_daily_at
+                    .is_some_and(|when| is_today(when, timezone(&def.schedule)))
+            {
+                "今天未送达".to_string()
+            } else {
+                format!("上次{last}")
+            };
+            (def.id.clone(), format!("{cycle} · {next} · {outcome}"))
         })
         .collect()
 }

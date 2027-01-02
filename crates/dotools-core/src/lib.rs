@@ -27,6 +27,7 @@ mod tests {
     mod app_launch;
     mod clipboard;
     mod plugin_notifications;
+    mod storage_recovery;
     mod url_safety;
 
     use super::*;

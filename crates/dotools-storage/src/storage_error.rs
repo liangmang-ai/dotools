@@ -1,6 +1,46 @@
 use dotools_protocol::{DomainError, ErrorCode, StorageDiagnostic, StorageErrorKind as Kind};
 use rusqlite::{Error as SqlError, ErrorCode as SqlCode};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{io, sync::Arc};
+
+// Only isolate malformed values. SQL, I/O and transaction errors always propagate.
+pub(crate) fn readable<T>(
+    row: rusqlite::Result<T>,
+    table: &'static str,
+) -> dotools_protocol::DomainResult<Option<T>> {
+    match row {
+        Ok(value) => Ok(Some(value)),
+        Err(
+            SqlError::FromSqlConversionFailure(..)
+            | SqlError::InvalidColumnType(..)
+            | SqlError::IntegralValueOutOfRange(..)
+            | SqlError::Utf8Error(..),
+        ) => {
+            tracing::warn!(table, "skipping corrupt row");
+            Ok(None)
+        }
+        Err(error) => Err(crate::plugins::storage_err(error)),
+    }
+}
+
+// Only display queries supply the flag. Mutations, quota and authorization
+// checks must still fail on corrupt records instead of assuming their absence.
+pub(crate) fn display_rows<'a, T: 'a>(
+    rows: impl Iterator<Item = rusqlite::Result<T>> + 'a,
+    table: &'static str,
+    skipped: Option<&'a AtomicBool>,
+) -> impl Iterator<Item = dotools_protocol::DomainResult<T>> + 'a {
+    rows.filter_map(move |row| {
+        let Some(flag) = skipped else {
+            return Some(row.map_err(crate::plugins::storage_err));
+        };
+        let result = readable(row, table).transpose();
+        if result.is_none() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        result
+    })
+}
 
 fn failure(
     kind: Kind,
