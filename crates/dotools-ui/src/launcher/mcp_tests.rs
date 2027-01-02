@@ -45,10 +45,9 @@ async fn refresh_grant_and_revoke_enforce_history_for_only_one_client(cx: &mut T
         click(cx, "mcp-grant-second-HistoryRead");
         wait_for(&launcher, cx, |view| {
             view.mcp_grant_in_flight == 0
-                && view
-                    .mcp_grants
-                    .iter()
-                    .any(|g| g.client_id == "second" && g.allow_history_read == enabled)
+                && view.mcp_grants.iter().any(|g| {
+                    g.grants.client_id == "second" && g.grants.allow_history_read == enabled
+                })
         });
         let result = history(&service, "second").await;
         if enabled {
@@ -94,4 +93,48 @@ async fn clipboard_and_file_grants_are_independent_and_reversible(cx: &mut TestA
             );
         }
     }
+}
+
+#[gpui::test]
+fn self_reported_names_keep_host_ids_and_connection_times_separate(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    cx.executor().allow_parking();
+    cx.simulate_resize(size(px(900.), px(1200.)));
+    let service = launcher.read_with(cx, |view, _| view.service.clone());
+    for (id, name) in [
+        ("mcp-01", "codex"),
+        ("mcp-02", "cursor"),
+        ("mcp-03", "other\u{202e}」"),
+    ] {
+        service.storage.record_mcp_connection(id, name).unwrap();
+    }
+    service
+        .storage
+        .get_or_create_client_grants("mcp-04")
+        .unwrap();
+    click(cx, "tab-mcp");
+    wait_for(&launcher, cx, |view| view.mcp_grants.len() == 4);
+    launcher.read_with(cx, |view, _| {
+        for (row, expected) in
+            view.mcp_grants
+                .iter()
+                .zip(["Codex", "Cursor", r"other\u{202e}\」", "未知"])
+        {
+            let (label, connection) = super::mcp_client_heading(row);
+            assert!(label.contains(expected), "{label}");
+            assert!(connection.starts_with(&row.grants.client_id));
+            if row.display_label.is_some() {
+                assert!(label.contains("自报"));
+                assert!(!connection.contains("未知"));
+            } else {
+                assert!(connection.contains("未知"));
+            }
+        }
+    });
+    click(cx, "mcp-grant-mcp-02-HistoryRead");
+    wait_for(&launcher, cx, |view| view.mcp_grant_in_flight == 0);
+    let list = service.list_mcp_client_access_ui().unwrap();
+    assert_eq!(list[1].display_label.as_deref(), Some("cursor"));
+    assert!(list[1].grants.allow_history_read);
+    assert!(!list[0].grants.allow_history_read);
 }

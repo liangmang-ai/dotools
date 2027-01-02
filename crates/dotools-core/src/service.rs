@@ -546,6 +546,10 @@ impl AppService {
         self.storage.list_all_client_grants()
     }
 
+    pub fn list_mcp_client_access_ui(&self) -> DomainResult<Vec<crate::McpClientAccess>> {
+        self.storage.list_mcp_client_access()
+    }
+
     fn custom_profile_data_dir(&self) -> Option<std::path::PathBuf> {
         resolve_custom_profile_data_dir(self.storage.paths().root.as_path())
     }

@@ -1,5 +1,5 @@
 use crate::plugins::{decode_sql_err, parse_ts_strict, ser_err, storage_err};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use dotools_protocol::{
     ApprovalStatus, ClientPrivacyGrants, DomainError, DomainResult, ErrorCode, OperationRecord,
     OperationStatus,
@@ -207,6 +207,65 @@ pub fn get_or_create_client_grants(
         )
         .map_err(storage_err)?;
     serde_json::from_str(&raw).map_err(ser_err)
+}
+
+/// Metadata for native consent UI only. The peer's label is never an authorization key.
+#[derive(Debug, Clone)]
+pub struct McpClientAccess {
+    pub grants: ClientPrivacyGrants,
+    pub display_label: Option<String>,
+    pub last_seen_at: Option<DateTime<Utc>>,
+}
+
+pub fn record_mcp_connection(
+    conn: &mut Connection,
+    client_id: &str,
+    label: &str,
+) -> DomainResult<()> {
+    let tx = conn.transaction().map_err(storage_err)?;
+    // Check that existing permissions are readable before recording a successful hello.
+    get_or_create_client_grants(&tx, client_id)?;
+    tx.execute(
+        "UPDATE mcp_clients SET display_label = ?2, last_seen_at = ?3 WHERE client_id = ?1",
+        params![client_id, label, Utc::now().to_rfc3339()],
+    )
+    .map_err(storage_err)?;
+    tx.commit().map_err(storage_err)
+}
+
+pub fn list_mcp_client_access(conn: &Connection) -> DomainResult<Vec<McpClientAccess>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT grants_json, display_label, last_seen_at, client_id FROM mcp_clients ORDER BY client_id",
+        )
+        .map_err(storage_err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            let json: String = row.get(0)?;
+            let timestamp: Option<String> = row.get(2)?;
+            let grants: ClientPrivacyGrants =
+                serde_json::from_str(&json).map_err(|e| decode_sql_err(0, e))?;
+            if grants.client_id != row.get::<_, String>(3)? {
+                return Err(decode_sql_err(
+                    0,
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "client grant ID mismatch",
+                    ),
+                ));
+            }
+            Ok(McpClientAccess {
+                grants,
+                display_label: row.get(1)?,
+                last_seen_at: timestamp
+                    .as_deref()
+                    .map(parse_ts_strict)
+                    .transpose()
+                    .map_err(|e| decode_sql_err(2, e))?,
+            })
+        })
+        .map_err(storage_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)
 }
 
 pub fn save_client_grants(conn: &Connection, grants: &ClientPrivacyGrants) -> DomainResult<()> {

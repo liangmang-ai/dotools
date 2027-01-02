@@ -59,7 +59,7 @@ fn identify(
     peer: &VerifiedPeerIdentity,
     req: JsonRpcRequest,
     safe_mode: bool,
-) -> DomainResult<HelloReply> {
+) -> DomainResult<(HelloReply, String)> {
     let IpcParams::Hello(hello) = req.params else {
         return Err(DomainError::new(
             ErrorCode::ProtocolMismatch,
@@ -93,12 +93,15 @@ fn identify(
     // Keep the existing stable grant namespace across reconnects. The label
     // distinguishes configured clients but is not an OS-authenticated credential.
     let fingerprint = sha256_hex(format!("{}::{label}", peer.os_uid_or_sid).as_bytes());
-    Ok(HelloReply {
-        protocol_version: IPC_PROTOCOL_VERSION,
-        host_version: HOST_VERSION.to_string(),
-        assigned_client_id: format!("mcp-{}", &fingerprint[..16]),
-        safe_mode,
-    })
+    Ok((
+        HelloReply {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            host_version: HOST_VERSION.to_string(),
+            assigned_client_id: format!("mcp-{}", &fingerprint[..16]),
+            safe_mode,
+        },
+        label.to_owned(),
+    ))
 }
 
 async fn write_frame(
@@ -133,7 +136,7 @@ async fn handle_connection(
         return Ok(());
     };
     let id = first.id.clone();
-    let hello = match identify(&peer, first, host.service.safe_mode) {
+    let (hello, label) = match identify(&peer, first, host.service.safe_mode) {
         Ok(hello) => hello,
         Err(e) => return write_frame(&mut w, JsonRpcResponse::err(id, e)).await,
     };
@@ -142,7 +145,7 @@ async fn handle_connection(
     if host
         .service
         .storage
-        .get_or_create_client_grants(&cid)
+        .record_mcp_connection(&cid, &label)
         .is_err()
     {
         return write_frame(
@@ -730,6 +733,46 @@ mod tests {
                 Err(error.data)
             }
         }
+    }
+
+    #[tokio::test]
+    async fn only_accepted_handshakes_update_the_matching_client_display() {
+        let f = Fixture::new();
+        let service = &f.0.service;
+        let rejected = hello("codex", 999, IPC_PROTOCOL_VERSION);
+        assert!(exchange(&mut f.connect(), rejected).await.is_err());
+        assert!(service.list_mcp_client_access_ui().unwrap().is_empty());
+
+        async fn connect(f: &Fixture, name: &str) -> String {
+            let mut io = f.connect();
+            let IpcResult::Hello(reply) = exchange(&mut io, hello(name, 23, IPC_PROTOCOL_VERSION))
+                .await
+                .unwrap()
+            else {
+                panic!()
+            };
+            exchange(&mut io, JsonRpcRequest::command(meta(), IpcCommand::Ping))
+                .await
+                .unwrap();
+            reply.assigned_client_id
+        }
+        let codex = connect(&f, " codex ").await;
+        let cursor = connect(&f, "cursor").await;
+        assert_ne!(codex, cursor);
+        service
+            .update_client_grant_field_ui(&codex, crate::ClientGrantField::HistoryRead, true)
+            .unwrap();
+        let before = chrono::Utc::now();
+        assert_eq!(connect(&f, "codex").await, codex);
+        let list = service.list_mcp_client_access_ui().unwrap();
+        assert_eq!(list.len(), 2);
+        let find = |id: &str| list.iter().find(|row| row.grants.client_id == id).unwrap();
+        assert_eq!(find(&codex).display_label.as_deref(), Some("codex"));
+        assert!(find(&codex).last_seen_at.unwrap() >= before);
+        assert!(find(&codex).grants.allow_history_read);
+        assert_eq!(find(&cursor).display_label.as_deref(), Some("cursor"));
+        assert!(find(&cursor).last_seen_at.is_some());
+        assert!(!find(&cursor).grants.allow_history_read);
     }
 
     #[tokio::test]
