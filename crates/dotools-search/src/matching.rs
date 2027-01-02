@@ -30,32 +30,77 @@ fn unaccented(text: &str) -> Option<Utf32String> {
     (folded != text && !folded.is_empty()).then(|| folded.into())
 }
 
-// Resolve common polyphonic phrases as a unit. This keeps the number of
-// indexed forms bounded even for long names with many ambiguous characters.
-const READINGS: &[(&str, &str, &str)] = &[
-    // Prefer an earlier complete word over an overlapping phrase, e.g.
-    // 年会 + 计划 must not produce the 会计 reading.
-    ("执行", "zhixing", "zx"),
-    ("年会", "nianhui", "nh"),
-    ("出行", "chuxing", "cx"),
-    ("严重", "yanzhong", "yz"),
-    ("快乐", "kuaile", "kl"),
-    ("成长", "chengzhang", "cz"),
-    ("重庆", "chongqing", "cq"),
-    ("重启", "chongqi", "cq"),
-    ("重复", "chongfu", "cf"),
-    ("音乐", "yinyue", "yy"),
-    ("乐器", "yueqi", "yq"),
-    ("乐队", "yuedui", "yd"),
-    ("银行", "yinhang", "yh"),
-    ("行业", "hangye", "hy"),
-    ("行情", "hangqing", "hq"),
-    ("会计", "kuaiji", "kj"),
-    ("长城", "changcheng", "cc"),
-    ("长安", "changan", "ca"),
-    ("长沙", "changsha", "cs"),
-    ("长江", "changjiang", "cj"),
-];
+// Group by the first character so adding office vocabulary does not force a
+// full dictionary scan at each character. Match complete words left to right:
+// 年会 + 计划 must not produce the 会计 reading.
+type Reading = (&'static str, &'static str, &'static str);
+fn phrase_reading(first: char, rest: &str) -> Option<Reading> {
+    let words: &[Reading] = match first {
+        '执' => &[("执行", "zhixing", "zx")],
+        '年' => &[("年会", "nianhui", "nh")],
+        '出' => &[("出行", "chuxing", "cx"), ("出差", "chuchai", "cc")],
+        '严' => &[("严重", "yanzhong", "yz")],
+        '快' => &[("快乐", "kuaile", "kl")],
+        '成' => &[("成长", "chengzhang", "cz")],
+        '重' => &[
+            ("重庆", "chongqing", "cq"),
+            ("重启", "chongqi", "cq"),
+            ("重复", "chongfu", "cf"),
+            ("重新", "chongxin", "cx"),
+            ("重命名", "chongmingming", "cmm"),
+            ("重签", "chongqian", "cq"),
+            ("重置", "chongzhi", "cz"),
+            ("重构", "chonggou", "cg"),
+            ("重试", "chongshi", "cs"),
+            ("重做", "chongzuo", "cz"),
+            ("重组", "chongzu", "cz"),
+            ("重发", "chongfa", "cf"),
+        ],
+        '音' => &[("音乐", "yinyue", "yy")],
+        '乐' => &[("乐器", "yueqi", "yq"), ("乐队", "yuedui", "yd")],
+        '银' => &[("银行", "yinhang", "yh")],
+        '行' => &[("行业", "hangye", "hy"), ("行情", "hangqing", "hq")],
+        '会' => &[("会计", "kuaiji", "kj")],
+        '长' => &[
+            ("长城", "changcheng", "cc"),
+            ("长安", "changan", "ca"),
+            ("长沙", "changsha", "cs"),
+            ("长江", "changjiang", "cj"),
+            ("长期", "changqi", "cq"),
+            ("长途", "changtu", "ct"),
+            ("长度", "changdu", "cd"),
+            ("长假", "changjia", "cj"),
+            ("长效", "changxiao", "cx"),
+        ],
+        '时' => &[("时长", "shichang", "sc")],
+        '延' => &[("延长", "yanchang", "yc")],
+        '差' => &[("差旅", "chailü", "cl")],
+        '调' => &[
+            ("调整", "tiaozheng", "tz"),
+            ("调休", "tiaoxiu", "tx"),
+            ("调试", "tiaoshi", "ts"),
+            ("调薪", "tiaoxin", "tx"),
+            ("调价", "tiaojia", "tj"),
+            ("调解", "tiaojie", "tj"),
+        ],
+        '协' => &[("协调", "xietiao", "xt")],
+        '还' => &[("还款", "huankuan", "hk"), ("还贷", "huandai", "hd")],
+        '归' => &[("归还", "guihuan", "gh")],
+        '偿' => &[("偿还", "changhuan", "ch")],
+        '退' => &[("退还", "tuihuan", "th")],
+        '校' => &[
+            ("校对", "jiaodui", "jd"),
+            ("校验", "jiaoyan", "jy"),
+            ("校准", "jiaozhun", "jz"),
+            ("校正", "jiaozheng", "jz"),
+        ],
+        _ => return None,
+    };
+    words
+        .iter()
+        .copied()
+        .find(|(phrase, _, _)| rest.starts_with(phrase))
+}
 
 /// Pre-segment once, not once per keystroke. Preserve Latin text and extensions
 /// on both phonetic forms (e.g. 项目预算明细.xlsx -> xmysmx.xlsx).
@@ -75,9 +120,7 @@ fn phonetics(lower: &str, phrases: bool) -> (String, String, bool) {
     while let Some(c) = rest.chars().next() {
         if phrases
             && !c.is_ascii()
-            && let Some(&(phrase, reading, letters)) = READINGS
-                .iter()
-                .find(|(phrase, _, _)| rest.starts_with(phrase))
+            && let Some((phrase, reading, letters)) = phrase_reading(c, rest)
         {
             used_phrase = true;
             full.push_str(reading);

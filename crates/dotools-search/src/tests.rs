@@ -105,6 +105,7 @@ fn common_polyphones_resolve_in_compound_titles_and_umlaut_input_variants() {
         ("会计", ["kuaiji", "kj", "会计"]),
         ("长城", ["changcheng", "cc", "长城"]),
         ("绿色", ["lvse", "luse", "lüse"]),
+        ("差旅报销", ["chailv", "chailu", "chailü"]),
     ] {
         let mut index = SearchIndex::default();
         index.upsert(file_item(Path::new(name), false), &[]);
@@ -146,6 +147,64 @@ fn office_filenames_preserve_word_boundaries_in_pinyin() {
             .iter()
             .all(|r| r.title != "年会计划.docx")
     );
+}
+
+#[test]
+fn office_filename_corpus_measures_top_hit_recall() {
+    // Keep this corpus fixed when evaluating a change. It covers office
+    // documents, uncommon readings and controls without polyphonic words.
+    let corpus = [
+        ("重新提交.docx", "chongxintijiao", "cxtj"),
+        ("批量重命名.xlsx", "chongmingming", "plcmm"),
+        ("长期规划.pdf", "changqi", "cqgh"),
+        ("差旅报销.xlsx", "chailv", "clbx"),
+        ("预算调整.xlsx", "tiaozheng", "ystz"),
+        ("还款记录.csv", "huankuan", "hkjl"),
+        ("校对清单.txt", "jiaodui", "jdqd"),
+        ("出差申请.docx", "chuchai", "ccsq"),
+        ("合同重签.pdf", "chongqian", "htcq"),
+        ("密码重置.md", "chongzhi", "mmcz"),
+        ("需求调研.docx", "diaoyan", "xqdy"),
+        ("调休申请.pdf", "tiaoxiu", "txsq"),
+        ("工作时长.csv", "shichang", "gzsc"),
+        ("延长保修.docx", "yanchang", "ycbx"),
+        ("地址校验.md", "jiaoyan", "dzjy"),
+        ("设备校准.pdf", "jiaozhun", "sbjz"),
+        ("归还登记.xlsx", "guihuan", "ghdj"),
+        ("重新安排计划.pdf", "chongxinanpai", "cxapjh"),
+        ("会议纪要.docx", "huiyijiyao", "hyjy"),
+        ("项目预算.xlsx", "xiangmuyusuan", "xmys"),
+        ("银行流水.pdf", "yinhang", "yhls"),
+        ("年度总结.pptx", "nianduzongjie", "ndzj"),
+        ("客户名单.csv", "kehumingdan", "khmd"),
+        ("采购合同.pdf", "caigouhetong", "cght"),
+    ];
+    let root = Temp::new();
+    for (title, ..) in corpus {
+        root.file(title);
+    }
+    let mut index = SearchIndex::default();
+    index.scan_directory(&root.0).unwrap();
+    let mut misses = Vec::new();
+    for (title, full, initials) in corpus {
+        for query in [full, initials] {
+            let hits = index.search(query, 1);
+            if hits.first().is_none_or(|item| item.title != title) {
+                misses.push((title, query));
+            }
+        }
+    }
+    let total = corpus.len() * 2;
+    eprintln!("office top-1 recall: {}/{}", total - misses.len(), total);
+    assert!(misses.is_empty(), "{misses:?}");
+}
+
+#[test]
+fn polyphonic_office_titles_do_not_generate_combinations() {
+    let mixed = "重新调整重命名差旅校对".repeat(8);
+    let forms = crate::app_bindings(&mixed);
+    assert!(forms.len() <= 7);
+    assert!(forms.contains(&"chongxintiaozhengchongmingmingchailvjiaodui".repeat(8)));
 }
 
 #[test]
