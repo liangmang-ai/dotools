@@ -205,6 +205,10 @@ labels! {
     not_detected => "未检测到", "Not detected";
     update_config => "更新配置", "Update";
     connect => "一键接入", "Connect";
+    keep_identity => "保留身份，再次接入时沿用", "Keep identity for reconnection";
+    forget_identity => "删除系统凭据，下次使用新身份", "Delete credential and start with a new identity";
+    keep_backups => "保留配置备份", "Keep configuration backups";
+    delete_backups => "删除已核实的配置备份", "Delete verified configuration backups";
     copy_snippet => "复制片段", "Copy snippet";
     remove => "移除", "Remove";
     grants => "已接入客户端隐私权限（默认最小披露，点击标签按字段原子切换并审计）", "Client permissions are minimal by default. Each change is logged.";
@@ -492,12 +496,14 @@ messages! {
     grant_changed(client_id, arg1, arg2) => "已{arg1} `{client_id}` 的{arg2}权限", "{arg1} {arg2} for `{client_id}`";
     grant_error(arg1) => "保存客户端权限失败: {arg1}", "Cannot save client permissions · {arg1}";
     copy_client(arg1) => "复制 {arg1} 配置片段", "Copy configuration for {arg1}";
+    remove_mcp_warning(client) => "移除 {client} 的 DoTools 接入？删除凭据后，重新接入将无法直接访问原身份的提醒和授权。配置备份可能包含其他服务的密钥。", "Remove DoTools from {client}? Deleting the credential loses direct access to existing reminders and grants. Backups may contain keys for other services.";
     remove_client(arg1) => "移除 {arg1} 配置", "Remove configuration for {arg1}";
     unlink_ids(id, owner) => "解除 {id} 与 {owner} 的关联", "Unlink {id} from {owner}";
     using_identity(owner) => "正在使用 {owner} 的身份与权限 · 解除关联", "Using {owner} and its permissions · Unlink";
-    link_warning(id) => "确认下方旧身份后，{id} 将获得其全部权限并可访问其草稿、提醒等数据。请先核对两个 ID。", "Check both IDs. Linking gives {id} all permissions of the previous identity and access to its drafts, reminders and other data.";
+    link_warning(id) => "确认下方旧身份后，{id} 将获得其全部权限并可访问其草稿、提醒等数据。原会话创建的提醒仍然可见。请先核对两个 ID。", "Check both IDs. Linking gives {id} all permissions of the previous identity and access to its drafts, reminders and other data. This session keeps access to its original reminders.";
     confirm_link(id, owner) => "确认 {id} 使用旧身份 {owner}", "Confirm linking {id} to {owner}";
     use_existing(owner) => "确认使用旧身份 {owner}", "Use previous identity {owner}";
+    confirm_legacy_link(id, owner) => "旧身份 {owner} 没有名称。已核对两个 ID，确认将 {id} 关联到该身份", "No name on record for {owner}. I verified both IDs and confirm linking {id} to this identity";
     open_links(arg1) => "打开链接，协议 {arg1}", "Open links with schemes {arg1}";
     local_paths(arg1) => "打开本地路径 {arg1}", "Open local paths {arg1}";
     argument_note(arg1) => "{arg1}。启动参数可能改变应用行为，请核对每项内容", "{arg1}. Launch arguments can change behavior. Check each one.";

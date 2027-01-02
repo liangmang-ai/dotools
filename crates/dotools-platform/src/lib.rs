@@ -20,8 +20,9 @@ pub use ipc::{
     read_jsonrpc_response, transport, write_jsonrpc_request, write_jsonrpc_response,
 };
 pub use mcp_setup::{
-    McpClientInstallState, McpClientStatus, McpClientTarget, McpInstallOutcome, detect_all_clients,
-    install_client_config, render_snippet, resolve_dotools_binary, uninstall_client_config,
+    McpClientInstallState, McpClientStatus, McpClientTarget, McpInstallOutcome, McpRemovalOptions,
+    detect_all_clients, install_client_config, render_snippet, resolve_dotools_binary,
+    uninstall_client_config, uninstall_client_config_with_options,
 };
 pub use notifications::{NotificationBackend, NotificationReceipt, OsNotificationBackend};
 

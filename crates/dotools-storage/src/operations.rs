@@ -262,7 +262,10 @@ impl McpClientAccess {
             && self.grants.client_id.starts_with("mcp-")
             && other.grants.client_id.starts_with("mcp-")
             && self.display_label.is_some()
-            && self.display_label == other.display_label
+            // Pre-v4 rows lack both fields. Only an explicit selection in
+            // the host UI may link one, never a connection or a label alone.
+            && (self.display_label == other.display_label
+                || (other.display_label.is_none() && other.last_seen_at.is_none()))
             && self.paired_with.is_none()
             && other.paired_with.is_none()
             && self

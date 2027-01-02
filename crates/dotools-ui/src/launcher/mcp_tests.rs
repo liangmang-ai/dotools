@@ -232,6 +232,15 @@ fn check_mcp_controls(cx: &mut TestAppContext) {
     assert!(path.size.height <= px(24.), "{path:?}");
     assert!(cx.debug_bounds("mcp-identity-update-0").is_none());
 
+    click(cx, "mcp-remove-0");
+    assert!(launcher.read_with(cx, |view, _| matches!(&view.pending_removal, Some(super::Removal::Mcp { options, .. }) if !options.delete_backups)));
+    assert!(launcher.read_with(cx, |view, _| matches!(&view.pending_removal, Some(super::Removal::Mcp { options, .. }) if !options.forget_identity)));
+    click(cx, "remove-mcp-identity");
+    assert!(launcher.read_with(cx, |view, _| matches!(&view.pending_removal, Some(super::Removal::Mcp { options, .. }) if options.forget_identity && !options.delete_backups)));
+    click(cx, "remove-mcp-backups");
+    assert!(launcher.read_with(cx, |view, _| matches!(&view.pending_removal, Some(super::Removal::Mcp { options, .. }) if options.delete_backups)));
+    click(cx, "removal-cancel");
+    assert!(launcher.read_with(cx, |view, _| view.pending_removal.is_none()));
     // Inject probe responses. A settings test must never open a real vault.
     cx.executor().allow_parking();
     cx.simulate_accessibility_activation();
@@ -344,4 +353,32 @@ fn pairing_requires_confirmation_and_can_be_revoked(cx: &mut TestAppContext) {
         view.mcp.grants[0].paired_with.is_none()
     });
     assert_eq!(storage.mcp_identity("mcp-new").unwrap(), "mcp-new");
+}
+
+#[gpui::test]
+fn unlabelled_legacy_link_shows_both_ids_and_requires_confirmation(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    cx.executor().allow_parking();
+    cx.simulate_resize(size(px(950.), px(1400.)));
+    let storage = super::window_tests::fixture_storage(cx);
+    cx.simulate_accessibility_activation();
+    storage.get_or_create_client_grants("mcp-legacy").unwrap();
+    storage.record_mcp_connection("mcp-new", "codex").unwrap();
+    click(cx, "tab-settings");
+    wait_for(&launcher, cx, |view| view.mcp.grants.len() == 2);
+    assert!(cx.debug_bounds("mcp-pair-mcp-legacy").is_none());
+    click(cx, "mcp-pair-mcp-new");
+    cx.run_until_parked();
+    assert_eq!(storage.mcp_identity("mcp-new").unwrap(), "mcp-new");
+    let warning = crate::messages::confirm_legacy_link("mcp-new", "mcp-legacy");
+    assert!(
+        super::window_tests::accessibility_nodes(cx)
+            .iter()
+            .any(|node| node["label"] == warning)
+    );
+    click(cx, "mcp-confirm-mcp-new-mcp-legacy");
+    wait_for(&launcher, cx, |view| {
+        view.mcp.grants[1].paired_with.is_some()
+    });
+    assert_eq!(storage.mcp_identity("mcp-new").unwrap(), "mcp-legacy");
 }

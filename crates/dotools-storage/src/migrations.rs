@@ -68,7 +68,7 @@ WHERE julianday(updated_at) <= (SELECT julianday(applied_at) FROM schema_migrati
 "#;
 
 // A legacy record has no verified connection time or recoverable display label.
-// Keep it unpaired. A new proxy cannot prove ownership of an unlabelled ID.
+// Never create a pairing during migration. Only the local user may select this ID.
 const MIGRATION_V4: &str = r#"
 ALTER TABLE mcp_clients ADD COLUMN display_label TEXT;
 ALTER TABLE mcp_clients ADD COLUMN last_seen_at TEXT;
@@ -416,11 +416,11 @@ mod tests {
     #[test]
     fn upgrades_v3_keeping_grants_without_inventing_a_client_label() {
         with_v1(|db, paths| {
-            migrate(db, paths, &MIGRATIONS[..3]).unwrap();
             let mut granted =
                 dotools_protocol::ClientPrivacyGrants::conservative_default("mcp-0123456789abcdef");
             granted.allow_history_read = true;
             crate::operations::save_client_grants(db, &granted).unwrap();
+            migrate(db, paths, &MIGRATIONS[..3]).unwrap();
             run_migrations(db, paths).unwrap();
             let metadata: (Option<String>, Option<String>) = db
                 .query_row(
@@ -448,7 +448,25 @@ mod tests {
             assert!(old.display_label.is_none());
             assert_eq!(new.display_label.as_deref(), Some("codex"));
             assert!(new.last_seen_at.is_some());
-            assert!(!new.can_pair_with(old));
+            assert!(!old.can_pair_with(new));
+            assert_eq!(
+                crate::operations::mcp_identity(db, "mcp-new").unwrap(),
+                "mcp-new"
+            );
+            assert!(new.can_pair_with(old));
+            let mut missing = old.clone();
+            missing.last_seen_at = new.last_seen_at;
+            assert!(!new.can_pair_with(&missing));
+            let mut stale = new.clone();
+            stale.last_seen_at = Some(chrono::Utc::now() - chrono::Duration::minutes(11));
+            assert!(!stale.can_pair_with(old));
+            crate::operations::set_mcp_pairing(db, "mcp-new", &old.grants.client_id, true).unwrap();
+            assert_eq!(
+                crate::operations::mcp_identity(db, "mcp-new").unwrap(),
+                old.grants.client_id
+            );
+            crate::operations::set_mcp_pairing(db, "mcp-new", &old.grants.client_id, false)
+                .unwrap();
 
             // Never pair a name with a different ID if the stored record is damaged.
             db.execute(

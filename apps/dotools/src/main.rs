@@ -6,10 +6,10 @@ use clap::{Parser, Subcommand, ValueEnum};
 use dotools_core::{AppService, ipc::supervise_local_ipc};
 use dotools_mcp::{AutoWakeConfig, HostClient, run_stdio_server};
 use dotools_platform::{
-    McpClientTarget, SingleInstanceLock, default_data_dir, detect_all_clients,
+    McpClientTarget, McpRemovalOptions, SingleInstanceLock, default_data_dir, detect_all_clients,
     install_client_config, normalize_path_absolute, render_snippet,
     resolve_custom_profile_data_dir, resolve_dotools_binary, transport::LocalIpcListener,
-    uninstall_client_config,
+    uninstall_client_config_with_options,
 };
 use dotools_protocol::IpcCommand;
 use std::path::{Path, PathBuf};
@@ -92,6 +92,14 @@ enum McpAction {
         /// Remove only the `dotools` MCP entry from the target client config.
         #[arg(long)]
         uninstall: bool,
+
+        /// Also remove verified, unmodified DoTools backups for this client.
+        #[arg(long, requires = "uninstall")]
+        delete_backups: bool,
+
+        /// Delete this connection's OS credential instead of remembering its identity.
+        #[arg(long, requires = "uninstall")]
+        forget_identity: bool,
     },
     /// Show detected AI clients, their config paths, and current DoTools MCP installation status.
     Status,
@@ -151,6 +159,24 @@ fn init_stderr_logging() {
         .with_writer(std::io::stderr)
         .with_env_filter(filter)
         .try_init();
+}
+
+#[test]
+fn backup_deletion_requires_explicit_client_removal() {
+    let args = [
+        "dotools",
+        "mcp",
+        "install",
+        "--target",
+        "codex",
+        "--delete-backups",
+    ];
+    let mut forget = args;
+    forget[5] = "--forget-identity";
+    assert!(Cli::try_parse_from(forget).is_err());
+    assert!(Cli::try_parse_from(forget.into_iter().chain(["--uninstall"])).is_ok());
+    assert!(Cli::try_parse_from(args).is_err());
+    assert!(Cli::try_parse_from(args.into_iter().chain(["--uninstall", "--dry-run"])).is_ok());
 }
 
 #[test]
@@ -305,13 +331,19 @@ fn main() -> ExitCode {
                     target,
                     dry_run,
                     uninstall,
+                    delete_backups,
+                    forget_identity,
                 } => {
                     let res = if uninstall {
-                        uninstall_client_config(
+                        uninstall_client_config_with_options(
                             target.into(),
                             &binary,
                             custom_data_dir_ref,
                             dry_run,
+                            McpRemovalOptions {
+                                delete_backups,
+                                forget_identity,
+                            },
                         )
                     } else {
                         install_client_config(target.into(), &binary, custom_data_dir_ref, dry_run)

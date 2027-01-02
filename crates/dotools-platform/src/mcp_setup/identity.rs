@@ -143,10 +143,7 @@ fn read(entry: &Entry) -> DomainResult<Option<SessionCredential>> {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-fn load(entry: &Entry, slot: Uuid, fresh: &SessionCredential) -> DomainResult<SessionCredential> {
-    if let Some(credential) = read(entry)? {
-        return Ok(credential);
-    }
+fn slot_lock(slot: Uuid) -> DomainResult<std::fs::File> {
     // Two simultaneous first launches must agree on a single key. The empty
     // lock file contains no credentials. Never truncate, read or write it.
     let lock = std::fs::OpenOptions::new()
@@ -156,6 +153,38 @@ fn load(entry: &Entry, slot: Uuid, fresh: &SessionCredential) -> DomainResult<Se
         .truncate(false)
         .open(std::env::temp_dir().join(format!("dotools-mcp-{slot}.lock")))
         .map_err(|_| unavailable())?;
+    Ok(lock)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) fn forget(slot: Uuid) -> DomainResult<()> {
+    let lock = slot_lock(slot)?;
+    lock.try_lock().map_err(|_| unavailable())?;
+    erase(&entry(slot)?)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn erase(entry: &Entry) -> DomainResult<()> {
+    match entry.delete_credential() {
+        Ok(()) | Err(Error::NoEntry) => Ok(()),
+        Err(_) => Err(unavailable()),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub(super) fn forget(_: Uuid) -> DomainResult<()> {
+    Err(DomainError::new(
+        ErrorCode::PlatformUnsupported,
+        "MCP identity slots require Windows or macOS",
+    ))
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn load(entry: &Entry, slot: Uuid, fresh: &SessionCredential) -> DomainResult<SessionCredential> {
+    if let Some(credential) = read(entry)? {
+        return Ok(credential);
+    }
+    let lock = slot_lock(slot)?;
     lock.lock().map_err(|_| unavailable())?;
     if let Some(credential) = read(entry)? {
         return Ok(credential);
@@ -180,6 +209,10 @@ fn configured_proxy_recovers_only_its_own_credential_and_never_overwrites_bad_da
     assert_eq!(load(&first, slot, &original).unwrap(), original);
     assert_eq!(load(&first, slot, &restarted).unwrap(), original);
     assert_ne!(load(&other, second_slot, &restarted).unwrap(), original);
+    erase(&first).unwrap();
+    assert!(read(&first).unwrap().is_none());
+    assert_eq!(read(&other).unwrap().unwrap(), restarted);
+    erase(&first).unwrap();
     first.set_secret(&[3]).unwrap();
     assert!(load(&first, slot, &restarted).is_err());
     assert_eq!(first.get_secret().unwrap(), [3]);
