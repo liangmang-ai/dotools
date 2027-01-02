@@ -138,3 +138,82 @@ fn self_reported_names_keep_host_ids_and_connection_times_separate(cx: &mut Test
     assert!(list[1].grants.allow_history_read);
     assert!(!list[0].grants.allow_history_read);
 }
+
+#[gpui::test]
+fn long_config_paths_and_many_clients_keep_mcp_controls_reachable(cx: &mut TestAppContext) {
+    use super::{
+        LauncherView, McpClientAccess, McpClientInstallState, McpClientStatus, McpClientTarget,
+    };
+    use gpui::{ScrollDelta, ScrollEvent, point};
+
+    let (launcher, cx) = setup(cx);
+    cx.simulate_resize(size(px(720.), px(480.)));
+    launcher.update(cx, |view, cx| {
+        // Synthetic paths only. Never modify any installed AI client.
+        view.state.view = LauncherView::Mcp;
+        view.mcp_guard.enforced_by_env = true;
+        view.mcp_clients = vec![McpClientStatus {
+            target: McpClientTarget::ClaudeDesktop,
+            display_name: "Claude Desktop".into(),
+            config_path: format!(
+                "/Users/{}/Library/Application Support/Claude/claude_desktop_config.json",
+                "long-user".repeat(25)
+            ),
+            binary_path: String::new(),
+            state: McpClientInstallState::Configured,
+            snippet: String::new(),
+        }];
+        view.mcp_grants = (0..12)
+            .map(|idx| McpClientAccess {
+                grants: dotools_protocol::ClientPrivacyGrants::conservative_default(format!(
+                    "mcp-{idx:016}"
+                )),
+                display_label: Some("long-label".repeat(25)),
+                last_seen_at: Some(chrono::Utc::now()),
+            })
+            .collect();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let viewport = cx.debug_bounds("mcp-scroll").unwrap();
+    let footer = cx.debug_bounds("status-bar").unwrap();
+    assert!(viewport.bottom() <= footer.top() && footer.bottom() <= px(480.));
+    let path = cx.debug_bounds("mcp-path-0").unwrap();
+    let install = cx.debug_bounds("mcp-install-0").unwrap();
+    let copy = cx.debug_bounds("mcp-copy-0").unwrap();
+    let remove = cx.debug_bounds("mcp-remove-0").unwrap();
+    for bounds in [
+        cx.debug_bounds("mcp-ro-toggle").unwrap(),
+        path,
+        install,
+        copy,
+        remove,
+    ] {
+        assert!(
+            !bounds.is_empty()
+                && bounds.right() <= px(720.)
+                && bounds.is_contained_within(&viewport),
+            "{bounds:?} outside {viewport:?}"
+        );
+    }
+    assert!(
+        path.right() < install.left()
+            && install.right() < copy.left()
+            && copy.right() < remove.left()
+    );
+    assert!(path.size.height <= px(24.), "{path:?}");
+
+    cx.simulate_event(ScrollEvent {
+        position: viewport.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+        ..Default::default()
+    });
+    let last = cx
+        .debug_bounds("mcp-grant-mcp-0000000000000011-SearchFiles")
+        .unwrap();
+    assert!(
+        last.is_contained_within(&viewport),
+        "{last:?} outside {viewport:?}"
+    );
+    assert_eq!(cx.debug_bounds("status-bar").unwrap(), footer);
+}

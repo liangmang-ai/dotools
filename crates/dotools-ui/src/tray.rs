@@ -12,6 +12,7 @@ use tray_icon::{
 pub struct TrayMenuIds {
     pub open_id: String,
     pub approvals_id: String,
+    pub mcp_id: String,
     pub diagnostics_id: String,
     pub quit_id: String,
 }
@@ -89,12 +90,13 @@ fn build_tray_icon() -> Option<(TrayIcon, TrayMenuIds, MenuItem)> {
     let menu = Menu::new();
     let open = MenuItem::new("打开 DoTools (Alt+Space)", true, None);
     let approvals = MenuItem::new("待审批列表", true, None);
+    let mcp = MenuItem::new("MCP 配置与权限", true, None);
     let diagnostics = MenuItem::new("诊断与状态", true, None);
     let quit = MenuItem::new("退出 DoTools", true, None);
     let sep = PredefinedMenuItem::separator();
 
     if menu
-        .append_items(&[&open, &approvals, &diagnostics, &sep, &quit])
+        .append_items(&[&open, &approvals, &mcp, &diagnostics, &sep, &quit])
         .is_err()
     {
         return None;
@@ -103,6 +105,7 @@ fn build_tray_icon() -> Option<(TrayIcon, TrayMenuIds, MenuItem)> {
     let ids = TrayMenuIds {
         open_id: open.id().0.clone(),
         approvals_id: approvals.id().0.clone(),
+        mcp_id: mcp.id().0.clone(),
         diagnostics_id: diagnostics.id().0.clone(),
         quit_id: quit.id().0.clone(),
     };
