@@ -663,6 +663,15 @@ mod tests {
             scans.recv_timeout(Duration::from_secs(8)).unwrap(),
             (true, 0)
         );
+        // Establish a positive control and drain delayed directory creation
+        // events (notably FSEvents). The initial scan only acknowledges watcher
+        // registration, not delivery of the filesystem's first event batch.
+        fs::write(binary_dir.parent().unwrap().join("Info.plist"), b"metadata").unwrap();
+        let (full, _) = scans.recv_timeout(Duration::from_secs(15)).unwrap();
+        assert!(
+            !full,
+            "an application metadata update should schedule a scan"
+        );
         // Cover a burst spanning the minimum interval and the quiet period.
         for n in 0..60 {
             fs::write(&data, format!("payload {n}")).unwrap();
