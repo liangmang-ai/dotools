@@ -253,6 +253,18 @@ fn long_socket_path_skips_shared_writable_and_symlinked_bases() {
         root
     };
     fs::create_dir(&root).unwrap();
+    // Make the trusted fixture independent of the contributor's umask.
+    // Never change the process-wide mask while other tests run.
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    // A directory created with the common umask 002 is group writable.
+    let group = root.join("group");
+    fs::create_dir(&group).unwrap();
+    fs::set_permissions(&group, fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(!usable_ipc_base(&group));
     let shared = root.join("shared");
     fs::create_dir(&shared).unwrap();
     fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
@@ -261,7 +273,7 @@ fn long_socket_path_skips_shared_writable_and_symlinked_bases() {
     let path = short_socket_path(
         &root.join("x".repeat(100)),
         None,
-        [shared, link, root.clone()].into_iter(),
+        [shared, group, link, root.clone()].into_iter(),
         usable_ipc_base,
     )
     .unwrap();
