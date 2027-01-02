@@ -23,6 +23,9 @@ New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
 Copy-Item $BinMain (Join-Path $StageDir "dotools.exe")
 Copy-Item $BinWorker (Join-Path $StageDir "dotools-plugin-worker.exe")
+
+& (Join-Path $PSScriptRoot "prepare-windows-binaries.ps1") -StageDir $StageDir
+
 Copy-Item (Join-Path $RepoRoot "LICENSE") (Join-Path $StageDir "LICENSE")
 Copy-Item (Join-Path $RepoRoot "NOTICE") (Join-Path $StageDir "NOTICE")
 Copy-Item (Join-Path $RepoRoot "docs\THIRD_PARTY_LICENSES.md") (Join-Path $StageDir "THIRD_PARTY_LICENSES.md")
