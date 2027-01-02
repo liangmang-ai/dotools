@@ -417,6 +417,33 @@ fn folders_packages_and_hidden_entries_survive_rescans() {
 }
 
 #[test]
+fn a_large_subdirectory_cannot_consume_the_desktop_or_all_sibling_slots() {
+    let root = Temp::new();
+    for n in 0..50 {
+        root.file(&format!("a_large/bulk{n}.pdf"));
+    }
+    root.file("b_small/receipt.txt");
+    root.file("z_desktop.txt");
+    root.file("venv/ignored1");
+    root.file("Pods/ignored2");
+    let mut index = SearchIndex::new(IndexConfig {
+        max_indexed_files: 5,
+        ..Default::default()
+    });
+    let report = index.scan_directory(&root.0).unwrap();
+    assert_eq!(report.indexed, 5);
+    assert!(report.truncated && index.file_index_truncated());
+    for q in ["desktop", "receipt", "bulk"] {
+        assert_eq!(index.search(q, 5).len(), 1, "{q}");
+    }
+    fs::remove_dir_all(root.0.join("a_large")).unwrap();
+    index.rescan_subtree(root.0.join("a_large")).unwrap();
+    assert!(!index.file_index_truncated());
+    assert_eq!(index.indexed_files(), 3);
+    assert!(index.search("ignored", 5).is_empty());
+}
+
+#[test]
 fn exclusions_and_local_rescan_do_not_touch_siblings() {
     let temp = Temp::new();
     for name in [".git", "target", "node_modules", "Library/Caches", ".cache"] {

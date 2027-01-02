@@ -403,6 +403,8 @@ pub struct DiagnosticReport {
     pub notification_permission: NotificationPermissionStatus,
     pub indexed_apps: usize,
     pub indexed_files: usize,
+    #[serde(default)]
+    pub file_index_truncated: bool,
     pub active_plugins: usize,
     pub pending_approvals: usize,
     pub active_reminders: usize,

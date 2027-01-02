@@ -655,6 +655,7 @@ pub(crate) fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) ->
             }
             if !grants.allow_search_files {
                 report.indexed_files = 0;
+                report.file_index_truncated = false;
             }
         }
         _ => (),

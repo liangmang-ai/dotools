@@ -2628,7 +2628,16 @@ impl LauncherWindow {
                 ("通知权限", format!("{:?}", d.notification_permission)),
                 (
                     "索引规模",
-                    format!("{} 个应用 · {} 个文件", d.indexed_apps, d.indexed_files),
+                    format!(
+                        "{} 个应用 · {} 个文件及目录{}",
+                        d.indexed_apps,
+                        d.indexed_files,
+                        if d.file_index_truncated {
+                            " · 索引已截断"
+                        } else {
+                            ""
+                        }
+                    ),
                 ),
                 (
                     "插件 / 审批 / 提醒",

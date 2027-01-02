@@ -1335,11 +1335,11 @@ impl AppService {
         let active_reminders = self.storage.list_reminders(false)?.len();
         let connected_mcp_clients = self.storage.list_mcp_clients()?;
         let notification_permission = self.notifier.permission_status().await;
-        let indexed_files = self
+        let (indexed_files, file_index_truncated) = self
             .search_index
             .read()
-            .map(|i| i.indexed_files())
-            .unwrap_or(0);
+            .map(|i| (i.indexed_files(), i.file_index_truncated()))
+            .unwrap_or_default();
         let indexed_apps = self.indexed_apps_count.read().map(|c| *c).unwrap_or(0);
         let hotkey_registered = self.hotkey_registered.read().map(|b| *b).unwrap_or(false);
 
@@ -1352,6 +1352,7 @@ impl AppService {
             notification_permission,
             indexed_apps,
             indexed_files,
+            file_index_truncated,
             active_plugins,
             pending_approvals,
             active_reminders,
