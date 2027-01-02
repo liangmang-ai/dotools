@@ -63,6 +63,28 @@ mod tests {
     }
 
     #[test]
+    fn approval_names_reject_layout_and_direction_controls() {
+        let mut json: serde_json::Value = serde_json::from_str(sample_shortcut_json()).unwrap();
+        for name in [
+            " ",
+            "ok\n动作",
+            "a\u{2028}b",
+            "\u{202e}abc",
+            "a\u{2066}b",
+            "a\u{200f}b",
+            "\u{061c}",
+        ] {
+            json["name"] = name.into();
+            let err = parse_strict_plugin_str(&json.to_string()).unwrap_err();
+            assert!(err.issues.iter().any(|issue| issue.path == "/name"));
+        }
+        json["name"] = "字".repeat(120).into();
+        assert!(parse_strict_plugin_str(&json.to_string()).is_ok());
+        json["name"] = "字".repeat(121).into();
+        assert!(parse_strict_plugin_str(&json.to_string()).is_err());
+    }
+
+    #[test]
     fn rejects_duplicate_json_keys() {
         let dup = r#"{
           "schema_version": 1,

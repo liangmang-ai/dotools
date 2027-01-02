@@ -26,11 +26,8 @@ const MAX_VISIBLE_SEARCH_ITEMS: usize = 9;
 #[cfg(all(test, debug_assertions))]
 mod approval_tests;
 
-struct ApprovalDisplayItem {
-    record: ApprovalRecord,
-    preview_summary: String,
-    permissions_label: String,
-}
+mod approval_details;
+use approval_details::ApprovalDisplayItem;
 
 pub struct LauncherWindow {
     service: Arc<AppService>,
@@ -209,62 +206,18 @@ impl LauncherWindow {
         .detach();
     }
 
-    /// Loads pending approvals WITH full `ApprovalPreview` permissions & diff details (fixes P0-06).
     fn refresh_approvals(&mut self) {
         match self.service.list_pending_approvals_ui() {
             Ok(list) => {
                 self.approvals = list
                     .into_iter()
-                    .map(|record| {
-                        let perms = if record.requested_permissions.is_empty() {
-                            "无额外权限".to_string()
-                        } else {
-                            record
-                                .requested_permissions
-                                .iter()
-                                .map(|p| format!("{p:?}"))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        };
-                        let preview_summary = match self
-                            .service
-                            .preview_approval_ui(&record.operation_id)
-                        {
-                            Ok(preview) => {
-                                let m = &preview.candidate;
-                                let before_ver = preview
-                                    .before
-                                    .as_ref()
-                                    .map(|b| format!("v{} -> ", b.version))
-                                    .unwrap_or_default();
-                                let action_detail = if let Some(ref act) = m.action {
-                                    format!("动作: {act:?}")
-                                } else if let Some(ref wf) = m.workflow {
-                                    let steps = wf
-                                        .steps
-                                        .iter()
-                                        .map(|s| format!("{}:{:?}", s.id, s.action))
-                                        .collect::<Vec<_>>()
-                                        .join(" -> ");
-                                    format!("工作流({}步): {steps}", wf.steps.len())
-                                } else if let Some(ref entry) = m.entry {
-                                    format!("JS入口: {entry}")
-                                } else {
-                                    record.action_summary.clone()
-                                };
-                                format!("{} ({before_ver}v{}) · {action_detail}", m.name, m.version)
-                            }
-                            Err(_) => record.diff_summary.clone(),
-                        };
-                        ApprovalDisplayItem {
-                            record,
-                            preview_summary,
-                            permissions_label: perms,
-                        }
-                    })
+                    .map(|record| ApprovalDisplayItem::load(&self.service, record))
                     .collect();
             }
-            Err(e) => self.state.status_message = Some(format!("读取审批列表失败: {}", e.message)),
+            Err(e) => {
+                self.approvals.clear();
+                self.state.status_message = Some(format!("读取审批列表失败: {}", e.message));
+            }
         }
     }
 
@@ -688,7 +641,12 @@ impl LauncherWindow {
     }
 
     fn decide_approval(&mut self, operation_id: String, approve: bool, cx: &mut Context<Self>) {
-        if self.approval_cooldown {
+        if self.approval_cooldown
+            || !self
+                .approvals
+                .iter()
+                .any(|item| item.record.operation_id == operation_id && (!approve || item.verified))
+        {
             return;
         }
         match self.service.decide_approval_ui(&operation_id, approve) {
@@ -1515,7 +1473,7 @@ impl LauncherWindow {
             .text_xs()
             .text_color(rgb(0xffffff))
             .child(label);
-        if self.approval_cooldown {
+        if self.approval_cooldown || (approve && !item.verified) {
             return button.opacity(0.45);
         }
         button.cursor_pointer().on_click(cx.listener(
@@ -1563,17 +1521,17 @@ impl LauncherWindow {
                                 .min_w_0()
                                 .whitespace_normal()
                                 .gap(px(2.0))
-                                .child(div().text_sm().text_color(rgb(0xfef3c7)).child(format!(
-                                    "{} · {:?} (rev {})",
-                                    item.record.plugin_id,
-                                    item.record.action,
-                                    item.record.target_revision
-                                )))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(rgb(0xfef3c7))
+                                        .child(item.headline.clone()),
+                                )
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(rgb(0xfca5a5))
-                                        .child(format!("申请权限: {}", item.permissions_label)),
+                                        .child(item.permissions_label.clone()),
                                 )
                                 .child(
                                     div()

@@ -155,3 +155,181 @@ async fn repeated_clicks_do_not_decide_the_next_request(cx: &mut TestAppContext)
             .is_err()
     );
 }
+
+async fn submit(service: &AppService, command: IpcCommand) -> String {
+    let result = service
+        .dispatch_ipc_command(
+            "review-client",
+            &RequestMeta {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                idempotency_key: None,
+                timeout_ms: None,
+            },
+            command,
+        )
+        .await
+        .unwrap();
+    let IpcPayload::ApprovalPending { approval, .. } = result else {
+        panic!("expected a pending approval");
+    };
+    approval.operation_id
+}
+
+fn shortcut(keyword: &str, url: &str) -> String {
+    serde_json::json!({
+        "schema_version": CURRENT_SCHEMA_VERSION, "api_version": CURRENT_API_VERSION,
+        "version": "1.0.0", "kind": "shortcut", "runtime": "declarative",
+        "id": "approval-review", "name": "文档", "triggers": [{"type": "keyword", "keywords": [keyword]}],
+        "permissions": [{"kind": "open_url", "schemes": ["https"]}],
+        "action": {"type": "open_url", "url": url}
+    }).to_string()
+}
+
+#[gpui::test]
+async fn same_version_approval_shows_old_and_new_targets_and_keywords(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let service = view.read_with(cx, |view, _| view.service.clone());
+    service
+        .create_local_shortcut_ui(&shortcut("docs-old", "https://old.example"))
+        .unwrap();
+    for url in ["https://old.example", "https://new.example"] {
+        let operation = submit(
+            &service,
+            IpcCommand::UpdatePlugin {
+                plugin_id: "approval-review".into(),
+                manifest_json: shortcut("docs-new", url),
+                expected_revision: 1,
+                draft_id: None,
+            },
+        )
+        .await;
+        view.update(cx, |view, cx| view.switch_view(LauncherView::Approvals, cx));
+        cx.run_until_parked();
+        let viewport = cx.debug_bounds("approval-scroll").unwrap();
+        assert!(
+            cx.debug_bounds("approval-preview-0")
+                .unwrap()
+                .is_contained_within(&viewport)
+        );
+        view.read_with(cx, |view, _| {
+            let item = &view.approvals[0];
+            for expected in ["docs-old", "docs-new", "https://old.example", url] {
+                assert!(
+                    item.preview_summary.contains(expected),
+                    "missing {expected}: {}",
+                    item.preview_summary
+                );
+            }
+            assert!(item.permissions_label.contains("https"));
+            assert!(!item.permissions_label.contains("OpenUrl"));
+        });
+        service.decide_approval_ui(&operation, false).unwrap();
+    }
+}
+
+#[gpui::test]
+async fn approval_identifies_client_and_target_status_across_toggle_and_restore(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = setup(cx);
+    let service = view.read_with(cx, |view, _| view.service.clone());
+    service
+        .create_local_shortcut_ui(&shortcut("docs", "https://example.org"))
+        .unwrap();
+    let plugin_id = "approval-review".to_owned();
+    for (command, expected) in [
+        (
+            IpcCommand::TogglePlugin {
+                plugin_id: plugin_id.clone(),
+                enabled: false,
+                expected_revision: 1,
+            },
+            "批准后停用",
+        ),
+        (
+            IpcCommand::RestorePlugin {
+                plugin_id,
+                expected_revision: 2,
+                target_revision: Some(1),
+            },
+            "批准后启用",
+        ),
+    ] {
+        let operation = submit(&service, command).await;
+        view.update(cx, |view, cx| view.switch_view(LauncherView::Approvals, cx));
+        view.read_with(cx, |view, _| {
+            let item = &view.approvals[0];
+            assert!(item.headline.contains("review-client"));
+            assert!(item.headline.contains(expected), "{}", item.headline);
+        });
+        service.decide_approval_ui(&operation, true).unwrap();
+    }
+}
+
+#[gpui::test]
+async fn approval_explains_workflow_rules_and_escapes_untrusted_text(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let service = view.read_with(cx, |view, _| view.service.clone());
+    let manifest_json = serde_json::json!({
+        "schema_version": CURRENT_SCHEMA_VERSION, "api_version": CURRENT_API_VERSION,
+        "version": "1.0.0", "kind": "workflow", "runtime": "declarative",
+        "id": "test-workflow", "name": "记录", "triggers": [{"type": "keyword", "keywords": ["record"]}],
+        "permissions": [{"kind": "clipboard_write"}],
+        "workflow": {"max_duration_ms": 9000, "steps": [{
+            "id": "copy", "when": {"kind":"platform", "platform":"windows"},
+            "timeout_ms": 1800, "on_error": "handover",
+            "action": {"type":"clipboard_set","text":"safe\n原动作\u{202e}abc"}
+        }]}
+    }).to_string();
+    submit(
+        &service,
+        IpcCommand::CreatePlugin {
+            manifest_json,
+            as_draft: false,
+        },
+    )
+    .await;
+    view.update(cx, |view, cx| view.switch_view(LauncherView::Approvals, cx));
+    view.read_with(cx, |view, _| {
+        let item = &view.approvals[0];
+        assert!(item.permissions_label.contains("写入剪贴板"));
+        for expected in [
+            "9000 毫秒",
+            "1800 毫秒",
+            "仅 Windows",
+            "转人工接管",
+            "写入剪贴板",
+            "\\u{202e}",
+        ] {
+            assert!(
+                item.preview_summary.contains(expected),
+                "missing {expected}: {}",
+                item.preview_summary
+            );
+        }
+        assert!(!item.preview_summary.contains("\n原动作"));
+        assert!(!item.preview_summary.contains('\u{202e}'));
+    });
+}
+
+#[gpui::test]
+async fn missing_candidate_cannot_be_approved_but_can_be_rejected(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let service = view.read_with(cx, |view, _| view.service.clone());
+    request_path_approval(&service, "missing-path").await;
+    let record = service.list_pending_approvals_ui().unwrap().pop().unwrap();
+    let path = record.candidate_snapshot_path.as_ref().unwrap();
+    let original = std::fs::read(path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    view.update(cx, |view, cx| view.switch_view(LauncherView::Approvals, cx));
+    cx.run_until_parked();
+    // Even if the file becomes available, the UI must first show a valid preview.
+    std::fs::write(path, original).unwrap();
+    let accept = cx.debug_bounds("approval-accept-0").unwrap().center();
+    cx.simulate_click(accept, Default::default());
+    assert_eq!(service.list_pending_approvals_ui().unwrap().len(), 1);
+    let reject = cx.debug_bounds("approval-reject-0").unwrap().center();
+    cx.simulate_click(reject, Default::default());
+    assert!(service.list_pending_approvals_ui().unwrap().is_empty());
+    assert!(service.get_active_manifest_ui("missing-path").is_err());
+}
