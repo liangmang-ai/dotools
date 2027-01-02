@@ -150,7 +150,7 @@ fn direct_input_never_resolves_network_and_device_paths() {
 
 #[cfg(windows)]
 #[test]
-fn direct_input_reserves_one_visible_slot_when_fuzzy_matches_fill_the_list() {
+fn direct_input_precedes_fuzzy_files_without_reordering_them() {
     let (service, _, _) = make_service(false);
     let docs = service.storage.paths().root.join("docs");
     std::fs::create_dir_all(&docs).unwrap();
@@ -161,8 +161,8 @@ fn direct_input_reserves_one_visible_slot_when_fuzzy_matches_fill_the_list() {
     let old = service.search_local("sound", 9).unwrap();
     assert_eq!(old.len(), 9);
     let (result, _) = service.search_launcher_ui("sound", 9).unwrap();
-    assert_eq!(&result.items[..8], &old[..8]);
-    assert_eq!(result.items[8].id.0, "builtin:direct:sound");
+    assert_eq!(result.items[0].id.0, "builtin:direct:sound");
+    assert_eq!(&result.items[1..], &old[..8]);
     assert_eq!(service.search_local("sound", 9).unwrap(), old);
     assert!(
         service
@@ -172,4 +172,51 @@ fn direct_input_reserves_one_visible_slot_when_fuzzy_matches_fill_the_list() {
             .items
             .is_empty()
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn direct_input_never_replaces_an_app_or_explicit_alias_when_slots_are_limited() {
+    use dotools_protocol::ItemKind;
+    let (service, _, _) = make_service(false);
+    let docs = service.storage.paths().root.join("docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    let alias = crate::service::FileAlias {
+        name: "蓝牙".into(),
+        path: docs.to_str().unwrap().to_owned(),
+    };
+    service
+        .change_file_alias_ui(None, Some(alias.clone()))
+        .unwrap();
+    let first = |limit| service.search_launcher_ui("蓝牙", limit).unwrap().0.items;
+    assert_eq!(first(1)[0].badge.as_deref(), Some("file-alias"));
+    assert_eq!(first(2)[1].id.0, "builtin:direct:bluetooth");
+    service.change_file_alias_ui(Some(&alias), None).unwrap();
+
+    service
+        .index_discovered_apps(&[dotools_platform::DiscoveredApp {
+            app_id: "app:bluetooth".into(),
+            name: "蓝牙".into(),
+            localized_name: None,
+            path: r"C:\Synthetic\Bluetooth.exe".into(),
+            icon: None,
+        }])
+        .unwrap();
+    assert_eq!(first(1)[0].kind, ItemKind::Application);
+    let items = first(2);
+    assert_eq!(items[0].kind, ItemKind::Application);
+    assert_eq!(items[1].id.0, "builtin:direct:bluetooth");
+}
+
+#[cfg(windows)]
+#[test]
+fn direct_input_keeps_bluetooth_settings_ahead_of_a_matching_document() {
+    let (service, _, _) = make_service(false);
+    let docs = service.storage.paths().root.join("docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("蓝牙设备.txt"), []).unwrap();
+    service.scan_user_directory(&docs).unwrap();
+    let result = service.search_launcher_ui("蓝牙", 2).unwrap().0;
+    assert_eq!(result.items[0].id.0, "builtin:direct:bluetooth");
+    assert_eq!(result.items[1].title, "蓝牙设备.txt");
 }

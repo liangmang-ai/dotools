@@ -480,11 +480,28 @@ impl AppService {
         if !guard && limit > 0 && result.calculation.is_none() {
             self.include_file_alias(query, &mut result.items, limit);
             match direct_input::candidate(query) {
-                Ok(Some(item)) if !result.items.iter().any(|other| other.target == item.target) => {
-                    // Keep the existing ranking while reserving the last slot
-                    // for an exact destination, even with many fuzzy matches.
-                    result.items.truncate(limit - 1);
-                    result.items.push(item);
+                Ok(Some(item)) => {
+                    // Enter acts on the first row. A fuzzy path must not take
+                    // precedence over an explicit destination. Keep higher
+                    // ranked apps, shortcuts and local aliases in place.
+                    let fuzzy_path = |other: &SearchItem| {
+                        matches!(other.kind, ItemKind::Directory | ItemKind::File)
+                            && other.badge.as_deref() != Some("file-alias")
+                    };
+                    // Promote an indexed directory to the validated direct
+                    // row so activation repeats the local path checks.
+                    result
+                        .items
+                        .retain(|other| !fuzzy_path(other) || other.target != item.target);
+                    if !result.items.iter().any(|other| other.target == item.target) {
+                        let at = result
+                            .items
+                            .iter()
+                            .position(fuzzy_path)
+                            .unwrap_or(result.items.len());
+                        result.items.insert(at, item);
+                        result.items.truncate(limit);
+                    }
                 }
                 Err(hint) if result.items.is_empty() => result.direct_hint = Some(hint),
                 _ => {}
