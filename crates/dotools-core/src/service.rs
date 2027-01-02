@@ -29,6 +29,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 mod clipboard;
+mod indexing;
 
 pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
 const HOST_SETTING_MCP_READ_ONLY: &str = "mcp_read_only";
@@ -96,6 +97,7 @@ pub struct AppService {
     pub executor: WorkflowExecutor,
     pub reminders: ReminderService,
     pub search_index: Arc<RwLock<SearchIndex>>,
+    file_scanner: Mutex<()>,
     pub platform_actions: Arc<dyn PlatformActions>,
     pub platform_search: Arc<dyn PlatformSearch>,
     pub notifier: Arc<dyn NotificationBackend>,
@@ -180,6 +182,7 @@ impl AppService {
             executor,
             reminders,
             search_index,
+            file_scanner: Mutex::new(()),
             platform_actions,
             platform_search,
             notifier,
@@ -255,14 +258,16 @@ impl AppService {
 
     /// Indexes discovered OS applications into Tier-1 search index (run off UI thread).
     pub fn index_discovered_apps(&self, apps: &[DiscoveredApp]) -> DomainResult<usize> {
+        let mut snapshot = SearchIndex::default();
+        for app in apps {
+            snapshot.index_app(app);
+        }
         self.plugins.app_catalog().replace(apps)?;
         let mut idx = self
             .search_index
             .write()
             .map_err(|_| DomainError::new(ErrorCode::Internal, "search index lock poisoned"))?;
-        for app in apps {
-            idx.index_app(app);
-        }
+        idx.replace_apps(snapshot);
         drop(idx);
         self.refresh_index_from_storage()?;
         if let Ok(mut cnt) = self.indexed_apps_count.write() {
@@ -280,20 +285,6 @@ impl AppService {
         self.plugins
             .disable_created_shortcut_internal(id, revision)?;
         self.refresh_index_from_storage()
-    }
-
-    pub fn scan_user_directory(&self, dir: &Path) -> DomainResult<usize> {
-        let mut idx = self
-            .search_index
-            .write()
-            .map_err(|_| DomainError::new(ErrorCode::Internal, "search index lock poisoned"))?;
-        let report = idx.scan_directory(dir).map_err(|e| {
-            DomainError::new(
-                ErrorCode::StorageError,
-                format!("directory scan failed: {e}"),
-            )
-        })?;
-        Ok(report.indexed)
     }
 
     pub fn set_hotkey_registered(&self, ok: bool) {

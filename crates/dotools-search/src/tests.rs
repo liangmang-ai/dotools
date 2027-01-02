@@ -379,7 +379,7 @@ fn ten_thousand_filenames_recall_and_latency_sample() {
     let mut index = SearchIndex::default();
     for i in 0..10_000 {
         let title = format!("项目预算明细-{i:05}.xlsx");
-        index.files.hot.insert(
+        Arc::make_mut(&mut index.files.hot).insert(
             PathBuf::from(&title),
             (crate::matching::Terms::new(&title), false),
         );

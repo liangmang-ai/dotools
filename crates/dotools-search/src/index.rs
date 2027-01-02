@@ -158,6 +158,10 @@ impl SearchIndex {
             .filter(|s| !s.trim().is_empty())
             .map(|s| (s.trim().to_lowercase(), Terms::new(s.trim())))
             .collect();
+        self.insert_registered(entry);
+    }
+
+    fn insert_registered(&mut self, mut entry: Entry) {
         if let Some(old) = self.catalog.get(&entry.item.id) {
             entry.history = old.history;
             entry.pin_order = old.pin_order;
@@ -166,6 +170,24 @@ impl SearchIndex {
             entry.pin_order.get_or_insert(0);
         }
         self.catalog.insert(entry.item.id.clone(), entry);
+    }
+
+    /// Replace only the discovered applications. Preserve recent/pinned
+    /// references to unavailable apps, but show them as stale.
+    pub fn replace_apps(&mut self, snapshot: Self) {
+        for entry in self.catalog.values_mut() {
+            if entry.item.kind == ItemKind::Application {
+                entry.registered = false;
+                entry.item.stale = true;
+                entry.aliases.clear();
+            }
+        }
+        for entry in snapshot.catalog.into_values() {
+            if entry.item.kind == ItemKind::Application && entry.registered {
+                self.insert_registered(entry);
+            }
+        }
+        self.prune();
     }
 
     pub fn index_app(&mut self, app: &DiscoveredApp) -> ItemId {
@@ -377,7 +399,7 @@ impl SearchIndex {
             }
         }
         let mut files = Vec::new();
-        for (path, (terms, is_dir)) in &self.files.hot {
+        for (path, (terms, is_dir)) in self.files.hot.iter() {
             if let Some(score) = query.score(terms)
                 && !paths.contains(path.as_path())
             {
@@ -418,7 +440,7 @@ impl SearchIndex {
         if !query.text.is_empty() {
             // Rank borrowed filenames, then allocate UI models for only the top K.
             let mut files = Vec::new();
-            for (path, (terms, is_dir)) in &self.files.hot {
+            for (path, (terms, is_dir)) in self.files.hot.iter() {
                 if let Some(score) = query.score(terms)
                     && !paths.contains(path.as_path())
                 {

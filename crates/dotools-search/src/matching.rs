@@ -3,6 +3,7 @@ use pinyin::ToPinyin;
 
 /// Pre-segment once, not once per keystroke. Preserve Latin text and extensions
 /// on both phonetic forms (e.g. 项目预算明细.xlsx -> xmysmx.xlsx).
+#[derive(Clone)]
 pub(crate) struct Terms {
     title: Utf32String,
     phonetic: Option<Box<[Utf32String; 2]>>,

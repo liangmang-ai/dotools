@@ -1540,6 +1540,7 @@ dependencies = [
  "dotools-search",
  "dotools-storage",
  "jiff 1.2.0",
+ "notify",
  "serde",
  "serde_json",
  "tokio",
