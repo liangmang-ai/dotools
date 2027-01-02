@@ -7,6 +7,8 @@ pub use builtins::{eval_arithmetic, evaluate_instant_builtins};
 pub use dotools_platform::{
     McpClientInstallState, McpClientStatus, McpClientTarget, McpInstallOutcome,
 };
+pub use dotools_plugin::ShortcutChange;
+pub use dotools_storage::McpClientAccess;
 pub use reminders::{ReminderService, compute_next_fire_time};
 pub use service::{AppService, ClientGrantField, HOST_VERSION, McpWriteGuardStatus};
 
@@ -81,13 +83,18 @@ mod tests {
 
     #[derive(Default)]
     struct TestNotifier {
+        permission: Mutex<Option<NotificationPermissionStatus>>,
+        next_receipt: Mutex<Option<DomainResult<NotificationReceipt>>>,
         sent: Mutex<Vec<(String, String)>>,
     }
 
     #[async_trait]
     impl NotificationBackend for TestNotifier {
         async fn permission_status(&self) -> NotificationPermissionStatus {
-            NotificationPermissionStatus::Granted
+            self.permission
+                .lock()
+                .unwrap()
+                .unwrap_or(NotificationPermissionStatus::NotDetermined)
         }
         async fn send_now(
             &self,
@@ -99,10 +106,13 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((title.to_string(), body.to_string()));
+            if let Some(result) = self.next_receipt.lock().unwrap().take() {
+                return result;
+            }
             Ok(NotificationReceipt {
                 status: OccurrenceStatus::Submitted,
-                permission_status: NotificationPermissionStatus::Granted,
-                os_notification_id: Some("os-1".into()),
+                permission_status: self.permission_status().await,
+                os_notification_id: None,
                 detail: None,
             })
         }
@@ -153,6 +163,77 @@ mod tests {
         )
         .unwrap();
         (svc, actions, notifier)
+    }
+
+    #[tokio::test]
+    async fn notification_test_double_preserves_unknown_permission_and_submission_failure() {
+        let (service, _, notifier) = make_service(false);
+        let command = || IpcCommand::SendNotification {
+            title: "Example".into(),
+            body: "Test only".into(),
+            on_click_url: None,
+        };
+        let meta = RequestMeta {
+            request_id: "notice".into(),
+            idempotency_key: None,
+            timeout_ms: None,
+        };
+        assert_eq!(
+            notifier.permission_status().await,
+            NotificationPermissionStatus::NotDetermined
+        );
+        let result = service
+            .dispatch_ipc_command("client", &meta, command())
+            .await
+            .unwrap();
+        assert_eq!(
+            result,
+            IpcPayload::NotificationSent {
+                status: OccurrenceStatus::Submitted,
+                permission_status: NotificationPermissionStatus::NotDetermined,
+            }
+        );
+        *notifier.permission.lock().unwrap() = Some(NotificationPermissionStatus::Denied);
+        let IpcPayload::Diagnostics { report } = service
+            .dispatch_ipc_command("client", &meta, IpcCommand::GetDiagnostics)
+            .await
+            .unwrap()
+        else {
+            panic!("expected diagnostics")
+        };
+        assert_eq!(
+            report.notification_permission,
+            NotificationPermissionStatus::Denied
+        );
+        *notifier.next_receipt.lock().unwrap() = Some(Ok(NotificationReceipt {
+            status: OccurrenceStatus::Failed,
+            permission_status: NotificationPermissionStatus::Denied,
+            os_notification_id: None,
+            detail: Some("access denied".into()),
+        }));
+        let result = service
+            .dispatch_ipc_command("client", &meta, command())
+            .await
+            .unwrap();
+        assert_eq!(
+            result,
+            IpcPayload::NotificationSent {
+                status: OccurrenceStatus::Failed,
+                permission_status: NotificationPermissionStatus::Denied,
+            }
+        );
+        *notifier.next_receipt.lock().unwrap() = Some(Err(dotools_protocol::DomainError::new(
+            ErrorCode::Internal,
+            "notification backend unavailable",
+        )));
+        assert_eq!(
+            service
+                .dispatch_ipc_command("client", &meta, command())
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Internal
+        );
     }
 
     #[test]

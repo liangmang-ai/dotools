@@ -1,0 +1,219 @@
+use super::{
+    AppService,
+    window_tests::{setup, wait_for},
+};
+use dotools_protocol::{DomainResult, ErrorCode, IpcCommand, IpcPayload, RequestMeta};
+use gpui::{TestAppContext, VisualTestContext, px, size};
+
+async fn history(service: &AppService, client: &str) -> DomainResult<IpcPayload> {
+    service
+        .dispatch_ipc_command(
+            client,
+            &RequestMeta {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                timeout_ms: None,
+                idempotency_key: None,
+            },
+            IpcCommand::ListRecentHistory { limit: None },
+        )
+        .await
+}
+
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("missing {selector}"));
+    cx.simulate_click(bounds.center(), Default::default());
+}
+
+#[gpui::test]
+async fn refresh_grant_and_revoke_enforce_history_for_only_one_client(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    // The real SQLite and client detection workers wake GPUI from Tokio threads.
+    cx.executor().allow_parking();
+    cx.simulate_resize(size(px(900.), px(1200.)));
+    let service = launcher.read_with(cx, |view, _| view.service.clone());
+    let denied = ErrorCode::PermissionDenied;
+    assert_eq!(history(&service, "first").await.unwrap_err().code, denied);
+    click(cx, "tab-mcp");
+    wait_for(&launcher, cx, |view| view.mcp_grants.len() == 1);
+    assert_eq!(history(&service, "second").await.unwrap_err().code, denied);
+    assert!(cx.debug_bounds("mcp-grant-second-HistoryRead").is_none());
+    click(cx, "mcp-refresh");
+    wait_for(&launcher, cx, |view| view.mcp_grants.len() == 2);
+    for enabled in [true, false] {
+        click(cx, "mcp-grant-second-HistoryRead");
+        wait_for(&launcher, cx, |view| {
+            view.mcp_grant_in_flight == 0
+                && view.mcp_grants.iter().any(|g| {
+                    g.grants.client_id == "second" && g.grants.allow_history_read == enabled
+                })
+        });
+        let result = history(&service, "second").await;
+        if enabled {
+            assert!(matches!(result, Ok(IpcPayload::History { .. })));
+        } else {
+            assert_eq!(result.unwrap_err().code, denied);
+        }
+        assert_eq!(history(&service, "first").await.unwrap_err().code, denied);
+    }
+}
+
+#[gpui::test]
+async fn clipboard_and_file_grants_are_independent_and_reversible(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    cx.executor().allow_parking();
+    cx.simulate_resize(size(px(900.), px(1200.)));
+    let service = launcher.read_with(cx, |view, _| view.service.clone());
+    history(&service, "client").await.unwrap_err();
+    click(cx, "tab-mcp");
+    wait_for(&launcher, cx, |view| view.mcp_grants.len() == 1);
+    let mut expected = dotools_protocol::ClientPrivacyGrants::conservative_default("client");
+    for enabled in [true, false] {
+        for (selector, field) in [
+            (
+                "mcp-grant-client-ClipboardRead",
+                super::ClientGrantField::ClipboardRead,
+            ),
+            (
+                "mcp-grant-client-ClipboardWrite",
+                super::ClientGrantField::ClipboardWrite,
+            ),
+            (
+                "mcp-grant-client-SearchFiles",
+                super::ClientGrantField::SearchFiles,
+            ),
+        ] {
+            click(cx, selector);
+            wait_for(&launcher, cx, |view| view.mcp_grant_in_flight == 0);
+            field.set(&mut expected, enabled);
+            assert_eq!(
+                service.list_mcp_client_grants_ui().unwrap(),
+                [expected.clone()]
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn self_reported_names_keep_host_ids_and_connection_times_separate(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    cx.executor().allow_parking();
+    cx.simulate_resize(size(px(900.), px(1200.)));
+    let service = launcher.read_with(cx, |view, _| view.service.clone());
+    for (id, name) in [
+        ("mcp-01", "codex"),
+        ("mcp-02", "cursor"),
+        ("mcp-03", "other\u{202e}」"),
+    ] {
+        service.storage.record_mcp_connection(id, name).unwrap();
+    }
+    service
+        .storage
+        .get_or_create_client_grants("mcp-04")
+        .unwrap();
+    click(cx, "tab-mcp");
+    wait_for(&launcher, cx, |view| view.mcp_grants.len() == 4);
+    launcher.read_with(cx, |view, _| {
+        for (row, expected) in
+            view.mcp_grants
+                .iter()
+                .zip(["Codex", "Cursor", r"other\u{202e}\」", "未知"])
+        {
+            let (label, connection) = super::mcp_client_heading(row);
+            assert!(label.contains(expected), "{label}");
+            assert!(connection.starts_with(&row.grants.client_id));
+            if row.display_label.is_some() {
+                assert!(label.contains("自报"));
+                assert!(!connection.contains("未知"));
+            } else {
+                assert!(connection.contains("未知"));
+            }
+        }
+    });
+    click(cx, "mcp-grant-mcp-02-HistoryRead");
+    wait_for(&launcher, cx, |view| view.mcp_grant_in_flight == 0);
+    let list = service.list_mcp_client_access_ui().unwrap();
+    assert_eq!(list[1].display_label.as_deref(), Some("cursor"));
+    assert!(list[1].grants.allow_history_read);
+    assert!(!list[0].grants.allow_history_read);
+}
+
+#[gpui::test]
+fn long_config_paths_and_many_clients_keep_mcp_controls_reachable(cx: &mut TestAppContext) {
+    use super::{
+        LauncherView, McpClientAccess, McpClientInstallState, McpClientStatus, McpClientTarget,
+    };
+    use gpui::{ScrollDelta, ScrollEvent, point};
+
+    let (launcher, cx) = setup(cx);
+    cx.simulate_resize(size(px(720.), px(480.)));
+    launcher.update(cx, |view, cx| {
+        // Synthetic paths only. Never modify any installed AI client.
+        view.state.view = LauncherView::Mcp;
+        view.mcp_guard.enforced_by_env = true;
+        view.mcp_clients = vec![McpClientStatus {
+            target: McpClientTarget::ClaudeDesktop,
+            display_name: "Claude Desktop".into(),
+            config_path: format!(
+                "/Users/{}/Library/Application Support/Claude/claude_desktop_config.json",
+                "long-user".repeat(25)
+            ),
+            binary_path: String::new(),
+            state: McpClientInstallState::Configured,
+            snippet: String::new(),
+        }];
+        view.mcp_grants = (0..12)
+            .map(|idx| McpClientAccess {
+                grants: dotools_protocol::ClientPrivacyGrants::conservative_default(format!(
+                    "mcp-{idx:016}"
+                )),
+                display_label: Some("long-label".repeat(25)),
+                last_seen_at: Some(chrono::Utc::now()),
+            })
+            .collect();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let viewport = cx.debug_bounds("mcp-scroll").unwrap();
+    let footer = cx.debug_bounds("status-bar").unwrap();
+    assert!(viewport.bottom() <= footer.top() && footer.bottom() <= px(480.));
+    let path = cx.debug_bounds("mcp-path-0").unwrap();
+    let install = cx.debug_bounds("mcp-install-0").unwrap();
+    let copy = cx.debug_bounds("mcp-copy-0").unwrap();
+    let remove = cx.debug_bounds("mcp-remove-0").unwrap();
+    for bounds in [
+        cx.debug_bounds("mcp-ro-toggle").unwrap(),
+        path,
+        install,
+        copy,
+        remove,
+    ] {
+        assert!(
+            !bounds.is_empty()
+                && bounds.right() <= px(720.)
+                && bounds.is_contained_within(&viewport),
+            "{bounds:?} outside {viewport:?}"
+        );
+    }
+    assert!(
+        path.right() < install.left()
+            && install.right() < copy.left()
+            && copy.right() < remove.left()
+    );
+    assert!(path.size.height <= px(24.), "{path:?}");
+
+    cx.simulate_event(ScrollEvent {
+        position: viewport.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+        ..Default::default()
+    });
+    let last = cx
+        .debug_bounds("mcp-grant-mcp-0000000000000011-SearchFiles")
+        .unwrap();
+    assert!(
+        last.is_contained_within(&viewport),
+        "{last:?} outside {viewport:?}"
+    );
+    assert_eq!(cx.debug_bounds("status-bar").unwrap(), footer);
+}

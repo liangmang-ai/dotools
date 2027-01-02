@@ -1,12 +1,39 @@
-use super::{AppService, LauncherWindow};
+use super::{AppService, LauncherView, LauncherWindow, LifecycleTier};
 use dotools_platform::{
-    DiscoveredApp, NoopPlatformSearch, OsClipboardBackend, OsNotificationBackend, PlatformActions,
+    ClipboardBackend, DiscoveredApp, ForegroundWindowIdentity, NoopPlatformSearch,
+    OsNotificationBackend, PlatformActions,
 };
 use dotools_protocol::DomainResult;
 use dotools_storage::Storage;
 use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
+
+#[derive(Default)]
+struct MemoryClipboard(Mutex<Option<String>>);
+
+impl ClipboardBackend for MemoryClipboard {
+    fn read_text(&self) -> DomainResult<Option<String>> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+
+    fn write_text(&self, text: &str) -> DomainResult<()> {
+        *self.0.lock().unwrap() = Some(text.into());
+        Ok(())
+    }
+
+    fn has_sensitive_exclusion_marker(&self) -> bool {
+        false
+    }
+
+    fn capture_foreground_window(&self) -> Option<ForegroundWindowIdentity> {
+        Some(ForegroundWindowIdentity {
+            pid: 13,
+            app_name: "Notes".into(),
+            bundle_id: None,
+        })
+    }
+}
 
 struct LaunchRecorder(mpsc::Sender<String>);
 
@@ -47,7 +74,7 @@ pub(super) fn setup(cx: &mut TestAppContext) -> (Entity<LauncherWindow>, &mut Vi
         Arc::new(LaunchRecorder(tx)),
         Arc::new(NoopPlatformSearch),
         Arc::new(OsNotificationBackend),
-        Arc::new(OsClipboardBackend),
+        Arc::new(MemoryClipboard::default()),
     )
     .unwrap();
     let handle = runtime.handle().clone();
@@ -63,6 +90,50 @@ pub(super) fn setup(cx: &mut TestAppContext) -> (Entity<LauncherWindow>, &mut Vi
     let cx = VisualTestContext::from_window(*window, cx).into_mut();
     cx.run_until_parked();
     (launcher, cx)
+}
+
+#[gpui::test]
+fn duplicate_names_show_distinct_sources_and_long_paths_keep_the_parent(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    launcher.read_with(cx, |view, _| {
+        view.service
+            .index_discovered_apps(&["A", "B"].map(|folder| DiscoveredApp {
+                app_id: folder.into(),
+                name: "Notes".into(),
+                localized_name: None,
+                path: format!("/Applications/{folder}/Notes.app"),
+                icon: None,
+            }))
+            .unwrap();
+    });
+    cx.simulate_input("notes");
+    launcher.read_with(cx, |view, _| {
+        let items = &view.state.items;
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].title, items[1].title);
+        let sources: Vec<_> = items.iter().map(super::search_subtitle).collect();
+        assert_ne!(sources[0], sources[1]);
+        assert!(sources.iter().all(|s| s.ends_with("/Notes.app")));
+        let mut file = items[0].clone();
+        file.kind = super::ItemKind::File;
+        file.title = "合同.docx".into();
+        file.subtitle = Some("  ".into());
+        let mut paths = Vec::new();
+        for parent in ["客户一", "客户二"] {
+            file.source_hint = Some(format!(
+                r"D:\{}\{parent}\合同.docx",
+                "深层目录\\".repeat(24)
+            ));
+            let path = super::search_subtitle(&file);
+            assert!(path.starts_with("D:\\") && path.contains('…') && path.contains(parent));
+            paths.push(path);
+        }
+        assert_ne!(paths[0], paths[1]);
+        file.subtitle = Some("自定义副标题".into());
+        assert_eq!(super::search_subtitle(&file), "自定义副标题");
+        file.stale = true;
+        assert_eq!(super::search_subtitle(&file), "已失效 · 自定义副标题");
+    });
 }
 
 #[gpui::test]
@@ -172,6 +243,93 @@ fn blur_hides_the_window_except_during_composition_or_when_pinned(cx: &mut TestA
 }
 
 #[gpui::test]
+fn toggle_raises_an_inactive_pinned_window_then_hides_it_once_active(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let pin = cx.debug_bounds("pin-window").unwrap().center();
+    cx.simulate_click(pin, Default::default());
+    cx.deactivate_window();
+    assert!(launcher.read_with(cx, |view, _| view.is_visible()));
+    assert!(!cx.update(|window, _| window.is_window_active()));
+    let toggle = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            launcher.update(cx, |view, cx| {
+                crate::handle_launcher_event(crate::ShellEvent::Toggle, view, window, cx);
+            });
+        });
+        cx.run_until_parked();
+    };
+    toggle(cx);
+    assert!(launcher.read_with(cx, |view, _| view.is_visible()));
+    assert!(cx.update(|window, _| window.is_window_active()));
+    cx.simulate_input("note");
+    launcher.read_with(cx, |view, cx| {
+        assert_eq!(view.search_input.read(cx).text(), "note")
+    });
+    toggle(cx);
+    assert!(!launcher.read_with(cx, |view, _| view.is_visible()));
+    toggle(cx);
+    assert!(launcher.read_with(cx, |view, _| view.is_visible()));
+}
+
+#[gpui::test]
+fn clipboard_history_click_copies_and_requests_manual_paste(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    let service = launcher.read_with(cx, |view, _| view.service.clone());
+    let policy = dotools_protocol::ClipboardPolicy {
+        enabled: true,
+        min_free_disk_bytes: 0,
+        ..Default::default()
+    };
+    service
+        .storage
+        .record_text_clipboard(&policy, "a copied note", None)
+        .unwrap()
+        .unwrap();
+    let tab = cx.debug_bounds("tab-clipboard").unwrap().center();
+    cx.simulate_click(tab, Default::default());
+    let row = cx.debug_bounds("cb-copy-0").unwrap().center();
+    cx.simulate_click(row, Default::default());
+    assert_eq!(
+        service.clipboard.read_text().unwrap().as_deref(),
+        Some("a copied note")
+    );
+    launcher.read_with(cx, |view, _| {
+        let message = view.state.status_message.as_deref().unwrap();
+        assert!(
+            message.contains("已复制") && message.contains("手动粘贴"),
+            "{message}"
+        );
+    });
+}
+
+#[test]
+fn a_matching_foreground_window_does_not_authorize_synthetic_input() {
+    use dotools_platform::PasteOutcome;
+    let clipboard = MemoryClipboard::default();
+    let mut target = clipboard.capture_foreground_window().unwrap();
+    assert_eq!(
+        clipboard.verify_and_paste("note", Some(&target)).unwrap(),
+        PasteOutcome::CopiedOnlyManualPasteRequired
+    );
+    assert_eq!(clipboard.read_text().unwrap().as_deref(), Some("note"));
+    target.pid += 1;
+    for expected in [Some(&target), None] {
+        assert_eq!(
+            clipboard
+                .verify_and_paste("another note", expected)
+                .unwrap(),
+            PasteOutcome::CopiedOnlyTargetChangedOrUnavailable
+        );
+        assert_eq!(
+            clipboard.read_text().unwrap().as_deref(),
+            Some("another note")
+        );
+    }
+}
+
+#[gpui::test]
 fn pinned_success_and_failed_activation_keep_the_window_open(cx: &mut TestAppContext) {
     let (launcher, cx) = setup(cx);
     launcher.read_with(cx, |view, _| {
@@ -213,4 +371,192 @@ fn pinned_success_and_failed_activation_keep_the_window_open(cx: &mut TestAppCon
             .is_some_and(|s| s.starts_with("执行失败"))
     });
     assert!(launcher.read_with(cx, |view, _| view.is_visible()));
+}
+
+fn reopen_after_long_hide(view: &Entity<LauncherWindow>, cx: &mut VisualTestContext) {
+    view.update(cx, |v, cx| {
+        v.on_window_hidden(cx);
+        // The lifecycle uses std::time::Instant, independent of GPUI's test clock.
+        v.state
+            .on_hide(std::time::Instant::now() - Duration::from_secs(31));
+        v.tick_lifecycle(cx);
+        assert_eq!(v.state.lifecycle, LifecycleTier::LongHidden);
+        assert!(v.clipboard_items.is_empty() && v.reminders.is_empty() && v.diagnostics.is_none());
+    });
+    cx.update(|window, app| view.update(app, |v, cx| v.on_window_shown(window, cx)));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn long_hide_restores_filtered_clipboard(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    view.update(cx, |v, cx| {
+        let policy = dotools_protocol::ClipboardPolicy {
+            enabled: true,
+            min_free_disk_bytes: 0,
+            ..Default::default()
+        };
+        for text in ["alpha", "beta"] {
+            v.service
+                .storage
+                .record_text_clipboard(&policy, text, None)
+                .unwrap();
+        }
+        v.switch_view(LauncherView::Clipboard, cx);
+    });
+    cx.simulate_input("beta");
+    assert_eq!(view.read_with(cx, |v, _| v.clipboard_items.len()), 1);
+    reopen_after_long_hide(&view, cx);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.clipboard_items.len(), 1);
+        assert_eq!(v.clipboard_items[0].text_content.as_deref(), Some("beta"));
+    });
+}
+
+#[gpui::test]
+async fn long_hide_reloads_reminders(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let service = view.read_with(cx, |v, _| v.service.clone());
+    service
+        .reminders
+        .create_reminder(
+            None,
+            "Resume".into(),
+            None,
+            dotools_protocol::ScheduleSpec::RelativeSeconds { delay_seconds: 600 },
+            None,
+        )
+        .await
+        .unwrap();
+    view.update(cx, |v, cx| v.switch_view(LauncherView::Reminders, cx));
+    wait_for(&view, cx, |v| v.reminders.len() == 1);
+    reopen_after_long_hide(&view, cx);
+    wait_for(&view, cx, |v| v.reminders.len() == 1);
+}
+
+#[gpui::test]
+fn long_hide_reloads_diagnostics(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    view.update(cx, |v, cx| v.switch_view(LauncherView::Diagnostics, cx));
+    wait_for(&view, cx, |v| v.diagnostics.is_some());
+    reopen_after_long_hide(&view, cx);
+    wait_for(&view, cx, |v| v.diagnostics.is_some());
+}
+
+#[gpui::test]
+fn hotkey_conflict_offers_a_replacement_in_diagnostics(cx: &mut TestAppContext) {
+    use crate::tray::{DEFAULT_HOTKEY, HOTKEY_SETTING, HostShellHandles, HotkeyRegistrar};
+    use global_hotkey::hotkey::HotKey;
+    struct Conflict;
+    impl HotkeyRegistrar for Conflict {
+        fn register(&self, key: HotKey) -> bool {
+            key != DEFAULT_HOTKEY.parse().unwrap()
+        }
+        fn unregister(&self, _: HotKey) -> bool {
+            true
+        }
+    }
+    let shell = HostShellHandles::with_registrar(Some(Box::new(Conflict)), DEFAULT_HOTKEY);
+    assert!(!shell.open_label().contains("Alt+Space"));
+    cx.set_global(crate::ShellGlobal(shell));
+    let (view, cx) = setup(cx);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.view),
+        LauncherView::Diagnostics
+    );
+    wait_for(&view, cx, |v| v.diagnostics.is_some());
+    let notices = cx.delivered_system_notifications();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].tag, super::HOTKEY_NOTIFICATION_TAG);
+    view.update(cx, |view, cx| {
+        view.switch_view(LauncherView::Search, cx);
+        view.on_window_hidden(cx);
+    });
+    cx.simulate_system_notification_response(gpui::SystemNotificationResponse {
+        tag: notices[0].tag.clone(),
+        action_id: None,
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.view),
+        LauncherView::Diagnostics
+    );
+    cx.simulate_input("Ctrl+Shift+K");
+    let save = cx.debug_bounds("hotkey-save").unwrap().center();
+    cx.simulate_click(save, Default::default());
+    wait_for(&view, cx, |v| {
+        v.diagnostics.as_ref().is_some_and(|d| d.hotkey_registered)
+    });
+    let saved = view.read_with(cx, |v, _| {
+        v.service
+            .storage
+            .get_host_setting(HOTKEY_SETTING)
+            .unwrap()
+            .unwrap()
+    });
+    let mut restarted = HostShellHandles::with_registrar(Some(Box::new(Conflict)), &saved);
+    assert_eq!(restarted.open_label(), "打开 DoTools (Ctrl+Shift+K)");
+    assert!(restarted.change_hotkey("K", |_| true).is_err());
+    assert!(restarted.change_hotkey("Ctrl+J", |_| false).is_err());
+    assert_eq!(restarted.open_label(), "打开 DoTools (Ctrl+Shift+K)");
+    let reset = cx.debug_bounds("hotkey-reset").unwrap().center();
+    cx.simulate_click(reset, Default::default());
+    cx.read(|app| {
+        assert_eq!(
+            app.global::<crate::ShellGlobal>().0.open_label(),
+            "打开 DoTools (Ctrl+Shift+K)"
+        )
+    });
+    assert_eq!(
+        view.read_with(cx, |v, _| v
+            .service
+            .storage
+            .get_host_setting(HOTKEY_SETTING)
+            .unwrap()
+            .unwrap()),
+        saved
+    );
+}
+
+#[gpui::test]
+fn first_reminder_offers_login_startup_without_enabling_it(cx: &mut TestAppContext) {
+    use crate::login::{LoginItem, LoginState};
+    use std::{cell::Cell, rc::Rc};
+    struct FakeLogin(Rc<Cell<bool>>);
+    impl LoginItem for FakeLogin {
+        fn state(&self) -> LoginState {
+            if self.0.get() {
+                LoginState::Registered
+            } else {
+                LoginState::Disabled
+            }
+        }
+        fn set_enabled(&self, enabled: bool) -> Result<(), &'static str> {
+            self.0.set(enabled);
+            Ok(())
+        }
+    }
+    let enabled = Rc::new(Cell::new(false));
+    cx.set_global(crate::LoginGlobal(Box::new(FakeLogin(enabled.clone()))));
+    let (view, cx) = setup(cx);
+    view.update(cx, |v, cx| v.switch_view(LauncherView::Reminders, cx));
+    cx.run_until_parked();
+    let create = cx.debug_bounds("rem-quick-add").unwrap().center();
+    cx.simulate_click(create, Default::default());
+    wait_for(&view, cx, |v| !v.reminders.is_empty());
+    assert!(cx.debug_bounds("login-enable").is_some());
+    assert!(!enabled.get());
+    let later = cx.debug_bounds("login-later").unwrap().center();
+    cx.simulate_click(later, Default::default());
+    assert!(!enabled.get());
+    view.update(cx, |v, cx| v.switch_view(LauncherView::Diagnostics, cx));
+    cx.run_until_parked();
+    let toggle = cx.debug_bounds("toggle-login").unwrap().center();
+    cx.simulate_click(toggle, Default::default());
+    assert!(enabled.get());
+    cx.simulate_click(toggle, Default::default());
+    assert!(!enabled.get());
+    view.update(cx, |v, cx| v.switch_view(LauncherView::Reminders, cx));
+    wait_for(&view, cx, |v| !v.reminders.is_empty());
+    assert!(cx.debug_bounds("login-enable").is_none());
 }

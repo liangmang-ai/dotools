@@ -22,6 +22,7 @@ struct Entry {
     item: SearchItem,
     title: Terms,
     aliases: Vec<(String, Terms)>,
+    user_keywords: Vec<String>,
     prefixes: Vec<String>,
     registered: bool,
     pin_order: Option<i64>,
@@ -34,6 +35,7 @@ impl Entry {
             title: Terms::new(&item.title),
             item,
             aliases: Vec::new(),
+            user_keywords: Vec::new(),
             prefixes: Vec::new(),
             registered: false,
             pin_order: None,
@@ -50,25 +52,7 @@ impl Entry {
                     .map(|(_, used, _)| (1, used.timestamp_micros())),
             };
         }
-        let exact = self.aliases.iter().any(|(key, _)| *key == query.text);
-        let prefix = self.prefixes.iter().any(|key| {
-            query
-                .text
-                .strip_prefix(key)
-                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
-        });
-        let mut best = query.score(&self.title);
-        for (_, alias) in &self.aliases {
-            best = best.max(query.score(alias));
-        }
-        let group = if exact {
-            3
-        } else if prefix {
-            2
-        } else {
-            1
-        };
-        let relevance = if group > 1 { 0 } else { best? };
+        let (group, relevance) = self.match_rank(query)?;
         let frecency = self.history.map_or(0, |(count, used, _)| {
             let hours = (now - used).num_hours().max(0) as f64;
             ((24.0 + 14.0 * (count as f64).ln_1p()) / (1.0 + hours / 168.0)) as i64
@@ -86,26 +70,36 @@ impl Entry {
         if !self.registered || query.text.is_empty() {
             return None;
         }
-        let exact = self.aliases.iter().any(|(key, _)| *key == query.text);
-        let prefix = self.prefixes.iter().any(|key| {
+        self.match_rank(query)
+    }
+
+    fn match_rank(&self, query: &mut Query) -> Option<Rank> {
+        if self.user_keywords.contains(&query.text) {
+            return Some((5, 0));
+        }
+        if self.aliases.iter().any(|(key, _)| *key == query.text) {
+            return Some((
+                if self.item.kind == ItemKind::Application {
+                    4
+                } else {
+                    3
+                },
+                0,
+            ));
+        }
+        if self.prefixes.iter().any(|key| {
             query
                 .text
                 .strip_prefix(key)
                 .is_some_and(|rest| rest.starts_with(char::is_whitespace))
-        });
+        }) {
+            return Some((2, 0));
+        }
         let mut best = query.score(&self.title);
         for (_, alias) in &self.aliases {
             best = best.max(query.score(alias));
         }
-        let group = if exact {
-            3
-        } else if prefix {
-            2
-        } else {
-            1
-        };
-        let relevance = if group > 1 { 0 } else { best? };
-        Some((group, relevance))
+        Some((1, best?))
     }
 
     fn render_without_history(&self, query: &str) -> SearchItem {
@@ -158,6 +152,10 @@ impl SearchIndex {
             .filter(|s| !s.trim().is_empty())
             .map(|s| (s.trim().to_lowercase(), Terms::new(s.trim())))
             .collect();
+        self.insert_registered(entry);
+    }
+
+    fn insert_registered(&mut self, mut entry: Entry) {
         if let Some(old) = self.catalog.get(&entry.item.id) {
             entry.history = old.history;
             entry.pin_order = old.pin_order;
@@ -166,6 +164,24 @@ impl SearchIndex {
             entry.pin_order.get_or_insert(0);
         }
         self.catalog.insert(entry.item.id.clone(), entry);
+    }
+
+    /// Replace only the discovered applications. Preserve recent/pinned
+    /// references to unavailable apps, but show them as stale.
+    pub fn replace_apps(&mut self, snapshot: Self) {
+        for entry in self.catalog.values_mut() {
+            if entry.item.kind == ItemKind::Application {
+                entry.registered = false;
+                entry.item.stale = true;
+                entry.aliases.clear();
+            }
+        }
+        for entry in snapshot.catalog.into_values() {
+            if entry.item.kind == ItemKind::Application && entry.registered {
+                self.insert_registered(entry);
+            }
+        }
+        self.prune();
     }
 
     pub fn index_app(&mut self, app: &DiscoveredApp) -> ItemId {
@@ -188,6 +204,11 @@ impl SearchIndex {
 
     /// Only call with a verified active manifest. Drafts never enter the catalog.
     pub fn index_plugin(&mut self, m: &PluginManifest) -> ItemId {
+        self.index_plugin_with_origin(m, PluginOrigin::Community)
+    }
+
+    /// Origin must come from the host's active record, never manifest metadata.
+    pub fn index_plugin_with_origin(&mut self, m: &PluginManifest, origin: PluginOrigin) -> ItemId {
         let id = ItemId::new(format!("plugin:{}", m.id));
         let kind = match m.kind {
             PluginKind::Shortcut => ItemKind::Shortcut,
@@ -206,9 +227,15 @@ impl SearchIndex {
         item.icon = m.icon.clone();
         let mut aliases = Vec::new();
         let mut prefixes = Vec::new();
+        let mut user_keywords = Vec::new();
         for trigger in &m.triggers {
             match trigger {
-                TriggerSpec::Keyword { keywords } => aliases.extend(keywords.iter().cloned()),
+                TriggerSpec::Keyword { keywords } => {
+                    aliases.extend(keywords.iter().cloned());
+                    if origin == PluginOrigin::UserManual {
+                        user_keywords.extend(keywords.iter().map(|s| s.trim().to_lowercase()));
+                    }
+                }
                 TriggerSpec::Prefix { keywords, .. } => {
                     aliases.extend(keywords.iter().cloned());
                     prefixes.extend(keywords.iter().map(|s| s.trim().to_lowercase()));
@@ -222,7 +249,9 @@ impl SearchIndex {
             }
         }
         self.upsert(item, &aliases);
-        self.catalog.get_mut(&id).expect("indexed plugin").prefixes = prefixes;
+        let entry = self.catalog.get_mut(&id).expect("indexed plugin");
+        entry.prefixes = prefixes;
+        entry.user_keywords = user_keywords;
         id
     }
 
@@ -232,6 +261,7 @@ impl SearchIndex {
             entry.item.stale = true;
             entry.aliases.clear();
             entry.prefixes.clear();
+            entry.user_keywords.clear();
             self.prune();
         }
     }
@@ -246,6 +276,7 @@ impl SearchIndex {
                 entry.registered = false;
                 entry.aliases.clear();
                 entry.prefixes.clear();
+                entry.user_keywords.clear();
             }
         }
         self.prune();
@@ -377,7 +408,7 @@ impl SearchIndex {
             }
         }
         let mut files = Vec::new();
-        for (path, (terms, is_dir)) in &self.files.hot {
+        for (path, (terms, is_dir)) in self.files.hot.iter() {
             if let Some(score) = query.score(terms)
                 && !paths.contains(path.as_path())
             {
@@ -418,7 +449,7 @@ impl SearchIndex {
         if !query.text.is_empty() {
             // Rank borrowed filenames, then allocate UI models for only the top K.
             let mut files = Vec::new();
-            for (path, (terms, is_dir)) in &self.files.hot {
+            for (path, (terms, is_dir)) in self.files.hot.iter() {
                 if let Some(score) = query.score(terms)
                     && !paths.contains(path.as_path())
                 {

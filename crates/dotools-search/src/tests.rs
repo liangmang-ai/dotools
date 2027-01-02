@@ -66,6 +66,78 @@ fn s04_chinese_pinyin_initials_resolve_distinct_launch_targets() {
 }
 
 #[test]
+fn multiword_queries_require_every_word_across_chinese_pinyin_and_initials() {
+    let mut index = SearchIndex::default();
+    index.upsert(file_item(Path::new("项目预算明细.xlsx"), false), &[]);
+    index.upsert(file_item(Path::new("项目清单.xlsx"), false), &[]);
+    index.index_app(&DiscoveredApp {
+        app_id: "vscode".into(),
+        name: "Visual Studio Code".into(),
+        localized_name: None,
+        path: "/apps/Code.app".into(),
+        icon: None,
+    });
+    for query in [
+        "项目 预算",
+        "xiangmu yusuan",
+        "xm ys",
+        "项目ys",
+        "xm预算",
+        "预算\t  xiangmu",
+        "xm　预算 mingxi",
+        "ys 项目 xlsx",
+    ] {
+        let hits = index.search(query, 5);
+        assert_eq!(hits.len(), 1, "{query}");
+        assert_eq!(hits[0].title, "项目预算明细.xlsx");
+        assert_eq!(index.search_without_history(query, 5), hits);
+    }
+    assert!(index.search("项目 absent", 5).is_empty());
+    assert_eq!(
+        index.search("code VISUAL", 1)[0].title,
+        "Visual Studio Code"
+    );
+}
+
+#[test]
+fn only_manual_keyword_triggers_can_outrank_exact_application_names() {
+    let mut index = SearchIndex::default();
+    index.index_app(&DiscoveredApp {
+        app_id: "app:notes".into(),
+        name: "Notes".into(),
+        localized_name: Some("笔记本".into()),
+        path: "/apps/Notes.app".into(),
+        icon: None,
+    });
+    let shortcut = parse_strict_plugin_str(r#"{
+        "schema_version":1,"api_version":1,"version":"1","id":"team-notes","name":"团队笔记",
+        "runtime":"declarative","kind":"shortcut",
+        "triggers":[{"type":"keyword","keywords":["notes"]},{"type":"prefix","keywords":["笔记本"]}],
+        "metadata":{"aliases":"备忘录","origin":"user_manual"},
+        "action":{"type":"open_url","url":"https://example.com"},
+        "permissions":[{"kind":"open_url","schemes":["https"]}]}"#).unwrap();
+    for origin in [
+        PluginOrigin::UserManual,
+        PluginOrigin::AiCreated,
+        PluginOrigin::Community,
+    ] {
+        index.index_plugin_with_origin(&shortcut, origin);
+        let item = index.search("团队笔记", 1).pop().unwrap();
+        index.set_pinned(&item, Some(0));
+        index.record_execution(&item, ExecutionOutcome::Succeeded, false);
+        for q in ["notes", "笔记本", "备忘录"] {
+            let expected = if origin == PluginOrigin::UserManual && q == "notes" {
+                ItemKind::Shortcut
+            } else {
+                ItemKind::Application
+            };
+            assert_eq!(index.search(q, 1)[0].kind, expected, "{origin:?} {q}");
+            assert_eq!(index.search_without_history(q, 1)[0].kind, expected);
+        }
+    }
+}
+
+#[test]
 fn shortcuts_aliases_prefixes_win_over_pins_and_frecency() {
     let mut index = SearchIndex::default();
     let mut m = parse_strict_plugin_str(r#"{
@@ -379,7 +451,7 @@ fn ten_thousand_filenames_recall_and_latency_sample() {
     let mut index = SearchIndex::default();
     for i in 0..10_000 {
         let title = format!("项目预算明细-{i:05}.xlsx");
-        index.files.hot.insert(
+        Arc::make_mut(&mut index.files.hot).insert(
             PathBuf::from(&title),
             (crate::matching::Terms::new(&title), false),
         );

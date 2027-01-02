@@ -13,10 +13,12 @@ echo "MCP dependency boundary OK"
 
 python=python3
 if ! command -v "$python" >/dev/null; then python=python; fi
+"$python" -m unittest scripts/test_readme_matrix.py
 "$python" - <<'PY'
 import json
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -37,6 +39,7 @@ bins = {
     if msg["reason"] == "compiler-artifact" and msg.get("executable")
 }
 cli, worker = bins["dotools"], bins["dotools-plugin-worker"]
+subprocess.run([sys.executable, "scripts/smoke-package.py", cli], check=True, timeout=90)
 
 examples = Path("examples/plugins")
 projects = sorted(path for path in examples.iterdir() if path.is_dir())
@@ -107,6 +110,10 @@ check(reply == view, f"Lossy SDK round trip: {reply}")
 print("Worker round-tripped all 6 SDK ItemTarget variants")
 PY
 
+# Discover the tests built for this OS. Stale mappings fail CI, while manual
+# checks and known product gaps stay visible even when the Rust suite is green.
+cargo test --workspace --locked --lib --bins --tests -- --list | "$python" scripts/check-acceptance.py
+
 notices_tmp="$(mktemp)"
 trap 'rm -f "$notices_tmp"' EXIT
 "$python" scripts/generate-third-party-notices.py \
@@ -140,3 +147,4 @@ assert gen.has_substantive_license_terms(full_mit), "full MIT license text must 
 print("Overview-only license rejection regression check OK")
 PY
 echo "Third-party notice generation OK (strict host 100% substantive coverage)"
+"$python" scripts/check-release.py

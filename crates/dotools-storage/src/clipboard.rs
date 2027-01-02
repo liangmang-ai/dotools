@@ -300,58 +300,63 @@ fn enforce_size_quota_tx(
     Ok(imgs)
 }
 
-/// Filters matching clipboard records before applying `limit`, capping queries to bound memory use.
+/// Filters matching records before limiting results to bound memory use.
 pub fn list_clipboard(
     conn: &Connection,
     query: Option<&str>,
     limit: usize,
 ) -> DomainResult<Vec<ClipboardEntry>> {
+    clipboard_rows(conn, query, 0, limit)
+}
+
+/// Page through clipboard history without loading the entire database into the UI.
+/// SQLite lower() uses the same ASCII-only case folding as the previous filter.
+pub(crate) fn clipboard_page(
+    conn: &Connection,
+    query: Option<&str>,
+    offset: usize,
+    limit: usize,
+) -> DomainResult<(Vec<ClipboardEntry>, usize)> {
+    let query = query.map(str::trim).filter(|s| !s.is_empty());
+    let total = conn
+        .query_row(
+            "SELECT count(*) FROM clipboard_items
+         WHERE ?1 IS NULL OR instr(lower(text_content), lower(?1)) > 0",
+            params![query],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(storage_err)? as usize;
+    Ok((clipboard_rows(conn, query, offset, limit)?, total))
+}
+
+fn clipboard_rows(
+    conn: &Connection,
+    query: Option<&str>,
+    offset: usize,
+    limit: usize,
+) -> DomainResult<Vec<ClipboardEntry>> {
     const MAX_CLIPBOARD_LIST_LIMIT: usize = 200;
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-    let clamped_limit = limit.min(MAX_CLIPBOARD_LIST_LIMIT);
-    let q_trimmed = query.map(str::trim).filter(|q| !q.is_empty());
-    if let Some(q) = q_trimmed {
-        let q_lower = q.to_ascii_lowercase();
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, kind, content_hash, text_content, image_rel_path,
-                        size_bytes, source_app, pinned, created_at, last_used_at
-                 FROM clipboard_items
-                 WHERE text_content IS NOT NULL
-                 ORDER BY pinned DESC, last_used_at DESC",
-            )
-            .map_err(storage_err)?;
-        let rows = stmt.query_map([], row_to_clipboard).map_err(storage_err)?;
-        let mut out = Vec::new();
-        for r in rows {
-            let entry = r.map_err(storage_err)?;
-            let matched = entry
-                .text_content
-                .as_deref()
-                .is_some_and(|t| t.to_ascii_lowercase().contains(&q_lower));
-            if matched {
-                out.push(entry);
-                if out.len() >= clamped_limit {
-                    break;
-                }
-            }
-        }
-        Ok(out)
-    } else {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, kind, content_hash, text_content, image_rel_path,
-                        size_bytes, source_app, pinned, created_at, last_used_at
-                 FROM clipboard_items ORDER BY pinned DESC, last_used_at DESC LIMIT ?1",
-            )
-            .map_err(storage_err)?;
-        let rows = stmt
-            .query_map(params![clamped_limit as i64], row_to_clipboard)
-            .map_err(storage_err)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)
-    }
+    let query = query.map(str::trim).filter(|s| !s.is_empty());
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, kind, content_hash, text_content, image_rel_path,
+                size_bytes, source_app, pinned, created_at, last_used_at
+         FROM clipboard_items
+         WHERE ?1 IS NULL OR instr(lower(text_content), lower(?1)) > 0
+         ORDER BY pinned DESC, last_used_at DESC, id ASC LIMIT ?2 OFFSET ?3",
+        )
+        .map_err(storage_err)?;
+    let rows = stmt
+        .query_map(
+            params![
+                query,
+                limit.min(MAX_CLIPBOARD_LIST_LIMIT) as i64,
+                i64::try_from(offset).unwrap_or(i64::MAX)
+            ],
+            row_to_clipboard,
+        )
+        .map_err(storage_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)
 }
 
 pub fn set_clipboard_pinned(conn: &Connection, id: &str, pinned: bool) -> DomainResult<()> {

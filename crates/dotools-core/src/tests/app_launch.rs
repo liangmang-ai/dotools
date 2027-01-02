@@ -67,6 +67,62 @@ async fn an_app_from_search_can_be_approved_and_launched_by_id() {
 }
 
 #[test]
+fn manual_keyword_beats_exact_app_name_after_reloading_active_plugins() {
+    let (service, _, _) = make_service(false);
+    service
+        .index_discovered_apps(&[DiscoveredApp {
+            app_id: "app:notes".into(),
+            name: "Notes".into(),
+            localized_name: None,
+            path: "/apps/Notes.app".into(),
+            icon: None,
+        }])
+        .unwrap();
+    service.create_local_shortcut_ui(r#"{
+        "schema_version":1,"api_version":1,"version":"1","id":"team-notes","name":"团队笔记",
+        "runtime":"declarative","kind":"shortcut","triggers":[{"type":"keyword","keywords":["notes"]}],
+        "action":{"type":"open_url","url":"https://example.com"},
+        "permissions":[{"kind":"open_url","schemes":["https"]}]}"#).unwrap();
+    let manual = service.plugins.get_plugin("team-notes").unwrap();
+    let disabled = service
+        .manage_shortcut_ui(&manual, crate::ShortcutChange::Toggle(false))
+        .unwrap();
+    service
+        .manage_shortcut_ui(&disabled, crate::ShortcutChange::Toggle(true))
+        .unwrap();
+    service.refresh_index_from_storage().unwrap();
+    for include_history in [true, false] {
+        let hits = service
+            .search_local_with_history(" NOTES ", 5, include_history)
+            .unwrap();
+        assert_eq!(hits[0].title, "团队笔记");
+        assert_eq!(hits[1].title, "Notes");
+    }
+}
+
+#[test]
+fn application_refresh_replaces_removed_apps_but_keeps_files() {
+    let (service, _, _) = make_service(false);
+    let dir = service.storage.paths().root.join("indexed");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("Budget.txt"), []).unwrap();
+    service.scan_user_directory(&dir).unwrap();
+    let app = |name: &str| DiscoveredApp {
+        app_id: format!("app:{name}"),
+        name: name.into(),
+        localized_name: None,
+        path: format!("/apps/{name}.app"),
+        icon: None,
+    };
+    service.index_discovered_apps(&[app("Notes")]).unwrap();
+    assert_eq!(service.search_local("Notes", 10).unwrap().len(), 1);
+    service.index_discovered_apps(&[app("Mail")]).unwrap();
+    assert!(service.search_local("Notes", 10).unwrap().is_empty());
+    assert_eq!(service.search_local("Mail", 10).unwrap().len(), 1);
+    assert_eq!(service.search_local("Budget", 10).unwrap().len(), 1);
+}
+
+#[test]
 fn unknown_app_never_reaches_the_approval_queue() {
     let (service, _, _) = make_service(false);
     assert!(

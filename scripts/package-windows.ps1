@@ -23,6 +23,9 @@ New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
 Copy-Item $BinMain (Join-Path $StageDir "dotools.exe")
 Copy-Item $BinWorker (Join-Path $StageDir "dotools-plugin-worker.exe")
+
+& (Join-Path $PSScriptRoot "prepare-windows-binaries.ps1") -StageDir $StageDir
+
 Copy-Item (Join-Path $RepoRoot "LICENSE") (Join-Path $StageDir "LICENSE")
 Copy-Item (Join-Path $RepoRoot "NOTICE") (Join-Path $StageDir "NOTICE")
 Copy-Item (Join-Path $RepoRoot "docs\THIRD_PARTY_LICENSES.md") (Join-Path $StageDir "THIRD_PARTY_LICENSES.md")
@@ -62,6 +65,8 @@ License & Third-Party Notices:
 "@
 Set-Content -Path (Join-Path $StageDir "README.txt") -Value $ReadmeText -Encoding utf8
 
+& $Python (Join-Path $PSScriptRoot "smoke-package.py") (Join-Path $StageDir "dotools.exe")
+if ($LASTEXITCODE -ne 0) { throw "Staged package smoke test failed." }
 $ZipPath = Join-Path $OutDir "dotools-${Version}-windows-${Arch}.zip"
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
 Compress-Archive -Path "$StageDir\*" -DestinationPath $ZipPath -CompressionLevel Optimal

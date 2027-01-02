@@ -29,6 +29,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 mod clipboard;
+mod indexing;
 
 pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
 const HOST_SETTING_MCP_READ_ONLY: &str = "mcp_read_only";
@@ -96,6 +97,7 @@ pub struct AppService {
     pub executor: WorkflowExecutor,
     pub reminders: ReminderService,
     pub search_index: Arc<RwLock<SearchIndex>>,
+    file_scanner: Mutex<()>,
     pub platform_actions: Arc<dyn PlatformActions>,
     pub platform_search: Arc<dyn PlatformSearch>,
     pub notifier: Arc<dyn NotificationBackend>,
@@ -180,6 +182,7 @@ impl AppService {
             executor,
             reminders,
             search_index,
+            file_scanner: Mutex::new(()),
             platform_actions,
             platform_search,
             notifier,
@@ -218,11 +221,11 @@ impl AppService {
                 {
                     continue;
                 }
-                manifests.push(manifest);
+                manifests.push((manifest, rec.origin));
             }
         }
         let active_ids: std::collections::HashSet<_> =
-            manifests.iter().map(|p| p.id.as_str()).collect();
+            manifests.iter().map(|(p, _)| p.id.as_str()).collect();
 
         let keep_target = |kind: ItemKind, target: &ItemTarget| -> bool {
             let is_plugin_item = matches!(
@@ -247,22 +250,24 @@ impl AppService {
         idx.clear_plugins();
         idx.set_recent(&history, &pins);
 
-        for manifest in manifests {
-            idx.index_plugin(&manifest);
+        for (manifest, origin) in manifests {
+            idx.index_plugin_with_origin(&manifest, origin);
         }
         Ok(())
     }
 
     /// Indexes discovered OS applications into Tier-1 search index (run off UI thread).
     pub fn index_discovered_apps(&self, apps: &[DiscoveredApp]) -> DomainResult<usize> {
+        let mut snapshot = SearchIndex::default();
+        for app in apps {
+            snapshot.index_app(app);
+        }
         self.plugins.app_catalog().replace(apps)?;
         let mut idx = self
             .search_index
             .write()
             .map_err(|_| DomainError::new(ErrorCode::Internal, "search index lock poisoned"))?;
-        for app in apps {
-            idx.index_app(app);
-        }
+        idx.replace_apps(snapshot);
         drop(idx);
         self.refresh_index_from_storage()?;
         if let Ok(mut cnt) = self.indexed_apps_count.write() {
@@ -280,20 +285,6 @@ impl AppService {
         self.plugins
             .disable_created_shortcut_internal(id, revision)?;
         self.refresh_index_from_storage()
-    }
-
-    pub fn scan_user_directory(&self, dir: &Path) -> DomainResult<usize> {
-        let mut idx = self
-            .search_index
-            .write()
-            .map_err(|_| DomainError::new(ErrorCode::Internal, "search index lock poisoned"))?;
-        let report = idx.scan_directory(dir).map_err(|e| {
-            DomainError::new(
-                ErrorCode::StorageError,
-                format!("directory scan failed: {e}"),
-            )
-        })?;
-        Ok(report.indexed)
     }
 
     pub fn set_hotkey_registered(&self, ok: bool) {
@@ -440,6 +431,16 @@ impl AppService {
         Ok(result)
     }
 
+    /// One bounded page of native clipboard history and the total matching count.
+    pub fn clipboard_page_ui(
+        &self,
+        query: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> DomainResult<(Vec<ClipboardEntry>, usize)> {
+        self.storage.clipboard_page(query, offset, limit)
+    }
+
     pub fn paste_clipboard_entry_safely(
         &self,
         entry: &ClipboardEntry,
@@ -483,6 +484,20 @@ impl AppService {
         Ok(op)
     }
 
+    /// Applies only an explicitly reviewed native change. Locked records and
+    /// revisions superseded since the preview are rejected by the writer.
+    pub fn manage_shortcut_ui(
+        &self,
+        reviewed: &PluginRecord,
+        change: crate::ShortcutChange,
+    ) -> DomainResult<PluginRecord> {
+        let record = self.plugins.manage_shortcut_internal(reviewed, change)?;
+        if let Err(err) = self.refresh_index_from_storage() {
+            tracing::warn!("search index refresh after shortcut management failed: {err}");
+        }
+        Ok(record)
+    }
+
     pub fn set_plugin_locked_ui(
         &self,
         plugin_id: &str,
@@ -522,7 +537,11 @@ impl AppService {
         self.storage.list_all_client_grants()
     }
 
-    fn custom_profile_data_dir(&self) -> Option<std::path::PathBuf> {
+    pub fn list_mcp_client_access_ui(&self) -> DomainResult<Vec<crate::McpClientAccess>> {
+        self.storage.list_mcp_client_access()
+    }
+
+    pub fn custom_profile_data_dir(&self) -> Option<std::path::PathBuf> {
         resolve_custom_profile_data_dir(self.storage.paths().root.as_path())
     }
 

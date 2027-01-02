@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Smoke-test the staged DoTools binary and its adjacent worker without a desktop."""
+
+import argparse
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import queue
+import subprocess
+import tempfile
+import threading
+import time
+
+
+def check(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+@contextmanager
+def supervised(command, env, stdout=subprocess.DEVNULL):
+    with subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=stdout,
+                          text=True, encoding="utf-8") as process:
+        try:
+            yield process
+        finally:
+            try:
+                process.stdin.close()
+            except BrokenPipeError:
+                pass
+            try:
+                status = process.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+                raise RuntimeError(f"{command[0]} did not exit on EOF") from None
+            check(status == 0, f"{command[0]} exited with status {status}")
+
+
+def exercise_proxy(proxy):
+    # Read asynchronously so missing protocol replies also time out on Windows.
+    responses = queue.Queue()
+
+    def read_lines():
+        for line in proxy.stdout:
+            responses.put(line)
+        responses.put(None)
+
+    reader = threading.Thread(target=read_lines, daemon=True)
+    reader.start()
+    sequence = 0
+
+    def request(method, params=None):
+        nonlocal sequence
+        sequence += 1
+        frame = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            frame.update(id=sequence, params=params)
+        proxy.stdin.write(json.dumps(frame) + "\n")
+        proxy.stdin.flush()
+        if params is None:
+            return
+        try:
+            line = responses.get(timeout=10)
+        except queue.Empty:
+            raise RuntimeError(f"{method} timed out") from None
+        check(line, f"EOF while waiting for {method}")
+        reply = json.loads(line)
+        check(reply.get("id") == sequence and "result" in reply, f"Invalid response to {method}")
+        return reply["result"]
+
+    def tool(name, **arguments):
+        result = request("tools/call", {"name": name, "arguments": arguments})
+        payload = result["structuredContent"]
+        check(not result.get("isError"), f"{name} failed with {payload.get('code')}")
+        return payload
+
+    init = request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                                  "clientInfo": {"name": "package-smoke", "version": "1"}})
+    check(init["serverInfo"]["name"] == "dotools", "Unexpected MCP server")
+    request("notifications/initialized")
+    manifest = {
+        "schema_version": 1, "api_version": 1, "id": "smoke", "name": "Smoke",
+        "runtime": "declarative", "version": "1", "kind": "shortcut",
+        "triggers": [{"type": "keyword", "keywords": ["dtsmoke"]}],
+        "action": {"type": "delay", "duration_ms": 1},
+    }
+    created = tool("create_plugin", manifest_json=json.dumps(manifest))
+    check(created["kind"] == "plugin_mutated", "Unexpected plugin creation result")
+    items = tool("search_items", query="dtsmoke")["items"]
+    check(any(item["title"] == "Smoke" for item in items), "Missing local shortcut")
+    run = tool("run_plugin", plugin_id="smoke")
+    check(run["outcome"] == "succeeded", "Delay action failed")
+
+    # Keep notifications strictly on the simulator. Never request OS delivery.
+    manifest.update(id="preview", permissions=[{"kind": "notify"}],
+                    triggers=[{"type": "keyword", "keywords": ["dtpreview"]}],
+                    action={"type": "notify", "title": "Preview", "body": "Dry run"})
+    preview = tool("test_plugin", target={"target": "candidate_json",
+                                          "manifest_json": json.dumps(manifest)})["result"]
+    check(preview["dry_run"] and preview["valid"]
+          and [s["action_type"] for s in preview["step_traces"]] == ["notify"],
+          "Missing simulated notification")
+
+
+def smoke(exe):
+    exe = exe.resolve(strict=True)
+    worker = exe.with_name("dotools-plugin-worker" + exe.suffix)
+    check(worker.is_file(), "Missing bundled plugin worker")
+    with tempfile.TemporaryDirectory(prefix="dt-smoke-") as tmp:
+        env = dict(os.environ, HOME=tmp, USERPROFILE=tmp, APPDATA=tmp, LOCALAPPDATA=tmp,
+                   DOTOOLS_DATA_DIR=tmp)
+        command = [str(exe), "--data-dir", tmp]
+        # The host must not enumerate the real Desktop via Windows Known Folders.
+        with supervised(command + ["--headless", "--no-index", "--exit-on-stdin-close"], env) as host:
+            deadline = time.monotonic() + 20
+            while True:
+                check(host.poll() is None, "Host exited during startup")
+                diag = subprocess.run(command + ["diag"], env=env, timeout=5,
+                                      capture_output=True, encoding="utf-8")
+                if diag.returncode == 0:
+                    break
+                check(time.monotonic() < deadline, "Host did not become ready")
+                time.sleep(0.1)
+            report = json.loads(diag.stdout)["report"]
+            check(report["notification_permission"] in
+                  ("not_determined", "unavailable", "denied", "granted"), "Invalid permission")
+            with supervised(command + ["mcp", "--client-name", "package-smoke"], env,
+                            stdout=subprocess.PIPE) as proxy:
+                exercise_proxy(proxy)
+            check(host.poll() is None, "Closing MCP stopped the host")
+
+        frame = {"jsonrpc": "2.0", "id": "smoke", "method": "render",
+                 "params": {"source": 'function main(input) { return {view:"detail", title:"OK", body:input}; }',
+                            "input": "offline"}}
+        result = subprocess.check_output([str(worker)], input=json.dumps(frame) + "\n",
+                                         env=env, encoding="utf-8", timeout=10)
+        check(json.loads(result)["result"]["body"] == "offline", "Worker did not render")
+    print("Package smoke passed (headless startup, IPC, search, delay execution, "
+          "notification dry run, worker, clean exit)")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("executable", type=Path, help="Path to the packaged dotools executable")
+    smoke(parser.parse_args().executable)

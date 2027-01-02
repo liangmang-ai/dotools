@@ -13,7 +13,7 @@
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License"></a>
   <img src="https://img.shields.io/badge/rust-Edition%202024-orange.svg" alt="Rust">
   <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows-lightgrey.svg" alt="Platforms">
-  <img src="https://img.shields.io/badge/release-v0.1.0%20Developer%20Preview-blueviolet.svg" alt="Developer Preview">
+  <img src="https://img.shields.io/badge/status-in%20development-blueviolet.svg" alt="In development">
 </p>
 
 <p align="center">
@@ -30,19 +30,13 @@ Connect any MCP-compatible assistant (Codex, Claude Desktop, Cursor) to create l
 - **Zero-Server Local First**: All shortcuts, indexes, reminders, and audit logs live strictly on your machine.
 - **Conservative Privacy Defaults**: Clipboard history is disabled by default; high-risk permissions and plugin mutations require human approval in the native UI.
 
-> **Developer Preview Notice (`v0.1.0`)**: Prebuilt archives are currently unsigned developer previews and the native launcher UI is primarily in Chinese (English UI localization is planned for M2). Automated dual-platform CI and three-target packaging pass on macOS ARM64, macOS Intel, and Windows x64; desktop feedback on clean machines is welcome.
+> **v0.1.0 is in development and has not been published.** Build from source using the steps below. The interface is primarily in Chinese. See the feature matrix for test coverage.
 
 ---
 
-## 30-Second Quick Start
+## Quick start
 
-### 1. Download or Build
-
-- **Prebuilt Unsigned Preview Archives**: Download from the [Release workflow](https://github.com/liangmang-ai/dotools/actions/workflows/release.yml) or Releases page:
-  - **macOS Apple Silicon**: `dotools-0.1.0-macos-arm64.tar.gz` (extract `DoTools.app`; on first launch allow unsigned app in macOS Privacy & Security)
-  - **macOS Intel**: `dotools-0.1.0-macos-x64.tar.gz`
-  - **Windows x64 (Portable)**: `dotools-0.1.0-windows-x64.zip` (extract anywhere, keep `dotools.exe` and `dotools-plugin-worker.exe` together, launch `dotools.exe`)
-- **Build from Source**:
+### 1. Build and launch DoTools
 
 ```bash
 git clone https://github.com/liangmang-ai/dotools.git
@@ -50,6 +44,16 @@ cd dotools
 cargo build --release --locked
 ./target/release/dotools
 ```
+
+For a temporary test build, sign in to GitHub, open a successful [Release workflow run](https://github.com/liangmang-ai/dotools/actions/workflows/release.yml), and select your target under **Artifacts**. Artifacts expire. A workflow run can use an older commit, so check the commit before testing.
+
+Extract the outer archive. Compare the inner archive’s SHA-256 digest with its adjacent `.sha256` file using `shasum -a 256` on macOS or `Get-FileHash` on Windows. A matching checksum verifies integrity only. These builds lack Apple notarization and Windows publisher signatures.
+
+| Target | Archive | Launch |
+| --- | --- | --- |
+| macOS Apple Silicon | `dotools-0.1.0-macos-arm64.tar.gz` | Extract and open `DoTools.app` |
+| macOS Intel | `dotools-0.1.0-macos-x64.tar.gz` | Extract and open `DoTools.app` |
+| Windows x64 | `dotools-0.1.0-windows-x64.zip` | Extract both executables together and run `dotools.exe` |
 
 ### 2. First Action Without AI
 
@@ -137,15 +141,19 @@ dotools plugin pack ./my-shortcut --out ./my-shortcut.bundle.json
 
 ## Platform & Feature Matrix (`v0.1.0`)
 
-| Capability | Status | macOS | Windows | Notes |
-|---|:---:|:---:|:---:|---|
-| Native GPUI launcher, tray, event-driven hotkey & CJK IME | Available | Verified | CI builds; desktop feedback welcome | Win32 `ShowWindow` hide/restore on Windows |
-| App & Desktop file search, recent history & instant calculator | Available | ✅ | ✅ | Spotlight / Windows Search bridges planned in M2 |
-| Local authoritative MCP (`4 Resources + 24 Tools`) | Available | ✅ | ✅ | 11 portable MCP tests run on both OSes |
-| L1 shortcuts, declarative workflows & native approval UI | Available | ✅ | ✅ | Zero-side-effect `test_plugin` + immutable snapshots |
-| Local reminders (`jiff` IANA TZDB/DST) | Available | ✅ | ✅ | Polled every 5s while host runs; OS offline schedule in M2 |
-| Clipboard history (opt-in, sensitive marker filtering) | Available | ✅ | ✅ | Source-app attribution is best-effort |
-| L2 QuickJS worker & developer CLI (`validate` / `pack`) | Experimental | ✅ | ✅ | End-to-end JS bundle install & code approval in M2 |
+**Implemented** means the code and linked automated checks exist. Check [CI runs for the exact commit](https://github.com/liangmang-ai/dotools/actions/workflows/ci.yml) for **CI pass** results on macOS and Windows. **Desktop verification** requires a record of the OS version, steps and results. Full desktop acceptance records for both platforms are still pending.
+
+| Capability | Implementation | Automated checks | Limits and desktop checks for macOS and Windows |
+|---|---|---|---|
+| GPUI launcher, tray, hotkey and CJK input | Implemented | [Keyboard navigation and hotkey conflicts](./crates/dotools-ui/src/launcher/window_tests.rs) · [Caret and paste](./crates/dotools-ui/src/launcher/editor_tests.rs) | Headless tests simulate input. Global hotkeys, window focus and IME candidate placement need desktop checks. |
+| App and file search, history and calculator | Implemented | [Localized names, pinyin and history](./crates/dotools-search/src/tests.rs) · [Instant calculations](./crates/dotools-core/src/lib.rs) | Check localized app names from Finder and Windows Shell on each OS. File coverage depends on indexed folders. |
+| Local MCP (4 Resources + 24 Tools) and `--auto-wake` | Implemented | [Tool routing, `get_plugin_schema` and auto-wake](./crates/dotools-mcp/src/tests.rs) | MCP clients vary in how they expose tools and resources. |
+| MCP client permissions | Implemented | [Per-client grants and revocation](./crates/dotools-ui/src/launcher/mcp_tests.rs) | Clipboard reads and writes require separate grants. Clients supply their own display names. |
+| L1 multi-step workflows | Implemented | [Notification permissions and submission](./crates/dotools-plugin/src/tests/execution.rs) · [Running app policies](./crates/dotools-core/src/tests/app_launch.rs) | Tests use platform substitutes. Notification delivery and foreground focus depend on OS permissions and window policies. |
+| Shortcut management and native approvals | Implemented | [Approval previews](./crates/dotools-ui/src/launcher/approval_tests.rs) · [Lock, delete and restore](./crates/dotools-ui/src/launcher/management_tests.rs) | Opening approvals from the tray and system notifications needs desktop verification. |
+| Local reminders | Implemented | [Time zones, restart recovery and retries](./crates/dotools-core/src/reminders/tests.rs) | Timely delivery requires a running host. Reminders cannot fire while DoTools or the computer is off. |
+| Clipboard history | Implemented | [Capture, retention and restarts](./crates/dotools-core/src/tests/clipboard.rs) | Opt-in. Source identification and sensitive markers depend on the OS and originating app. |
+| L2 QuickJS developer tools | Experimental | [Validation and packaging](./crates/dotools-cli/src/tests.rs) · [Standalone worker example](./scripts/ci-check.sh) | Host-side JS package installation, code approval and execution remain disabled. |
 
 ---
 

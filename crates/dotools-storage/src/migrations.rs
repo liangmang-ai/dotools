@@ -4,8 +4,20 @@ use dotools_protocol::{DomainError, DomainResult, ErrorCode};
 use rusqlite::Connection;
 
 // Append only. Release versions start at 1 and cannot have gaps.
-const MIGRATIONS: &[(i64, &str)] = &[(1, MIGRATION_V1), (2, MIGRATION_V2), (3, MIGRATION_V3)];
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, MIGRATION_V1),
+    (2, MIGRATION_V2),
+    (3, MIGRATION_V3),
+    (4, MIGRATION_V4),
+];
 pub const LATEST_DB_VERSION: i64 = MIGRATIONS.len() as i64;
+
+// A legacy record has no verified connection time or recoverable display label.
+// Its next handshake fills just these two nullable columns.
+const MIGRATION_V4: &str = r#"
+ALTER TABLE mcp_clients ADD COLUMN display_label TEXT;
+ALTER TABLE mcp_clients ADD COLUMN last_seen_at TEXT;
+"#;
 
 // Keep the original RFC3339 timestamp for sub-millisecond precision. Earlier
 // versions always wrote UTC with 0, 3, 6 or 9 fractional digits. Parse seconds
@@ -155,6 +167,42 @@ mod tests {
             assert_eq!(files.len(), 1);
             let backup = Connection::open(files[0].as_ref().unwrap().path()).unwrap();
             assert_eq!(inspect(&backup), (1, "Notes".into()));
+        });
+    }
+
+    #[test]
+    fn upgrades_v3_keeping_grants_without_inventing_a_client_label() {
+        with_v1(|db, paths| {
+            migrate(db, paths, &MIGRATIONS[..3]).unwrap();
+            let mut granted = dotools_protocol::ClientPrivacyGrants::conservative_default("old");
+            granted.allow_history_read = true;
+            crate::operations::save_client_grants(db, &granted).unwrap();
+            run_migrations(db, paths).unwrap();
+            let metadata: (Option<String>, Option<String>) = db
+                .query_row(
+                    "SELECT display_label, last_seen_at FROM mcp_clients WHERE client_id='old'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(metadata, (None, None));
+            assert_eq!(
+                crate::operations::get_or_create_client_grants(db, "old").unwrap(),
+                granted
+            );
+            crate::operations::record_mcp_connection(db, "old", "codex").unwrap();
+            let list = crate::operations::list_mcp_client_access(db).unwrap();
+            assert_eq!(list[0].grants, granted);
+            assert_eq!(list[0].display_label.as_deref(), Some("codex"));
+            assert!(list[0].last_seen_at.is_some());
+
+            // Never pair a name with a different ID if the stored record is damaged.
+            db.execute(
+                "UPDATE mcp_clients SET client_id='other' WHERE client_id='old'",
+                [],
+            )
+            .unwrap();
+            assert!(crate::operations::list_mcp_client_access(db).is_err());
         });
     }
 

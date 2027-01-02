@@ -12,7 +12,7 @@ mod workflow;
 
 pub use actions::{ActionSink, MockActionSink, PlatformActionSink, RunningAppControl};
 pub use catalog::AppCatalog;
-pub use manager::{ApprovalPreview, MutationContext, PluginManager};
+pub use manager::{ApprovalPreview, MutationContext, PluginManager, ShortcutChange};
 pub use policy::TriggerBindings;
 pub use workflow::{ExecutionReport, StepResult, StepTrace, WorkflowExecutor};
 

@@ -37,6 +37,9 @@ pub async fn serve_local_ipc(
         reminder_creates: Mutex::new(()),
     });
     let slots = Arc::new(Semaphore::new(CONNECTION_LIMIT));
+    // Cancelling the listener must also disconnect its clients. Reap finished
+    // sessions as new peers arrive so a long-running host stays bounded.
+    let mut sessions = tokio::task::JoinSet::new();
     loop {
         let (stream, peer) = match listener.accept().await {
             // A failed credential check rejects this peer, not the listener.
@@ -46,7 +49,12 @@ pub async fn serve_local_ipc(
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             continue;
         };
-        tokio::spawn(handle_connection(
+        while let Some(result) = sessions.try_join_next() {
+            if let Err(error) = result {
+                tracing::warn!("IPC session task failed: {error}");
+            }
+        }
+        sessions.spawn(handle_connection(
             host.clone(),
             stream,
             peer,
@@ -59,7 +67,7 @@ fn identify(
     peer: &VerifiedPeerIdentity,
     req: JsonRpcRequest,
     safe_mode: bool,
-) -> DomainResult<HelloReply> {
+) -> DomainResult<(HelloReply, String)> {
     let IpcParams::Hello(hello) = req.params else {
         return Err(DomainError::new(
             ErrorCode::ProtocolMismatch,
@@ -93,12 +101,15 @@ fn identify(
     // Keep the existing stable grant namespace across reconnects. The label
     // distinguishes configured clients but is not an OS-authenticated credential.
     let fingerprint = sha256_hex(format!("{}::{label}", peer.os_uid_or_sid).as_bytes());
-    Ok(HelloReply {
-        protocol_version: IPC_PROTOCOL_VERSION,
-        host_version: HOST_VERSION.to_string(),
-        assigned_client_id: format!("mcp-{}", &fingerprint[..16]),
-        safe_mode,
-    })
+    Ok((
+        HelloReply {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            host_version: HOST_VERSION.to_string(),
+            assigned_client_id: format!("mcp-{}", &fingerprint[..16]),
+            safe_mode,
+        },
+        label.to_owned(),
+    ))
 }
 
 async fn write_frame(
@@ -133,7 +144,7 @@ async fn handle_connection(
         return Ok(());
     };
     let id = first.id.clone();
-    let hello = match identify(&peer, first, host.service.safe_mode) {
+    let (hello, label) = match identify(&peer, first, host.service.safe_mode) {
         Ok(hello) => hello,
         Err(e) => return write_frame(&mut w, JsonRpcResponse::err(id, e)).await,
     };
@@ -142,7 +153,7 @@ async fn handle_connection(
     if host
         .service
         .storage
-        .get_or_create_client_grants(&cid)
+        .record_mcp_connection(&cid, &label)
         .is_err()
     {
         return write_frame(
@@ -715,8 +726,8 @@ mod tests {
             },
         )
     }
-    async fn exchange(
-        io: &mut BufReader<DuplexStream>,
+    async fn exchange<T: AsyncRead + AsyncWrite + Unpin>(
+        io: &mut BufReader<T>,
         req: JsonRpcRequest,
     ) -> DomainResult<IpcResult> {
         write_jsonrpc_request(io.get_mut(), &req).await.unwrap();
@@ -730,6 +741,92 @@ mod tests {
                 Err(error.data)
             }
         }
+    }
+
+    #[tokio::test]
+    async fn real_listener_rejects_bad_hello_serves_concurrent_peers_and_restarts() {
+        use dotools_platform::transport::connect_local_ipc;
+        use tokio::io::AsyncReadExt;
+        let fixture = Fixture::new();
+        let service = &fixture.0.service;
+        let root = &service.storage.paths().root;
+        let hello = || hello("real-client", std::process::id(), IPC_PROTOCOL_VERSION);
+        timeout(Duration::from_secs(10), async {
+            for _ in 0..2 {
+                let listener = LocalIpcListener::bind(root).unwrap();
+                let server = tokio::spawn(serve_local_ipc(service.clone(), listener));
+                let connect = || async { BufReader::new(connect_local_ipc(root).await.unwrap()) };
+                let ping = || JsonRpcRequest::command(meta(), IpcCommand::Ping);
+                assert_eq!(
+                    exchange(&mut connect().await, ping())
+                        .await
+                        .unwrap_err()
+                        .code,
+                    ErrorCode::ProtocolMismatch
+                );
+                let mut first = connect().await;
+                let result = exchange(&mut first, hello()).await.unwrap();
+                assert!(matches!(result, IpcResult::Hello(_)));
+                // A connected but idle client must not block another session.
+                let mut second = connect().await;
+                assert_eq!(exchange(&mut second, hello()).await.unwrap(), result);
+                for io in [&mut first, &mut second] {
+                    let IpcResult::Payload(payload) = exchange(io, ping()).await.unwrap() else {
+                        panic!()
+                    };
+                    assert!(matches!(*payload, IpcPayload::Pong { .. }));
+                }
+                drop(second);
+                server.abort();
+                assert!(server.await.unwrap_err().is_cancelled());
+                // No stale connection may keep the old host alive after shutdown.
+                let closed = timeout(Duration::from_secs(1), first.read_u8()).await;
+                assert!(matches!(closed, Ok(Err(_))), "{closed:?}");
+                drop(first);
+            }
+        })
+        .await
+        .expect("IPC lifecycle timed out");
+    }
+
+    #[tokio::test]
+    async fn only_accepted_handshakes_update_the_matching_client_display() {
+        let f = Fixture::new();
+        let service = &f.0.service;
+        let rejected = hello("codex", 999, IPC_PROTOCOL_VERSION);
+        assert!(exchange(&mut f.connect(), rejected).await.is_err());
+        assert!(service.list_mcp_client_access_ui().unwrap().is_empty());
+
+        async fn connect(f: &Fixture, name: &str) -> String {
+            let mut io = f.connect();
+            let IpcResult::Hello(reply) = exchange(&mut io, hello(name, 23, IPC_PROTOCOL_VERSION))
+                .await
+                .unwrap()
+            else {
+                panic!()
+            };
+            exchange(&mut io, JsonRpcRequest::command(meta(), IpcCommand::Ping))
+                .await
+                .unwrap();
+            reply.assigned_client_id
+        }
+        let codex = connect(&f, " codex ").await;
+        let cursor = connect(&f, "cursor").await;
+        assert_ne!(codex, cursor);
+        service
+            .update_client_grant_field_ui(&codex, crate::ClientGrantField::HistoryRead, true)
+            .unwrap();
+        let before = chrono::Utc::now();
+        assert_eq!(connect(&f, "codex").await, codex);
+        let list = service.list_mcp_client_access_ui().unwrap();
+        assert_eq!(list.len(), 2);
+        let find = |id: &str| list.iter().find(|row| row.grants.client_id == id).unwrap();
+        assert_eq!(find(&codex).display_label.as_deref(), Some("codex"));
+        assert!(find(&codex).last_seen_at.unwrap() >= before);
+        assert!(find(&codex).grants.allow_history_read);
+        assert_eq!(find(&cursor).display_label.as_deref(), Some("cursor"));
+        assert!(find(&cursor).last_seen_at.is_some());
+        assert!(!find(&cursor).grants.allow_history_read);
     }
 
     #[tokio::test]

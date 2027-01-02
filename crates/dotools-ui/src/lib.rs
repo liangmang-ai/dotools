@@ -1,5 +1,6 @@
 pub mod input;
 pub mod launcher;
+mod login;
 pub mod state;
 pub mod tray;
 
@@ -10,6 +11,7 @@ use gpui::{AppContext, Bounds, Global, WindowBounds, WindowKind, WindowOptions, 
 use launcher::LauncherWindow;
 use state::LauncherView;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::mpsc;
@@ -22,6 +24,9 @@ pub const CRATE_NAME: &str = "dotools-ui";
 /// entire application lifecycle and are never dropped when the startup `FnOnce` returns (P0-04).
 struct ShellGlobal(#[allow(dead_code)] HostShellHandles);
 impl Global for ShellGlobal {}
+
+struct LoginGlobal(Box<dyn login::LoginItem>);
+impl Global for LoginGlobal {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShellEvent {
@@ -36,6 +41,8 @@ impl TrayMenuIds {
             Some(ShellEvent::Open(None))
         } else if id == self.approvals_id {
             Some(ShellEvent::Open(Some(LauncherView::Approvals)))
+        } else if id == self.mcp_id {
+            Some(ShellEvent::Open(Some(LauncherView::Mcp)))
         } else if id == self.diagnostics_id {
             Some(ShellEvent::Open(Some(LauncherView::Diagnostics)))
         } else if id == self.quit_id {
@@ -58,7 +65,7 @@ impl ShellEvents {
     fn start(
         hotkeys: crossbeam_channel::Receiver<GlobalHotKeyEvent>,
         menus: crossbeam_channel::Receiver<MenuEvent>,
-        hotkey_id: Option<u32>,
+        hotkey_id: Arc<AtomicU32>,
         menu_ids: Option<TrayMenuIds>,
     ) -> std::io::Result<Self> {
         let (sender, events) = mpsc::unbounded_channel();
@@ -71,7 +78,7 @@ impl ShellEvents {
                         recv(shutdown) -> _ => break,
                         recv(hotkeys) -> event => {
                             let Ok(event) = event else { break };
-                            (Some(event.id) == hotkey_id && event.state == HotKeyState::Pressed)
+                            (event.id != 0 && event.id == hotkey_id.load(Ordering::Acquire) && event.state == HotKeyState::Pressed)
                                 .then_some(ShellEvent::Toggle)
                         }
                         recv(menus) -> event => {
@@ -111,12 +118,17 @@ pub fn run_gui(
 ) -> DomainResult<()> {
     gpui_platform::application().run(move |cx| {
         // P0-04: Initialize tray & global hotkey AFTER GPUI event loop starts and store in App global
-        let shell = HostShellHandles::initialize();
-        service.set_hotkey_registered(shell.hotkey_registered);
+        let configured = service
+            .storage
+            .get_host_setting(tray::HOTKEY_SETTING)
+            .unwrap_or_default();
+        let shell =
+            HostShellHandles::initialize(configured.as_deref().unwrap_or(tray::DEFAULT_HOTKEY));
+        service.set_hotkey_registered(shell.active_name().is_some());
         let mut shell_events = match ShellEvents::start(
             GlobalHotKeyEvent::receiver().clone(),
             MenuEvent::receiver().clone(),
-            shell.toggle_hotkey_id,
+            shell.toggle_hotkey_id.clone(),
             shell.menu_ids.clone(),
         ) {
             Ok(events) => events,
@@ -127,6 +139,9 @@ pub fn run_gui(
             }
         };
         cx.set_global(ShellGlobal(shell));
+        cx.set_global(LoginGlobal(Box::new(login::NativeLoginItem {
+            profile: service.custom_profile_data_dir(),
+        })));
 
         let bounds = Bounds::centered(None, size(px(720.0), px(480.0)), cx);
         let options = WindowOptions {
@@ -165,23 +180,8 @@ pub fn run_gui(
                     return;
                 }
                 cx.update(|cx| {
-                    if event == ShellEvent::Toggle
-                        && window_handle
-                            .read_with(cx, |view, _| view.is_visible())
-                            .unwrap_or(false)
-                    {
-                        let _ = window_handle.update(cx, |view, win, cx| {
-                            view.on_window_hidden(cx);
-                            hide_native_window(win, cx);
-                        });
-                        return;
-                    }
                     let _ = window_handle.update(cx, |view, win, cx| {
-                        show_native_window(win, cx);
-                        view.on_window_shown(win, cx);
-                        if let ShellEvent::Open(Some(target)) = event {
-                            view.switch_view(target, cx);
-                        }
+                        handle_launcher_event(event, view, win, cx);
                     });
                 });
             }
@@ -193,6 +193,26 @@ pub fn run_gui(
         }
     });
     Ok(())
+}
+
+fn handle_launcher_event(
+    event: ShellEvent,
+    view: &mut LauncherWindow,
+    win: &mut gpui::Window,
+    cx: &mut gpui::Context<LauncherWindow>,
+) {
+    // Pinning, IME composition and an OS-level hide can leave the view marked
+    // visible after the launcher loses activation. Raise it on the first press.
+    if event == ShellEvent::Toggle && view.is_visible() && win.is_window_active() {
+        view.on_window_hidden(cx);
+        hide_native_window(win, cx);
+        return;
+    }
+    show_native_window(win, cx);
+    view.on_window_shown(win, cx);
+    if let ShellEvent::Open(Some(target)) = event {
+        view.switch_view(target, cx);
+    }
 }
 
 /// Hides the native launcher window on both macOS and Windows.
@@ -259,8 +279,13 @@ mod tests {
         use super::{GlobalHotKeyEvent, HotKeyState, ShellEvent, ShellEvents};
 
         let (hotkeys, hotkey_rx) = crossbeam_channel::unbounded();
-        let mut bridge =
-            ShellEvents::start(hotkey_rx, crossbeam_channel::never(), Some(7), None).unwrap();
+        let mut bridge = ShellEvents::start(
+            hotkey_rx,
+            crossbeam_channel::never(),
+            super::Arc::new(super::AtomicU32::new(7)),
+            None,
+        )
+        .unwrap();
         // Time a single in-flight event through the real forwarding thread.
         // OS delivery and window rendering are outside this sample. Scheduler
         // jitter on shared CI runners should not determine test success.
@@ -297,10 +322,13 @@ mod tests {
         let ids = TrayMenuIds {
             open_id: "show".into(),
             approvals_id: "approvals".into(),
+            mcp_id: "mcp".into(),
             diagnostics_id: "diagnostics".into(),
             quit_id: "quit".into(),
         };
-        let mut bridge = ShellEvents::start(hotkey_rx, menu_rx, Some(7), Some(ids)).unwrap();
+        let selected = super::Arc::new(super::AtomicU32::new(7));
+        let mut bridge =
+            ShellEvents::start(hotkey_rx, menu_rx, selected.clone(), Some(ids)).unwrap();
         let deadline = Duration::from_secs(2);
         for (id, state) in [
             (7, HotKeyState::Released),
@@ -315,6 +343,21 @@ mod tests {
                 .unwrap(),
             Some(ShellEvent::Toggle)
         );
+        selected.store(9, super::Ordering::Release);
+        for id in [7, 9] {
+            hotkeys
+                .send(GlobalHotKeyEvent {
+                    id,
+                    state: HotKeyState::Pressed,
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            tokio::time::timeout(deadline, bridge.events.recv())
+                .await
+                .unwrap(),
+            Some(ShellEvent::Toggle)
+        );
         menus
             .send(MenuEvent {
                 id: "ignored".into(),
@@ -322,6 +365,7 @@ mod tests {
             .unwrap();
         for (id, expected) in [
             ("show", ShellEvent::Open(None)),
+            ("mcp", ShellEvent::Open(Some(LauncherView::Mcp))),
             ("approvals", ShellEvent::Open(Some(LauncherView::Approvals))),
             (
                 "diagnostics",

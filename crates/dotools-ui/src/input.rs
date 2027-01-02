@@ -1,8 +1,10 @@
 use crate::state::ImeBuffer;
 use gpui::{
-    App, Bounds, Context, ElementInputHandler, Entity, EntityInputHandler, EventEmitter,
-    FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement, Pixels, Point, Render,
-    Styled, UTF16Selection, Window, canvas, div, px, rgb,
+    App, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, Entity,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
+    Point, Render, ShapedLine, Styled, TextAlign, TextRun, UTF16Selection, Window, canvas, div,
+    fill, point, px, rgb, size,
 };
 use std::ops::Range;
 
@@ -17,6 +19,9 @@ pub struct SearchInputView {
     focus_handle: FocusHandle,
     placeholder: String,
     last_bounds: Bounds<Pixels>,
+    last_layout: Option<ShapedLine>,
+    scroll_x: Pixels,
+    dragging: bool,
 }
 
 impl EventEmitter<InputChanged> for SearchInputView {}
@@ -28,6 +33,9 @@ impl SearchInputView {
             focus_handle: cx.focus_handle(),
             placeholder: placeholder.into(),
             last_bounds: Bounds::default(),
+            last_layout: None,
+            scroll_x: px(0.),
+            dragging: false,
         }
     }
 
@@ -86,7 +94,7 @@ impl EntityInputHandler for SearchInputView {
     ) -> Option<UTF16Selection> {
         Some(UTF16Selection {
             range: self.buffer.selected_range_utf16(),
-            reversed: false,
+            reversed: self.buffer.selection_reversed(),
         })
     }
 
@@ -110,7 +118,8 @@ impl EntityInputHandler for SearchInputView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.buffer.replace_text_in_utf16_range(range_utf16, text);
+        self.buffer
+            .replace_text_in_utf16_range(range_utf16, &text.replace(['\n', '\r'], " "));
         let current = self.buffer.text().to_string();
         cx.emit(InputChanged(current));
         cx.notify();
@@ -126,7 +135,7 @@ impl EntityInputHandler for SearchInputView {
     ) {
         self.buffer.replace_and_mark_text_in_utf16_range(
             range_utf16,
-            new_text,
+            &new_text.replace(['\n', '\r'], " "),
             new_selected_range_utf16,
         );
         cx.notify();
@@ -139,16 +148,19 @@ impl EntityInputHandler for SearchInputView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        // P0-05: Track caret x-position proportionally so CJK IME candidate popups follow cursor
-        self.last_bounds = element_bounds;
-        let byte_start = self.buffer.offset_from_utf16(range_utf16.start);
-        let prefix = &self.buffer.text()[..byte_start];
-        let approx_x = approx_text_width_px(prefix);
-        let width_px = px(12.0);
-        let origin_x = element_bounds.origin.x + px(8.0) + px(approx_x.min(520.0));
+        let line = self.last_layout.as_ref()?;
+        if !self.text().is_empty() && line.text.as_ref() != self.text() {
+            return None;
+        }
+        let range = self.buffer.range_from_utf16(&range_utf16);
+        let x = |offset| element_bounds.left() + line.x_for_index(offset) - self.scroll_x;
+        let start = x(range.start);
         Some(Bounds::new(
-            Point::new(origin_x, element_bounds.origin.y + px(4.0)),
-            gpui::size(width_px, px(24.0)),
+            point(start, element_bounds.top()),
+            size(
+                (x(range.end) - start).max(px(1.)),
+                element_bounds.size.height,
+            ),
         ))
     }
 
@@ -158,18 +170,8 @@ impl EntityInputHandler for SearchInputView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        let rel_x = f32::from(point.x - self.last_bounds.origin.x - px(8.0)).max(0.0);
-        let mut acc = 0.0f32;
-        let mut utf16_idx = 0usize;
-        for ch in self.buffer.text().chars() {
-            let w = approx_char_width_px(ch);
-            if acc + w * 0.5 >= rel_x {
-                return Some(utf16_idx);
-            }
-            acc += w;
-            utf16_idx += ch.len_utf16();
-        }
-        Some(self.buffer.text_length_utf16())
+        self.offset_at(point)
+            .map(|idx| self.buffer.offset_to_utf16(idx))
     }
 
     fn set_selected_text_range(
@@ -191,75 +193,191 @@ impl EntityInputHandler for SearchInputView {
     }
 }
 
-fn approx_char_width_px(ch: char) -> f32 {
-    if ch.is_ascii() { 9.0 } else { 16.0 }
-}
+impl SearchInputView {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_composing() {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        let command = (mods.platform || mods.control) && !mods.alt;
+        match key {
+            "home" => self.buffer.move_to(0, mods.shift),
+            "end" => self.buffer.move_to(self.text().len(), mods.shift),
+            "left" if mods.platform => self.buffer.move_to(0, mods.shift),
+            "right" if mods.platform => self.buffer.move_to(self.text().len(), mods.shift),
+            "left" | "right" => self.buffer.move_horizontal(key == "right", mods.shift),
+            "delete" => {
+                self.buffer.delete_forward();
+                cx.emit(InputChanged(self.text().to_owned()));
+            }
+            "a" if command => {
+                self.buffer.move_to(0, false);
+                self.buffer.move_to(self.text().len(), true);
+            }
+            "c" | "x" if command => {
+                let range = self.buffer.selected_range_utf8();
+                if !range.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(self.text()[range].to_owned()));
+                    if key == "x" {
+                        self.replace_text_in_range(None, "", window, cx);
+                    }
+                }
+            }
+            "v" if command => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.replace_text_in_range(None, &text, window, cx);
+                }
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+        if matches!(key, "delete" | "v" | "x") {
+            window.notify_text_input_changed(&self.focus_handle);
+        } else {
+            window.notify_text_selection_changed(&self.focus_handle);
+        }
+        cx.notify();
+    }
 
-fn approx_text_width_px(s: &str) -> f32 {
-    s.chars().map(approx_char_width_px).sum()
+    fn offset_at(&self, point: Point<Pixels>) -> Option<usize> {
+        if self.text().is_empty() || point.x <= self.last_bounds.left() && self.scroll_x == px(0.) {
+            return Some(0);
+        }
+        let line = self.last_layout.as_ref()?;
+        if line.text.as_ref() != self.text() {
+            return None;
+        }
+        Some(line.closest_index_for_x(point.x - self.last_bounds.left() + self.scroll_x))
+    }
+
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        if !self.is_composing()
+            && let Some(offset) = self.offset_at(event.position)
+        {
+            self.dragging = true;
+            self.buffer.move_to(offset, event.modifiers.shift);
+            window.notify_text_selection_changed(&self.focus_handle);
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dragging
+            && event.pressed_button == Some(MouseButton::Left)
+            && let Some(offset) = self.offset_at(event.position)
+        {
+            self.buffer.move_to(offset, true);
+            window.notify_text_selection_changed(&self.focus_handle);
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.dragging = false;
+    }
+
+    // One shaped line supplies glyph positions for paint, hit-testing and the IME.
+    fn paint_line(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let empty = self.text().is_empty();
+        let text = if empty {
+            &self.placeholder
+        } else {
+            self.text()
+        };
+        let run = TextRun {
+            len: text.len(),
+            font: window.text_style().font(),
+            color: if empty { rgb(0x6b7280) } else { rgb(0xf9fafb) }.into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let line = window
+            .text_system()
+            .shape_line(text.to_owned().into(), px(16.), &[run], None);
+        let caret = line.x_for_index(self.buffer.caret());
+        let width = (bounds.size.width - px(2.)).max(px(0.));
+        self.scroll_x = self
+            .scroll_x
+            .min(caret)
+            .min(line.width - width)
+            .max(caret - width)
+            .max(px(0.));
+        let origin = point(bounds.left() - self.scroll_x, bounds.top());
+        let x = |idx| origin.x + line.x_for_index(idx);
+        let rect = |range: Range<usize>, top: Pixels, height: Pixels| {
+            Bounds::new(
+                point(x(range.start), top),
+                size(x(range.end) - x(range.start), height),
+            )
+        };
+        let selection = self.buffer.selected_range_utf8();
+        if !selection.is_empty() {
+            window.paint_quad(fill(
+                rect(selection.clone(), bounds.top() + px(5.), px(24.)),
+                rgb(0x254a86),
+            ));
+        }
+        if let Some(marked) = self.buffer.marked_range_utf8() {
+            window.paint_quad(fill(
+                rect(marked, bounds.bottom() - px(5.), px(2.)),
+                rgb(0x60a5fa),
+            ));
+        }
+        if let Err(e) = line.paint(
+            origin,
+            bounds.size.height,
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        ) {
+            tracing::warn!("failed to paint input line: {e}");
+        }
+        if selection.is_empty() && self.focus_handle.is_focused(window) {
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(origin.x + caret, bounds.top() + px(6.)),
+                    size(px(2.), px(22.)),
+                ),
+                rgb(0x4f8cff),
+            ));
+        }
+        self.last_layout = Some(line);
+        self.last_bounds = bounds;
+    }
 }
 
 impl Render for SearchInputView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity: Entity<Self> = cx.entity().clone();
         let focus = self.focus_handle.clone();
-        let text = self.buffer.text();
-        let sel = self.buffer.selected_range_utf8();
-        let marked = self.buffer.marked_range_utf8();
-        let placeholder = self.placeholder.clone();
-
-        let display = if text.is_empty() {
-            div().text_color(rgb(0x6b7280)).child(placeholder)
-        } else if let Some(mr) = marked {
-            let before = text[..mr.start.min(text.len())].to_string();
-            let preedit = text[mr.start.min(text.len())..mr.end.min(text.len())].to_string();
-            let after = text[mr.end.min(text.len())..].to_string();
-            div()
-                .flex()
-                .items_center()
-                .text_color(rgb(0xf3f4f6))
-                .child(before)
-                .child(
-                    div()
-                        .border_b_2()
-                        .border_color(rgb(0x60a5fa))
-                        .text_color(rgb(0xbfdbfe))
-                        .child(preedit),
-                )
-                .child(after)
-                .child(
-                    div()
-                        .ml(px(6.0))
-                        .px(px(4.0))
-                        .rounded(px(3.0))
-                        .bg(rgb(0x374151))
-                        .text_xs()
-                        .text_color(rgb(0x93c5fd))
-                        .child("IME"),
-                )
-        } else {
-            let cursor = sel.end.min(text.len());
-            let before = text[..cursor].to_string();
-            let after = text[cursor..].to_string();
-            div()
-                .flex()
-                .items_center()
-                .text_color(rgb(0xf9fafb))
-                .child(before)
-                .child(div().w(px(2.0)).h(px(18.0)).mx(px(1.0)).bg(rgb(0x4f8cff)))
-                .child(after)
-        };
-
         div()
             .track_focus(&self.focus_handle)
-            .relative()
+            .debug_selector(|| "launcher-input".into())
             .flex_1()
-            .h(px(34.0))
-            .px(px(8.0))
-            .flex()
-            .items_center()
-            .text_size(px(16.0))
-            .child(display)
+            .min_w_0()
+            .overflow_hidden()
+            .h(px(34.))
+            .px(px(8.))
+            .cursor(CursorStyle::IBeam)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .child(
                 canvas(
                     |_bounds, _window, _cx| (),
@@ -269,10 +387,10 @@ impl Render for SearchInputView {
                             ElementInputHandler::new(bounds, entity.clone()),
                             cx,
                         );
+                        entity.update(cx, |input, cx| input.paint_line(bounds, window, cx));
                     },
                 )
-                .absolute()
-                .inset_0(),
+                .size_full(),
             )
     }
 }
