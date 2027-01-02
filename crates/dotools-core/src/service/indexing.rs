@@ -17,6 +17,12 @@ const APP_REFRESH: Duration = Duration::from_secs(10 * 60);
 const FILE_REFRESH: Duration = Duration::from_secs(300);
 const DEBOUNCE: Duration = Duration::from_millis(200);
 
+// Watch registration and discovery use synchronous OS calls. Do not start
+// the next batch of I/O if the host asked us to stop during the last one.
+fn stopping(shutdown: &watch::Receiver<bool>) -> bool {
+    *shutdown.borrow() || shutdown.has_changed().unwrap_or(true)
+}
+
 fn roots(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut paths: Vec<_> = paths
         .into_iter()
@@ -201,7 +207,7 @@ impl AppService {
         let mut next_apps = Deadline::now();
         let mut next_files = next_apps;
         let mut app_change = None;
-        while !*shutdown.borrow() && !shutdown.has_changed().unwrap_or(true) {
+        while !stopping(&shutdown) {
             let full = Deadline::now() >= next_apps;
             if full || app_change.is_some_and(|deadline| Deadline::now() >= deadline) {
                 if full && !app_roots.is_empty() {
@@ -213,6 +219,9 @@ impl AppService {
                         })
                         .ok();
                 }
+                if stopping(&shutdown) {
+                    return;
+                }
                 app_change = None;
                 let _ = app_rx.try_recv();
                 if let Err(err) = scan_apps(full) {
@@ -223,11 +232,17 @@ impl AppService {
                 }
             }
             if Deadline::now() >= next_files {
+                if stopping(&shutdown) {
+                    return;
+                }
                 _watcher = watch_files(&roots, tx.clone(), overflow.clone())
                     .map_err(|err| {
                         tracing::warn!("file watcher unavailable, using periodic scan: {err}");
                     })
                     .ok();
+                if stopping(&shutdown) {
+                    return;
+                }
                 if let Err(err) = self.update_files(|index| index.scan_directories(&roots)) {
                     tracing::warn!("directory scan failed: {err}");
                 }
@@ -274,12 +289,18 @@ impl AppService {
                 .iter()
                 .any(|path| !roots.iter().any(|root| path.starts_with(root)));
             if rescan {
+                if stopping(&shutdown) {
+                    return;
+                }
                 if let Err(err) = self.update_files(|index| index.scan_directories(&roots)) {
                     tracing::warn!("file index refresh failed: {err}");
                 }
                 continue;
             }
             for root in &roots {
+                if stopping(&shutdown) {
+                    return;
+                }
                 let result = if batch.paths.iter().any(|path| path.starts_with(root)) {
                     self.update_files(|index| index.compensate(root, &batch).map(|_| ()))
                 } else {
@@ -452,6 +473,28 @@ mod tests {
         }
         drop(service);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_app_discovery_skips_the_pending_file_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = AppService::open_default(dir.path().join("profile"), true).unwrap();
+        let documents = dir.path().join("documents");
+        fs::create_dir(&documents).unwrap();
+        fs::write(documents.join("Budget.txt"), []).unwrap();
+        let (stop, rx) = watch::channel(false);
+
+        // Both scans are due at startup. Simulate a quit while the first one
+        // is blocked on application discovery, before it can check shutdown.
+        service
+            .monitor(vec![documents], Vec::new(), rx, |full| {
+                assert!(full);
+                stop.send(true).unwrap();
+                Ok(0)
+            })
+            .await;
+        assert!(service.file_index_roots_ui().is_empty());
+        assert!(service.search_local("Budget", 1).unwrap().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
