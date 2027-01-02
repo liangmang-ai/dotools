@@ -599,6 +599,18 @@ impl AppService {
         self.storage.clipboard_page(query, offset, limit)
     }
 
+    /// Read a page with current pin rank and cleanup availability for the launcher.
+    pub fn clipboard_window_ui(
+        &self,
+        query: &str,
+        offset: usize,
+        limit: usize,
+        pin: Option<&str>,
+    ) -> DomainResult<crate::ClipboardWindow> {
+        self.storage
+            .clipboard_window(Some(query), offset, limit, pin)
+    }
+
     /// Loads full text on demand. Non-text entries yield `None` and missing IDs yield `NotFound`.
     pub fn clipboard_text_ui(&self, id: &str) -> DomainResult<Option<String>> {
         let entry = self.storage.clipboard_entry(id)?.ok_or_else(|| {

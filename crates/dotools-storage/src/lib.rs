@@ -23,7 +23,7 @@ mod retention_tests;
 #[cfg(test)]
 mod storage_error_tests;
 
-pub use clipboard::ClipboardPreview;
+pub use clipboard::{ClipboardPreview, ClipboardWindow};
 pub use operations::McpClientAccess;
 pub use paths::DataPaths;
 pub use plugins::{ActivationPlan, IdempotencyLookup, IdempotencyRecord, PluginInventory};
@@ -507,8 +507,20 @@ impl Storage {
         offset: usize,
         limit: usize,
     ) -> DomainResult<(Vec<ClipboardPreview>, usize)> {
+        let page = self.clipboard_window(query, offset, limit, None)?;
+        Ok((page.items, page.total))
+    }
+
+    /// Loads a page and the availability of local clipboard actions in one snapshot.
+    pub fn clipboard_window(
+        &self,
+        query: Option<&str>,
+        offset: usize,
+        limit: usize,
+        pin: Option<&str>,
+    ) -> DomainResult<ClipboardWindow> {
         let conn = self.lock_conn()?;
-        clipboard::clipboard_page(&conn, query, offset, limit)
+        clipboard::clipboard_page(&conn, query, offset, limit, pin)
     }
 
     /// Loads a full clipboard record by ID for a specific user action.
@@ -1261,7 +1273,14 @@ mod tests {
             .unwrap();
         let (items, total) = store.clipboard_page(Some(" n%_token "), 0, 1).unwrap();
         assert_eq!(total, 1);
-        assert_eq!(items[0].preview, Some("🦀文".repeat(64)));
+        let context = items[0].preview.as_ref().unwrap();
+        assert_eq!(items[0].hit, Some(12..20));
+        assert!(context.ends_with("N%_TOKEN"));
+        assert!(context.chars().count() <= 128);
+        assert_eq!(
+            store.clipboard_page(None, 0, 1).unwrap().0[0].preview,
+            Some("🦀文".repeat(64))
+        );
         assert!(items[0].pinned);
         assert_eq!(
             store

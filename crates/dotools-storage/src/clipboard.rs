@@ -318,55 +318,86 @@ pub struct ClipboardPreview {
     pub id: String,
     /// Short display text for the clipboard list.
     pub preview: Option<String>,
+    /// Character offsets of the first hit in the bounded snippet, if filtered.
+    pub hit: Option<std::ops::Range<usize>>,
     /// Whether the user has pinned this entry.
     pub pinned: bool,
 }
 
-/// Filter full text once and materialize only IDs and sort keys. The left join
-/// preserves the total even when the requested page has become empty.
+/// Local clipboard controls use the same snapshot as the displayed entries.
+#[derive(Default)]
+pub struct ClipboardWindow {
+    /// Bounded display snippets only.
+    pub items: Vec<ClipboardPreview>,
+    /// Number of entries matching the current filter.
+    pub total: usize,
+    /// Clear applies across all pages and filters.
+    pub has_unpinned: bool,
+    /// Zero-based rank of a newly pinned entry, if it still matches.
+    pub pinned_position: Option<usize>,
+}
+
+/// SQLite counts characters for instr/substr. Keep only IDs, hit positions and
+/// sort keys in the ranked set, then read at most 128 characters per visible row.
 pub(crate) fn clipboard_page(
     conn: &Connection,
     query: Option<&str>,
     offset: usize,
     limit: usize,
-) -> DomainResult<(Vec<ClipboardPreview>, usize)> {
+    pin: Option<&str>,
+) -> DomainResult<ClipboardWindow> {
     let query = query.map(str::trim).filter(|s| !s.is_empty());
+    let query_len = query.map(|q| q.chars().take(128).count());
     let mut stmt = conn
         .prepare(
-            "WITH matches AS MATERIALIZED (
-             SELECT id, pinned, last_used_at FROM clipboard_items
-             WHERE ?1 IS NULL OR instr(lower(text_content), lower(?1)) > 0
-         ), page AS (
-             SELECT * FROM matches
-             ORDER BY pinned DESC, last_used_at DESC, id ASC LIMIT ?2 OFFSET ?3
-         )
-         SELECT summary.total, page.id, page.pinned, substr(item.text_content, 1, 128)
-         FROM (SELECT count(*) AS total FROM matches) summary
-         LEFT JOIN page ON true
-         LEFT JOIN clipboard_items AS item ON item.id = page.id
-         ORDER BY page.pinned DESC, page.last_used_at DESC, page.id ASC",
+            "WITH hits AS MATERIALIZED (
+                SELECT id, pinned, last_used_at,
+                    CASE WHEN ?1 IS NULL THEN 1 ELSE instr(lower(text_content), lower(?1)) END AS hit
+                FROM clipboard_items
+            ), matches AS MATERIALIZED (
+                SELECT id, pinned, hit,
+                    row_number() OVER (ORDER BY pinned DESC, last_used_at DESC, id ASC) - 1 AS pos
+                FROM hits WHERE hit > 0
+            ), page AS (
+                SELECT * FROM matches ORDER BY pos LIMIT ?2 OFFSET ?3
+            )
+            SELECT summary.total, page.id, page.pinned,
+                substr(item.text_content, max(1, page.hit - 12), 128), min(12, page.hit - 1),
+                EXISTS(SELECT 1 FROM hits WHERE NOT pinned),
+                (SELECT pos FROM matches WHERE id = ?4 AND pinned)
+            FROM (SELECT count(*) AS total FROM matches) summary
+            LEFT JOIN page ON true
+            LEFT JOIN clipboard_items AS item ON item.id = page.id
+            ORDER BY page.pos",
         )
         .map_err(storage_err)?;
     let mut rows = stmt
         .query(params![
             query,
             limit.min(200) as i64,
-            i64::try_from(offset).unwrap_or(i64::MAX)
+            i64::try_from(offset).unwrap_or(i64::MAX),
+            pin
         ])
         .map_err(storage_err)?;
-    let mut previews = Vec::new();
-    let mut total = 0;
+    let mut result = ClipboardWindow::default();
     while let Some(row) = rows.next().map_err(storage_err)? {
-        total = row.get::<_, i64>(0).map_err(storage_err)? as usize;
+        result.total = row.get::<_, i64>(0).map_err(storage_err)? as usize;
+        result.has_unpinned = row.get(5).map_err(storage_err)?;
+        result.pinned_position = row
+            .get::<_, Option<i64>>(6)
+            .map_err(storage_err)?
+            .map(|i| i as usize);
         if let Some(id) = row.get::<_, Option<String>>(1).map_err(storage_err)? {
-            previews.push(ClipboardPreview {
+            let offset = row.get::<_, i64>(4).map_err(storage_err)? as usize;
+            result.items.push(ClipboardPreview {
                 id,
                 pinned: row.get(2).map_err(storage_err)?,
                 preview: row.get(3).map_err(storage_err)?,
+                hit: query_len.map(|n| offset..(offset + n).min(128)),
             });
         }
     }
-    Ok((previews, total))
+    Ok(result)
 }
 
 fn clipboard_rows(

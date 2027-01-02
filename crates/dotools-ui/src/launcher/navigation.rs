@@ -20,6 +20,10 @@ impl ListNavigation {
         self.selected = None;
     }
 
+    pub(super) fn select_clipboard(&mut self, id: &str) {
+        self.selected = Some(id.to_owned());
+    }
+
     pub(super) fn is_selected(&self, id: &str) -> bool {
         self.selected.as_deref() == Some(id)
     }
@@ -75,6 +79,10 @@ impl LauncherWindow {
                 LauncherView::Settings => return self.submit_hotkey(cx),
                 _ => {}
             }
+        }
+        // Previous rows are visual placeholders until this query settles.
+        if view == LauncherView::Clipboard && self.queries.pending {
+            return;
         }
         if view == LauncherView::Clipboard && matches!(key, "pageup" | "pagedown") {
             let offset = if key == "pageup" {

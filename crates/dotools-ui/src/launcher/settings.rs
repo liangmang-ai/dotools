@@ -10,6 +10,20 @@ fn task_status(status: dotools_protocol::BackgroundTaskStatus) -> String {
     }
 }
 
+fn history_status(
+    policy: &dotools_protocol::ClipboardPolicy,
+    worker: bool,
+    quota_paused: bool,
+) -> &'static str {
+    if !policy.enabled {
+        crate::messages::history_off()
+    } else if !worker || policy.paused || quota_paused {
+        crate::messages::history_paused()
+    } else {
+        crate::messages::history_active()
+    }
+}
+
 pub(super) fn run_summary(op: &dotools_protocol::OperationRecord) -> String {
     use crate::messages;
     use dotools_protocol::{ExecutionOutcome, OperationStatus};
@@ -421,7 +435,18 @@ impl LauncherWindow {
             }
             let rows = [
                 (crate::messages::scheduler(), task_status(d.reminder_worker)),
-                (crate::messages::monitor(), task_status(d.clipboard_worker)),
+                (
+                    crate::messages::monitor(),
+                    format!(
+                        "{} · {}",
+                        task_status(d.clipboard_worker),
+                        history_status(
+                            &self.service.clipboard_policy(),
+                            d.clipboard_worker.running,
+                            d.clipboard_stats.quota_paused
+                        )
+                    ),
+                ),
                 (
                     crate::messages::version_platform(),
                     format!("v{} ({}/{})", d.version, d.os, d.arch),
@@ -545,4 +570,29 @@ impl LauncherWindow {
         }
         container
     }
+}
+
+#[test]
+fn clipboard_history_and_worker_liveness_are_independent() {
+    let mut policy = dotools_protocol::ClipboardPolicy::default();
+    assert_eq!(
+        history_status(&policy, true, false),
+        crate::messages::history_off()
+    );
+    policy.enabled = true;
+    assert_eq!(
+        history_status(&policy, true, false),
+        crate::messages::history_active()
+    );
+    for (running, quota) in [(false, false), (true, true)] {
+        assert_eq!(
+            history_status(&policy, running, quota),
+            crate::messages::history_paused()
+        );
+    }
+    policy.paused = true;
+    assert_eq!(
+        history_status(&policy, true, false),
+        crate::messages::history_paused()
+    );
 }
