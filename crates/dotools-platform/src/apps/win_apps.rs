@@ -30,6 +30,7 @@ fn matches_window(hwnd: HWND, target: &Target<'_>) -> bool {
     let mut pid = 0;
     // SAFETY: all HWND values come from EnumWindows; pid is writable.
     if unsafe { IsWindowVisible(hwnd) } == 0
+        // SAFETY: EnumWindows supplied hwnd and pid is a writable stack variable.
         || unsafe { GetWindowThreadProcessId(hwnd, &mut pid) } == 0
     {
         return false;
@@ -39,6 +40,7 @@ fn matches_window(hwnd: HWND, target: &Target<'_>) -> bool {
         if unsafe { IsIconic(hwnd) } != 0 {
             return false;
         }
+        // SAFETY: The enumerated HWND is borrowed. A closed window gives a zero length.
         let len = unsafe { GetWindowTextLengthW(hwnd) }.clamp(0, 32767);
         if len > 0 {
             let mut text = vec![0u16; len as usize + 1];

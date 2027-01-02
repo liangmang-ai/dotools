@@ -203,6 +203,7 @@ mod win_cb {
 
 #[cfg(target_os = "windows")]
 fn windows_clipboard_sequence() -> u32 {
+    // SAFETY: The sequence query has no arguments and transfers no ownership.
     unsafe { win_cb::GetClipboardSequenceNumber() }
 }
 
@@ -214,10 +215,12 @@ fn windows_clipboard_has_exclusion_marker() -> bool {
     ];
     for name in FORMATS {
         let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: wide is NUL-terminated and remains live for the registration call.
         let fmt = unsafe { win_cb::RegisterClipboardFormatW(wide.as_ptr()) };
         if fmt == 0 {
             return true; // Fail closed on Win32 error
         }
+        // SAFETY: fmt is a registered clipboard format ID. No data pointer is accessed.
         if unsafe { win_cb::IsClipboardFormatAvailable(fmt) } != 0 {
             return true;
         }
@@ -248,11 +251,13 @@ fn foreground_identity_uses_executable_basename() {
 
 #[cfg(target_os = "windows")]
 fn windows_foreground_app() -> Option<ForegroundWindowIdentity> {
+    // SAFETY: This query has no arguments. The resulting HWND is borrowed.
     let hwnd = unsafe { win_cb::GetForegroundWindow() };
     if hwnd.is_null() {
         return None;
     }
     let mut pid: u32 = 0;
+    // SAFETY: hwnd was non-null and pid is writable. A stale HWND fails the query.
     unsafe {
         win_cb::GetWindowThreadProcessId(hwnd, &mut pid);
     }
@@ -261,6 +266,7 @@ fn windows_foreground_app() -> Option<ForegroundWindowIdentity> {
     }
     let app_name = windows_executable_name(pid).unwrap_or_else(|| {
         let mut buf = [0u16; 256];
+        // SAFETY: buf is writable for its declared length in UTF-16 code units.
         let len = unsafe { win_cb::GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
         if len > 0 {
             String::from_utf16_lossy(&buf[..len as usize])

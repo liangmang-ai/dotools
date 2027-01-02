@@ -3,6 +3,13 @@ name = "dotools-mcp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "DoTools Model Context Protocol adapter and host client"
+repository.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
 
 [dependencies]
 # Strictly forbidden from depending on dotools-core or dotools-storage!

@@ -18,7 +18,9 @@ fn available_disk_bytes(path: &Path) -> Option<u64> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statvfs has integer fields and accepts an all-zero representation.
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: Both the NUL-terminated path and writable stat structure live through the call.
     let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
     if rc == 0 {
         let bavail = u64::from(stat.f_bavail);
@@ -55,6 +57,7 @@ fn available_disk_bytes(path: &Path) -> Option<u64> {
     directory.push(0);
     let mut available = 0;
     let ok =
+        // SAFETY: The directory is NUL-terminated. available is writable and other outputs are optional.
         unsafe { GetDiskFreeSpaceExW(directory.as_ptr(), &mut available, null_mut(), null_mut()) };
     (ok != 0).then_some(available)
 }

@@ -253,6 +253,7 @@ pub(crate) fn hide_native_window(window: &gpui::Window, cx: &mut gpui::App) {
         if let Ok(handle) = HasWindowHandle::window_handle(window)
             && let RawWindowHandle::Win32(win32) = handle.as_raw()
         {
+            // SAFETY: GPUI lends the live native window handle on its UI thread for this call.
             unsafe {
                 ShowWindow(win32.hwnd.get() as *mut core::ffi::c_void, SW_HIDE);
             }
@@ -303,6 +304,7 @@ pub(crate) fn show_native_window(window: &mut gpui::Window, cx: &mut gpui::App) 
         if let Ok(handle) = HasWindowHandle::window_handle(window)
             && let RawWindowHandle::Win32(win32) = handle.as_raw()
         {
+            // SAFETY: GPUI lends the live native window handle on its UI thread for this call.
             unsafe {
                 ShowWindow(win32.hwnd.get() as *mut core::ffi::c_void, SW_SHOW);
             }

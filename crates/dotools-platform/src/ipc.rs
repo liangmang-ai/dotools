@@ -154,6 +154,7 @@ pub fn ipc_socket_path(data_root: &Path) -> PathBuf {
 #[cfg(unix)]
 fn short_socket_path(data_root: &Path, bases: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
     use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid takes no arguments and always returns the process effective UID.
     let uid = unsafe { transport::libc_geteuid() };
     let hash = dotools_protocol::sha256_hex(data_root.as_os_str().as_encoded_bytes());
     bases
@@ -515,6 +516,7 @@ pub mod transport {
     impl LocalIpcListener {
         /// Binds the UDS after verifying directory ownership/mode and verifying no live host listens on an old path (PF-03, PF-04).
         pub fn bind(data_root: &Path) -> DomainResult<Self> {
+            // SAFETY: geteuid takes no arguments and always returns the process effective UID.
             let current_uid = unsafe { libc_geteuid() };
             let socket_path = ipc_socket_path(data_root);
             if let Some(parent) = socket_path.parent() {
@@ -578,6 +580,7 @@ pub mod transport {
                 format!("failed verifying peer credentials: {e}"),
             )
         })?;
+        // SAFETY: geteuid takes no arguments and always returns the process effective UID.
         let current_uid = unsafe { libc_geteuid() };
         if cred.uid() != current_uid {
             return Err(DomainError::new(

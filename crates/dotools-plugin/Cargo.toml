@@ -3,6 +3,13 @@ name = "dotools-plugin"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "DoTools plugin lifecycle and workflow execution"
+repository.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
 
 [dependencies]
 dotools-protocol = { workspace = true }
