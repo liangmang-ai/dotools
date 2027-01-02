@@ -21,7 +21,14 @@ pub struct ItemHotkey {
 impl ItemHotkey {
     /// Capture the exact target shown to the user, without persisting plugin actions.
     pub fn for_item(item: &SearchItem) -> Option<Self> {
-        if item.stale {
+        // Dynamic destinations cannot be previewed by the native launcher.
+        // A key binding must not claim success for a target it cannot run.
+        if item.stale
+            || item
+                .shortcut_label
+                .as_ref()
+                .is_some_and(|label| label.sends_query && label.destination.is_none())
+        {
             return None;
         }
         let id = match (&item.kind, &item.target) {

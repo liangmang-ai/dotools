@@ -376,6 +376,7 @@ async fn template_destination_must_be_fixed_for_the_launcher_only() {
 
     let item = service.search_local("webex", 1).unwrap().remove(0);
     assert!(item.shortcut_label.as_ref().unwrap().destination.is_none());
+    assert!(crate::service::ItemHotkey::for_item(&item).is_none());
     let error = service
         .activate_ui_item(&item, "input.example", false)
         .await
