@@ -90,6 +90,13 @@ impl PlatformActions for LaunchRecorder {
         Ok(())
     }
     fn open_url(&self, url: &str) -> DomainResult<()> {
+        if url == "https://example.invalid/controlled-error" {
+            self.0.send("attempt:controlled-error".to_owned()).unwrap();
+            return Err(dotools_protocol::DomainError::new(
+                dotools_protocol::ErrorCode::Internal,
+                "simulated extension failure",
+            ));
+        }
         self.0.send(format!("url:{url}")).unwrap();
         Ok(())
     }

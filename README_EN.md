@@ -107,6 +107,12 @@ Select a file to copy its full path with `Alt+C`, reveal it with `Alt+R`, or cho
 
 In **Settings → Files and folders**, review indexed locations, set aliases for local paths and clear references to missing items. Clearing a reference leaves the file alone. **Settings → App and shortcut hotkeys** lets you bind individual items. Review a changed target before rebinding it.
 
+#### Pasting content and using extensions
+
+Paste text into Search to calculate, copy uppercase text or trim whitespace, even with clipboard history off. Paste one local file to copy its path or reveal it. Image tools are currently unavailable. Pasting an image does not upload it or install anything.
+
+Press `Ctrl+Shift+E` or choose **Extensions** after an empty search result. Preview a bundled template offline before installing it. Once enabled, try `ghfind rust` or `rsfind serde`, check the destination and the text to be sent, then press Enter. Use **Manage** to roll back, disable or remove a shortcut. Refresh **Processes and connections** in Settings to check host memory and active MCP proxies. Disconnect a proxy from the client that started it.
+
 ### 3. One-Click AI Assistant Setup via Local MCP (Optional)
 
 **Option A — Connect through Settings or the CLI**

@@ -437,14 +437,54 @@ pub fn https_destination(raw: &str) -> Option<String> {
     Some(format!("{host}{port}{path}"))
 }
 
+/// A native preview needs a fixed destination. Parsing a substituted sample
+/// alone could show a fictitious host for "https://{query}/". Never include
+/// paths, query parameters, fragments, or the actual input in the preview.
+pub fn template_destination(raw: &str) -> Option<String> {
+    let (scheme, rest) = raw.split_once(':')?;
+    if scheme.contains("{query}") || raw.contains(['\\', '\r', '\n', '\t']) {
+        return None;
+    }
+    let url = url::Url::parse(raw).ok()?;
+    if url.cannot_be_a_base() {
+        // Opaque application URLs route to the protocol handler.
+        return (!rest.starts_with("{query}")).then(|| format!("{}:", url.scheme()));
+    }
+    let authority = rest.strip_prefix("//")?.split(['/', '?', '#']).next()?;
+    if authority.is_empty()
+        || authority.contains("{query}")
+        || authority.contains('@')
+        || !url.has_host()
+    {
+        return None;
+    }
+    Some(url[..url::Position::AfterPort].to_owned())
+}
+
 /// Local-only labels. These are never a substitute for a launch preview.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShortcutLabel {
     pub keywords: String,
     pub destination: Option<String>,
+    /// For templates a missing destination means the host cannot be previewed.
+    pub sends_query: bool,
 }
 
 impl PluginManifest {
+    pub fn search_templates(&self) -> impl Iterator<Item = &str> {
+        self.action
+            .iter()
+            .chain(
+                self.workflow
+                    .iter()
+                    .flat_map(|w| w.steps.iter().map(|s| &s.action)),
+            )
+            .filter_map(|action| match action {
+                ActionSpec::SearchTemplate { url_template, .. } => Some(url_template.as_str()),
+                _ => None,
+            })
+    }
+
     pub fn keyword_triggers(&self) -> impl Iterator<Item = &str> {
         self.triggers
             .iter()
@@ -458,12 +498,22 @@ impl PluginManifest {
     }
 
     pub fn shortcut_label(&self) -> ShortcutLabel {
+        let mut templates = self.search_templates().peekable();
+        let sends_query = templates.peek().is_some();
+        let destination = if sends_query {
+            templates
+                .map(template_destination)
+                .collect::<Option<Vec<_>>>()
+                .map(|targets| targets.join(" → "))
+        } else if let Some(ActionSpec::OpenUrl { url }) = &self.action {
+            https_destination(url)
+        } else {
+            None
+        };
         ShortcutLabel {
             keywords: self.keyword_triggers().collect::<Vec<_>>().join(", "),
-            destination: match &self.action {
-                Some(ActionSpec::OpenUrl { url }) => https_destination(url),
-                _ => None,
-            },
+            destination,
+            sends_query,
         }
     }
 

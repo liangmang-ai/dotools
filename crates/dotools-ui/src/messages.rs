@@ -61,6 +61,9 @@ labels! {
     invalid_shortcut_url => "请输入完整的 https:// 网址，不能包含用户名或密码", "Enter a full https:// URL without a username or password.";
     invalid_input => "输入格式不正确，请检查后重试", "Check your input and try again";
     too_large => "输入内容过长或嵌套过深", "Input is too long or too deeply nested";
+    template_suffix => "发送前缀后的文字", "Sends the text after the prefix";
+    template_entire_input => "发送全部输入", "Sends the entire input";
+    template_unavailable => "目标不固定，无法从启动器发送", "The launcher cannot send to a variable destination";
     review_launch => "请核对当前目标后再按回车", "Review the current target and press Enter to run it.";
     conflict => "记录已更新，请刷新后重试", "Record changed. Refresh and try again.";
     denied_hint => "权限不足，请检查授权设置", "Access denied. Check permissions.";
@@ -714,4 +717,28 @@ messages! {
     tray_error(error) => "无法启动托盘事件线程：{error}", "Cannot start tray events · {error}";
     window_error(error) => "无法创建启动器窗口：{error}", "Cannot open launcher · {error}";
     open(name) => "打开 DoTools ({name})", "Open DoTools ({name})";
+}
+
+labels! {
+    content_local => "本地处理", "Local tools";
+    content_upper => "复制大写", "Copy uppercase";
+    content_trim => "复制去首尾空格", "Copy trimmed";
+    content_image => "未安装可用的图片工具，图片未保存", "No image tools available. Image discarded.";
+    content_single => "请一次粘贴一个文件或目录", "Paste one file or folder at a time";
+    content_file => "已粘贴路径，请选择文件操作", "Pasted path. Choose a file action.";
+    content_catalog => "扩展目录 · Ctrl+Shift+E", "Extensions · Ctrl+Shift+E";
+    content_installed => "已保存，可在管理指令中查看修订并回滚", "Saved. Open Manage to review or restore revisions.";
+    content_changed => "指令已变化，请核对后重试", "Shortcut changed. Review it again.";
+    content_conflict => "无法保存，请检查名称、触发词或锁定状态", "Could not save. Check the name, trigger or lock.";
+    content_manage => "管理 · 回滚 · 卸载", "Manage · Roll back · Remove";
+    content_source => "DoTools 内置模板 · Windows / macOS · 权限为打开 HTTPS。试用只预览示例。运行时将前缀后的文本交给所列网站。", "Bundled by DoTools · Windows / macOS · Opens HTTPS links. Trials stay offline. Running sends the text after the prefix to the listed site.";
+    content_available => "未安装", "Not installed";
+    content_install => "安装并启用", "Install and enable";
+    content_removed => "已卸载 · 可在回收站恢复", "Removed · Restore from Trash";
+    content_unavailable => "不可用 · 请检查来源、锁定或安全模式", "Unavailable · Check source, lock or Safe Mode";
+    content_upgrade => "升级至 1.1.0", "Update to 1.1.0";
+    content_try => "试用示例", "Try sample";
+    content_fill => "填入搜索框", "Fill search";
+    content_unchanged => "来源和权限不变", "Same source and permissions";
+    content_dry => "本地预览，未发送", "Offline preview";
 }

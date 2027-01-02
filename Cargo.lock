@@ -1551,6 +1551,7 @@ dependencies = [
  "dotools-search",
  "dotools-storage",
  "jiff 1.2.0",
+ "libc",
  "notify",
  "num-bigint",
  "num-rational",
@@ -1563,6 +1564,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

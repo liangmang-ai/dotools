@@ -143,6 +143,7 @@ pub struct AppService {
     clipboard_capture: Mutex<clipboard::Capture>,
     clipboard_changes: watch::Sender<()>,
     pub(crate) ipc_online: AtomicBool,
+    pub(crate) proxy_processes: crate::ipc::processes::Registry,
     index_degraded: AtomicBool,
     reminder_worker: workers::Health,
     clipboard_worker: workers::Health,
@@ -158,6 +159,16 @@ pub struct AppService {
 }
 
 impl AppService {
+    /// Local diagnostics only. Do not attach PID, memory or owner information
+    /// to the general diagnostics report exposed over IPC.
+    pub fn process_snapshot_ui(&self) -> crate::ipc::ProcessSnapshot {
+        let active = self
+            .active_cancellations
+            .lock()
+            .map_or(0, |running| running.len());
+        self.proxy_processes.snapshot(active)
+    }
+
     /// Subscribe before binding IPC so requests during GUI startup are retained.
     pub fn subscribe_launcher_requests(&self) -> watch::Receiver<()> {
         self.launcher_requests.subscribe()
@@ -260,6 +271,7 @@ impl AppService {
             clipboard_capture: Mutex::new(capture),
             clipboard_changes: watch::channel(()).0,
             ipc_online: AtomicBool::new(false),
+            proxy_processes: Default::default(),
             index_degraded: AtomicBool::new(false),
             reminder_worker: workers::Health::default(),
             clipboard_worker: workers::Health::default(),
@@ -973,16 +985,28 @@ impl AppService {
         // Compare against the exact snapshot sent to the executor. Checking
         // the cache before loading by ID would leave a second race window.
         let (record, manifest) = self.plugins.execution_snapshot(plugin_id)?;
-        if let Some(selected) = selected
-            && (selected.launch_manifest_digest.is_some()
-                || manifest.has_high_risk_permissions()
-                || selected.launch_preview.is_some())
-            && selected.launch_manifest_digest.as_ref() != Some(&record.content_hash)
-        {
-            return Err(DomainError::new(
-                ErrorCode::RevisionConflict,
-                "The displayed plugin changed. Refresh and review the new target before launching.",
-            ));
+        if let Some(selected) = selected {
+            let mut templates = manifest.search_templates().peekable();
+            let sends_query = templates.peek().is_some();
+            let previewed = selected.launch_preview.is_some();
+            let changed = selected.launch_manifest_digest.as_ref() != Some(&record.content_hash);
+            if (sends_query && !previewed)
+                || (changed
+                    && (selected.launch_manifest_digest.is_some()
+                        || previewed
+                        || manifest.has_high_risk_permissions()))
+            {
+                return Err(DomainError::new(
+                    ErrorCode::RevisionConflict,
+                    "The displayed plugin changed. Refresh and review the new target before launching.",
+                ));
+            }
+            if templates.any(|raw| dotools_protocol::template_destination(raw).is_none()) {
+                return Err(DomainError::new(
+                    ErrorCode::PermissionDenied,
+                    "The launcher requires a fixed search template destination.",
+                ));
+            }
         }
         if actor_client_id != "host_ui"
             && manifest

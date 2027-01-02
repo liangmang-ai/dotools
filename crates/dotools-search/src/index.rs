@@ -252,6 +252,11 @@ impl SearchIndex {
         {
             *url = format!("AI · {url}");
         }
+        if label.sends_query {
+            // The native UI compares both preview and manifest digest for a
+            // queued Enter, including edits that preserve the visible origin.
+            item.launch_preview = Some(label.destination.clone().unwrap_or_else(|| "…".into()));
+        }
         item.shortcut_label = Some(label);
         item.icon = m.icon.clone();
         if origin == PluginOrigin::AiCreated {
@@ -510,6 +515,8 @@ impl SearchIndex {
                 .clone_from(&entry.item.launch_manifest_digest);
             item.title.clone_from(&entry.item.title);
             item.subtitle.clone_from(&entry.item.subtitle);
+            item.launch_preview.clone_from(&entry.item.launch_preview);
+            item.shortcut_label.clone_from(&entry.item.shortcut_label);
             &canonical
         } else {
             &item.id
@@ -530,7 +537,10 @@ impl SearchIndex {
                     }
                     ActionSpec::OpenPath { path } => path.clone(),
                     ActionSpec::OpenUrl { url } => url.clone(),
-                    ActionSpec::SearchTemplate { url_template, .. } => url_template.clone(),
+                    ActionSpec::SearchTemplate { url_template, .. } => {
+                        dotools_protocol::template_destination(url_template)
+                            .unwrap_or_else(|| "…".into())
+                    }
                     _ => unreachable!("only launch actions are retained"),
                 })
                 .collect::<Vec<_>>();

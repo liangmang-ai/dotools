@@ -58,7 +58,7 @@ fn assert_no_launches(cx: &mut VisualTestContext) {
     });
 }
 
-fn seed_recent_apps(
+pub(super) fn seed_recent_apps(
     launcher: &gpui::Entity<super::LauncherWindow>,
     cx: &mut VisualTestContext,
     count: usize,

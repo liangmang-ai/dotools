@@ -97,7 +97,11 @@ impl LauncherWindow {
         true
     }
     pub(super) fn selected_file(&self) -> Option<&SearchItem> {
-        if self.state.view != LauncherView::Search || self.queries.pending {
+        if self.state.view != LauncherView::Search
+            || self.queries.pending
+            || self.content.blocks_results()
+            || self.content.path_paste()
+        {
             return None;
         }
         self.state

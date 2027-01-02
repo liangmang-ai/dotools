@@ -66,7 +66,8 @@ fn cancelled() -> DomainError {
 }
 
 impl McpServer {
-    pub fn new(host: HostClient) -> Self {
+    pub fn new(mut host: HostClient) -> Self {
+        host.stdio_proxy = true;
         Self { host }
     }
 

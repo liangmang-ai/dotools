@@ -52,7 +52,10 @@ impl LauncherWindow {
         {
             return 460.;
         }
-        if self.state.view != LauncherView::Search || self.pending_removal.is_some() {
+        if self.content.is_open()
+            || self.state.view != LauncherView::Search
+            || self.pending_removal.is_some()
+        {
             return crate::PANEL_HEIGHT;
         }
         // Retain the previous frame's geometry while its results are still visible.
@@ -69,6 +72,7 @@ impl LauncherWindow {
             } else {
                 0.
             }
+            + if self.has_content_bar() { 42.0 } else { 0.0 }
             + 2.0
             + if self.nav_menu_open { NAV_HEIGHT } else { 0.0 }
             + if self.new_shortcut.is_some() {
@@ -82,7 +86,9 @@ impl LauncherWindow {
                 None => 0.0,
             };
 
-        let body = if query_empty {
+        let body = if self.content.unsupported_paste() {
+            8.
+        } else if query_empty {
             let rows = self.home_recent.len().div_ceil(HOME_GRID_COLS);
             if rows == 0 {
                 if self.examples_expanded { 128.0 } else { 78.0 }

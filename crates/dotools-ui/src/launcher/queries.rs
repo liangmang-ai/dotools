@@ -86,6 +86,9 @@ impl LauncherWindow {
     }
 
     pub(super) fn enter_search(&mut self, cx: &mut Context<Self>) {
+        if self.content.blocks_results() {
+            return;
+        }
         if self.queries.pending {
             // There is only one activation intent per request, even for key repeats.
             let shown = self
@@ -259,7 +262,12 @@ impl LauncherWindow {
                         } else {
                             view.queries.calculation = calculation;
                             view.queries.direct_hint = direct_hint;
-                            if guard {
+                            if view.content.path_paste() {
+                                // Never target a fuzzy neighbour for a pasted path.
+                                items.retain(|item| matches!(&item.target,
+                                    dotools_protocol::ItemTarget::Directory{path} | dotools_protocol::ItemTarget::File{path}
+                                    if *path==view.queries.displayed_query));
+                            } else if guard {
                                 items.insert(0, super::search::disabled_notice());
                                 items.truncate(MAX_VISIBLE_SEARCH_ITEMS);
                                 view.state.locked_item_id = None;
@@ -333,6 +341,7 @@ impl LauncherWindow {
                 // New results have not been laid out yet. Resolve directly from
                 // this request, never from a previous frame's scroll bounds.
                 if succeeded
+                    && !view.content.blocks_results()
                     && let Some(intent) = activation
                     && !view.search_input.read(cx).is_composing()
                     && view.search_input.read(cx).committed_text() == intent.query
@@ -537,5 +546,87 @@ async fn pending_shortcuts_wait_for_a_new_or_replaced_launch_preview(
             app.global::<Fixture>().launches.try_recv().unwrap(),
             apps[1].path
         )
+    });
+}
+
+#[cfg(test)]
+#[gpui::test]
+async fn template_destination_preview_survives_pending_enter_only_for_the_same_manifest(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::window_tests::{settle_query, setup, wait_for};
+    let (launcher, cx) = setup(cx);
+    let service = launcher.read_with(cx, |v, _| v.service.clone());
+    let manifest = serde_json::json!({
+        "schema_version":1,"api_version":1,"id":"catalog-test","name":"Example",
+        "version":"1","kind":"shortcut","runtime":"declarative",
+        "triggers":[{"type":"prefix","keywords":["webex"]}],
+        "permissions":[{"kind":"open_url","schemes":["https"]}],
+        "action":{"type":"search_template","url_template":"https://docs.example/search?token=secret&q={query}"}
+    });
+    let record = service
+        .create_local_shortcut_ui(&manifest.to_string())
+        .unwrap();
+    settle_query(cx);
+    let first = launcher.read_with(cx, |v, _| v.queries.hold_search());
+    cx.simulate_input("webex private text");
+    cx.simulate_keystrokes("enter");
+    drop(first);
+    settle_query(cx);
+    let item = launcher.read_with(cx, |v, _| {
+        assert!(v.is_visible());
+        assert_eq!(
+            v.state.status_message.as_deref(),
+            Some(crate::messages::review_launch())
+        );
+        v.state.items[0].clone()
+    });
+    let subtitle = super::search::search_subtitle(&item);
+    assert!(subtitle.contains("docs.example"), "{subtitle}");
+    assert!(
+        subtitle.contains(crate::messages::template_suffix()),
+        "{subtitle}"
+    );
+    for private in ["token", "secret", "private text", "{query}"] {
+        assert!(!subtitle.contains(private), "{subtitle}");
+    }
+    let mut full = item.clone();
+    if let dotools_protocol::ActionSpec::RunPlugin { input, .. } = &mut full.primary_action {
+        *input = None;
+    }
+    assert!(
+        super::search::search_subtitle(&full).contains(crate::messages::template_entire_input())
+    );
+    let pending = launcher.read_with(cx, |v, _| v.queries.hold_search());
+    launcher.update(cx, |v, cx| v.refresh_search(cx));
+    cx.simulate_keystrokes("enter");
+    // The host is unchanged but the URL path and parameters are different.
+    let mut changed = service.current_manifest_ui(&record).unwrap();
+    changed.action = Some(dotools_protocol::ActionSpec::SearchTemplate {
+        url_template: "https://docs.example/other?q={query}".into(),
+        encode_query: Some(true),
+    });
+    service
+        .manage_shortcut_ui(
+            &record,
+            dotools_core::ShortcutChange::Edit(Box::new(changed)),
+        )
+        .unwrap();
+    drop(pending);
+    settle_query(cx);
+    wait_for(&launcher, cx, |v| {
+        !v.queries.pending && v.activating.is_empty()
+    });
+    launcher.read_with(cx, |v, _| {
+        assert!(v.is_visible());
+        assert_eq!(v.state.items[0].launch_preview, item.launch_preview);
+        assert_ne!(
+            v.state.items[0].launch_manifest_digest,
+            item.launch_manifest_digest
+        );
+        assert_eq!(
+            v.state.status_message.as_deref(),
+            Some(crate::messages::review_launch())
+        );
     });
 }

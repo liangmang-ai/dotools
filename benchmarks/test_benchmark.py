@@ -14,6 +14,39 @@ else:
 
 
 class ProcessMetricsTests(unittest.TestCase):
+    def test_proxy_lifecycle_closes_first_session_and_checks_survivor(self):
+        from contextlib import contextmanager
+        alive = {10}
+        host = Mock(pid=10)
+        host.poll.return_value = None
+
+        @contextmanager
+        def session(_, name):
+            pid = 11 if name == "bench-a" else 12
+            proxy = Mock(pid=pid)
+            proxy.poll.return_value = None
+            alive.add(pid)
+
+            def calculate(request, method, params):
+                self.assertIn(pid, alive)
+                if request == 11:
+                    self.assertEqual(alive, {10, 12})
+                return 1.25, {"structuredContent": {"items": [{"kind": "calculator", "title": "408"}]}}
+
+            try:
+                yield proxy, calculate
+            finally:
+                alive.remove(pid)
+
+        def snapshot(_api, _processes, roots):
+            self.assertEqual(set(roots), alive)
+            return {"process_count": len(roots)}
+
+        with patch.object(bench, "mcp_session", session), patch.object(bench, "summarize", snapshot):
+            report = bench.proxy_lifecycle(Mock(), host, "isolated")
+        self.assertEqual([s["process_count"] for s in report["stages"]], [1, 2, 3, 2, 1])
+        self.assertEqual(report["remaining_proxy_calculator_ms"], 1.25)
+
     def test_idle_probe_only_emits_index_counts_and_durations(self):
         log = (
             b"noise unrelated files scanned=99 changed=0 elapsed_us=3\n"

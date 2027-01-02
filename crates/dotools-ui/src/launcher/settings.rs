@@ -1,4 +1,5 @@
 use super::*;
+mod processes;
 use crate::i18n::{self, Language};
 
 fn task_status(status: dotools_protocol::BackgroundTaskStatus) -> String {
@@ -76,7 +77,9 @@ pub(super) fn run_summary(op: &dotools_protocol::OperationRecord) -> String {
 
 impl LauncherWindow {
     /// Non-blocking diagnostics collection.
-    pub(super) fn refresh_diagnostics_async(&self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_diagnostics_async(&mut self, cx: &mut Context<Self>) {
+        self.settings_ui.diagnostic_epoch = self.settings_ui.diagnostic_epoch.wrapping_add(1);
+        let epoch = self.settings_ui.diagnostic_epoch;
         let svc = self.service.clone();
         let req_gen = self.view_generation;
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -87,6 +90,7 @@ impl LauncherWindow {
                     svc.recent_plugin_runs_ui()?,
                     svc.recent_audit_entries_ui()?,
                     svc.file_index_roots_ui(),
+                    svc.process_snapshot_ui(),
                 ))
             });
             let _ = tx.send(res);
@@ -94,11 +98,13 @@ impl LauncherWindow {
         cx.spawn(async move |this, cx| {
             if let Ok(result) = rx.await {
                 let _ = this.update(cx, |this, cx| {
-                    if this.view_generation != req_gen {
+                    if this.view_generation != req_gen || this.settings_ui.diagnostic_epoch != epoch
+                    {
                         return;
                     }
                     match result {
-                        Ok((rep, runs, entries, roots)) => {
+                        Ok((rep, runs, entries, roots, processes)) => {
+                            this.settings_ui.processes = Some(processes);
                             this.file_index_roots = roots;
                             this.diagnostics = Some(rep);
                             this.recent_runs = runs;
@@ -224,6 +230,8 @@ impl LauncherWindow {
 
 #[derive(Default)]
 pub(super) struct SettingsUi {
+    processes: Option<dotools_core::ipc::ProcessSnapshot>,
+    diagnostic_epoch: u64,
     pub(super) recording: bool,
     pub(super) testing: bool,
     pub(super) item_keys: item_hotkeys::Editor,
@@ -689,6 +697,9 @@ impl LauncherWindow {
                         },
                     )),
             );
+        if let Some(ref snapshot) = self.settings_ui.processes {
+            container = container.child(self.process_panel(snapshot, cx));
+        }
         if let Some(ref d) = self.diagnostics {
             if d.storage_degraded {
                 container = container.child(

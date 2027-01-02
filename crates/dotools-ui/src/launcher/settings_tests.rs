@@ -309,6 +309,8 @@ fn settings_replaces_approval_mcp_and_diagnostics_tabs(cx: &mut TestAppContext) 
     click(cx, "toggle-status");
     wait_for(&launcher, cx, |v| v.diagnostics.is_some());
     assert!(cx.debug_bounds("settings-status").is_some());
+    assert!(cx.debug_bounds("process-snapshot").is_some());
+    assert!(cx.debug_bounds("refresh-processes").is_some());
     assert!(
         cx.debug_bounds("copy-build")
             .unwrap()

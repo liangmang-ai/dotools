@@ -16,7 +16,11 @@ impl LauncherWindow {
         window: &gpui::Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let scroll_content = if self.is_home_grid_active(cx) {
+        let scroll_content = if self.content.is_open() {
+            self.catalog_panel(cx)
+        } else if self.content.unsupported_paste() {
+            div().flex_1().into_any_element()
+        } else if self.is_home_grid_active(cx) {
             self.render_home_grid(cx)
         } else {
             let numbers = super::keyboard::quick_launch_modifier(window.modifiers())
@@ -31,6 +35,7 @@ impl LauncherWindow {
             .min_h_0()
             .child(scroll_content)
             .children(self.file_tools(cx))
+            .children(self.content_bar(cx))
             .children(self.state.status_message.as_ref().map(|message| {
                 let success = self.feedback_is_success();
                 div()
@@ -98,6 +103,8 @@ impl LauncherWindow {
         if self.state.items.is_empty() {
             let hint = if self.queries.pending {
                 crate::messages::searching()
+            } else if self.content.path_paste() {
+                crate::messages::content_file()
             } else if let Some(hint) = self.queries.direct_hint {
                 use dotools_core::builtins::DirectHint;
                 match hint {
@@ -164,6 +171,10 @@ impl LauncherWindow {
             text_col = text_col.child(
                 div()
                     .truncate()
+                    .when(
+                        item.shortcut_label.as_ref().is_some_and(|l| l.sends_query),
+                        |row| row.text_ellipsis_middle(),
+                    )
                     .text_size(px(13.))
                     .line_height(px(18.))
                     .text_color(rgb(self.theme.secondary))

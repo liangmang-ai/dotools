@@ -61,9 +61,15 @@ impl AppService {
             return Err(invalid());
         }
         let metadata = std::fs::symlink_metadata(path).map_err(inaccessible)?;
-        if (item.kind == ItemKind::File && !metadata.is_file())
-            || (item.kind == ItemKind::Directory && !metadata.is_dir())
-        {
+        let valid_type = match (item.badge.as_deref(), action) {
+            // An explicit paste carries no prior file type and permits only
+            // copying and revealing, never choosing an application.
+            (Some("pasted-path"), FileAction::Reveal) => metadata.is_file() || metadata.is_dir(),
+            (Some("pasted-path"), _) => false,
+            _ if item.kind == ItemKind::File => metadata.is_file(),
+            _ => metadata.is_dir(),
+        };
+        if !valid_type {
             return Err(DomainError::new(
                 ErrorCode::RevisionConflict,
                 "file type changed",

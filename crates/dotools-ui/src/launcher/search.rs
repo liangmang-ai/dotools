@@ -50,6 +50,34 @@ pub(super) fn search_title(item: &SearchItem) -> String {
     item.title.clone()
 }
 
+fn unavailable_template(item: &SearchItem) -> bool {
+    item.shortcut_label
+        .as_ref()
+        .is_some_and(|label| label.sends_query && label.destination.is_none())
+}
+
+pub(super) fn launch_description(item: &SearchItem, target: &str) -> String {
+    if !item
+        .shortcut_label
+        .as_ref()
+        .is_some_and(|label| label.sends_query)
+    {
+        return target.to_owned();
+    }
+    if unavailable_template(item) {
+        return crate::messages::template_unavailable().into();
+    }
+    let scope = if matches!(
+        &item.primary_action,
+        dotools_protocol::ActionSpec::RunPlugin { input: Some(_), .. }
+    ) {
+        crate::messages::template_suffix()
+    } else {
+        crate::messages::template_entire_input()
+    };
+    format!("{target} · {scope}")
+}
+
 pub(super) fn search_subtitle(item: &SearchItem) -> String {
     if item.kind == ItemKind::Calculator {
         return if item.badge.as_deref() == Some("≈") {
@@ -78,7 +106,7 @@ pub(super) fn search_subtitle(item: &SearchItem) -> String {
         .or_else(|| item.shortcut_label.as_ref()?.destination.as_deref())
         .or(item.subtitle.as_deref())
         .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned)
+        .map(|target| launch_description(item, target))
         .unwrap_or_else(|| {
             let path = item.source_hint.as_deref().unwrap_or_default();
             if path.chars().count() <= 44 {
@@ -142,6 +170,11 @@ impl LauncherWindow {
                     .to_owned(),
             );
             self.switch_view(LauncherView::Shortcuts, cx);
+            return;
+        }
+        if unavailable_template(&item) {
+            self.state.status_message = Some(crate::messages::template_unavailable().into());
+            cx.notify();
             return;
         }
         if !self.activating.insert(id.clone()) {

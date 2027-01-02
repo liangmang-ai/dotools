@@ -60,6 +60,33 @@ fn synthesize_home_item(
 }
 
 impl AppService {
+    /// An explicitly pasted file is not indexed or recorded in history.
+    /// Build a transient copy/reveal target without reading file metadata
+    /// on the render thread. The shell action resolves its actual type.
+    pub fn pasted_file_ui(&self, path: &str) -> Option<SearchItem> {
+        let local = Path::new(path);
+        if !local.is_absolute() || path.chars().any(dotools_protocol::is_unsafe_display_char) {
+            return None;
+        }
+        #[cfg(windows)]
+        if !matches!(local.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_)))
+        {
+            return None;
+        }
+        let mut item = synthesize_home_item(
+            ItemId::new(format!("path:{path}")),
+            ItemKind::File,
+            local.file_name()?.to_str()?.to_owned(),
+            Some(path.to_owned()),
+            ItemTarget::File {
+                path: path.to_owned(),
+            },
+            false,
+        );
+        item.badge = Some("pasted-path".into());
+        Some(item)
+    }
+
     /// Reports whether the host started with third-party plugin execution disabled.
     pub fn safe_mode(&self) -> bool {
         self.safe_mode

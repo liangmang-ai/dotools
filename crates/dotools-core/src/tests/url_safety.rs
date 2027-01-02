@@ -303,3 +303,128 @@ fn app_bindings_prevent_width_accent_and_pinyin_impersonation() {
         assert!(err.message.contains("/triggers/0/keywords/0"), "{err:?}");
     }
 }
+
+#[tokio::test]
+async fn template_destination_is_bound_to_the_execution_snapshot_and_private_to_the_ui() {
+    let (service, desktop, _) = make_service(false);
+    let mut manifest = shortcut();
+    manifest["action"] =
+        json!({"type":"search_template","url_template":"https://old.example/?q={query}"});
+    manifest["triggers"] = json!([{"type":"prefix","keywords":["webex"]}]);
+    let record = service
+        .create_local_shortcut_ui(&manifest.to_string())
+        .unwrap();
+    let query = "webex private text";
+    let old = service.search_local(query, 1).unwrap().remove(0);
+    let mut changed = service.current_manifest_ui(&record).unwrap();
+    changed.action = Some(dotools_protocol::ActionSpec::SearchTemplate {
+        url_template: "https://new.example/search?token=secret&q={query}".into(),
+        encode_query: Some(true),
+    });
+    service
+        .manage_shortcut_ui(&record, crate::ShortcutChange::Edit(Box::new(changed)))
+        .unwrap();
+    assert_eq!(
+        service
+            .activate_ui_item(&old, query, false)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::RevisionConflict
+    );
+    assert!(desktop.opened_urls.lock().unwrap().is_empty());
+    let fresh = service.search_local(query, 1).unwrap().remove(0);
+    assert_eq!(fresh.launch_preview.as_deref(), Some("https://new.example"));
+    service
+        .activate_ui_item(&fresh, query, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        *desktop.opened_urls.lock().unwrap(),
+        ["https://new.example/search?token=secret&q=private%20text"]
+    );
+
+    let mut payload = IpcPayload::SearchResults { items: vec![fresh] };
+    assert!(
+        !serde_json::to_string(&payload)
+            .unwrap()
+            .contains("new.example")
+    );
+    crate::ipc::project(
+        &mut payload,
+        &dotools_protocol::ClientPrivacyGrants::conservative_default("client"),
+    )
+    .unwrap();
+    let IpcPayload::SearchResults { items } = payload else {
+        panic!()
+    };
+    assert!(items[0].launch_preview.is_none());
+    assert!(items[0].launch_manifest_digest.is_none());
+    assert!(items[0].shortcut_label.is_none());
+}
+
+#[tokio::test]
+async fn template_destination_must_be_fixed_for_the_launcher_only() {
+    let (service, desktop, _) = make_service(false);
+    let mut manifest = shortcut();
+    manifest["action"] = json!({"type":"search_template","url_template":"https://{query}/find"});
+    service
+        .plugins
+        .create_plugin(MutationContext::new("agent"), &manifest.to_string(), false)
+        .unwrap();
+    service.refresh_index_from_storage().unwrap();
+
+    let item = service.search_local("webex", 1).unwrap().remove(0);
+    assert!(item.shortcut_label.as_ref().unwrap().destination.is_none());
+    let error = service
+        .activate_ui_item(&item, "input.example", false)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::PermissionDenied);
+    assert!(desktop.opened_urls.lock().unwrap().is_empty());
+
+    // An explicit IPC invocation has no native selection and still uses
+    // ordinary template expansion and permission checks.
+    service
+        .dispatch_ipc_command(
+            "agent",
+            &RequestMeta {
+                request_id: "template-ipc".into(),
+                timeout_ms: None,
+                idempotency_key: None,
+            },
+            IpcCommand::RunPlugin {
+                plugin_id: "tools-url".into(),
+                input: Some("input.example".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        *desktop.opened_urls.lock().unwrap(),
+        ["https://input.example/find"]
+    );
+}
+
+#[test]
+fn template_destination_covers_all_workflow_steps_without_rendering_parameters() {
+    let (service, _, _) = make_service(false);
+    let mut manifest = shortcut();
+    manifest.as_object_mut().unwrap().remove("action");
+    manifest["kind"] = json!("workflow");
+    manifest["permissions"] = json!([{"kind":"open_url","schemes":["https","notes"]}]);
+    manifest["workflow"] = json!({"steps":[
+        {"id":"remote","action":{"type":"search_template","url_template":"https://Api.Example:9443/private/{query}?token=hidden"}},
+        {"id":"local","action":{"type":"search_template","url_template":"notes://search/{query}#private"}}
+    ]});
+    service
+        .plugins
+        .create_plugin(MutationContext::new("agent"), &manifest.to_string(), false)
+        .unwrap();
+    service.refresh_index_from_storage().unwrap();
+    let item = service.search_local("webex", 1).unwrap().remove(0);
+    assert_eq!(
+        item.launch_preview.as_deref(),
+        Some("AI · https://api.example:9443 → notes://search")
+    );
+}

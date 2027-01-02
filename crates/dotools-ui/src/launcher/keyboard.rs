@@ -104,6 +104,8 @@ impl LauncherWindow {
             return false;
         }
         if self.pending_removal.is_none()
+            && !self.content.is_open()
+            && !self.has_content_bar()
             && !matches!(
                 view,
                 LauncherView::QuickShortcutForm | LauncherView::Settings | LauncherView::Reminders
