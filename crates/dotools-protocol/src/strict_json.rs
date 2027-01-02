@@ -84,7 +84,7 @@ pub const PLUGIN_JSON_SCHEMA_2020_12: &str = r##"{
           "required": ["type", "keywords"],
           "properties": {
             "type": { "const": "keyword" },
-            "keywords": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }
+            "keywords": { "type": "array", "minItems": 1, "maxItems": 16, "items": { "type": "string", "minLength": 1, "maxLength": 64 } }
           }
         },
         {
@@ -93,7 +93,7 @@ pub const PLUGIN_JSON_SCHEMA_2020_12: &str = r##"{
           "required": ["type", "keywords"],
           "properties": {
             "type": { "const": "prefix" },
-            "keywords": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } },
+            "keywords": { "type": "array", "minItems": 1, "maxItems": 16, "items": { "type": "string", "minLength": 1, "maxLength": 64 } },
             "placeholder": { "type": "string" }
           }
         },
@@ -898,6 +898,36 @@ pub fn validate_manifest(manifest: &PluginManifest) -> DomainResult<()> {
         },
     }
 
+    // Alias metadata and prefixes reserve the same names as keywords.
+    let bindings = manifest
+        .triggers
+        .iter()
+        .filter_map(|trigger| match trigger {
+            TriggerSpec::Keyword { keywords } | TriggerSpec::Prefix { keywords, .. } => {
+                Some(keywords)
+            }
+            _ => None,
+        })
+        .flatten()
+        .map(String::as_str)
+        .chain(
+            ["alias", "aliases"]
+                .into_iter()
+                .filter_map(|key| manifest.metadata.get(key))
+                .flat_map(|value| value.split(','))
+                .filter(|name| !name.trim().is_empty()),
+        );
+    if bindings
+        .enumerate()
+        .any(|(index, key)| index >= 16 || key.chars().count() > 64)
+    {
+        issues.push(ValidationIssue::new(
+            "/triggers",
+            "keyword_limit",
+            "at most 16 keywords, prefixes and aliases combined, each at most 64 characters",
+            Some("Reduce the total across triggers, metadata.alias and metadata.aliases.".into()),
+        ));
+    }
     for (idx, trigger) in manifest.triggers.iter().enumerate() {
         let base = format!("/triggers/{idx}");
         match trigger {

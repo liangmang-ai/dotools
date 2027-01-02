@@ -303,7 +303,13 @@ impl PluginManager {
         let mut bindings = self.reserved.clone();
         for record in self.list_plugins(None, None, None)? {
             if record.id != m.id && record.status != PluginStatus::Deleted {
-                bindings.add(&self.current_manifest(&record)?);
+                match self.current_manifest(&record) {
+                    Ok(manifest) => bindings.add(&manifest),
+                    // A legacy item outside the current validation policy cannot
+                    // be run or indexed. It must not reserve all its old aliases.
+                    Err(error) if error.code == ErrorCode::ValidationFailed => continue,
+                    Err(error) => return Err(error),
+                }
             }
         }
         Ok(bindings.conflicts(m))
@@ -625,6 +631,24 @@ impl PluginManager {
         {
             if let Some(d) = draft {
                 check_draft(d, client, d.draft_revision)?;
+            }
+            // This check shares the writer guard with activation, including
+            // draft commits. Disabled items continue to reserve their names.
+            let owned = self.list_plugins(None, None, None)?;
+            if owned
+                .iter()
+                .filter(|record| {
+                    record.origin == PluginOrigin::AiCreated
+                        && record.status != PluginStatus::Deleted
+                        && record.created_by_client.as_deref() == Some(client)
+                })
+                .count()
+                >= 32
+            {
+                return Err(DomainError::new(
+                    ErrorCode::QuotaExceeded,
+                    "automatic activation requires fewer than 32 non-deleted plugins for this client",
+                ));
             }
             let (record, _) = self.store.activate_plugin(&ActivationPlan {
                 approved_permissions: m.permissions.clone(),

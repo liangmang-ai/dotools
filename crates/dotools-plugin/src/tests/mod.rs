@@ -7,6 +7,7 @@ use std::{fs, path::PathBuf, sync::Arc};
 use uuid::Uuid;
 
 mod execution;
+mod quotas;
 
 struct Temp(PathBuf);
 impl Drop for Temp {
