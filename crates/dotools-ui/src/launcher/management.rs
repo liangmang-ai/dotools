@@ -9,7 +9,9 @@ use dotools_protocol::{
     ActionSpec, DomainError, DomainResult, ErrorCode, PluginKind, PluginManifest, PluginOrigin,
     PluginRecord, PluginRevisionRecord, PluginStatus, TriggerSpec,
 };
-use gpui::{Context, InteractiveElement, ParentElement, Styled, div, px, rgb};
+use gpui::{
+    Context, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, div, px, rgb,
+};
 
 const PAGE_SIZE: u64 = 10;
 
@@ -133,6 +135,10 @@ impl ShortcutManager {
 
     pub(super) fn editing(&self) -> bool {
         self.editor.is_some() && self.review.is_none()
+    }
+
+    pub(super) fn reviewing(&self) -> bool {
+        self.review.is_some()
     }
 }
 
@@ -298,10 +304,14 @@ impl LauncherWindow {
         })
     }
 
-    fn confirm_change(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn confirm_change(&mut self, cx: &mut Context<Self>) {
+        if self.shortcuts.busy || self.is_composing(cx) {
+            return;
+        }
         let Some(review) = &self.shortcuts.review else {
             return;
         };
+        self.button_focus = None;
         let row = review.row.clone();
         let change = review.change.clone();
         self.shortcuts.busy = true;
@@ -388,12 +398,18 @@ impl LauncherWindow {
             let controls = if self.shortcuts.busy {
                 bar().child(label(crate::messages::updating()))
             } else {
-                bar().child(back(cx)).child(button(
-                    "confirm-change",
-                    action,
-                    cx,
-                    Self::confirm_change,
-                ))
+                bar()
+                    .child(back(cx).tab_index(1))
+                    .child(
+                        button("confirm-change", action, cx, Self::confirm_change)
+                            .aria_keyshortcuts(super::keyboard::CONFIRM_KEYS),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(self.theme.secondary))
+                            .child(super::keyboard::CONFIRM_KEYS),
+                    )
             };
             return view
                 .child(bar().child(label(review.title.clone())))
@@ -447,8 +463,8 @@ impl LauncherWindow {
                     }));
                 }
             }
-            let mut list = scroll("shortcut-history");
-            for entry in &history.entries {
+            let mut list = scroll("shortcut-history").track_scroll(&self.shortcut_focus.scroll);
+            for (index, entry) in history.entries.iter().enumerate() {
                 let rev = entry.revision;
                 let mut row = bar().child(label(crate::messages::revision(
                     rev,
@@ -487,6 +503,7 @@ impl LauncherWindow {
                 );
                 list = list.child(
                     div()
+                        .track_focus(&self.shortcut_focus.row(index, cx))
                         .flex_shrink_0()
                         .flex()
                         .flex_col()
@@ -507,7 +524,7 @@ impl LauncherWindow {
         }
 
         let filter = self.search_input.read(cx).text().trim().to_lowercase();
-        let mut list = scroll("shortcut-list");
+        let mut list = scroll("shortcut-list").track_scroll(&self.shortcut_focus.scroll);
         let mut count = 0;
         for record in &self.shortcuts.rows {
             if !record.name.to_lowercase().contains(&filter)
@@ -515,7 +532,10 @@ impl LauncherWindow {
             {
                 continue;
             }
-            list = list.child(self.shortcut_row(record, count, cx));
+            list = list.child(
+                self.shortcut_row(record, count, cx)
+                    .track_focus(&self.shortcut_focus.row(count, cx)),
+            );
             count += 1;
         }
         let title = if self.shortcuts.trash {

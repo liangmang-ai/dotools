@@ -38,6 +38,8 @@ const HOTKEY_NOTIFICATION_TAG: &str = "hotkey-conflict";
 #[cfg(all(test, debug_assertions))]
 mod home_tests;
 #[cfg(all(test, debug_assertions))]
+mod keyboard_tests;
+#[cfg(all(test, debug_assertions))]
 mod list_tests;
 #[cfg(all(test, debug_assertions))]
 mod settings_tests;
@@ -51,6 +53,7 @@ mod icons;
 mod inline_fields;
 mod item_actions;
 mod item_icons;
+mod keyboard;
 mod layout;
 mod management;
 mod mcp;
@@ -81,6 +84,8 @@ pub struct LauncherWindow {
     search_input: Entity<SearchInputView>,
     _input_sub: Subscription,
     page_focus: FocusHandle,
+    button_focus: Option<gpui::WeakFocusHandle>,
+    shortcut_focus: keyboard::ButtonRows,
     inline_fields: Vec<inline_fields::Field>,
     _activation_sub: Subscription,
     native_blur: blur::NativeBlur,
@@ -219,6 +224,8 @@ impl LauncherWindow {
             search_input,
             _input_sub: input_sub,
             page_focus: cx.focus_handle(),
+            button_focus: None,
+            shortcut_focus: keyboard::ButtonRows::default(),
             inline_fields: Vec::new(),
             _activation_sub: activation_sub,
             native_blur: blur::NativeBlur::new(window, cx),
@@ -450,6 +457,7 @@ impl LauncherWindow {
     }
 
     pub fn on_window_hidden(&mut self, cx: &mut Context<Self>) {
+        self.button_focus = None;
         if self.pending_native_shows > 0 {
             self.discard_stale_activation = true;
         }
@@ -606,10 +614,14 @@ impl LauncherWindow {
             cx.stop_propagation();
         }
 
+        if self.handle_control_navigation(event, window, cx) {
+            return;
+        }
         if self.pending_removal.is_some() {
-            if key == "enter" && mods.control {
+            if key == "enter" && keyboard::confirm_modifier(mods) {
                 self.confirm_removal(cx);
             } else if key == "escape" {
+                self.button_focus = None;
                 self.pending_removal = None;
                 cx.notify();
             }
@@ -805,7 +817,7 @@ impl Render for LauncherWindow {
                 input.update(cx, |inp, _| inp.set_theme_mode(self.theme_mode));
             }
         }
-        window.focus(&self.focus_handle(cx), cx);
+        self.reconcile_control_focus(window, cx);
         let desired = self.desired_window_height(self.is_home_grid_active(cx));
         if (desired - self.last_applied_height).abs() >= 1.0 {
             self.last_applied_height = desired;
