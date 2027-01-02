@@ -145,6 +145,7 @@ fn malformed_policy_suspends_capture_and_retention() {
 #[derive(Default)]
 struct CountingClipboard {
     inner: TestClipboard,
+    frontmost: std::sync::Mutex<Option<ForegroundWindowIdentity>>,
     report_reader: Option<tokio::sync::mpsc::UnboundedSender<std::thread::ThreadId>>,
     generation: AtomicU64,
     sensitive: AtomicBool,
@@ -178,7 +179,7 @@ impl ClipboardBackend for CountingClipboard {
         self.sensitive.load(Ordering::SeqCst)
     }
     fn capture_foreground_window(&self) -> Option<ForegroundWindowIdentity> {
-        None
+        self.frontmost.lock().unwrap().clone()
     }
     fn verify_and_paste(
         &self,
@@ -250,6 +251,68 @@ async fn clipboard_monitor_runs_blocking_reads_off_the_async_worker_and_stops() 
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(svc.storage.list_clipboard(None, 10).unwrap().len(), 1);
+    drop(svc);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn localized_password_manager_names_are_excluded_from_storage() {
+    let (svc, _, _) = make_service(false);
+    let root = svc.storage.paths().root.clone();
+    let mut policy = svc.clipboard_policy();
+    policy.enabled = true;
+    for app in [
+        "密码",
+        "钥匙串访问",
+        "密碼",
+        "鑰匙圈存取",
+        "com.apple.Passwords",
+        "com.apple.keychainaccess",
+        "com.1password.1password",
+        "com.bitwarden.desktop",
+        "org.keepassxc.keepassxc",
+        "1Password.EXE",
+    ] {
+        let result = svc
+            .storage
+            .record_text_clipboard(&policy, "private", Some(app.into()))
+            .unwrap();
+        assert!(result.is_none(), "allowed {app}");
+    }
+    assert!(svc.storage.list_clipboard(None, 10).unwrap().is_empty());
+    drop(svc);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn either_name_or_bundle_id_blocks_capture_even_after_switching_apps() {
+    let root = std::env::temp_dir().join(format!("clipboard-{}", uuid::Uuid::new_v4()));
+    let clipboard = Arc::new(CountingClipboard::default());
+    let svc = reopen(&root, clipboard.clone());
+    let mut policy = svc.clipboard_policy();
+    policy.enabled = true;
+    policy.excluded_apps = vec!["Passwords".into(), "com.local.vault".into()];
+    svc.set_clipboard_policy(policy).unwrap();
+    let app = |name: &str, id: &str| ForegroundWindowIdentity {
+        pid: 123,
+        app_name: name.to_string(),
+        bundle_id: Some(id.to_string()),
+    };
+    for identity in [
+        app("密码", "unknown"),
+        app("Mots de passe", "COM.APPLE.PASSWORDS"),
+        app("Custom", "com.local.vault"),
+    ] {
+        *clipboard.frontmost.lock().unwrap() = Some(identity);
+        clipboard.write_text("private").unwrap();
+        assert_eq!(svc.poll_clipboard_once().unwrap(), None);
+        *clipboard.frontmost.lock().unwrap() = Some(app("Editor", "org.example.editor"));
+        assert_eq!(svc.poll_clipboard_once().unwrap(), None);
+    }
+    clipboard.write_text("public").unwrap();
+    let entry = svc.poll_clipboard_once().unwrap().unwrap();
+    assert_eq!(entry.source_app.as_deref(), Some("Editor"));
     assert_eq!(svc.storage.list_clipboard(None, 10).unwrap().len(), 1);
     drop(svc);
     std::fs::remove_dir_all(root).unwrap();

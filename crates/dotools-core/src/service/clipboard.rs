@@ -181,10 +181,7 @@ impl AppService {
         let (source_app, text) = if self.clipboard.has_sensitive_exclusion_marker() {
             (None, None)
         } else {
-            let app = self
-                .clipboard
-                .capture_foreground_window()
-                .map(|f| f.app_name);
+            let app = self.clipboard.capture_foreground_window();
             (app, self.clipboard.read_text()?)
         };
         let stamp = if let Some(n) = count {
@@ -208,7 +205,16 @@ impl AppService {
         let Some(text) = text else {
             return Ok(None);
         };
+        if let Some(app) = &source_app
+            && (state.policy.excludes_app(&app.app_name)
+                || app
+                    .bundle_id
+                    .as_deref()
+                    .is_some_and(|id| state.policy.excludes_app(id)))
+        {
+            return Ok(None);
+        }
         self.storage
-            .record_text_clipboard(&state.policy, &text, source_app)
+            .record_text_clipboard(&state.policy, &text, source_app.map(|app| app.app_name))
     }
 }

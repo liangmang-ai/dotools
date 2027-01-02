@@ -5,6 +5,8 @@ use dotools_protocol::{DomainError, DomainResult, ErrorCode};
 pub struct ForegroundWindowIdentity {
     pub pid: u32,
     pub app_name: String,
+    /// Stable macOS identity independent of the active display language.
+    pub bundle_id: Option<String>,
 }
 
 /// Result of attempting safe clipboard paste into the previously active application.
@@ -284,5 +286,9 @@ fn windows_foreground_app() -> Option<ForegroundWindowIdentity> {
             format!("pid:{pid}")
         }
     });
-    Some(ForegroundWindowIdentity { pid, app_name })
+    Some(ForegroundWindowIdentity {
+        pid,
+        app_name,
+        bundle_id: None,
+    })
 }

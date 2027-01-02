@@ -56,9 +56,15 @@ pub(super) fn read_text() -> DomainResult<Option<String>> {
 pub(super) fn frontmost_app() -> Option<ForegroundWindowIdentity> {
     autoreleasepool(|_| {
         let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+        let bundle_id = app.bundleIdentifier().map(|id| id.to_string());
+        let app_name = app
+            .localizedName()
+            .map(|name| name.to_string())
+            .or_else(|| bundle_id.clone())?;
         Some(ForegroundWindowIdentity {
             pid: app.processIdentifier().try_into().ok()?,
-            app_name: app.localizedName()?.to_string(),
+            app_name,
+            bundle_id,
         })
     })
 }

@@ -64,17 +64,6 @@ fn available_disk_bytes(_path: &Path) -> Option<u64> {
     None
 }
 
-fn app_is_excluded(app: &str, excluded: &[String]) -> bool {
-    // Windows reports executable names, while the default policy uses display names.
-    let base = app
-        .rsplit_once('.')
-        .filter(|(_, extension)| extension.eq_ignore_ascii_case("exe"))
-        .map_or(app, |(name, _)| name);
-    excluded
-        .iter()
-        .any(|name| name.eq_ignore_ascii_case(app) || name.eq_ignore_ascii_case(base))
-}
-
 fn is_safe_image_rel_path(rel: &str) -> bool {
     !rel.is_empty()
         && !rel.starts_with('/')
@@ -105,7 +94,7 @@ pub fn record_text_clipboard(
         return Ok(None);
     }
     if let Some(app) = &source_app
-        && app_is_excluded(app, &policy.excluded_apps)
+        && policy.excludes_app(app)
     {
         return Ok(None);
     }
