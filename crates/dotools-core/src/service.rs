@@ -589,7 +589,6 @@ impl AppService {
         if direct_input::is_direct(item) {
             return self.activate_direct(item, input);
         }
-        self.check_file_alias(item, input)?;
         let result = match &item.primary_action {
             ActionSpec::OpenUrl { url } => {
                 self.platform_actions.open_url(url)?;
@@ -600,7 +599,10 @@ impl AppService {
                 }
             }
             ActionSpec::OpenPath { path } => {
-                if let Err(error) = self.platform_actions.open_path(path) {
+                if let Err(error) = self
+                    .check_open_path(item, input, path)
+                    .and_then(|()| self.platform_actions.open_path(path))
+                {
                     // A failed launch must not create history or increment its
                     // count. Only mark a confirmed missing path, never a denial.
                     if !privacy_mode

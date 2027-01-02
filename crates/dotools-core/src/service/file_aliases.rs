@@ -45,6 +45,31 @@ impl AliasTable {
     }
 }
 
+// Recheck the selected entry itself. Ordinary indexed files can be on a
+// network volume or below system links (such as /var on macOS).
+fn target_kind(path: &Path) -> DomainResult<ItemKind> {
+    let metadata = path.symlink_metadata().map_err(|e| {
+        DomainError::new(
+            match e.kind() {
+                std::io::ErrorKind::NotFound => ErrorCode::NotFound,
+                std::io::ErrorKind::PermissionDenied => ErrorCode::PermissionDenied,
+                _ => ErrorCode::ValidationFailed,
+            },
+            "cannot access file target",
+        )
+    })?;
+    if metadata.is_dir() {
+        Ok(ItemKind::Directory)
+    } else if metadata.is_file() {
+        Ok(ItemKind::File)
+    } else {
+        Err(DomainError::new(
+            ErrorCode::RevisionConflict,
+            "file type changed",
+        ))
+    }
+}
+
 impl FileAlias {
     fn validate(&self) -> DomainResult<ItemKind> {
         let path = Path::new(&self.path);
@@ -66,26 +91,29 @@ impl FileAlias {
         }
         #[cfg(windows)]
         if !dotools_platform::apps::is_regular_local_path(path) {
+            if dotools_platform::apps::confirmed_missing_local_path(path) {
+                return Err(DomainError::new(
+                    ErrorCode::NotFound,
+                    "alias target missing",
+                ));
+            }
             return Err(invalid());
         }
-        let metadata = path.symlink_metadata().map_err(|e| {
-            DomainError::new(
-                match e.kind() {
-                    std::io::ErrorKind::NotFound => ErrorCode::NotFound,
-                    std::io::ErrorKind::PermissionDenied => ErrorCode::PermissionDenied,
-                    _ => ErrorCode::ValidationFailed,
-                },
-                "cannot access alias target",
-            )
-        })?;
-        if metadata.is_dir() {
-            return Ok(ItemKind::Directory);
+        let kind = target_kind(path)?;
+        if kind == ItemKind::File {
+            dotools_platform::apps::validate_document_path(&self.path)?;
         }
-        if !metadata.is_file() {
+        // macOS opens an application bundle by launching it. A directory
+        // alias must not be used to bind an application.
+        #[cfg(target_os = "macos")]
+        if kind == ItemKind::Directory
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        {
             return Err(invalid());
         }
-        dotools_platform::apps::validate_document_path(&self.path)?;
-        Ok(ItemKind::File)
+        Ok(kind)
     }
 
     pub(super) fn item(&self) -> DomainResult<SearchItem> {
@@ -201,6 +229,38 @@ impl AppService {
         let at = items.iter().position(is_path).unwrap_or(items.len());
         items.insert(at, item);
         items.truncate(limit);
+    }
+
+    // Recent rows have no alias text. Keep the stronger local checks
+    // while the path is mapped, and always verify the rendered file type.
+    pub(super) fn check_open_path(
+        &self,
+        item: &SearchItem,
+        input: &str,
+        path: &str,
+    ) -> DomainResult<()> {
+        if item.badge.as_deref() == Some("file-alias") {
+            return self.check_file_alias(item, input);
+        }
+        let alias = self
+            .file_aliases
+            .0
+            .read()
+            .map_err(|_| unavailable())?
+            .as_ref()
+            .and_then(|entries| entries.iter().find(|entry| entry.path == path))
+            .cloned();
+        let kind = match alias {
+            Some(alias) => alias.validate()?,
+            None => target_kind(Path::new(path))?,
+        };
+        if item.kind != kind {
+            return Err(DomainError::new(
+                ErrorCode::RevisionConflict,
+                "file type changed",
+            ));
+        }
+        Ok(())
     }
 
     // Menus have a selected path but no input text. Check that this exact
@@ -376,5 +436,87 @@ mod tests {
             service.storage.get_host_setting(KEY).unwrap().as_deref(),
             Some("{")
         );
+    }
+    #[tokio::test]
+    async fn recent_alias_rechecks_kind_and_handles_missing_paths_like_the_index() {
+        let (service, _, _) = crate::tests::make_service(false);
+        let path = service.storage.paths().root.join("docs.txt");
+        std::fs::create_dir(&path).unwrap();
+        let alias = FileAlias {
+            name: "folder".into(),
+            path: path.to_string_lossy().into_owned(),
+        };
+        service
+            .change_file_alias_ui(None, Some(alias.clone()))
+            .unwrap();
+        service
+            .activate_ui_item(&alias.item().unwrap(), &alias.name, false)
+            .await
+            .unwrap();
+        let recent = service.home_grid_snapshot_ui(1).unwrap().remove(0);
+        assert_eq!(recent.kind, ItemKind::Directory);
+        assert!(recent.badge.is_none());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, []).unwrap();
+        assert_eq!(
+            service
+                .activate_ui_item(&recent, "", false)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::RevisionConflict
+        );
+        assert_eq!(service.list_recent_history_ui(1).unwrap()[0].use_count, 1);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            service
+                .activate_ui_item(&recent, "", false)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+        assert!(service.list_recent_history_ui(1).unwrap()[0].stale);
+        std::fs::create_dir(&path).unwrap();
+        service.activate_ui_item(&recent, "", false).await.unwrap();
+        let restored = service.list_recent_history_ui(1).unwrap().remove(0);
+        assert_eq!(restored.use_count, 2);
+        assert!(!restored.stale);
+    }
+
+    #[tokio::test]
+    async fn recent_alias_rejects_a_directory_after_the_file_mapping_is_removed() {
+        let (service, alias) = indexed_alias();
+        service
+            .activate_ui_item(&alias.item().unwrap(), &alias.name, false)
+            .await
+            .unwrap();
+        service.change_file_alias_ui(Some(&alias), None).unwrap();
+        let recent = service.home_grid_snapshot_ui(1).unwrap().remove(0);
+        assert_eq!(recent.kind, ItemKind::File);
+        std::fs::remove_file(&alias.path).unwrap();
+        std::fs::create_dir(&alias.path).unwrap();
+        assert_eq!(
+            service
+                .activate_ui_item(&recent, "", false)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::RevisionConflict
+        );
+        assert_eq!(service.list_recent_history_ui(1).unwrap()[0].use_count, 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn directory_alias_rejects_application_bundles() {
+        let folder = tempfile::tempdir().unwrap();
+        let bundle = folder.path().join("Fake.APP");
+        std::fs::create_dir(&bundle).unwrap();
+        let alias = FileAlias {
+            name: "bundle".into(),
+            path: bundle.to_string_lossy().into_owned(),
+        };
+        assert!(alias.validate().is_err());
     }
 }
