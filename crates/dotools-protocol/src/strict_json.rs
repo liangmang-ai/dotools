@@ -927,7 +927,7 @@ fn validate_relative_path(path_ptr: &str, rel: &str, issues: &mut Vec<Validation
     }
 }
 
-fn windows_absolute(path: &str) -> bool {
+pub(crate) fn windows_absolute(path: &str) -> bool {
     // Manifest validation must work offline on either platform. The host still
     // checks canonical paths and permission roots on the actual target OS.
     let windows_drive =
