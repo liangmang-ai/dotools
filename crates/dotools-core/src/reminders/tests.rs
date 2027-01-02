@@ -6,6 +6,7 @@ use tokio::sync::Notify;
 #[derive(Default)]
 struct Notifier {
     started: Notify,
+    sent: Mutex<Vec<(String, String)>>,
     stall: bool,
     replies: Mutex<std::collections::VecDeque<OccurrenceStatus>>,
 }
@@ -18,10 +19,11 @@ impl NotificationBackend for Notifier {
 
     async fn send_now(
         &self,
-        _: &str,
-        _: &str,
+        title: &str,
+        body: &str,
         _: Option<&str>,
     ) -> DomainResult<NotificationReceipt> {
+        self.sent.lock().unwrap().push((title.into(), body.into()));
         self.started.notify_one();
         if self.stall {
             std::future::pending::<()>().await;
@@ -65,6 +67,67 @@ async fn once(
         .await
         .unwrap();
     (service, def.id, occ.scheduled_for)
+}
+
+#[tokio::test]
+async fn persisted_pause_and_missed_policies_survive_restart() {
+    let (source, id, scheduled) = once([]).await;
+    let mut def = source.storage.get_reminder(&id).unwrap().unwrap();
+    let mut occ = source
+        .storage
+        .list_occurrences(Some(&id))
+        .unwrap()
+        .remove(0);
+    let storage = database();
+    for (name, policy) in [
+        ("first", MissedPolicy::SummarizeOnWake),
+        ("second", MissedPolicy::SummarizeOnWake),
+        ("silent", MissedPolicy::MarkMissedOnly),
+        ("paused", MissedPolicy::DeliverOnWake),
+    ] {
+        def.id = name.into();
+        def.title = name.into();
+        def.missed_policy = policy;
+        if name == "paused" {
+            def.status = ReminderDefinitionStatus::Paused;
+        }
+        occ.occurrence_id = Uuid::new_v4().to_string();
+        occ.reminder_id = name.into();
+        storage
+            .insert_reminder_with_occurrence(&def, Some(&occ))
+            .unwrap();
+    }
+    let root = storage.paths().root.clone();
+    drop(storage);
+    let sender = Arc::new(Notifier::default());
+    let service = ReminderService::new(Storage::open(root).unwrap(), sender.clone());
+    let now = scheduled + Duration::minutes(6);
+    assert_eq!(service.reconcile_due(now).await.unwrap(), 3);
+    assert_eq!(service.reconcile_due(now).await.unwrap(), 0);
+    let sent = sender.sent.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].1.contains("first") && sent[0].1.contains("second"));
+    assert!(!sent[0].1.contains("silent") && !sent[0].1.contains("paused"));
+    for (id, status) in [
+        ("first", OccurrenceStatus::Submitted),
+        ("second", OccurrenceStatus::Submitted),
+        ("silent", OccurrenceStatus::Missed),
+        ("paused", occ.status),
+    ] {
+        assert_eq!(
+            service.storage.list_occurrences(Some(id)).unwrap()[0].status,
+            status
+        );
+    }
+    assert_eq!(
+        service
+            .storage
+            .get_reminder("paused")
+            .unwrap()
+            .unwrap()
+            .status,
+        ReminderDefinitionStatus::Paused
+    );
 }
 
 #[tokio::test]

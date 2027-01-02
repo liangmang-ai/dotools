@@ -2,22 +2,22 @@ use crate::builtins::evaluate_instant_builtins;
 use crate::reminders::ReminderService;
 use chrono::Utc;
 use dotools_platform::{
-    ClipboardBackend, DiscoveredApp, ForegroundWindowIdentity, McpClientStatus, McpClientTarget,
-    McpInstallOutcome, NoopPlatformSearch, NotificationBackend, OsClipboardBackend,
-    OsNotificationBackend, OsPlatformActions, PasteOutcome, PlatformActions, PlatformSearch,
-    detect_all_clients, discover_installed_apps, install_client_config,
-    resolve_custom_profile_data_dir, resolve_dotools_binary, uninstall_client_config,
+    ClipboardBackend, DiscoveredApp, McpClientStatus, McpClientTarget, McpInstallOutcome,
+    NoopPlatformSearch, NotificationBackend, OsClipboardBackend, OsNotificationBackend,
+    OsPlatformActions, PlatformActions, PlatformSearch, detect_all_clients,
+    discover_installed_apps, install_client_config, resolve_custom_profile_data_dir,
+    resolve_dotools_binary, uninstall_client_config,
 };
 use dotools_plugin::{
     ApprovalPreview, MutationContext, PlatformActionSink, PluginManager, TriggerBindings,
     WorkflowExecutor,
 };
 use dotools_protocol::{
-    ActionExecutionResult, ActionSpec, ApprovalRecord, ClientPrivacyGrants, ClipboardEntry,
-    DiagnosticReport, DomainError, DomainResult, ErrorCode, ExecutionOutcome, HistoryEntry,
-    IpcCommand, IpcPayload, ItemKind, ItemTarget, OperationRecord, OperationStatus,
-    PLUGIN_JSON_SCHEMA_2020_12, PinnedItem, PlatformTarget, PluginManifest, PluginRecord,
-    PluginStatus, RequestMeta, SearchItem, sha256_hex,
+    ActionExecutionResult, ActionSpec, ApprovalRecord, ClientPrivacyGrants, DiagnosticReport,
+    DomainError, DomainResult, ErrorCode, ExecutionOutcome, HistoryEntry, IpcCommand, IpcPayload,
+    ItemKind, ItemTarget, OperationRecord, OperationStatus, PLUGIN_JSON_SCHEMA_2020_12, PinnedItem,
+    PlatformTarget, PluginManifest, PluginRecord, PluginStatus, RequestMeta, SearchItem,
+    sha256_hex,
 };
 use dotools_search::{IndexConfig, SearchIndex, SearchSession};
 use dotools_storage::{PluginStore, Storage};
@@ -316,6 +316,8 @@ impl AppService {
         }
     }
 
+    /// M2 backend integration hook. The shipping launcher uses search_local
+    /// and does not enable OS search providers or a persistent disk cache.
     pub fn new_search_session(&self) -> SearchSession {
         SearchSession::new(self.platform_search.clone())
     }
@@ -377,7 +379,21 @@ impl AppService {
                 }
             }
             ActionSpec::OpenPath { path } => {
-                self.platform_actions.open_path(path)?;
+                if let Err(error) = self.platform_actions.open_path(path) {
+                    // A failed launch must not create history or increment its
+                    // count. Only mark a confirmed missing path, never a denial.
+                    if !privacy_mode
+                        && matches!(item.kind, ItemKind::File | ItemKind::Directory)
+                        && error.code == ErrorCode::NotFound
+                        && matches!(Path::new(path).try_exists(), Ok(false))
+                    {
+                        self.storage.mark_history_stale(&item.id.0, true)?;
+                        if let Ok(mut index) = self.search_index.write() {
+                            index.mark_stale(&item.id, true);
+                        }
+                    }
+                    return Err(error);
+                }
                 ActionExecutionResult {
                     outcome: ExecutionOutcome::Succeeded,
                     message: format!("Opened {path}"),
@@ -478,20 +494,6 @@ impl AppService {
         Ok(entry.text_content)
     }
 
-    pub fn paste_clipboard_entry_safely(
-        &self,
-        entry: &ClipboardEntry,
-        expected_target: Option<&ForegroundWindowIdentity>,
-    ) -> DomainResult<PasteOutcome> {
-        let text = entry.text_content.as_deref().ok_or_else(|| {
-            DomainError::new(
-                ErrorCode::ValidationFailed,
-                "image clipboard pasting requires image bytes",
-            )
-        })?;
-        self.clipboard.verify_and_paste(text, expected_target)
-    }
-
     // --- Host-UI-only Approval & Governance APIs (NEVER exposed to public IPC) ---
 
     /// Change signal only. Approval details must be reloaded by the native host.
@@ -538,14 +540,6 @@ impl AppService {
             tracing::warn!("search index refresh after shortcut management failed: {err}");
         }
         Ok(record)
-    }
-
-    pub fn set_plugin_locked_ui(
-        &self,
-        plugin_id: &str,
-        locked: bool,
-    ) -> DomainResult<PluginRecord> {
-        self.plugins.set_plugin_locked_internal(plugin_id, locked)
     }
 
     pub fn set_client_grants_ui(&self, grants: &ClientPrivacyGrants) -> DomainResult<()> {

@@ -182,12 +182,6 @@ impl PluginManager {
         Ok(record)
     }
 
-    /// Host UI only. Route lock changes through the same writer as approvals.
-    pub fn set_plugin_locked_internal(&self, id: &str, locked: bool) -> DomainResult<PluginRecord> {
-        let _guard = writer()?;
-        self.store.set_plugin_locked(id, locked)
-    }
-
     /// Before editing or locking a draft in the native UI, permanently revoke
     /// the agent's lease. Clearing the lock later cannot revive that lease.
     pub fn take_over_draft_internal(

@@ -345,11 +345,7 @@ impl SearchIndex {
         outcome: ExecutionOutcome,
         privacy_mode: bool,
     ) -> bool {
-        if outcome != ExecutionOutcome::Succeeded
-            || privacy_mode
-            || private(item.kind)
-            || item.stale
-        {
+        if outcome != ExecutionOutcome::Succeeded || privacy_mode || private(item.kind) {
             return false;
         }
         let entry = self
@@ -357,6 +353,8 @@ impl SearchIndex {
             .entry(item.id.clone())
             .or_insert_with(|| Entry::new(item.clone()));
         let count = entry.history.map_or(1, |(n, _, _)| n.saturating_add(1));
+        // A successful retry proves a previously missing target is available.
+        entry.item.stale = false;
         entry.history = Some((count, Utc::now(), false));
         true
     }

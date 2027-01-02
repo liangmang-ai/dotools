@@ -476,7 +476,8 @@ fn a05_lock_applies_during_approval_and_builtins_are_protected() {
     let m = &h.manager;
     m.create_plugin(A, &low(), false).unwrap();
     let a = pending(m.delete_plugin(B, "repo", 1).unwrap());
-    m.set_plugin_locked_internal("repo", true).unwrap();
+    m.manage_shortcut_internal(&m.get_plugin("repo").unwrap(), ShortcutChange::Lock(true))
+        .unwrap();
     assert_eq!(
         m.decide_approval_internal(&a.operation_id, true)
             .unwrap_err()

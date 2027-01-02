@@ -127,7 +127,9 @@ fn stale_confirmation_cannot_delete_a_new_or_locked_revision(cx: &mut TestAppCon
     confirm(&launcher, cx);
     assert_eq!(current().status, PluginStatus::Disabled);
     click(cx, "delete-0");
-    service.set_plugin_locked_ui(&id, true).unwrap();
+    service
+        .manage_shortcut_ui(&current(), dotools_core::ShortcutChange::Lock(true))
+        .unwrap();
     confirm(&launcher, cx);
     assert!(current().locked);
     assert_eq!(current().status, PluginStatus::Disabled);

@@ -36,6 +36,7 @@ mod tests {
 
     #[derive(Default)]
     struct TestActions {
+        missing_file: std::sync::atomic::AtomicBool,
         opened_urls: Mutex<Vec<String>>,
         launched: Mutex<Vec<String>>,
         running: std::sync::atomic::AtomicBool,
@@ -48,6 +49,12 @@ mod tests {
             Ok(())
         }
         fn open_path(&self, _path: &str) -> DomainResult<()> {
+            if self.missing_file.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(dotools_protocol::DomainError::new(
+                    ErrorCode::NotFound,
+                    "missing file",
+                ));
+            }
             Ok(())
         }
         fn launch_app(&self, app_id: &str, _args: &[String]) -> DomainResult<()> {
