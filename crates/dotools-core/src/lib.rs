@@ -1,6 +1,12 @@
+//! The DoTools host coordinates local user actions and authenticated IPC requests.
+#![warn(missing_docs)]
+
+/// Instant launcher results, arithmetic evaluation and developer utilities.
 pub mod builtins;
 pub mod ipc;
+/// Schedule validation, reminder edits and recovery of due notifications.
 pub mod reminders;
+/// Host operations shared by the launcher and local IPC server.
 pub mod service;
 
 pub use builtins::{eval_arithmetic, evaluate_instant_builtins};
@@ -12,12 +18,14 @@ pub use dotools_storage::{ClipboardPreview, McpClientAccess};
 pub use reminders::{ReminderService, compute_next_fire_time};
 pub use service::{AppService, ClientGrantField, HOST_VERSION, McpWriteGuardStatus};
 
+/// Stable package identifier used by consumers of the core library.
 pub const CRATE_NAME: &str = "dotools-core";
 
 #[cfg(test)]
 mod tests {
     mod app_launch;
     mod clipboard;
+    mod plugin_notifications;
     mod url_safety;
 
     use super::*;
@@ -36,6 +44,7 @@ mod tests {
 
     #[derive(Default)]
     struct TestActions {
+        missing_file: std::sync::atomic::AtomicBool,
         opened_urls: Mutex<Vec<String>>,
         launched: Mutex<Vec<String>>,
         running: std::sync::atomic::AtomicBool,
@@ -48,6 +57,12 @@ mod tests {
             Ok(())
         }
         fn open_path(&self, _path: &str) -> DomainResult<()> {
+            if self.missing_file.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(dotools_protocol::DomainError::new(
+                    ErrorCode::NotFound,
+                    "missing file",
+                ));
+            }
             Ok(())
         }
         fn launch_app(&self, app_id: &str, _args: &[String]) -> DomainResult<()> {
@@ -84,6 +99,7 @@ mod tests {
     #[derive(Default)]
     struct TestNotifier {
         permission: Mutex<Option<NotificationPermissionStatus>>,
+        on_permission_check: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         next_receipt: Mutex<Option<DomainResult<NotificationReceipt>>>,
         sent: Mutex<Vec<(String, String)>>,
     }
@@ -91,6 +107,9 @@ mod tests {
     #[async_trait]
     impl NotificationBackend for TestNotifier {
         async fn permission_status(&self) -> NotificationPermissionStatus {
+            if let Some(check) = self.on_permission_check.lock().unwrap().take() {
+                check();
+            }
             self.permission
                 .lock()
                 .unwrap()
@@ -584,7 +603,7 @@ mod tests {
     #[test]
     fn instant_calculator_and_timestamp_builtins_work() {
         assert_eq!(eval_arithmetic("1 + 2 * (3 + 4)"), Some(15.0));
-        // P1-11: Deep recursion must fail cleanly without stack overflow
+        // Deep recursion must fail cleanly without stack overflow
         let deep = format!("{}1{}", "(".repeat(80), ")".repeat(80));
         assert_eq!(eval_arithmetic(&deep), None);
         let hits = evaluate_instant_builtins("= 100 / 4 + 5");
@@ -598,7 +617,7 @@ mod tests {
         use chrono::TimeZone;
         use dotools_protocol::{ReminderDefinitionStatus, ScheduleSpec};
 
-        let dir = std::env::temp_dir().join(format!("dotools-codex-reg-{}", Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("dotools-host-regression-{}", Uuid::new_v4()));
         let actions = Arc::new(TestActions::default());
         let notifier = Arc::new(TestNotifier::default());
         let svc = AppService::with_backends(
@@ -611,7 +630,7 @@ mod tests {
         )
         .unwrap();
 
-        // P1-04 & P1-02: Daily schedule respects arbitrary `now` in 2099 and full IANA TZDB (incl. DST)
+        // Daily schedule respects arbitrary `now` in 2099 and full IANA TZDB (incl. DST)
         let future_now = chrono::Utc.with_ymd_and_hms(2099, 6, 15, 1, 0, 0).unwrap();
         let next = crate::reminders::compute_next_fire_time(
             &ScheduleSpec::Daily {
@@ -657,7 +676,7 @@ mod tests {
             chrono::Utc.with_ymd_and_hms(2027, 1, 15, 17, 0, 0).unwrap()
         );
 
-        // P0-03 & P1-02 & P1-05: Ownership check + concurrent reconcile delivers only once + completes one-shot
+        // Ownership check + concurrent reconcile delivers only once + completes one-shot
         let mut grants_a = svc.storage.get_or_create_client_grants("client-a").unwrap();
         grants_a.allow_reminders_write = true;
         grants_a.allow_reminders_summary_read = true;
@@ -727,7 +746,7 @@ mod tests {
         let def = svc.storage.get_reminder(&rid).unwrap().unwrap();
         assert_eq!(def.status, ReminderDefinitionStatus::Completed);
 
-        // P1-07: Deleting a plugin clears its search index entries completely
+        // Deleting a plugin clears its search index entries completely
         let manifest = r#"{
             "schema_version": 1,
             "api_version": 1,
@@ -761,7 +780,7 @@ mod tests {
                 .any(|i| i.title == "临时小游戏")
         );
 
-        // Pin the plugin before deleting to verify P1-05 (deleted plugin cannot survive via pin/history)
+        // Deleting a pinned plugin must also remove it from search results.
         let plugin_item = svc.search_local("lsyx", 5).unwrap().remove(0);
         svc.storage
             .pin_item(
@@ -774,12 +793,12 @@ mod tests {
             .unwrap();
         svc.refresh_index_from_storage().unwrap();
 
-        // P0-07: Unauthorized client (`allow_history_read=false`) never sees pinned=true or history weights
+        // Unauthorized client (`allow_history_read=false`) never sees pinned=true or history weights
         let unauth_items = svc.search_local_with_history("lsyx", 5, false).unwrap();
         assert_eq!(unauth_items.len(), 1);
         assert!(!unauth_items[0].pinned);
 
-        // P0-02: Cancelling a pending delete approval prevents subsequent UI approval from activating it
+        // Cancelling a pending delete approval prevents subsequent UI approval from activating it
         let del_pending_1 = svc
             .dispatch_ipc_command(
                 "client-a",
@@ -953,9 +972,8 @@ mod tests {
         .unwrap();
         assert!(matches!(sdk_view, dotools_protocol::ViewSpec::List { .. }));
 
-        // P0-01: Relocating data_root must NOT delete referenced snapshots on reopen
-        let moved_dir =
-            std::env::temp_dir().join(format!("dotools-codex-moved-{}", Uuid::new_v4()));
+        // Relocating data_root must NOT delete referenced snapshots on reopen
+        let moved_dir = std::env::temp_dir().join(format!("dotools-host-moved-{}", Uuid::new_v4()));
         std::fs::remove_dir_all(&moved_dir).ok();
         // Release all SQLite handles before moving the data directory on Windows.
         drop(svc);
@@ -973,7 +991,7 @@ mod tests {
     async fn prelaunch_security_boundaries_enforced() {
         let (svc, _actions, _notifier) = make_service(false);
 
-        // SEC-01: L2 JS activation is disabled in v0.1.0 until source-bound code approval ships in M2.
+        // L2 JS activation is disabled in v0.1.0 until source-bound code approval ships in M2.
         let js_manifest = r#"{
           "schema_version": 1,
           "api_version": 1,
@@ -990,7 +1008,7 @@ mod tests {
             .dispatch_ipc_command(
                 "client-codex",
                 &RequestMeta {
-                    request_id: "sec-01".into(),
+                    request_id: "create-js-plugin".into(),
                     idempotency_key: None,
                     timeout_ms: None,
                 },
@@ -1006,12 +1024,12 @@ mod tests {
             dotools_protocol::ErrorCode::PlatformUnsupported
         );
 
-        // SEC-03: Default MCP clients only see reminders they created, not other clients' titles.
+        // Default MCP clients only see reminders they created, not other clients' titles.
         let _ = svc
             .dispatch_ipc_command(
                 "client-a",
                 &RequestMeta {
-                    request_id: "sec-03-a".into(),
+                    request_id: "create-private-reminder".into(),
                     idempotency_key: Some("rem-a".into()),
                     timeout_ms: None,
                 },
@@ -1030,7 +1048,7 @@ mod tests {
             .dispatch_ipc_command(
                 "client-b",
                 &RequestMeta {
-                    request_id: "sec-03-b".into(),
+                    request_id: "list-as-another-client".into(),
                     idempotency_key: None,
                     timeout_ms: None,
                 },
@@ -1051,7 +1069,7 @@ mod tests {
             panic!("expected Reminders payload");
         }
 
-        // SEC-11: Cancelling a pending approval removes its candidate file from disk.
+        // Cancelling a pending approval removes its candidate file from disk.
         let high_risk = r#"{
           "schema_version": 1,
           "api_version": 1,
@@ -1068,7 +1086,7 @@ mod tests {
             .dispatch_ipc_command(
                 "client-a",
                 &RequestMeta {
-                    request_id: "sec-11-create".into(),
+                    request_id: "request-clipboard-shortcut".into(),
                     idempotency_key: None,
                     timeout_ms: None,
                 },
@@ -1087,7 +1105,7 @@ mod tests {
         svc.dispatch_ipc_command(
             "client-a",
             &RequestMeta {
-                request_id: "sec-11-cancel".into(),
+                request_id: "cancel-clipboard-shortcut".into(),
                 idempotency_key: None,
                 timeout_ms: None,
             },

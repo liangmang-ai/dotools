@@ -2,6 +2,7 @@
 use super::{
     LauncherView, LauncherWindow,
     approval_details::{describe, field, permissions, quote},
+    controls::scroll,
 };
 use dotools_core::ShortcutChange;
 use dotools_protocol::{
@@ -9,8 +10,7 @@ use dotools_protocol::{
     PluginRevisionRecord, PluginStatus, TriggerSpec,
 };
 use gpui::{
-    ClickEvent, Context, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled,
-    div, px, rgb,
+    Context, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, div, px, rgb,
 };
 
 const PAGE_SIZE: u64 = 10;
@@ -147,36 +147,17 @@ impl ShortcutManager {
     }
 }
 
-pub(super) fn button(
+fn button(
     id: impl Into<String>,
     label: &'static str,
     cx: &Context<LauncherWindow>,
     on_click: impl Fn(&mut LauncherWindow, &mut Context<LauncherWindow>) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
-    let id = id.into();
-    div()
-        .id(id.clone())
-        .role(gpui::Role::Button)
-        .aria_label(label)
-        .debug_selector(|| id)
-        .flex_shrink_0()
-        .rounded(px(5.))
-        .px(px(9.))
-        .py(px(5.))
-        .bg(rgb(if label == "删除" || label == "确认删除" {
-            0x912c2c
-        } else {
-            0x27486c
-        }))
-        .text_color(rgb(0xffffff))
-        .text_xs()
-        .cursor_pointer()
-        .on_click(cx.listener(move |view, event: &ClickEvent, _, cx| {
-            if event.click_count() == 1 && !view.shortcuts.busy {
-                on_click(view, cx);
-            }
-        }))
-        .child(label)
+    super::controls::button(id, label, cx, move |view, cx| {
+        if !view.shortcuts.busy {
+            on_click(view, cx);
+        }
+    })
 }
 
 fn bar() -> gpui::Div {
@@ -189,20 +170,7 @@ fn label(text: impl Into<String>) -> gpui::Div {
         .min_w_0()
         .truncate()
         .text_sm()
-        .text_color(rgb(0xf3f4f6))
         .child(text.into())
-}
-
-fn scroll(id: &'static str) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .debug_selector(|| id.into())
-        .flex()
-        .flex_col()
-        .gap(px(6.))
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
 }
 
 impl LauncherWindow {
@@ -355,6 +323,7 @@ impl LauncherWindow {
 
     pub(super) fn render_shortcuts(&self, cx: &mut Context<Self>) -> gpui::Div {
         let view = div()
+            .text_color(rgb(self.theme.primary))
             .flex()
             .flex_col()
             .flex_1()
@@ -388,7 +357,7 @@ impl LauncherWindow {
                         div()
                             .flex_shrink_0()
                             .text_xs()
-                            .text_color(rgb(0xd1d5db))
+                            .text_color(rgb(self.theme.secondary))
                             .child(review.details.clone()),
                     ),
                 )
@@ -415,11 +384,16 @@ impl LauncherWindow {
                         .rounded(px(5.))
                         .cursor_pointer()
                         .bg(rgb(if idx == editor.active {
-                            0x27486c
+                            self.theme.highlight
                         } else {
-                            0x252c39
+                            self.theme.field
                         }))
-                        .child(div().text_xs().text_color(rgb(0x93c5fd)).child(*name))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(self.theme.accent))
+                                .child(*name),
+                        )
                         .child(label(quote(value)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(editor) = &mut this.shortcuts.editor {
@@ -513,9 +487,14 @@ impl LauncherWindow {
                         .p(px(8.))
                         .gap(px(5.))
                         .rounded(px(5.))
-                        .bg(rgb(0x252c39))
+                        .bg(rgb(self.theme.field))
                         .child(row)
-                        .child(div().text_xs().text_color(rgb(0xd1d5db)).child(details)),
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(self.theme.secondary))
+                                .child(details),
+                        ),
                 );
             }
             return view.child(controls).child(list);
@@ -638,7 +617,7 @@ impl LauncherWindow {
             .p(px(8.))
             .gap(px(5.))
             .rounded(px(6.))
-            .bg(rgb(0x252c39))
+            .bg(rgb(self.theme.field))
             .child(bar().child(label(format!(
                 "{} · {}",
                 quote(&record.name),

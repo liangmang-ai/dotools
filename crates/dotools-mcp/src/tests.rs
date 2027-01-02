@@ -1062,6 +1062,7 @@ async fn auto_wake_host_survives_proxy_shutdown() {
         // SAFETY: process_group(0) creates a private group led by this child.
         // Never signal the test runner's own process group.
         assert_eq!(unsafe { libc::getpgid(pid) }, pid);
+        // SAFETY: The asserted private child process group is still owned by this test.
         assert_eq!(unsafe { libc::killpg(pid, libc::SIGTERM) }, 0);
     }
     #[cfg(windows)]

@@ -1,4 +1,4 @@
-use super::{LauncherWindow, management};
+use super::{LauncherWindow, controls};
 use dotools_protocol::{DomainError, ErrorCode};
 use gpui::{Context, IntoElement, ParentElement, Styled, div, px, rgb};
 
@@ -87,7 +87,7 @@ impl LauncherWindow {
                     .min_h_0()
                     .overflow_hidden()
                     .text_sm()
-                    .text_color(rgb(0xfef3c7))
+                    .text_color(rgb(self.theme.warning))
                     .child(warning),
             )
             .child(
@@ -95,7 +95,7 @@ impl LauncherWindow {
                     .flex()
                     .gap(px(12.))
                     .flex_shrink_0()
-                    .child(management::button(
+                    .child(controls::button(
                         "removal-cancel",
                         "返回",
                         cx,
@@ -104,7 +104,7 @@ impl LauncherWindow {
                             cx.notify();
                         },
                     ))
-                    .child(management::button(
+                    .child(controls::button(
                         "removal-confirm",
                         confirm,
                         cx,

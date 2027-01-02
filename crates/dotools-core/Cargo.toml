@@ -3,8 +3,16 @@ name = "dotools-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Application services and host policies for DoTools"
+repository.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
 
 [dependencies]
+async-trait = { workspace = true }
 dotools-protocol = { workspace = true }
 dotools-storage = { workspace = true }
 dotools-platform = { workspace = true }
@@ -24,5 +32,6 @@ url = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-async-trait = { workspace = true }
+rusqlite = { workspace = true }
+tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }

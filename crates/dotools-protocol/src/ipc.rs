@@ -384,12 +384,21 @@ pub enum OperationStatus {
 }
 
 impl OperationStatus {
+    /// The same allowlist controls transitions and retention of old operations.
+    /// Unknown or newly added statuses must survive maintenance until reviewed.
+    pub const TERMINAL: &[Self] = &[
+        Self::Succeeded,
+        Self::HandoverRequired,
+        Self::Failed,
+        Self::Rejected,
+        Self::Cancelled,
+        Self::Expired,
+        Self::OutcomeUnknown,
+    ];
+
     /// A terminal operation cannot be cancelled, restarted or approved again.
     pub fn is_terminal(self) -> bool {
-        !matches!(
-            self,
-            Self::PendingApproval | Self::Running | Self::Cancelling
-        )
+        Self::TERMINAL.contains(&self)
     }
 }
 

@@ -131,9 +131,23 @@ impl SingleInstanceLock {
     }
 }
 
+#[test]
+fn relative_and_absolute_profile_names_identify_one_endpoint() {
+    for relative in [
+        PathBuf::from("./profile"),
+        PathBuf::from("relative-profile".repeat(9)),
+    ] {
+        let absolute = crate::normalize_path_absolute(&relative);
+        assert_eq!(ipc_socket_path(&relative), ipc_socket_path(&absolute));
+    }
+}
+
 /// Prefer the profile's own socket. Long Unix paths need a short, user-owned
 /// runtime directory shared by the GUI host and the MCP proxy.
 pub fn ipc_socket_path(data_root: &Path) -> PathBuf {
+    // Direct transport users may bypass CLI normalization. Choose the short
+    // socket fallback and its hash from the same absolute path on both sides.
+    let data_root = crate::normalize_path_absolute(data_root);
     let preferred = data_root.join("run").join("host.sock");
     #[cfg(unix)]
     if preferred.as_os_str().len() > 96 {
@@ -142,7 +156,24 @@ pub fn ipc_socket_path(data_root: &Path) -> PathBuf {
             Some(std::env::temp_dir()),
             dirs::home_dir(),
         ];
-        if let Some(path) = short_socket_path(data_root, candidates.into_iter().flatten()) {
+        // A GUI host and the MCP client can inherit different XDG_RUNTIME_DIR
+        // and TMPDIR values. Only consult the host's link inside a trusted run
+        // directory, and validate its destination again before using it.
+        let published = preferred
+            .parent()
+            .filter(|dir| usable_ipc_base(dir))
+            .and_then(|_| fs::read_link(&preferred).ok())
+            .filter(|path| {
+                use std::os::unix::fs::FileTypeExt;
+                path.is_absolute()
+                    && fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
+            });
+        if let Some(path) = short_socket_path(
+            &data_root,
+            published.as_deref(),
+            candidates.into_iter().flatten(),
+            usable_ipc_base,
+        ) {
             return path;
         }
         // Fail closed on systems without a suitable directory. Never create or
@@ -152,22 +183,59 @@ pub fn ipc_socket_path(data_root: &Path) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn short_socket_path(data_root: &Path, bases: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
+fn usable_ipc_base(base: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid takes no arguments and always returns the process effective UID.
     let uid = unsafe { transport::libc_geteuid() };
+    base.is_absolute()
+        && fs::symlink_metadata(base)
+            .is_ok_and(|meta| meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0)
+}
+
+#[cfg(any(unix, test))]
+fn short_socket_path(
+    data_root: &Path,
+    published: Option<&Path>,
+    bases: impl Iterator<Item = PathBuf>,
+    usable: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
     let hash = dotools_protocol::sha256_hex(data_root.as_os_str().as_encoded_bytes());
+    let name = format!("{}.sock", &hash[..16]);
+    if let Some(path) = published
+        && path.as_os_str().len() <= 96
+        && let Some(dir) = path.parent()
+        && let Some(base) = dir.parent()
+        && path == base.join(".dotools-ipc").join(&name)
+        && usable(base)
+        && usable(dir)
+    {
+        return Some(path.to_owned());
+    }
     bases
-        .filter(|base| {
-            base.is_absolute()
-                && fs::symlink_metadata(base).is_ok_and(|meta| {
-                    meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0
-                })
-        })
-        .map(|base| {
-            base.join(".dotools-ipc")
-                .join(format!("{}.sock", &hash[..16]))
-        })
+        .filter(|base| usable(base))
+        .map(|base| base.join(".dotools-ipc").join(&name))
         .find(|path| path.as_os_str().len() <= 96)
+}
+
+#[test]
+fn long_profile_finds_host_even_when_client_runtime_dir_differs() {
+    let profile = PathBuf::from("long-profile".repeat(10));
+    let host_base = PathBuf::from("gui-runtime");
+    let client_base = PathBuf::from("cli-runtime");
+    let host =
+        short_socket_path(&profile, None, [host_base.clone()].into_iter(), |_| true).unwrap();
+    let client = |hint: &Path, allow_host: bool| {
+        short_socket_path(
+            &profile,
+            Some(hint),
+            [client_base.clone()].into_iter(),
+            |base| allow_host || !base.starts_with(&host_base),
+        )
+        .unwrap()
+    };
+    assert_eq!(client(&host, true), host);
+    assert!(client(&host, false).starts_with(&client_base));
+    assert!(client(&host.with_file_name("other.sock"), true).starts_with(&client_base));
 }
 
 #[cfg(unix)]
@@ -192,7 +260,9 @@ fn long_socket_path_skips_shared_writable_and_symlinked_bases() {
     symlink(&root, &link).unwrap();
     let path = short_socket_path(
         &root.join("x".repeat(100)),
+        None,
         [shared, link, root.clone()].into_iter(),
+        usable_ipc_base,
     )
     .unwrap();
     assert!(path.starts_with(root.join(".dotools-ipc")));
@@ -207,7 +277,7 @@ pub struct VerifiedPeerIdentity {
     pub peer_pid: Option<u32>,
 }
 
-/// Reads a single newline-delimited JSON-RPC 2.0 request frame with timeout & strict EOF handling (PF-12).
+/// Reads a single newline-delimited JSON-RPC 2.0 request frame with timeout & strict EOF handling.
 pub async fn read_jsonrpc_request<R>(
     reader: &mut BufReader<R>,
 ) -> DomainResult<Option<JsonRpcRequest>>
@@ -461,7 +531,7 @@ pub mod transport {
 
     pub type LocalIpcStream = UnixStream;
 
-    /// Verifies that `dir` is a real directory owned by `expected_uid` with strict 0700 mode (PF-03).
+    /// Verifies that `dir` is a real directory owned by `expected_uid` with strict 0700 mode.
     fn ensure_verified_private_dir(dir: &Path, expected_uid: u32) -> DomainResult<()> {
         if !dir.exists() {
             fs::create_dir_all(dir).map_err(|e| {
@@ -508,20 +578,22 @@ pub mod transport {
 
     pub struct LocalIpcListener {
         socket_path: PathBuf,
+        profile_link: Option<PathBuf>,
         bound_ino: u64,
         listener: UnixListener,
     }
 
     impl LocalIpcListener {
-        /// Binds the UDS after verifying directory ownership/mode and verifying no live host listens on an old path (PF-03, PF-04).
+        /// Binds the UDS after verifying directory ownership/mode and verifying no live host listens on an old path.
         pub fn bind(data_root: &Path) -> DomainResult<Self> {
+            // SAFETY: geteuid takes no arguments and always returns the process effective UID.
             let current_uid = unsafe { libc_geteuid() };
             let socket_path = ipc_socket_path(data_root);
             if let Some(parent) = socket_path.parent() {
                 ensure_verified_private_dir(parent, current_uid)?;
             }
             if socket_path.exists() {
-                // Only remove stale socket if connecting fails (PF-04)
+                // Only remove stale socket if connecting fails
                 if std::os::unix::net::UnixStream::connect(&socket_path).is_ok() {
                     return Err(DomainError::new(
                         ErrorCode::Internal,
@@ -553,11 +625,32 @@ pub mod transport {
             let bound_ino = fs::symlink_metadata(&socket_path)
                 .map(|m| m.ino())
                 .unwrap_or(0);
-            Ok(Self {
+            let mut bound = Self {
                 socket_path,
+                profile_link: None,
                 bound_ino,
                 listener,
-            })
+            };
+            let run = crate::normalize_path_absolute(data_root).join("run");
+            let link = run.join("host.sock");
+            if link != bound.socket_path {
+                ensure_verified_private_dir(&run, current_uid)?;
+                // The single-instance lock serializes publishers. Replace only
+                // a stale link from a prior host, never a regular file.
+                if fs::read_link(&link).is_ok() {
+                    fs::remove_file(&link).map_err(|e| {
+                        DomainError::new(
+                            ErrorCode::StorageError,
+                            format!("remove stale IPC link: {e}"),
+                        )
+                    })?;
+                }
+                std::os::unix::fs::symlink(&bound.socket_path, &link).map_err(|e| {
+                    DomainError::new(ErrorCode::StorageError, format!("publish IPC socket: {e}"))
+                })?;
+                bound.profile_link = Some(link);
+            }
+            Ok(bound)
         }
 
         pub fn socket_path(&self) -> &Path {
@@ -578,6 +671,7 @@ pub mod transport {
                 format!("failed verifying peer credentials: {e}"),
             )
         })?;
+        // SAFETY: geteuid takes no arguments and always returns the process effective UID.
         let current_uid = unsafe { libc_geteuid() };
         if cred.uid() != current_uid {
             return Err(DomainError::new(
@@ -596,16 +690,21 @@ pub mod transport {
 
     impl Drop for LocalIpcListener {
         fn drop(&mut self) {
-            // Only remove socket if inode still matches our bound instance (PF-04)
+            // Only remove socket if inode still matches our bound instance
             if let Ok(meta) = fs::symlink_metadata(&self.socket_path)
                 && meta.ino() == self.bound_ino
             {
+                if let Some(link) = &self.profile_link
+                    && fs::read_link(link).is_ok_and(|target| target == self.socket_path)
+                {
+                    let _ = fs::remove_file(link);
+                }
                 let _ = fs::remove_file(&self.socket_path);
             }
         }
     }
 
-    /// Connects to the local UDS and verifies the server's peer UID matches our own (PF-03).
+    /// Connects to the local UDS and verifies the server's peer UID matches our own.
     pub async fn connect_local_ipc(data_root: &Path) -> DomainResult<UnixStream> {
         let socket_path = ipc_socket_path(data_root);
         let stream = UnixStream::connect(&socket_path).await.map_err(|e| {

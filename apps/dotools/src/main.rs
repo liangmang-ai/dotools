@@ -428,7 +428,7 @@ fn run_host(
 
     let launcher_requests = (!headless).then(|| service.subscribe_launcher_requests());
 
-    // P1-09: Bind local IPC listener BEFORE starting background workers so failed bind exits cleanly.
+    // Bind local IPC listener BEFORE starting background workers so failed bind exits cleanly.
     let listener = match rt.block_on(async { LocalIpcListener::bind(&data_dir) }) {
         Ok(l) => l,
         Err(e) => return failure(format!("无法启动本地 IPC 服务。{e}")),
@@ -498,7 +498,7 @@ fn run_host(
         }
     };
 
-    // P1-09: Gracefully stop background workers & IPC before releasing SingleInstanceLock
+    // Gracefully stop background workers & IPC before releasing SingleInstanceLock
     let _ = shutdown_tx.send(true);
     shutdown::drain(rt, Duration::from_secs(2), async {
         let index = async {

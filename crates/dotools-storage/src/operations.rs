@@ -6,7 +6,7 @@ use dotools_protocol::{
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-/// Upserts an operation record while preventing accidental overwrite of terminal states (ST-05, P1-06).
+/// Upserts an operation record while preventing accidental overwrite of terminal states.
 pub fn upsert_operation(conn: &Connection, op: &OperationRecord) -> DomainResult<()> {
     let existing: Option<String> = conn
         .query_row(
@@ -61,7 +61,7 @@ pub fn upsert_operation(conn: &Connection, op: &OperationRecord) -> DomainResult
     Ok(())
 }
 
-/// Atomically cancels an operation AND any matching Pending approval in one IMMEDIATE transaction (P0-02).
+/// Atomically cancels an operation AND any matching Pending approval in one IMMEDIATE transaction.
 pub fn cancel_operation_and_approval(
     conn: &mut Connection,
     operation_id: &str,
@@ -138,6 +138,7 @@ pub fn recover_interrupted_operations(conn: &mut Connection) -> DomainResult<usi
     Ok(changed)
 }
 
+/// Retrieves a single operation by ID. Clients must be authorized by the caller.
 pub fn get_operation(
     conn: &Connection,
     operation_id: &str,
@@ -152,6 +153,7 @@ pub fn get_operation(
     .map_err(storage_err)
 }
 
+/// Lists pending, running and cancelling operations, optionally limited to one client.
 pub fn list_pending_operations_for_client(
     conn: &Connection,
     client_id: Option<&str>,
@@ -196,7 +198,7 @@ pub fn list_pending_operations_for_client(
     Ok(out)
 }
 
-/// Inserts conservative default grants with `ON CONFLICT DO NOTHING` to avoid clobbering concurrent updates (ST-19).
+/// Inserts conservative default grants with `ON CONFLICT DO NOTHING` to avoid clobbering concurrent updates.
 pub fn get_or_create_client_grants(
     conn: &Connection,
     client_id: &str,
@@ -219,20 +221,37 @@ pub fn get_or_create_client_grants(
             |r| r.get(0),
         )
         .map_err(storage_err)?;
-    serde_json::from_str(&raw).map_err(crate::storage_decode_error)
+    decode_grants(&raw, client_id).map_err(storage_err)
+}
+
+fn decode_grants(json: &str, expected_id: &str) -> rusqlite::Result<ClientPrivacyGrants> {
+    let grants: ClientPrivacyGrants =
+        serde_json::from_str(json).map_err(|e| decode_sql_err(0, e))?;
+    if grants.client_id != expected_id {
+        return Err(decode_sql_err(
+            0,
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "client grant ID mismatch"),
+        ));
+    }
+    Ok(grants)
 }
 
 /// Metadata for native consent UI only. The peer's label is never an authorization key.
 #[derive(Debug, Clone)]
 pub struct McpClientAccess {
+    /// Permissions stored for this client ID.
     pub grants: ClientPrivacyGrants,
+    /// Optional peer-supplied label for display only, never authorization.
     pub display_label: Option<String>,
+    /// Time of the most recent known connection, absent for older records.
     pub last_seen_at: Option<DateTime<Utc>>,
     /// Host-approved identity used for this session. Never contains a credential.
     pub paired_with: Option<String>,
 }
 
 impl McpClientAccess {
+    /// Checks whether this recent session can be offered for pairing with `other`.
+    /// The write transaction checks eligibility again after the user confirms.
     pub fn can_pair_with(&self, other: &Self) -> bool {
         self.grants.client_id != other.grants.client_id
             && self.grants.client_id.starts_with("mcp-")
@@ -251,6 +270,7 @@ fn pairing_key(session: &str) -> String {
     format!("mcp.pair.{session}")
 }
 
+/// Resolves the host-approved pairing, falling back to the session's own ID.
 pub fn mcp_identity(conn: &Connection, session: &str) -> DomainResult<String> {
     Ok(get_host_setting(conn, &pairing_key(session))?.unwrap_or_else(|| session.to_owned()))
 }
@@ -309,6 +329,7 @@ pub fn set_mcp_pairing(
     tx.commit().map_err(storage_err)
 }
 
+/// Updates a client's display label and last connection time for local review.
 pub fn record_mcp_connection(
     conn: &mut Connection,
     client_id: &str,
@@ -325,6 +346,7 @@ pub fn record_mcp_connection(
     tx.commit().map_err(storage_err)
 }
 
+/// Lists grants and connection metadata for the local consent screen.
 pub fn list_mcp_client_access(conn: &Connection) -> DomainResult<Vec<McpClientAccess>> {
     let mut stmt = conn
         .prepare(
@@ -337,17 +359,7 @@ pub fn list_mcp_client_access(conn: &Connection) -> DomainResult<Vec<McpClientAc
         .query_map([], |row| {
             let json: String = row.get(0)?;
             let timestamp: Option<String> = row.get(2)?;
-            let grants: ClientPrivacyGrants =
-                serde_json::from_str(&json).map_err(|e| decode_sql_err(0, e))?;
-            if grants.client_id != row.get::<_, String>(3)? {
-                return Err(decode_sql_err(
-                    0,
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "client grant ID mismatch",
-                    ),
-                ));
-            }
+            let grants = decode_grants(&json, &row.get::<_, String>(3)?)?;
             Ok(McpClientAccess {
                 grants,
                 display_label: row.get(1)?,
@@ -363,6 +375,7 @@ pub fn list_mcp_client_access(conn: &Connection) -> DomainResult<Vec<McpClientAc
     rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)
 }
 
+/// Replaces the client's complete set of privacy grants.
 pub fn save_client_grants(conn: &Connection, grants: &ClientPrivacyGrants) -> DomainResult<()> {
     let now_str = Utc::now().to_rfc3339();
     let json = serde_json::to_string(grants).map_err(ser_err)?;
@@ -378,6 +391,7 @@ pub fn save_client_grants(conn: &Connection, grants: &ClientPrivacyGrants) -> Do
     Ok(())
 }
 
+/// Lists client IDs registered in local storage.
 pub fn list_mcp_clients(conn: &Connection) -> DomainResult<Vec<String>> {
     let mut stmt = conn
         .prepare("SELECT client_id FROM mcp_clients ORDER BY updated_at DESC")
@@ -388,23 +402,20 @@ pub fn list_mcp_clients(conn: &Connection) -> DomainResult<Vec<String>> {
     rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)
 }
 
+/// Returns persisted privacy grants for every registered client.
 pub fn list_all_client_grants(conn: &Connection) -> DomainResult<Vec<ClientPrivacyGrants>> {
     let mut stmt = conn
-        .prepare("SELECT grants_json FROM mcp_clients ORDER BY updated_at DESC")
+        .prepare("SELECT grants_json, client_id FROM mcp_clients ORDER BY updated_at DESC")
         .map_err(storage_err)?;
     let rows = stmt
-        .query_map([], |r| r.get::<_, String>(0))
+        .query_map([], |r| {
+            decode_grants(&r.get::<_, String>(0)?, &r.get::<_, String>(1)?)
+        })
         .map_err(storage_err)?;
-    let mut out = Vec::new();
-    for raw in rows {
-        let json = raw.map_err(storage_err)?;
-        let grants: ClientPrivacyGrants =
-            serde_json::from_str(&json).map_err(crate::storage_decode_error)?;
-        out.push(grants);
-    }
-    Ok(out)
+    rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)
 }
 
+/// Looks up a host setting by key. `None` means no value has been saved.
 pub fn get_host_setting(conn: &Connection, key: &str) -> DomainResult<Option<String>> {
     conn.query_row(
         "SELECT value FROM host_settings WHERE key = ?1",
@@ -415,6 +426,7 @@ pub fn get_host_setting(conn: &Connection, key: &str) -> DomainResult<Option<Str
     .map_err(storage_err)
 }
 
+/// Stores or replaces one host setting without appending an audit entry.
 pub fn set_host_setting(conn: &Connection, key: &str, value: &str) -> DomainResult<()> {
     conn.execute(
         "INSERT INTO host_settings (key, value, updated_at)
@@ -475,9 +487,14 @@ where
             format!("MCP client `{client_id}` not found"),
         )
     })?;
-    let mut grants: ClientPrivacyGrants =
-        serde_json::from_str(&raw).map_err(crate::storage_decode_error)?;
+    let mut grants = decode_grants(&raw, client_id).map_err(storage_err)?;
     mutate(&mut grants);
+    if grants.client_id != client_id {
+        return Err(DomainError::new(
+            ErrorCode::PermissionDenied,
+            "cannot change grant owner",
+        ));
+    }
     save_client_grants(&tx, &grants)?;
     let detail = serde_json::to_value(&grants).map_err(ser_err)?;
     append_audit_log(&tx, actor_client_id, audit_action, Some(client_id), &detail)?;
@@ -485,6 +502,7 @@ where
     Ok(grants)
 }
 
+/// Appends an audit event. Callers must exclude secrets and private content from details.
 pub fn append_audit_log(
     conn: &Connection,
     actor_client_id: &str,
@@ -507,6 +525,7 @@ pub fn append_audit_log(
     Ok(())
 }
 
+/// Returns up to 20 plugin operations ordered by last update, newest first.
 pub fn recent_plugin_runs(conn: &Connection) -> DomainResult<Vec<OperationRecord>> {
     let mut stmt = conn.prepare(
         "SELECT operation_id, client_id, kind, status, summary, result_json, error_json, created_at, updated_at

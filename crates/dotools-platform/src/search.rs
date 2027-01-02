@@ -2,6 +2,11 @@ use async_trait::async_trait;
 use dotools_protocol::DomainResult;
 use std::path::PathBuf;
 
+#[cfg(windows)]
+mod placeholders;
+#[cfg(windows)]
+pub use placeholders::is_cloud_placeholder;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlatformFileHit {
     pub path: PathBuf,

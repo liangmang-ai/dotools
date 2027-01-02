@@ -39,6 +39,9 @@ if ($LASTEXITCODE -ne 0) {
     throw "Failed to generate THIRD_PARTY_NOTICES.txt"
 }
 
+& $Python (Join-Path $RepoRoot "scripts\generate_sbom.py") --out (Join-Path $StageDir "sbom.cdx.json")
+if ($LASTEXITCODE -ne 0) { throw "Failed to generate the CycloneDX SBOM." }
+
 $ReadmeText = @"
 DoTools v${Version} (Windows ${Arch} Portable)
 ==============================================

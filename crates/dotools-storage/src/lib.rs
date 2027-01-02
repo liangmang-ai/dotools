@@ -1,12 +1,25 @@
+//! Local SQLite storage for the DoTools host. Clones of [Storage] share one
+//! synchronous connection. Run blocking calls away from the UI thread.
+#![warn(missing_docs)]
+
+/// Clipboard retention, quotas, previews and explicit deletion.
 pub mod clipboard;
+/// Launch history and pinned items with independent lifetimes.
 pub mod history;
+/// Schema upgrades and connection settings for the local database.
 pub mod migrations;
+/// Operation state, MCP client grants, host settings and audit records.
 pub mod operations;
+/// Locations of local state and portable plugin files.
 pub mod paths;
+/// Plugin revisions, draft ownership, approval state and request replay.
 pub mod plugins;
+/// Reminder definitions and durable delivery attempts.
 pub mod reminders;
 mod storage_error;
 
+#[cfg(test)]
+mod retention_tests;
 #[cfg(test)]
 mod storage_error_tests;
 
@@ -27,24 +40,62 @@ use rusqlite::Connection;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-/// Authoritative trait for plugin/draft/approval/idempotency persistence shared with `dotools-plugin`.
+/// Persistence contract shared by the plugin manager and the host.
+///
+/// Calls are synchronous. [Storage] serializes database access across clones
+/// and may block on SQLite or snapshot files. A read followed by a write is
+/// two separate operations. Pass the observed revision back to the writer
+/// to detect intervening changes. The caller supplies the authenticated actor.
+///
+/// # Examples
+///
+/// A matching retry can reuse a result. Reusing the same key with another
+/// payload fails, even when the client has permission to perform both requests.
+///
+/// ```
+/// use dotools_protocol::ErrorCode;
+/// use dotools_storage::{IdempotencyLookup, PluginStore, Storage};
+/// let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+/// std::fs::create_dir(&dir).unwrap();
+/// let storage = Storage::open(&dir).unwrap();
+/// let store: &dyn PluginStore = &storage;
+/// store.save_idempotency("client", "key", "hash", "{}").unwrap();
+/// let replay = store.check_idempotency("client", "key", "hash").unwrap();
+/// assert!(matches!(replay, IdempotencyLookup::Matched(value) if value == "{}"));
+/// let err = store.check_idempotency("client", "key", "other").unwrap_err();
+/// assert_eq!(err.code, ErrorCode::IdempotencyConflict);
+/// drop(storage);
+/// std::fs::remove_dir_all(&dir).unwrap();
+/// ```
 pub trait PluginStore: Send + Sync {
+    /// Commits the snapshot, plugin record and any linked approval or draft together.
+    /// Supply the active revision for updates. A missing or stale revision yields
+    /// `RevisionConflict`. An exact retry returns the cached record and its JSON in
+    /// the second tuple slot. A fresh commit returns `None` in that slot.
     fn activate_plugin(
         &self,
         plan: &ActivationPlan,
     ) -> DomainResult<(PluginRecord, Option<String>)>;
+    /// Loads the current record by ID, including disabled or deleted records.
     fn get_plugin(&self, plugin_id: &str) -> DomainResult<Option<PluginRecord>>;
+    /// Lists records matching all supplied runtime, status and keyword filters.
+    /// Deleted records are excluded unless explicitly requested.
     fn list_plugins(
         &self,
         runtime: Option<PluginRuntime>,
         status: Option<PluginStatus>,
         keyword: Option<&str>,
     ) -> DomainResult<Vec<PluginRecord>>;
+    /// Looks up a single stored revision, even when it is no longer active.
     fn get_plugin_revision(
         &self,
         plugin_id: &str,
         revision: u64,
     ) -> DomainResult<Option<PluginRevisionRecord>>;
+    /// Finds the latest retained revision with different content, skipping status-only edits.
+    fn previous_content_revision(&self, plugin: &PluginRecord) -> DomainResult<Option<u64>>;
+    /// Changes status and advances the revision only if `expected_revision` is current.
+    /// On `RevisionConflict`, reload the record before deciding whether to retry.
     fn update_plugin_status_cas(
         &self,
         plugin_id: &str,
@@ -53,29 +104,44 @@ pub trait PluginStore: Send + Sync {
         actor_client_id: &str,
         audit_action: &str,
     ) -> DomainResult<PluginRecord>;
+    /// Sets the user lock against client edits and returns the persisted record.
     fn set_plugin_locked(&self, plugin_id: &str, locked: bool) -> DomainResult<PluginRecord>;
+    /// Saves a new draft or advances a live draft. Stale and revoked writes fail.
     fn save_draft(&self, draft: &DraftRecord) -> DomainResult<()>;
+    /// Fetches a draft by ID. Callers must check its state before editing.
     fn get_draft(&self, draft_id: &str) -> DomainResult<Option<DraftRecord>>;
+    /// Persists an approval and its operation in one transaction. A conflicting
+    /// decision on an already terminal approval fails with `RevisionConflict`.
     fn save_approval_and_operation(
         &self,
         approval: &ApprovalRecord,
         operation: &OperationRecord,
     ) -> DomainResult<()>;
+    /// Looks up the approval associated with an operation ID, including past decisions.
     fn get_approval(&self, operation_id: &str) -> DomainResult<Option<ApprovalRecord>>;
+    /// Lists undecided approvals newest first. Expiration runs separately.
     fn list_pending_approvals(&self) -> DomainResult<Vec<ApprovalRecord>>;
+    /// Checks for a user decision matching this client, plugin, active revision and content hash.
     fn url_run_approved(&self, client: &str, record: &PluginRecord) -> DomainResult<bool>;
+    /// Creates or advances an operation while protecting terminal results from overwrite.
     fn upsert_operation(&self, op: &OperationRecord) -> DomainResult<()>;
+    /// Retrieves a single operation by ID. Clients must be authorized by the caller.
     fn get_operation(&self, operation_id: &str) -> DomainResult<Option<OperationRecord>>;
+    /// Lists operations awaiting approval, running or cancelling. `None` selects all clients.
     fn list_pending_operations(
         &self,
         client_id: Option<&str>,
     ) -> DomainResult<Vec<OperationRecord>>;
+    /// Looks up a response under a client and key. Reuse with a different request
+    /// hash returns `IdempotencyConflict`. A miss does not reserve the key.
     fn check_idempotency(
         &self,
         client_id: &str,
         idempotency_key: &str,
         request_hash: &str,
     ) -> DomainResult<IdempotencyLookup>;
+    /// Inserts a new replay entry. An existing client and key pair cannot be overwritten.
+    /// Use `activate_plugin` to commit the plugin change and cached response together.
     fn save_idempotency(
         &self,
         client_id: &str,
@@ -83,6 +149,7 @@ pub trait PluginStore: Send + Sync {
         request_hash: &str,
         response_json: &str,
     ) -> DomainResult<()>;
+    /// Borrows the storage layout used for snapshots and approval candidates.
     fn data_paths(&self) -> &DataPaths;
 }
 
@@ -105,7 +172,29 @@ fn checkpoint_after_delete(conn: &Connection) {
     }
 }
 
+fn prune_history(conn: &mut Connection) -> DomainResult<()> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(plugins::storage_err)?;
+    let terminal = serde_json::to_string(dotools_protocol::OperationStatus::TERMINAL)
+        .map_err(plugins::ser_err)?;
+    tx.execute(
+        r#"DELETE FROM operations
+           WHERE julianday(updated_at) < julianday('now', '-30 days')
+           AND status IN (SELECT json_quote(value) FROM json_each(?1))
+           AND NOT EXISTS (SELECT 1 FROM approvals a
+                 WHERE a.operation_id = operations.operation_id AND a.status = '"pending"')"#,
+        [terminal],
+    )
+    .map_err(plugins::storage_err)?;
+    tx.execute_batch(include_str!("retention.sql"))
+        .map_err(plugins::storage_err)?;
+    tx.commit().map_err(plugins::storage_err)
+}
+
 impl Storage {
+    /// Creates the data layout, opens and migrates SQLite, quarantines invalid
+    /// reminder times and removes orphan snapshots. This does blocking file I/O.
     pub fn open(root_dir: impl AsRef<Path>) -> DomainResult<Self> {
         let paths = DataPaths::from_root(root_dir);
         paths.ensure_dirs()?;
@@ -114,6 +203,11 @@ impl Storage {
         migrations::configure_connection(&conn)?;
         migrations::run_migrations(&mut conn, &paths)?;
         reminders::quarantine_invalid_times(&mut conn)?;
+        // Never unlink a snapshot until its deletion transaction has committed.
+        // Maintenance failure must not keep an otherwise healthy host offline.
+        if let Err(error) = prune_history(&mut conn) {
+            tracing::warn!("history retention deferred until next startup: {error}");
+        }
         let _ = plugins::cleanup_orphan_snapshots(&conn, &paths)?;
         Ok(Self {
             paths,
@@ -121,6 +215,7 @@ impl Storage {
         })
     }
 
+    /// Returns this host's local data layout without acquiring the database lock.
     pub fn paths(&self) -> &DataPaths {
         &self.paths
     }
@@ -131,6 +226,7 @@ impl Storage {
             .map_err(|_| DomainError::new(ErrorCode::StorageError, "storage mutex poisoned"))
     }
 
+    /// Deletes unreferenced snapshot directories and returns the count removed.
     pub fn cleanup_orphan_snapshots(&self) -> DomainResult<usize> {
         let conn = self.lock_conn()?;
         plugins::cleanup_orphan_snapshots(&conn, &self.paths)
@@ -138,6 +234,7 @@ impl Storage {
 
     // --- Reminders ---
 
+    /// Inserts the definition and optional initial delivery attempt in one transaction.
     pub fn insert_reminder_with_occurrence(
         &self,
         def: &ReminderDefinition,
@@ -147,6 +244,9 @@ impl Storage {
         reminders::insert_reminder_with_occurrence(&mut conn, def, occ)
     }
 
+    /// Inserts a reminder and its first occurrence atomically. Supply a key, request
+    /// hash and serialized response together for replay. A retry returns the cached
+    /// JSON, a conflicting hash fails, and a fresh insert returns `None`.
     #[allow(clippy::too_many_arguments)]
     pub fn insert_reminder_idempotent(
         &self,
@@ -169,6 +269,10 @@ impl Storage {
         )
     }
 
+    /// Claims at most one due occurrence of an enabled, current revision.
+    /// The transaction commits `OutcomeUnknown` before returning so another worker
+    /// cannot deliver it again after a crash. `None` means no eligible work.
+    /// Use [Self::claim_and_reschedule] for recurring reminders.
     pub fn claim_next_due_occurrence(
         &self,
         now: DateTime<Utc>,
@@ -177,7 +281,14 @@ impl Storage {
         reminders::claim_next_due_occurrence(&mut conn, now)
     }
 
-    /// Claim a delivery and persist its next recurrence before notifying the OS.
+    /// Claims one due occurrence and commits `OutcomeUnknown` and its optional
+    /// successor before OS delivery. A crash cannot replay this claim.
+    ///
+    /// The `next` callback runs with the connection locked inside an immediate
+    /// transaction. Compute only the successor here. Re-entering this store
+    /// can deadlock. A validation failure skips that schedule. Other errors
+    /// abort the transaction. Notify the OS only after receiving `Some` and
+    /// save the result with [Self::finalize_occurrence_and_schedule_next].
     pub fn claim_and_reschedule(
         &self,
         now: DateTime<Utc>,
@@ -208,6 +319,7 @@ impl Storage {
         reminders::retime_pending_reminders(&mut conn, next)
     }
 
+    /// Persists the delivery outcome together with any successor or conditional completion.
     pub fn finalize_occurrence_and_schedule_next(
         &self,
         occ: &ReminderOccurrence,
@@ -223,6 +335,7 @@ impl Storage {
         )
     }
 
+    /// Completes an enabled one-shot reminder. A newer revision is left untouched.
     pub fn complete_reminder_if_revision(
         &self,
         reminder_id: &str,
@@ -232,6 +345,9 @@ impl Storage {
         reminders::complete_reminder_if_revision(&mut conn, reminder_id, expected_revision)
     }
 
+    /// Changes the current definition and replaces its pending occurrence atomically.
+    /// The builder runs inside the write transaction and receives the previous fire
+    /// time for text-only edits when available. A stale revision fails with `RevisionConflict`.
     #[allow(clippy::too_many_arguments)]
     pub fn update_reminder_cas_with_occurrence(
         &self,
@@ -255,21 +371,25 @@ impl Storage {
         )
     }
 
+    /// Persists an attempt while preventing a terminal delivery from becoming pending again.
     pub fn upsert_occurrence(&self, occ: &ReminderOccurrence) -> DomainResult<()> {
         let conn = self.lock_conn()?;
         reminders::upsert_occurrence_in_conn(&conn, occ)
     }
 
+    /// Loads a reminder definition by ID, including inactive definitions.
     pub fn get_reminder(&self, id: &str) -> DomainResult<Option<ReminderDefinition>> {
         let conn = self.lock_conn()?;
         reminders::get_reminder(&conn, id)
     }
 
+    /// Lists enabled definitions, optionally including inactive reminders.
     pub fn list_reminders(&self, include_inactive: bool) -> DomainResult<Vec<ReminderDefinition>> {
         let conn = self.lock_conn()?;
         reminders::list_reminders(&conn, include_inactive)
     }
 
+    /// Lists delivery attempts in scheduled order for one reminder or all reminders.
     pub fn list_occurrences(
         &self,
         reminder_id: Option<&str>,
@@ -278,6 +398,8 @@ impl Storage {
         reminders::list_occurrences(&conn, reminder_id)
     }
 
+    /// Reads due attempts for active revisions without claiming them.
+    /// Use [Self::claim_and_reschedule] before delivering a notification.
     pub fn list_due_occurrences(
         &self,
         now: DateTime<Utc>,
@@ -286,6 +408,8 @@ impl Storage {
         reminders::list_due_occurrences(&conn, now)
     }
 
+    /// Updates a matching revision and invalidates old pending deliveries.
+    /// Use [Self::update_reminder_cas_with_occurrence] to schedule a replacement.
     pub fn update_reminder_cas(
         &self,
         reminder_id: &str,
@@ -305,6 +429,7 @@ impl Storage {
         )
     }
 
+    /// Cancels the matching revision and pending deliveries as the local user.
     pub fn cancel_reminder_cas(
         &self,
         reminder_id: &str,
@@ -317,6 +442,7 @@ impl Storage {
         })
     }
 
+    /// Cancels the matching revision and records the supplied actor in the audit log.
     pub fn cancel_reminder_as(&self, change: reminders::ReminderMutation<'_>) -> DomainResult<()> {
         let mut conn = self.lock_conn()?;
         reminders::cancel_reminder_cas(&mut conn, change)
@@ -324,6 +450,8 @@ impl Storage {
 
     // --- Clipboard ---
 
+    /// Deduplicates and stores text within the configured quotas. Returns `None`
+    /// when capture is disabled, paused, excluded for the source app or empty.
     pub fn record_text_clipboard(
         &self,
         policy: &ClipboardPolicy,
@@ -334,6 +462,7 @@ impl Storage {
         clipboard::record_text_clipboard(&mut conn, &self.paths, policy, text, source_app)
     }
 
+    /// Filters clipboard contents before limiting the number of full records returned.
     pub fn list_clipboard(
         &self,
         query: Option<&str>,
@@ -354,31 +483,37 @@ impl Storage {
         clipboard::clipboard_page(&conn, query, offset, limit)
     }
 
+    /// Loads a full clipboard record by ID for a specific user action.
     pub fn clipboard_entry(&self, id: &str) -> DomainResult<Option<ClipboardEntry>> {
         let conn = self.lock_conn()?;
         clipboard::get_clipboard_entry(&conn, id)
     }
 
+    /// Changes whether an entry is pinned against ordinary cleanup.
     pub fn set_clipboard_pinned(&self, id: &str, pinned: bool) -> DomainResult<()> {
         let conn = self.lock_conn()?;
         clipboard::set_clipboard_pinned(&conn, id, pinned)
     }
 
+    /// Deletes one entry even when pinned and releases its image after commit.
     pub fn delete_clipboard_entry(&self, id: &str) -> DomainResult<()> {
         let mut conn = self.lock_conn()?;
         clipboard::delete_clipboard_entry(&mut conn, &self.paths, id)
     }
 
+    /// Clears entries, preserving pins unless explicitly included, and returns the deletion count.
     pub fn clear_clipboard(&self, include_pinned: bool) -> DomainResult<usize> {
         let mut conn = self.lock_conn()?;
         clipboard::clear_clipboard(&mut conn, &self.paths, include_pinned)
     }
 
+    /// Applies the retention policy and returns how many entries were removed.
     pub fn prune_expired_clipboard(&self, policy: &ClipboardPolicy) -> DomainResult<usize> {
         let mut conn = self.lock_conn()?;
         clipboard::prune_expired_clipboard(&mut conn, &self.paths, policy)
     }
 
+    /// Reports clipboard usage and whether pinned entries exhaust the quota.
     pub fn clipboard_stats(&self, policy: &ClipboardPolicy) -> DomainResult<ClipboardStats> {
         let conn = self.lock_conn()?;
         clipboard::clipboard_stats(&conn, policy)
@@ -386,6 +521,7 @@ impl Storage {
 
     // --- History & Pinned ---
 
+    /// Records a successful activation and updates its usage count and recency.
     pub fn record_history_launch(
         &self,
         item_id: &ItemId,
@@ -398,26 +534,31 @@ impl Storage {
         history::record_history_launch(&conn, item_id, kind, title, subtitle, target)
     }
 
+    /// Returns up to `limit` entries ordered by most recent successful launch.
     pub fn list_recent_history(&self, limit: usize) -> DomainResult<Vec<HistoryEntry>> {
         let conn = self.lock_conn()?;
         history::list_recent_history(&conn, limit)
     }
 
+    /// Removes one history entry and reports whether it existed. Pins are independent.
     pub fn remove_history_entry(&self, item_id: &str) -> DomainResult<bool> {
         let conn = self.lock_conn()?;
         history::remove_history_entry(&conn, item_id)
     }
 
+    /// Deletes launch history and returns the number removed, preserving pins.
     pub fn clear_history(&self) -> DomainResult<usize> {
         let conn = self.lock_conn()?;
         history::clear_history(&conn)
     }
 
+    /// Marks whether a previously launched target is no longer available.
     pub fn mark_history_stale(&self, item_id: &str, stale: bool) -> DomainResult<()> {
         let conn = self.lock_conn()?;
         history::mark_history_stale(&conn, item_id, stale)
     }
 
+    /// Saves a pin and returns its persisted order and pin time.
     pub fn pin_item(
         &self,
         item_id: &ItemId,
@@ -430,11 +571,13 @@ impl Storage {
         history::pin_item(&mut conn, item_id, kind, title, subtitle, target)
     }
 
+    /// Removes a pin without touching the item's launch history.
     pub fn unpin_item(&self, item_id: &str) -> DomainResult<()> {
         let conn = self.lock_conn()?;
         history::unpin_item(&conn, item_id)
     }
 
+    /// Lists pinned targets in their stored display order.
     pub fn list_pinned_items(&self) -> DomainResult<Vec<PinnedItem>> {
         let conn = self.lock_conn()?;
         history::list_pinned_items(&conn)
@@ -442,6 +585,7 @@ impl Storage {
 
     // --- Privacy Grants & Audit ---
 
+    /// Loads this client's grants or initializes conservative defaults on first use.
     pub fn get_or_create_client_grants(
         &self,
         client_id: &str,
@@ -450,26 +594,32 @@ impl Storage {
         operations::get_or_create_client_grants(&conn, client_id)
     }
 
+    /// Updates a client's display label and last connection time for local review.
     pub fn record_mcp_connection(&self, client_id: &str, label: &str) -> DomainResult<()> {
         let mut conn = self.lock_conn()?;
         operations::record_mcp_connection(&mut conn, client_id, label)
     }
 
+    /// Resolves the host-approved pairing, falling back to the session's own ID.
     pub fn mcp_identity(&self, session: &str) -> DomainResult<String> {
         let conn = self.lock_conn()?;
         operations::mcp_identity(&conn, session)
     }
 
+    /// Links or unlinks the selected session and identity under the writer lock.
+    /// The local UI must obtain the user's decision before calling this method.
     pub fn set_mcp_pairing(&self, session: &str, identity: &str, linked: bool) -> DomainResult<()> {
         let mut conn = self.lock_conn()?;
         operations::set_mcp_pairing(&mut conn, session, identity, linked)
     }
 
+    /// Lists grants and connection metadata for the local consent screen.
     pub fn list_mcp_client_access(&self) -> DomainResult<Vec<McpClientAccess>> {
         let conn = self.lock_conn()?;
         operations::list_mcp_client_access(&conn)
     }
 
+    /// Replaces the full grant set and appends a local audit entry atomically.
     pub fn save_client_grants(&self, grants: &ClientPrivacyGrants) -> DomainResult<()> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction().map_err(plugins::storage_err)?;
@@ -484,26 +634,31 @@ impl Storage {
         tx.commit().map_err(plugins::storage_err)
     }
 
+    /// Lists client IDs registered in local storage.
     pub fn list_mcp_clients(&self) -> DomainResult<Vec<String>> {
         let conn = self.lock_conn()?;
         operations::list_mcp_clients(&conn)
     }
 
+    /// Returns persisted privacy grants for every registered client.
     pub fn list_all_client_grants(&self) -> DomainResult<Vec<ClientPrivacyGrants>> {
         let conn = self.lock_conn()?;
         operations::list_all_client_grants(&conn)
     }
 
+    /// Looks up a host setting by key. `None` means no value has been saved.
     pub fn get_host_setting(&self, key: &str) -> DomainResult<Option<String>> {
         let conn = self.lock_conn()?;
         operations::get_host_setting(&conn, key)
     }
 
+    /// Stores or replaces one host setting without appending an audit entry.
     pub fn set_host_setting(&self, key: &str, value: &str) -> DomainResult<()> {
         let conn = self.lock_conn()?;
         operations::set_host_setting(&conn, key, value)
     }
 
+    /// Commits a host setting and its audit entry together.
     pub fn set_host_setting_with_audit(
         &self,
         key: &str,
@@ -523,6 +678,8 @@ impl Storage {
         )
     }
 
+    /// Reads, modifies and audits a client's grants under the same transaction.
+    /// The callback holds the connection lock and must not re-enter the store.
     pub fn mutate_client_grants_with_audit<F>(
         &self,
         client_id: &str,
@@ -543,6 +700,7 @@ impl Storage {
         )
     }
 
+    /// Returns up to 50 recent audit summaries with raw detail JSON omitted.
     pub fn recent_audit_entries(&self) -> DomainResult<Vec<String>> {
         // Deliberately exclude raw details, including paths from older installations.
         let conn = self.lock_conn()?;
@@ -569,6 +727,7 @@ impl Storage {
         .map_err(plugins::storage_err)
     }
 
+    /// Appends an audit event. Callers must exclude secrets and private content from details.
     pub fn append_audit_log(
         &self,
         actor_client_id: &str,
@@ -580,11 +739,14 @@ impl Storage {
         operations::append_audit_log(&conn, actor_client_id, action, target_id, detail)
     }
 
+    /// Returns up to 20 plugin operations ordered by last update, newest first.
     pub fn recent_plugin_runs(&self) -> DomainResult<Vec<OperationRecord>> {
         let conn = self.lock_conn()?;
         operations::recent_plugin_runs(&conn)
     }
 
+    /// Cancels a pending operation and approval together. Running work enters
+    /// `Cancelling`. Only the owner or local host may request cancellation.
     pub fn cancel_operation_and_approval(
         &self,
         operation_id: &str,
@@ -594,6 +756,7 @@ impl Storage {
         operations::cancel_operation_and_approval(&mut conn, operation_id, actor_client_id)
     }
 
+    /// Marks interrupted running and cancelling operations `OutcomeUnknown` on startup.
     pub fn recover_interrupted_operations(&self) -> DomainResult<usize> {
         let mut conn = self.lock_conn()?;
         operations::recover_interrupted_operations(&mut conn)
@@ -631,6 +794,24 @@ impl PluginStore for Storage {
     ) -> DomainResult<Option<PluginRevisionRecord>> {
         let conn = self.lock_conn()?;
         plugins::get_plugin_revision(&conn, plugin_id, revision)
+    }
+
+    fn previous_content_revision(&self, plugin: &PluginRecord) -> DomainResult<Option<u64>> {
+        // Retention can leave gaps between a run of status-only revisions and
+        // the previous content snapshot. Look up the latest different content.
+        self.lock_conn()?
+            .query_row(
+                "SELECT MAX(revision) FROM plugin_revisions
+             WHERE plugin_id=?1 AND revision < ?2 AND content_hash <> ?3",
+                rusqlite::params![
+                    plugin.id,
+                    plugin.active_revision as i64,
+                    plugin.content_hash
+                ],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .map(|value| value.map(|rev| rev as u64))
+            .map_err(plugins::storage_err)
     }
 
     fn update_plugin_status_cas(
@@ -1123,7 +1304,7 @@ mod tests {
         assert!(store.list_recent_history(10).unwrap().is_empty());
         assert_eq!(store.list_pinned_items().unwrap().len(), 1);
 
-        // Regression ST-08: cancelling reminder must exclude old due occurrences
+        // cancelling reminder must exclude old due occurrences
         let count = |action: &str, client: &str| -> i64 {
             store.lock_conn().unwrap().query_row(
                 "SELECT COUNT(*) FROM audit_logs WHERE action=?1 AND actor_client_id=?2 AND target_id='rem-1' AND detail_json NOT LIKE '%关火%'",
@@ -1142,7 +1323,7 @@ mod tests {
         assert_eq!(count("delete_reminder", "host_ui"), 1);
         assert!(store.list_due_occurrences(now).unwrap().is_empty());
 
-        // Regression ST-18: re-pinning returns persisted sort_order & pinned_at
+        // re-pinning returns persisted sort_order & pinned_at
         let p1 = store
             .pin_item(&id, ItemKind::Application, "WeChat", None, &target)
             .unwrap();
@@ -1158,10 +1339,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dotools-storage-reg-{}", Uuid::new_v4()));
         let store1 = Storage::open(&dir).unwrap();
         drop(store1);
-        // ST-01: reopening must not re-run migration v1 or fail
+        // reopening must not re-run migration v1 or fail
         let store = Storage::open(&dir).unwrap();
 
-        // ST-09 & ST-11: status update increments revision and preserves created_by_client
+        // status update increments revision and preserves created_by_client
         let m1 = shortcut_manifest("https://example.com/v1");
         let (rec1, _) = store
             .activate_plugin(&ActivationPlan {
@@ -1207,7 +1388,7 @@ mod tests {
             ErrorCode::RevisionConflict
         );
 
-        // ST-15: clipboard search filters before LIMIT so older matches are still found
+        // clipboard search filters before LIMIT so older matches are still found
         let policy = ClipboardPolicy {
             enabled: true,
             min_free_disk_bytes: 0,
@@ -1231,7 +1412,7 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].text_content.as_deref(), Some("alpha_needle_old"));
 
-        // ST-13: min_free_disk_bytes guard triggers QuotaExceeded when threshold is unreachable
+        // min_free_disk_bytes guard triggers QuotaExceeded when threshold is unreachable
         #[cfg(any(unix, windows))]
         {
             let strict_disk = ClipboardPolicy {

@@ -160,6 +160,27 @@ fn draft(payload: IpcPayload) -> DraftRecord {
 }
 
 #[test]
+fn incompatible_plugins_cannot_be_submitted_or_activated() {
+    let Some(platform) = PlatformTarget::current() else {
+        return;
+    };
+    let other = match platform {
+        PlatformTarget::Windows => PlatformTarget::Macos,
+        PlatformTarget::Macos => PlatformTarget::Windows,
+    };
+    let h = host();
+    let mut m = shortcut("other.platform", "other");
+    m["platforms"] = json!([other]);
+    let raw = m.to_string();
+    parse_strict_plugin_str(&raw).unwrap();
+    for draft in [false, true] {
+        let error = h.manager.create_plugin(A, &raw, draft).unwrap_err();
+        assert_eq!(error.code, ErrorCode::PlatformUnsupported);
+    }
+    assert!(h.manager.get_plugin("other.platform").is_err());
+}
+
+#[test]
 fn a01_low_risk_persists_and_client_scoped_idempotency_is_checked_first() {
     let h = host();
     let m = &h.manager;
@@ -455,7 +476,8 @@ fn a05_lock_applies_during_approval_and_builtins_are_protected() {
     let m = &h.manager;
     m.create_plugin(A, &low(), false).unwrap();
     let a = pending(m.delete_plugin(B, "repo", 1).unwrap());
-    m.set_plugin_locked_internal("repo", true).unwrap();
+    m.manage_shortcut_internal(&m.get_plugin("repo").unwrap(), ShortcutChange::Lock(true))
+        .unwrap();
     assert_eq!(
         m.decide_approval_internal(&a.operation_id, true)
             .unwrap_err()

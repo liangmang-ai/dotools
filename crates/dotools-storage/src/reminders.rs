@@ -55,7 +55,7 @@ fn readable<T>(row: rusqlite::Result<T>) -> DomainResult<Option<T>> {
     }
 }
 
-/// Atomically checks idempotency, inserts reminder + initial occurrence, and records the idempotency cache (P1-01).
+/// Atomically checks idempotency, inserts reminder + initial occurrence, and records the idempotency cache.
 #[allow(clippy::too_many_arguments)]
 pub fn insert_reminder_idempotent(
     conn: &mut Connection,
@@ -149,6 +149,7 @@ fn insert_reminder_in_tx(
     )
 }
 
+/// Inserts the definition and optional initial delivery attempt in one transaction.
 pub fn insert_reminder_with_occurrence(
     conn: &mut Connection,
     def: &ReminderDefinition,
@@ -171,7 +172,7 @@ pub fn insert_reminder_with_occurrence(
     Ok(())
 }
 
-/// Inserts or updates a reminder occurrence, forbidding regressions from terminal delivery states (ST-16).
+/// Inserts or updates a reminder occurrence, forbidding regressions from terminal delivery states.
 pub fn upsert_occurrence_in_conn(conn: &Connection, occ: &ReminderOccurrence) -> DomainResult<()> {
     let existing: Option<(String, String)> = conn
         .query_row(
@@ -236,6 +237,7 @@ pub fn upsert_occurrence_in_conn(conn: &Connection, occ: &ReminderOccurrence) ->
     Ok(())
 }
 
+/// Loads a reminder definition by ID, including inactive definitions.
 pub fn get_reminder(conn: &Connection, id: &str) -> DomainResult<Option<ReminderDefinition>> {
     query_reminder(conn, id).map_err(storage_err)
 }
@@ -251,6 +253,7 @@ fn query_reminder(conn: &Connection, id: &str) -> rusqlite::Result<Option<Remind
     .optional()
 }
 
+/// Lists enabled definitions, optionally including inactive reminders.
 pub fn list_reminders(
     conn: &Connection,
     include_inactive: bool,
@@ -274,6 +277,7 @@ pub fn list_reminders(
     Ok(out)
 }
 
+/// Lists delivery attempts in scheduled order for one reminder or all reminders.
 pub fn list_occurrences(
     conn: &Connection,
     reminder_id: Option<&str>,
@@ -308,15 +312,19 @@ pub fn list_occurrences(
     Ok(out)
 }
 
-/// Updates a reminder with CAS, validates non-empty title and active status (P1-03),
-/// and optionally replaces its occurrence atomically inside the SAME transaction.
-#[allow(clippy::too_many_arguments)]
+/// Identifies a reminder revision and the actor requesting a change.
 pub struct ReminderMutation<'a> {
+    /// ID of the reminder being edited or cancelled.
     pub id: &'a str,
+    /// Revision observed when the reminder was displayed for editing.
     pub expected_revision: u64,
+    /// Client or local user identity to record in the audit log.
     pub actor: &'a str,
 }
 
+/// Changes the current definition and replaces its pending occurrence atomically.
+/// The builder runs inside the write transaction and receives the previous fire
+/// time for text-only edits when available. A stale revision fails with `RevisionConflict`.
 pub fn update_reminder_cas_with_occurrence(
     conn: &mut Connection,
     change: ReminderMutation<'_>,
@@ -449,7 +457,7 @@ pub fn update_reminder_cas_with_occurrence(
     Ok((current, new_occ))
 }
 
-/// Updates a reminder with CAS and invalidates stale pending occurrences from prior revisions (ST-08).
+/// Updates a reminder with CAS and invalidates stale pending occurrences from prior revisions.
 pub fn update_reminder_cas(
     conn: &mut Connection,
     reminder_id: &str,
@@ -473,7 +481,7 @@ pub fn update_reminder_cas(
     Ok(def)
 }
 
-/// Marks a one-shot reminder definition as Completed after its occurrence finishes (P1-05).
+/// Marks a one-shot reminder definition as Completed after its occurrence finishes.
 pub fn complete_reminder_if_revision(
     conn: &mut Connection,
     reminder_id: &str,
@@ -497,7 +505,7 @@ pub fn complete_reminder_if_revision(
     Ok(())
 }
 
-/// Cancels a reminder with CAS and invalidates all pending/scheduled occurrences (fixes ST-08).
+/// Cancels a reminder with CAS and invalidates all pending/scheduled occurrences.
 pub fn cancel_reminder_cas(
     conn: &mut Connection,
     change: ReminderMutation<'_>,
@@ -573,7 +581,7 @@ pub fn cancel_reminder_cas(
 }
 
 /// Atomically claims at most ONE due occurrence into `OutcomeUnknown` inside an IMMEDIATE
-/// transaction so a crash during delivery can never poison unrelated due occurrences (P1-01).
+/// transaction so a crash during delivery can never poison unrelated due occurrences.
 pub fn claim_next_due_occurrence(
     conn: &mut Connection,
     now: DateTime<Utc>,
@@ -788,7 +796,7 @@ pub fn finalize_occurrence_and_schedule_next(
     Ok(())
 }
 
-/// Queries due occurrences by JOINing `reminders` and enforcing `Enabled` + matching `revision` (fixes ST-08).
+/// Queries due occurrences by JOINing `reminders` and enforcing `Enabled` + matching `revision`.
 pub fn list_due_occurrences(
     conn: &Connection,
     now: DateTime<Utc>,

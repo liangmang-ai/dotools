@@ -72,6 +72,8 @@ cargo build --release --locked
 
 解开外层压缩包，用 macOS 的 `shasum -a 256` 或 Windows 的 `Get-FileHash` 计算内层压缩包的 SHA-256，与旁边的 `.sha256` 文件比对。校验和只验证文件完整性。测试包未经 Apple 公证，Windows 程序也没有发布者签名。
 
+新构建的包内包含 CycloneDX 格式的 `sbom.cdx.json`，列出该平台的 Cargo 常规依赖、版本和依赖关系。Windows 在解压目录，macOS 在 `DoTools.app/Contents/Resources/`。要核对构建来源，可运行 `gh attestation verify <内层压缩包路径> --repo liangmang-ai/dotools`。只有命令验证成功才表示有可验证的 GitHub 来源证明。早期构建及未启用证明的工作流会缺少这项证据。
+
 | 平台 | 压缩包 | 启动方式 |
 | --- | --- | --- |
 | macOS Apple Silicon | `dotools-0.1.0-macos-arm64.tar.gz` | 解压后打开 `DoTools.app` |
@@ -176,7 +178,7 @@ dotools plugin pack ./my-shortcut --out ./my-shortcut.bundle.json
 
 - **单宿主架构与编译期隔离**：`dotools-mcp` 在编译期严禁依赖 `dotools-core` 或 `dotools-storage`（由 CI 检查 `cargo tree` 强制保证），所有请求经 OS 验证的本地 IPC（macOS `0700`/`0600` UDS UID/PID 校验、Windows Named Pipe 当前用户 DACL + 双向 SID/PID 校验）转发至唯一权威宿主。
 - **身份与授权**。本地 IPC 验证操作系统账户。每次启动 MCP 代理都会生成独立的内存凭证，同一代理的多次工具调用共享身份。单次 CLI 进程也使用临时身份。自报名称仅供辨认，同名进程不会自动继承权限、草稿和提醒。
-- **恢复旧身份**。在目标 AI 客户端调用 `get_diagnostics`，核对 `report.connected_mcp_clients` 中的 ID。在十分钟内打开 DoTools 的 MCP 页面，点击「刷新」，从新 ID 发起「关联已有身份」，核对同名旧 ID 后确认。新会话从下次请求起使用旧身份的全部权限和数据。「解除关联」恢复新会话原有权限和数据。只读开关依然有效。不能确认两个 ID 时，请分别授权。
+- **恢复旧身份**。在目标 AI 客户端调用 `get_diagnostics`，核对 `report.connected_mcp_clients` 中的 ID。在十分钟内打开 DoTools 的 MCP 页面，点击「刷新」，从新 ID 发起「关联已有身份」，核对同名旧 ID 后确认。新会话从下次请求起使用旧身份的全部权限和数据。「解除关联」恢复新会话原有权限和数据。只读开关依然有效。只有已记录名称且同名的身份可关联。旧记录没有名称或无法确认两个 ID 时，请分别授权。
 - **凭证边界**。凭证只存在于代理内存和已验证的本地 IPC 交换中，不按自报名称从钥匙串自动取回。宿主只保存派生 ID 与用户批准的关联。此机制不能隔离能直接读取进程内存或修改本地数据库的程序。
 - **外部 AI 服务商提示**：DoTools 本身无任何云端服务；但当你将外部云端 AI 客户端接入 `dotools mcp` 时，该客户端读取到的授权结果可能会被发送到其自身的远端模型服务商。
 - **默认最小披露**：

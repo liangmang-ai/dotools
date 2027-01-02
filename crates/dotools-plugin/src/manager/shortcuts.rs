@@ -96,6 +96,7 @@ impl PluginManager {
             ShortcutChange::Toggle(enabled) if editable => {
                 let status = if enabled {
                     let manifest = self.current_manifest(&current)?;
+                    manifest.require_current_platform()?;
                     allowed(&manifest)?;
                     runnable_runtime(&manifest)?;
                     if manifest.permissions != current.approved_permissions {
@@ -127,6 +128,9 @@ impl PluginManager {
         };
         allowed(&manifest)?;
         runnable_runtime(&manifest)?;
+        if status == PluginStatus::Active {
+            manifest.require_current_platform()?;
+        }
         self.check_native_bindings(&manifest, current.origin)?;
         let (record, _) = self.store.activate_plugin(&ActivationPlan {
             approved_permissions: manifest.permissions.clone(),

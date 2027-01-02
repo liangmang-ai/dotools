@@ -54,6 +54,7 @@ pub fn io(context: &'static str, error: io::Error) -> DomainError {
     failure(kind, context, error.raw_os_error(), Some(Arc::new(error)))
 }
 
+/// Converts a stored JSON decoding failure to a storage error with its original source.
 pub fn json(error: serde_json::Error) -> DomainError {
     failure(
         Kind::Corrupt,

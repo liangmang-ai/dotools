@@ -142,7 +142,7 @@ fn duplicate_names_show_distinct_sources_and_long_paths_keep_the_parent(cx: &mut
         let items = &view.state.items;
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].title, items[1].title);
-        let sources: Vec<_> = items.iter().map(super::search_subtitle).collect();
+        let sources: Vec<_> = items.iter().map(super::search::search_subtitle).collect();
         assert_ne!(sources[0], sources[1]);
         assert!(sources.iter().all(|s| s.ends_with("/Notes.app")));
         let mut file = items[0].clone();
@@ -155,15 +155,18 @@ fn duplicate_names_show_distinct_sources_and_long_paths_keep_the_parent(cx: &mut
                 r"D:\{}\{parent}\合同.docx",
                 "深层目录\\".repeat(24)
             ));
-            let path = super::search_subtitle(&file);
+            let path = super::search::search_subtitle(&file);
             assert!(path.starts_with("D:\\") && path.contains('…') && path.contains(parent));
             paths.push(path);
         }
         assert_ne!(paths[0], paths[1]);
         file.subtitle = Some("自定义副标题".into());
-        assert_eq!(super::search_subtitle(&file), "自定义副标题");
+        assert_eq!(super::search::search_subtitle(&file), "自定义副标题");
         file.stale = true;
-        assert_eq!(super::search_subtitle(&file), "已失效 · 自定义副标题");
+        assert_eq!(
+            super::search::search_subtitle(&file),
+            "已失效 · 自定义副标题"
+        );
     });
 }
 
@@ -415,7 +418,11 @@ fn reopen_after_long_hide(view: &Entity<LauncherWindow>, cx: &mut VisualTestCont
             .on_hide(std::time::Instant::now() - Duration::from_secs(31));
         v.tick_lifecycle(cx);
         assert_eq!(v.state.lifecycle, LifecycleTier::LongHidden);
-        assert!(v.clipboard_items.is_empty() && v.reminders.is_empty() && v.diagnostics.is_none());
+        assert!(
+            v.clipboard_page.items.is_empty()
+                && v.reminder_page.items.is_empty()
+                && v.diagnostics.is_none()
+        );
     });
     cx.update(|window, app| view.update(app, |v, cx| v.on_window_shown(window, cx)));
     cx.run_until_parked();
@@ -440,11 +447,11 @@ fn long_hide_restores_filtered_clipboard(cx: &mut TestAppContext) {
     });
     cx.simulate_input("beta");
     settle_query(cx);
-    assert_eq!(view.read_with(cx, |v, _| v.clipboard_items.len()), 1);
+    assert_eq!(view.read_with(cx, |v, _| v.clipboard_page.items.len()), 1);
     reopen_after_long_hide(&view, cx);
     view.read_with(cx, |v, _| {
-        assert_eq!(v.clipboard_items.len(), 1);
-        assert_eq!(v.clipboard_items[0].preview.as_deref(), Some("beta"));
+        assert_eq!(v.clipboard_page.items.len(), 1);
+        assert_eq!(v.clipboard_page.items[0].preview.as_deref(), Some("beta"));
     });
 }
 
@@ -460,9 +467,9 @@ async fn long_hide_reloads_reminders(cx: &mut TestAppContext) {
         .await
         .unwrap();
     view.update(cx, |v, cx| v.switch_view(LauncherView::Reminders, cx));
-    wait_for(&view, cx, |v| v.reminders.len() == 1);
+    wait_for(&view, cx, |v| v.reminder_page.items.len() == 1);
     reopen_after_long_hide(&view, cx);
-    wait_for(&view, cx, |v| v.reminders.len() == 1);
+    wait_for(&view, cx, |v| v.reminder_page.items.len() == 1);
 }
 
 #[gpui::test]
@@ -563,7 +570,7 @@ fn first_reminder_offers_login_startup_without_enabling_it(cx: &mut TestAppConte
     cx.run_until_parked();
     let create = cx.debug_bounds("rem-quick-add").unwrap().center();
     cx.simulate_click(create, Default::default());
-    wait_for(&view, cx, |v| !v.reminders.is_empty());
+    wait_for(&view, cx, |v| !v.reminder_page.items.is_empty());
     assert!(cx.debug_bounds("login-enable").is_some());
     assert!(!enabled.get());
     let later = cx.debug_bounds("login-later").unwrap().center();
@@ -577,7 +584,7 @@ fn first_reminder_offers_login_startup_without_enabling_it(cx: &mut TestAppConte
     cx.simulate_click(toggle, Default::default());
     assert!(!enabled.get());
     view.update(cx, |v, cx| v.switch_view(LauncherView::Reminders, cx));
-    wait_for(&view, cx, |v| !v.reminders.is_empty());
+    wait_for(&view, cx, |v| !v.reminder_page.items.is_empty());
     assert!(cx.debug_bounds("login-enable").is_none());
 }
 
@@ -791,7 +798,9 @@ fn keyboard_copy_and_reminder_confirmation_do_not_launch_search_results(cx: &mut
     // The new tab must be populated before navigation can target a visible row.
     assert!(cx.debug_bounds("cb-copy-0").is_some());
     cx.simulate_keystrokes("up enter");
-    let expected = view.read_with(cx, |v, _| v.clipboard_items.last().unwrap().preview.clone());
+    let expected = view.read_with(cx, |v, _| {
+        v.clipboard_page.items.last().unwrap().preview.clone()
+    });
     cx.read(|app| {
         assert_eq!(
             app.global::<Fixture>().clipboard.read_text().unwrap(),
@@ -801,14 +810,14 @@ fn keyboard_copy_and_reminder_confirmation_do_not_launch_search_results(cx: &mut
     cx.simulate_keystrokes("ctrl-tab");
     cx.simulate_input("Dinner");
     cx.simulate_keystrokes("enter");
-    wait_for(&view, cx, |v| v.reminders.len() == 1);
+    wait_for(&view, cx, |v| v.reminder_page.items.len() == 1);
     cx.simulate_keystrokes("down enter enter");
     view.read_with(cx, |v, _| {
         assert!(v.pending_removal.is_some());
-        assert_eq!(v.reminders.len(), 1);
+        assert_eq!(v.reminder_page.items.len(), 1);
     });
     cx.simulate_keystrokes("ctrl-enter");
-    wait_for(&view, cx, |v| v.reminders.is_empty());
+    wait_for(&view, cx, |v| v.reminder_page.items.is_empty());
     cx.read(|app| assert!(app.global::<Fixture>().launches.try_recv().is_err()));
 }
 
@@ -867,8 +876,8 @@ fn clipboard_filters_the_full_body_but_only_copies_by_current_id(cx: &mut TestAp
     cx.executor().advance_clock(Duration::from_millis(100));
     cx.run_until_parked();
     view.read_with(cx, |v, _| {
-        assert_eq!(v.clipboard_total, 1);
-        let item = &v.clipboard_items[0];
+        assert_eq!(v.clipboard_page.total, 1);
+        let item = &v.clipboard_page.items[0];
         assert_eq!(item.id, id);
         assert_eq!(item.preview.as_ref().unwrap().chars().count(), 128);
     });

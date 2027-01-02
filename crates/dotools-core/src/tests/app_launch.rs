@@ -3,6 +3,36 @@ use dotools_platform::DiscoveredApp;
 use dotools_plugin::MutationContext;
 use dotools_protocol::{ExecutionOutcome, ItemTarget};
 
+#[tokio::test]
+async fn missing_file_marks_existing_history_until_a_successful_relaunch() {
+    use std::sync::atomic::Ordering;
+    let (service, actions, _) = make_service(false);
+    let docs = service.storage.paths().root.join("docs");
+    let path = docs.join("manual.txt");
+    std::fs::create_dir(&docs).unwrap();
+    std::fs::write(&path, []).unwrap();
+    service.scan_user_directory(&docs).unwrap();
+    let item = service.search_local("manual", 1).unwrap().remove(0);
+    service.activate_ui_item(&item, "", false).await.unwrap();
+    std::fs::remove_file(&path).unwrap();
+    actions.missing_file.store(true, Ordering::Relaxed);
+    assert!(service.activate_ui_item(&item, "", true).await.is_err());
+    assert!(!service.list_recent_history_ui(1).unwrap()[0].stale);
+    assert!(service.activate_ui_item(&item, "", false).await.is_err());
+    let entry = service.list_recent_history_ui(1).unwrap().remove(0);
+    assert!(entry.stale);
+    assert_eq!(entry.use_count, 1);
+    let stale = service.search_local("", 1).unwrap().remove(0);
+    assert!(stale.stale);
+    std::fs::write(&path, []).unwrap();
+    actions.missing_file.store(false, Ordering::Relaxed);
+    service.activate_ui_item(&stale, "", false).await.unwrap();
+    let entry = service.list_recent_history_ui(1).unwrap().remove(0);
+    assert!(!entry.stale);
+    assert_eq!(entry.use_count, 2);
+    assert!(!service.search_local("", 1).unwrap()[0].stale);
+}
+
 fn manifest(app_id: &str) -> String {
     serde_json::json!({
         "schema_version":1,"api_version":1,"id":"quick-notes","name":"My notebook",

@@ -15,35 +15,53 @@ use std::path::PathBuf;
 /// Input describing a single atomic plugin activation or mutation transaction.
 #[derive(Debug, Clone)]
 pub struct ActivationPlan {
+    /// Validated plugin definition to publish.
     pub manifest: PluginManifest,
+    /// Provenance for a new plugin. Updates preserve existing provenance.
     pub origin: PluginOrigin,
+    /// Desired plugin state after activation.
     pub status: PluginStatus,
+    /// Permissions granted for the new revision.
     pub approved_permissions: Vec<Permission>,
+    /// Active revision observed by the editor. Use `None` or zero for a new plugin.
     pub expected_revision: Option<u64>,
+    /// Trusted client identity for lock checks, replay and auditing.
     pub actor_client_id: String,
+    /// Caller-provided request key scoped to one client.
     pub idempotency_key: Option<String>,
+    /// Digest binding the replay key to the request payload.
     pub request_hash: Option<String>,
+    /// Related operation to finalize in this transaction, if any.
     pub operation_id: Option<String>,
+    /// Action name to include in the audit trail.
     pub audit_action: String,
     /// When set, marks this draft as Committed atomically inside the same transaction.
     pub commit_draft_id: Option<String>,
 }
 
+/// Cached response for one client's request and payload hash.
 #[derive(Debug, Clone)]
 pub struct IdempotencyRecord {
+    /// Client namespace in which the request key is unique.
     pub client_id: String,
+    /// Caller-provided request key scoped to one client.
     pub idempotency_key: String,
+    /// Digest binding the replay key to the request payload.
     pub request_hash: String,
+    /// Serialized successful response returned on a matching retry.
     pub response_json: String,
 }
 
+/// Result of a replay check. Reusing a key for another payload is an error.
 #[derive(Debug, Clone)]
 pub enum IdempotencyLookup {
+    /// No saved response exists for this client and key.
     NotFound,
+    /// The same request already succeeded. Contains its serialized response.
     Matched(String),
 }
 
-/// RAII cleanup guard ensuring a newly created snapshot file is removed if the DB transaction fails (fixes ST-06).
+/// RAII cleanup guard ensuring a newly created snapshot file is removed if the DB transaction fails.
 struct SnapshotRollbackGuard {
     path: Option<PathBuf>,
 }
@@ -69,6 +87,8 @@ impl Drop for SnapshotRollbackGuard {
     }
 }
 
+/// Checks the client key and request hash using the caller's connection or transaction.
+/// A mismatched hash returns `IdempotencyConflict`.
 pub fn check_idempotency_tx(
     conn: &Connection,
     client_id: &str,
@@ -103,14 +123,7 @@ pub fn check_idempotency_tx(
 }
 
 fn validate_safe_plugin_id(plugin_id: &str) -> DomainResult<()> {
-    let valid = !plugin_id.is_empty()
-        && plugin_id.len() <= 64
-        && !plugin_id.contains("..")
-        && !plugin_id.ends_with('.')
-        && plugin_id
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'));
-    if !valid {
+    if !dotools_protocol::portable_plugin_id(plugin_id) {
         return Err(DomainError::new(
             ErrorCode::ValidationFailed,
             format!("unsafe plugin_id `{plugin_id}` for snapshot path"),
@@ -137,7 +150,7 @@ pub fn write_immutable_snapshot(
         .create_new(true)
         .open(&target)
         .map_err(|e| crate::storage_io_error("create immutable snapshot", e))?;
-    // P1-09: Arm rollback guard immediately after creating the file so partial write/sync errors
+    // Arm rollback guard immediately after creating the file so partial write/sync errors
     // never leave a half-written file blocking retry.
     let mut guard = SnapshotRollbackGuard::new(target.clone());
     file.write_all(canonical_json.as_bytes())
@@ -149,14 +162,14 @@ pub fn write_immutable_snapshot(
 }
 
 /// Atomically writes immutable snapshot + activates revision in SQLite IMMEDIATE transaction
-/// with mandatory CAS on updates (ST-03), paired idempotency validation (ST-10),
-/// rollback cleanup guard (ST-06), authoritative re-read (ST-11), and approval sync (ST-05).
+/// with mandatory CAS on updates, paired idempotency validation,
+/// rollback cleanup guard, authoritative re-read, and approval sync.
 pub fn activate_plugin(
     conn: &mut Connection,
     paths: &DataPaths,
     plan: &ActivationPlan,
 ) -> DomainResult<(PluginRecord, Option<String>)> {
-    // Enforce paired idempotency arguments (fixes ST-10)
+    // Enforce paired idempotency arguments
     if plan.idempotency_key.is_some() != plan.request_hash.is_some() {
         return Err(DomainError::new(
             ErrorCode::ValidationFailed,
@@ -183,7 +196,7 @@ pub fn activate_plugin(
         return Ok((cached, Some(cached_json)));
     }
 
-    // 2. CAS check on existing plugin record (ST-03: updates MUST specify expected_revision)
+    // 2. Require expected_revision on updates to prevent stale overwrites.
     let existing: Option<(u64, u64, String, i64, String)> = tx
         .query_row(
             "SELECT active_revision, latest_revision, origin, locked, created_at FROM plugins WHERE id = ?1",
@@ -252,7 +265,7 @@ pub fn activate_plugin(
         }
     };
 
-    // 3. Write immutable snapshot with rollback guard (fixes ST-06)
+    // 3. Write immutable snapshot with rollback guard
     let snapshot_path =
         write_immutable_snapshot(paths, &plan.manifest.id, next_revision, &canonical_json)?;
     let mut snapshot_guard = SnapshotRollbackGuard::new(snapshot_path.clone());
@@ -323,7 +336,7 @@ pub fn activate_plugin(
     )
     .map_err(storage_err)?;
 
-    // ST-04: Draft commit must verify draft exists and is still active (affected rows == 1)
+    // Draft commit must verify draft exists and is still active (affected rows == 1)
     if let Some(draft_id) = &plan.commit_draft_id {
         let draft_s = serde_json::to_string(&DraftStatus::Draft).map_err(ser_err)?;
         let committed_s = serde_json::to_string(&DraftStatus::Committed).map_err(ser_err)?;
@@ -343,12 +356,12 @@ pub fn activate_plugin(
         }
     }
 
-    // ST-11: Re-read authoritative PluginRecord from DB so `created_by_client` matches persisted truth
+    // Re-read authoritative PluginRecord from DB so `created_by_client` matches persisted truth
     let record = get_plugin(&tx, &plan.manifest.id)?
         .ok_or_else(|| crate::corrupt_record("activated plugin missing"))?;
     let record_json = serde_json::to_string(&record).map_err(ser_err)?;
 
-    // ST-05 / P0-02: Update operation & transition matching Pending approval atomically,
+    // Update operation & transition matching Pending approval atomically,
     // refusing activation if the approval or operation is already cancelled/rejected/expired.
     if let Some(op_id) = &plan.operation_id {
         let existing_approval: Option<(String, String, String)> = tx
@@ -486,6 +499,7 @@ pub fn activate_plugin(
     Ok((record, None))
 }
 
+/// Loads the current record by ID, including disabled or deleted records.
 pub fn get_plugin(conn: &Connection, plugin_id: &str) -> DomainResult<Option<PluginRecord>> {
     conn.query_row(
         "SELECT id, name, kind, runtime, origin, status, locked, active_revision,
@@ -498,6 +512,8 @@ pub fn get_plugin(conn: &Connection, plugin_id: &str) -> DomainResult<Option<Plu
     .map_err(storage_err)
 }
 
+/// Lists records matching all supplied runtime, status and keyword filters.
+/// Deleted records are excluded unless explicitly requested.
 pub fn list_plugins(
     conn: &Connection,
     runtime: Option<PluginRuntime>,
@@ -541,6 +557,7 @@ pub fn list_plugins(
     Ok(out)
 }
 
+/// Looks up a single stored revision, even when it is no longer active.
 pub fn get_plugin_revision(
     conn: &Connection,
     plugin_id: &str,
@@ -570,7 +587,7 @@ pub fn get_plugin_revision(
     .map_err(storage_err)
 }
 
-/// Updates plugin status with monotonic revision increment (fixes ST-09 concurrent status race).
+/// Advances the revision on status changes so concurrent writers detect a stale update.
 pub fn update_plugin_status_cas(
     conn: &mut Connection,
     plugin_id: &str,
@@ -658,6 +675,7 @@ pub fn update_plugin_status_cas(
     Ok(updated)
 }
 
+/// Sets the user lock against client edits and returns the persisted record.
 pub fn set_plugin_locked(
     conn: &mut Connection,
     plugin_id: &str,
@@ -679,7 +697,7 @@ pub fn set_plugin_locked(
     get_plugin(conn, plugin_id)?.ok_or_else(|| DomainError::new(ErrorCode::NotFound, "not found"))
 }
 
-/// CAS-aware draft save preventing stale overwrites or resurrection of revoked/committed drafts (ST-04).
+/// CAS-aware draft save preventing stale overwrites or resurrection of revoked/committed drafts.
 pub fn save_draft(conn: &Connection, draft: &DraftRecord) -> DomainResult<()> {
     let status_str = serde_json::to_string(&draft.status).map_err(ser_err)?;
     let origin_str = serde_json::to_string(&draft.origin).map_err(ser_err)?;
@@ -754,6 +772,7 @@ pub fn save_draft(conn: &Connection, draft: &DraftRecord) -> DomainResult<()> {
     Ok(())
 }
 
+/// Fetches a draft by ID. Callers must check its state before editing.
 pub fn get_draft(conn: &Connection, draft_id: &str) -> DomainResult<Option<DraftRecord>> {
     conn.query_row(
         "SELECT draft_id, plugin_id, status, origin, locked, base_revision, draft_revision,
@@ -795,7 +814,7 @@ pub fn get_draft(conn: &Connection, draft_id: &str) -> DomainResult<Option<Draft
     .map_err(storage_err)
 }
 
-/// Prevents overwriting terminal approvals (Approved/Rejected/Expired/Cancelled) (fixes ST-05).
+/// Prevents overwriting terminal approvals (Approved/Rejected/Expired/Cancelled).
 pub fn save_approval_and_operation(
     conn: &mut Connection,
     approval: &ApprovalRecord,
@@ -893,6 +912,7 @@ pub fn save_approval_and_operation(
     Ok(())
 }
 
+/// Looks up the approval associated with an operation ID, including past decisions.
 pub fn get_approval(conn: &Connection, operation_id: &str) -> DomainResult<Option<ApprovalRecord>> {
     conn.query_row(
         "SELECT operation_id, plugin_id, client_id, action, action_summary,
@@ -920,6 +940,7 @@ pub(crate) fn url_run_approved(
         .map_err(storage_err)
 }
 
+/// Lists undecided approvals newest first. Expiration runs separately.
 pub fn list_pending_approvals(conn: &Connection) -> DomainResult<Vec<ApprovalRecord>> {
     let pending_s = serde_json::to_string(&ApprovalStatus::Pending).map_err(ser_err)?;
     let mut stmt = conn
@@ -936,7 +957,7 @@ pub fn list_pending_approvals(conn: &Connection) -> DomainResult<Vec<ApprovalRec
     rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)
 }
 
-/// Safely cleans up orphan `rev_<n>` snapshot directories on startup (fixes ST-07, P0-01).
+/// Safely cleans up orphan `rev_<n>` snapshot directories on startup.
 /// Uses `(plugin_id, revision)` from SQLite rather than stored absolute paths so relocating
 /// `data_root` never deletes referenced snapshots.
 pub fn cleanup_orphan_snapshots(conn: &Connection, paths: &DataPaths) -> DomainResult<usize> {

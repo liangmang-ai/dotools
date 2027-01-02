@@ -2,50 +2,76 @@ use dotools_protocol::DomainResult;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[test]
+fn startup_leaves_reserved_directories_alone() {
+    let paths = DataPaths::from_root(
+        std::env::temp_dir().join(format!("dotools-dirs-{}", uuid::Uuid::new_v4())),
+    );
+    paths.ensure_dirs().unwrap();
+    let reserved = ["plugins", ".trash", "logs", "cache"];
+    let created: Vec<_> = reserved
+        .iter()
+        .filter(|name| paths.root.join(name).exists())
+        .collect();
+    for name in reserved {
+        let dir = paths.root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("marker"), "preserve").unwrap();
+    }
+    paths.ensure_dirs().unwrap();
+    for name in reserved {
+        assert_eq!(
+            fs::read(paths.root.join(name).join("marker")).unwrap(),
+            b"preserve"
+        );
+    }
+    fs::remove_dir_all(&paths.root).unwrap();
+    assert!(
+        created.is_empty(),
+        "unused directories created: {created:?}"
+    );
+}
+
 /// Strict separation of portable definitions vs local-only runtime state (PRD §13.2).
 /// Never sync `data.db` (SQLite WAL), `clipboard_images/`, `cache/`, or local target bindings via cloud drives.
 #[derive(Debug, Clone)]
 pub struct DataPaths {
+    /// Local host data directory.
     pub root: PathBuf,
+    /// SQLite database file under the data root.
     pub db_path: PathBuf,
+    /// Immutable plugin revision snapshots.
     pub revisions_dir: PathBuf,
+    /// Proposed plugin manifests awaiting review.
     pub candidates_dir: PathBuf,
-    pub portable_plugins_dir: PathBuf,
+    /// Local image files referenced by clipboard entries.
     pub clipboard_images_dir: PathBuf,
-    pub trash_dir: PathBuf,
-    pub logs_dir: PathBuf,
+    /// Private database backups.
     pub backups_dir: PathBuf,
-    pub cache_dir: PathBuf,
 }
 
 impl DataPaths {
+    /// Computes the data layout without creating files or directories.
     pub fn from_root(root: impl AsRef<Path>) -> Self {
         let root = root.as_ref().to_path_buf();
         Self {
             db_path: root.join("data.db"),
             revisions_dir: root.join("store").join("revisions"),
             candidates_dir: root.join("store").join("candidates"),
-            portable_plugins_dir: root.join("plugins"),
             clipboard_images_dir: root.join("clipboard_images"),
-            trash_dir: root.join(".trash"),
-            logs_dir: root.join("logs"),
             backups_dir: root.join("backups"),
-            cache_dir: root.join("cache"),
             root,
         }
     }
 
+    /// Creates missing directories and restricts private directory permissions on Unix.
     pub fn ensure_dirs(&self) -> DomainResult<()> {
         for dir in [
             &self.root,
             &self.revisions_dir,
             &self.candidates_dir,
-            &self.portable_plugins_dir,
             &self.clipboard_images_dir,
-            &self.trash_dir,
-            &self.logs_dir,
             &self.backups_dir,
-            &self.cache_dir,
         ] {
             fs::create_dir_all(dir)
                 .map_err(|e| crate::storage_io_error("create data directory", e))?;
@@ -61,6 +87,7 @@ impl DataPaths {
         Ok(())
     }
 
+    /// Returns the snapshot path for a validated plugin ID and revision.
     pub fn revision_file(&self, plugin_id: &str, revision: u64) -> PathBuf {
         self.revisions_dir
             .join(plugin_id)
@@ -68,11 +95,14 @@ impl DataPaths {
             .join("plugin.json")
     }
 
+    /// Returns the proposed manifest path for a validated operation ID.
     pub fn candidate_file(&self, operation_id: &str) -> PathBuf {
         self.candidates_dir
             .join(format!("{operation_id}.plugin.json"))
     }
 
+    /// Recursively sums readable file sizes under the data root, skipping symlinks.
+    /// This traversal blocks and can take time for large installations.
     pub fn total_bytes(&self) -> u64 {
         dir_size(&self.root)
     }

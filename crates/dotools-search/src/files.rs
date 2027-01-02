@@ -75,6 +75,8 @@ pub struct ScanReport {
     pub indexed: usize,
     pub spilled: usize,
     pub skipped: usize,
+    /// Distinguish an explicitly filtered root from an empty directory.
+    pub root_skipped: bool,
     pub truncated: bool,
 }
 
@@ -210,6 +212,7 @@ impl FileIndex {
                     }
                     Err(_) => {
                         report.skipped += 1;
+                        report.root_skipped |= path == root;
                         continue;
                     }
                 };
@@ -218,12 +221,14 @@ impl FileIndex {
                     || (!meta.is_file() && !meta.is_dir())
                 {
                     report.skipped += 1;
+                    report.root_skipped |= path == root;
                     continue;
                 }
                 let bundle = meta.is_dir() && package(&path);
                 if meta.is_dir() {
                     if self.excluded(&path) || path.components().count() >= max_depth {
                         report.skipped += 1;
+                        report.root_skipped |= path == root;
                         continue;
                     }
                     if !bundle {
@@ -323,8 +328,10 @@ fn ignored(path: &Path, metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        // Reparse points include directory junctions and cloud placeholders.
-        if metadata.file_attributes() & (0x400 | 0x2) != 0 {
+        let attrs = metadata.file_attributes();
+        if attrs & 0x2 != 0
+            || (attrs & 0x400 != 0 && !dotools_platform::search::is_cloud_placeholder(path))
+        {
             return true;
         }
     }

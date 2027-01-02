@@ -80,10 +80,10 @@ fn consecutive_reminder_clicks_create_only_one_and_clear_input(cx: &mut TestAppC
     click(cx, "tab-reminders");
     click(cx, "rem-quick-add");
     click(cx, "rem-quick-add");
-    wait_for(&launcher, cx, |v| !v.reminders.is_empty());
+    wait_for(&launcher, cx, |v| !v.reminder_page.items.is_empty());
     launcher.read_with(cx, |v, app| {
-        assert_eq!(v.reminders.len(), 1);
-        assert_eq!(v.reminders[0].title, "站起来喝水休息");
+        assert_eq!(v.reminder_page.items.len(), 1);
+        assert_eq!(v.reminder_page.items[0].title, "站起来喝水休息");
         assert!(v.search_input.read(app).text().is_empty());
     });
     // Even a fast completion should not permit the second click.
@@ -93,10 +93,10 @@ fn consecutive_reminder_clicks_create_only_one_and_clear_input(cx: &mut TestAppC
     cx.run_until_parked();
     cx.simulate_input("walk");
     click(cx, "rem-quick-add");
-    wait_for(&launcher, cx, |v| v.reminders.len() > 1);
+    wait_for(&launcher, cx, |v| v.reminder_page.items.len() > 1);
     launcher.read_with(cx, |v, app| {
-        assert_eq!(v.reminders.len(), 2);
-        assert!(v.reminders.iter().any(|r| r.title == "walk"));
+        assert_eq!(v.reminder_page.items.len(), 2);
+        assert!(v.reminder_page.items.iter().any(|r| r.title == "walk"));
         assert!(v.search_input.read(app).text().is_empty());
     });
 }
@@ -134,9 +134,9 @@ fn reminder_completion_leaves_new_drafts_intact(cx: &mut TestAppContext) {
     cx.simulate_input(" later");
     click(cx, "tab-clipboard");
     cx.simulate_input("work");
-    wait_for(&launcher, cx, |v| !v.reminders.is_empty());
+    wait_for(&launcher, cx, |v| !v.reminder_page.items.is_empty());
     launcher.read_with(cx, |v, app| {
-        assert_eq!(v.reminders[0].title, "send");
+        assert_eq!(v.reminder_page.items[0].title, "send");
         assert_eq!(v.search_input.read(app).text(), "work");
     });
     click(cx, "tab-reminders");

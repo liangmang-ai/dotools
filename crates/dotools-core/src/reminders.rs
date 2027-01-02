@@ -29,7 +29,9 @@ fn validate_text(title: Option<&str>, body: Option<&str>) -> DomainResult<()> {
 #[cfg(test)]
 mod tests;
 
-/// Three-dimensional reminder scheduler & wake/restart reconciler (PRD §8).
+/// Maintains definitions, scheduled occurrences and OS delivery outcomes
+/// across sleep and host restarts (PRD §8). SQLite calls are synchronous.
+/// The host is responsible for checking the caller's access before mutations.
 pub struct ReminderService {
     storage: Storage,
     notifier: Arc<dyn NotificationBackend>,
@@ -37,6 +39,8 @@ pub struct ReminderService {
 }
 
 impl ReminderService {
+    /// Attaches a notification backend and attempts to restore missing daily schedules.
+    /// Recovery performs synchronous storage operations.
     pub fn new(storage: Storage, notifier: Arc<dyn NotificationBackend>) -> Self {
         if let Err(error) = storage.restore_daily_schedules(|def, anchor| {
             daily_successor(def, anchor, NotificationPermissionStatus::NotDetermined)
@@ -50,10 +54,15 @@ impl ReminderService {
         }
     }
 
+    /// Reads the operating system's current notification permission.
     pub async fn permission_status(&self) -> NotificationPermissionStatus {
         self.notifier.permission_status().await
     }
 
+    /// Creates a definition and first attempt, returning both and the permission state.
+    /// Supply the request key and hash together. An exact retry replays the original
+    /// response even after its scheduled time. A different hash for that client's
+    /// key yields `IdempotencyConflict`. Pass `None` as the actor for a local user.
     #[allow(clippy::too_many_arguments)]
     pub async fn create_reminder_idempotent(
         &self,
@@ -70,7 +79,7 @@ impl ReminderService {
         NotificationPermissionStatus,
     )> {
         let idem_client = actor_client_id.as_deref().unwrap_or("host_ui");
-        // P1-02: Check existing idempotency cache FIRST so replaying an already-succeeded
+        // Check existing idempotency cache FIRST so replaying an already-succeeded
         // Absolute reminder after its target time passed still replays instead of failing validation.
         if let (Some(key), Some(req_hash)) = (idempotency_key, request_hash)
             && let IdempotencyLookup::Matched(cached_json) =
@@ -173,6 +182,8 @@ impl ReminderService {
         Ok((def, Some(occ), perm))
     }
 
+    /// Creates a reminder and its first occurrence without a replay key.
+    /// A successful insert records the permission state separately from delivery.
     pub async fn create_reminder(
         &self,
         actor_client_id: Option<String>,
@@ -203,7 +214,7 @@ impl ReminderService {
         ))
     }
 
-    /// Atomically updates reminder definition + replaces pending occurrence in one DB transaction (P1-03).
+    /// Atomically updates reminder definition + replaces pending occurrence in one DB transaction.
     /// Preserves the existing scheduled fire time when only title/body is edited.
     pub async fn update_reminder(
         &self,
@@ -277,11 +288,14 @@ impl ReminderService {
         Ok((updated, occ, perm))
     }
 
+    /// Cancels the displayed revision and its pending deliveries. A stale edit fails.
     pub fn delete_reminder(&self, reminder_id: &str, expected_revision: u64) -> DomainResult<()> {
         self.storage
             .cancel_reminder_cas(reminder_id, expected_revision)
     }
 
+    /// Returns definitions, all recorded attempts and the current notification permission.
+    /// The inactive filter applies only to definitions. Callers enforce client visibility.
     pub async fn list_reminders(
         &self,
         include_inactive: bool,
@@ -328,8 +342,9 @@ impl ReminderService {
         Ok(())
     }
 
-    /// Claim one occurrence and persist its daily successor before dispatch.
-    /// An interrupted send stays unknown and is never replayed.
+    /// Processes due occurrences one claim at a time. Persists any daily successor
+    /// before dispatch. An interrupted send stays unknown and is never replayed.
+    /// The result counts processed attempts, including missed deliveries.
     pub async fn reconcile_due(&self, now: DateTime<Utc>) -> DomainResult<usize> {
         self.refresh_local_schedules(now, system_timezone())?;
         let mut processed = 0usize;
@@ -474,7 +489,7 @@ fn occurrence_status_for_permission(perm: NotificationPermissionStatus) -> Occur
     }
 }
 
-/// Computes next fire timestamp with full IANA TZDB & DST resolution via `jiff` (P1-02).
+/// Computes next fire timestamp with full IANA TZDB & DST resolution via `jiff`.
 pub fn compute_next_fire_time(
     schedule: &ScheduleSpec,
     now: DateTime<Utc>,

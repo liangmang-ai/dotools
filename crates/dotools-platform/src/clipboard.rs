@@ -195,7 +195,8 @@ fn macos_sensitive_pasteboard_types_are_rejected() {
 mod win_cb {
     pub use windows_sys::Win32::{
         System::DataExchange::{
-            GetClipboardSequenceNumber, IsClipboardFormatAvailable, RegisterClipboardFormatW,
+            CloseClipboard, GetClipboardData, GetClipboardSequenceNumber,
+            IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
         },
         UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId},
     };
@@ -203,26 +204,76 @@ mod win_cb {
 
 #[cfg(target_os = "windows")]
 fn windows_clipboard_sequence() -> u32 {
+    // SAFETY: this queries a system counter and takes no pointers.
     unsafe { win_cb::GetClipboardSequenceNumber() }
 }
 
 #[cfg(target_os = "windows")]
 fn windows_clipboard_has_exclusion_marker() -> bool {
-    const FORMATS: [&str; 2] = [
-        "ExcludeClipboardContentFromMonitorProcessing",
-        "CanIncludeInClipboardHistory",
-    ];
-    for name in FORMATS {
-        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-        let fmt = unsafe { win_cb::RegisterClipboardFormatW(wide.as_ptr()) };
-        if fmt == 0 {
-            return true; // Fail closed on Win32 error
-        }
-        if unsafe { win_cb::IsClipboardFormatAvailable(fmt) } != 0 {
+    // SAFETY: w! produces static NUL-terminated names. The clipboard is opened
+    // for reading and closed on this same thread before returning. The system
+    // owns the retrieved handle, which is used only while the clipboard is open.
+    unsafe {
+        let exclude = win_cb::RegisterClipboardFormatW(windows_sys::w!(
+            "ExcludeClipboardContentFromMonitorProcessing"
+        ));
+        let history =
+            win_cb::RegisterClipboardFormatW(windows_sys::w!("CanIncludeInClipboardHistory"));
+        if exclude == 0 || history == 0 || win_cb::OpenClipboard(std::ptr::null_mut()) == 0 {
             return true;
         }
+        let excluded = win_cb::IsClipboardFormatAvailable(exclude) != 0
+            || (win_cb::IsClipboardFormatAvailable(history) != 0
+                && history_marker_excludes(win_cb::GetClipboardData(history)));
+        win_cb::CloseClipboard() == 0 || excluded
     }
-    false
+}
+
+/// The format is present. Its DWORD value, not its presence, controls history.
+/// The handle must be null or a live global allocation owned by the caller or
+/// borrowed from the currently open clipboard.
+#[cfg(target_os = "windows")]
+unsafe fn history_marker_excludes(handle: windows_sys::Win32::Foundation::HGLOBAL) -> bool {
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    // SAFETY: caller keeps the allocation alive. Check extent and lock before
+    // reading a single unaligned DWORD. A successful lock has one unlock.
+    unsafe {
+        if handle.is_null() || GlobalSize(handle) < size_of::<u32>() {
+            return true;
+        }
+        let data = GlobalLock(handle).cast::<u32>();
+        if data.is_null() {
+            return true;
+        }
+        let flag = data.read_unaligned();
+        GlobalUnlock(handle);
+        flag == 0
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn windows_history_marker_reads_dword_and_fails_closed_without_touching_clipboard() {
+    use windows_sys::Win32::{
+        Foundation::GlobalFree,
+        System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+    };
+    // SAFETY: only null or test-owned global allocations are passed. Each
+    // allocation is writable for one DWORD, unlocked and then freed.
+    unsafe {
+        assert!(history_marker_excludes(std::ptr::null_mut()));
+        for (flag, excluded) in [(0, true), (1, false)] {
+            let handle = GlobalAlloc(GMEM_MOVEABLE, size_of::<u32>());
+            assert!(!handle.is_null());
+            let data = GlobalLock(handle).cast::<u32>();
+            assert!(!data.is_null());
+            data.write_unaligned(flag);
+            GlobalUnlock(handle);
+            let result = history_marker_excludes(handle);
+            assert!(GlobalFree(handle).is_null());
+            assert_eq!(result, excluded);
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -248,11 +299,13 @@ fn foreground_identity_uses_executable_basename() {
 
 #[cfg(target_os = "windows")]
 fn windows_foreground_app() -> Option<ForegroundWindowIdentity> {
+    // SAFETY: This query has no arguments. The resulting HWND is borrowed.
     let hwnd = unsafe { win_cb::GetForegroundWindow() };
     if hwnd.is_null() {
         return None;
     }
     let mut pid: u32 = 0;
+    // SAFETY: hwnd was non-null and pid is writable. A stale HWND fails the query.
     unsafe {
         win_cb::GetWindowThreadProcessId(hwnd, &mut pid);
     }
@@ -261,6 +314,7 @@ fn windows_foreground_app() -> Option<ForegroundWindowIdentity> {
     }
     let app_name = windows_executable_name(pid).unwrap_or_else(|| {
         let mut buf = [0u16; 256];
+        // SAFETY: buf is writable for its declared length in UTF-16 code units.
         let len = unsafe { win_cb::GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
         if len > 0 {
             String::from_utf16_lossy(&buf[..len as usize])

@@ -9,7 +9,7 @@ use gpui::{
 use std::ops::Range;
 
 /// Emitted asynchronously by `SearchInputView` whenever committed text changes.
-/// Using GPUI `EventEmitter` completely avoids synchronous parent-child double-lease reentrancy (P0-05).
+/// Using GPUI `EventEmitter` completely avoids synchronous parent-child double-lease reentrancy.
 #[derive(Debug, Clone)]
 pub struct InputChanged(pub String);
 
@@ -319,6 +319,7 @@ impl SearchInputView {
 
     // One shaped line supplies glyph positions for paint, hit-testing and the IME.
     fn paint_line(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let theme = crate::theme::Palette::for_appearance(window.appearance());
         let empty = self.text().is_empty();
         let text = if empty {
             &self.placeholder
@@ -329,9 +330,9 @@ impl SearchInputView {
             len: text.len(),
             font: window.text_style().font(),
             color: if empty {
-                rgb(crate::labels::SECONDARY)
+                rgb(theme.secondary)
             } else {
-                rgb(0xf9fafb)
+                rgb(theme.primary)
             }
             .into(),
             background_color: None,
@@ -361,13 +362,13 @@ impl SearchInputView {
         if !selection.is_empty() {
             window.paint_quad(fill(
                 rect(selection.clone(), bounds.top() + px(5.), px(24.)),
-                rgb(0x254a86),
+                rgb(theme.selection),
             ));
         }
         if let Some(marked) = self.buffer.marked_range_utf8() {
             window.paint_quad(fill(
                 rect(marked, bounds.bottom() - px(5.), px(2.)),
-                rgb(0x60a5fa),
+                rgb(theme.caret),
             ));
         }
         if let Err(e) = line.paint(
@@ -386,7 +387,7 @@ impl SearchInputView {
                     point(origin.x + caret, bounds.top() + px(6.)),
                     size(px(2.), px(22.)),
                 ),
-                rgb(0x4f8cff),
+                rgb(theme.caret),
             ));
         }
         self.last_layout = Some(line);

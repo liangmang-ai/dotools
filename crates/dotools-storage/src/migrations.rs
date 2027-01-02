@@ -10,10 +10,11 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (3, MIGRATION_V3),
     (4, MIGRATION_V4),
 ];
+/// Most recent schema version understood by this build.
 pub const LATEST_DB_VERSION: i64 = MIGRATIONS.len() as i64;
 
 // A legacy record has no verified connection time or recoverable display label.
-// Its next handshake fills just these two nullable columns.
+// Keep it unpaired. A new proxy cannot prove ownership of an unlabelled ID.
 const MIGRATION_V4: &str = r#"
 ALTER TABLE mcp_clients ADD COLUMN display_label TEXT;
 ALTER TABLE mcp_clients ADD COLUMN last_seen_at TEXT;
@@ -44,6 +45,7 @@ CREATE TABLE IF NOT EXISTS host_settings (
 
 const MIGRATION_V1: &str = include_str!("migrations/001_initial.sql");
 
+/// Configures SQLite pragmas for a host connection before migrations run.
 pub fn configure_connection(conn: &Connection) -> DomainResult<()> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
@@ -172,35 +174,58 @@ mod tests {
     fn upgrades_v3_keeping_grants_without_inventing_a_client_label() {
         with_v1(|db, paths| {
             migrate(db, paths, &MIGRATIONS[..3]).unwrap();
-            let mut granted = dotools_protocol::ClientPrivacyGrants::conservative_default("old");
+            let mut granted =
+                dotools_protocol::ClientPrivacyGrants::conservative_default("mcp-0123456789abcdef");
             granted.allow_history_read = true;
             crate::operations::save_client_grants(db, &granted).unwrap();
             run_migrations(db, paths).unwrap();
             let metadata: (Option<String>, Option<String>) = db
                 .query_row(
-                    "SELECT display_label, last_seen_at FROM mcp_clients WHERE client_id='old'",
+                    "SELECT display_label, last_seen_at FROM mcp_clients WHERE client_id='mcp-0123456789abcdef'",
                     [],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .unwrap();
             assert_eq!(metadata, (None, None));
             assert_eq!(
-                crate::operations::get_or_create_client_grants(db, "old").unwrap(),
+                crate::operations::get_or_create_client_grants(db, "mcp-0123456789abcdef").unwrap(),
                 granted
             );
-            crate::operations::record_mcp_connection(db, "old", "codex").unwrap();
+            crate::operations::record_mcp_connection(db, "mcp-new", "codex").unwrap();
             let list = crate::operations::list_mcp_client_access(db).unwrap();
-            assert_eq!(list[0].grants, granted);
-            assert_eq!(list[0].display_label.as_deref(), Some("codex"));
-            assert!(list[0].last_seen_at.is_some());
+            let old = list
+                .iter()
+                .find(|row| row.grants.client_id == "mcp-0123456789abcdef")
+                .unwrap();
+            let new = list
+                .iter()
+                .find(|row| row.grants.client_id == "mcp-new")
+                .unwrap();
+            assert_eq!(old.grants, granted);
+            assert!(old.display_label.is_none());
+            assert_eq!(new.display_label.as_deref(), Some("codex"));
+            assert!(new.last_seen_at.is_some());
+            assert!(!new.can_pair_with(old));
 
             // Never pair a name with a different ID if the stored record is damaged.
             db.execute(
-                "UPDATE mcp_clients SET client_id='other' WHERE client_id='old'",
+                "UPDATE mcp_clients SET client_id='other' WHERE client_id='mcp-0123456789abcdef'",
                 [],
             )
             .unwrap();
             assert!(crate::operations::list_mcp_client_access(db).is_err());
+            assert!(crate::operations::get_or_create_client_grants(db, "other").is_err());
+            assert!(crate::operations::list_all_client_grants(db).is_err());
+            assert!(
+                crate::operations::mutate_client_grants_with_audit(
+                    db,
+                    "other",
+                    "host_ui",
+                    "test",
+                    |_| panic!("mismatched grants should not reach the editor")
+                )
+                .is_err()
+            );
         });
     }
 

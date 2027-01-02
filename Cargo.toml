@@ -17,6 +17,12 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
+repository = "https://github.com/liangmang-ai/dotools"
+publish = false
+rust-version = "1.101"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
 
 [workspace.dependencies]
 # Internal crates
@@ -57,6 +63,7 @@ dirs = "6"
 # Search & Chinese Pinyin
 nucleo-matcher = "0.3.1"
 pinyin = "0.11.0"
+unicode-normalization = "0.1"
 
 # Platform integration
 global-hotkey = "0.11.0"

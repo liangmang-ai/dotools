@@ -274,7 +274,7 @@ impl SearchIndex {
         }
     }
 
-    /// Removes all registered plugin/shortcut/workflow entries before a clean re-index (P1-07).
+    /// Removes all registered plugin/shortcut/workflow entries before a clean re-index.
     pub fn clear_plugins(&mut self) {
         for entry in self.catalog.values_mut() {
             if matches!(
@@ -345,11 +345,7 @@ impl SearchIndex {
         outcome: ExecutionOutcome,
         privacy_mode: bool,
     ) -> bool {
-        if outcome != ExecutionOutcome::Succeeded
-            || privacy_mode
-            || private(item.kind)
-            || item.stale
-        {
+        if outcome != ExecutionOutcome::Succeeded || privacy_mode || private(item.kind) {
             return false;
         }
         let entry = self
@@ -357,6 +353,8 @@ impl SearchIndex {
             .entry(item.id.clone())
             .or_insert_with(|| Entry::new(item.clone()));
         let count = entry.history.map_or(1, |(n, _, _)| n.saturating_add(1));
+        // A successful retry proves a previously missing target is available.
+        entry.item.stale = false;
         entry.history = Some((count, Utc::now(), false));
         true
     }
@@ -396,7 +394,7 @@ impl SearchIndex {
     }
 
     /// Searches ONLY registered catalog entries and indexed files WITHOUT using history
-    /// frecency or pin weights (P0-07: zero history leakage for unauthorized MCP clients).
+    /// frecency or pin weights that could disclose activity to unauthorized clients.
     pub fn search_without_history(&self, text: &str, limit: usize) -> Vec<SearchItem> {
         self.search_filtered(text, limit, false, |_| true)
     }

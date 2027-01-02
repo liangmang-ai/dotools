@@ -1068,6 +1068,7 @@ fn create_private_file_windows(path: &Path) -> std::io::Result<File> {
         .map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "temp path contains NUL"))?;
 
     let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: sddl is NUL-terminated and sd is a writable descriptor out parameter.
     let ok = unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl.as_ptr(),
@@ -1083,6 +1084,7 @@ fn create_private_file_windows(path: &Path) -> std::io::Result<File> {
     impl Drop for LocalFreeGuard {
         fn drop(&mut self) {
             if !self.0.is_null() {
+                // SAFETY: This guard uniquely owns a descriptor allocated by the conversion API.
                 unsafe {
                     LocalFree(self.0);
                 }
@@ -1096,6 +1098,7 @@ fn create_private_file_windows(path: &Path) -> std::io::Result<File> {
         lpSecurityDescriptor: sd,
         bInheritHandle: 0,
     };
+    // SAFETY: path_w and the descriptor in sa stay live through the synchronous call.
     let handle = unsafe {
         CreateFileW(
             path_w.as_ptr(),
@@ -1111,6 +1114,7 @@ fn create_private_file_windows(path: &Path) -> std::io::Result<File> {
         return Err(std::io::Error::last_os_error());
     }
     // `CreateFileW` transfers handle ownership; `File` closes it on drop.
+    // SAFETY: The checked, non-null handle is owned exclusively by this new File.
     Ok(unsafe { File::from_raw_handle(handle as RawHandle) })
 }
 
@@ -1197,6 +1201,7 @@ fn replace_existing_file_preserving_acl(
     let bak_ptr = bak_w.as_ref().map_or(null(), |s| s.as_ptr());
     // When `backup_path` is supplied, `ReplaceFileW` moves the original `dest` (keeping its
     // existing NTFS DACL) to `backup_path` and copies `dest`'s DACL/attributes onto `tmp_path`.
+    // SAFETY: The UTF-16 paths outlive this call. The optional backup pointer may be null.
     let ok = unsafe {
         ReplaceFileW(
             dest_w.as_ptr(),

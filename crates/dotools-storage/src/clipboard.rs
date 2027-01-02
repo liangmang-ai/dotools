@@ -12,13 +12,15 @@ use uuid::Uuid;
 
 const MAX_RETENTION_DAYS: u32 = 3650;
 
-/// Checks available disk space on the filesystem hosting `path` using `libc::statvfs` (fixes ST-13, P0-08).
+/// Checks available disk space on the filesystem hosting `path` using `libc::statvfs`.
 #[cfg(unix)]
 fn available_disk_bytes(path: &Path) -> Option<u64> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statvfs has integer fields and accepts an all-zero representation.
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: Both the NUL-terminated path and writable stat structure live through the call.
     let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
     if rc == 0 {
         let bavail = u64::from(stat.f_bavail);
@@ -55,6 +57,7 @@ fn available_disk_bytes(path: &Path) -> Option<u64> {
     directory.push(0);
     let mut available = 0;
     let ok =
+        // SAFETY: The directory is NUL-terminated. available is writable and other outputs are optional.
         unsafe { GetDiskFreeSpaceExW(directory.as_ptr(), &mut available, null_mut(), null_mut()) };
     (ok != 0).then_some(available)
 }
@@ -81,8 +84,8 @@ fn delete_pending_images(paths: &DataPaths, rel_paths: Vec<String>) {
     }
 }
 
-/// Records a text clipboard entry with deduplication, disk-space protection (ST-13),
-/// post-commit image deletion (ST-14), and quota enforcement.
+/// Records a text clipboard entry with deduplication, disk-space protection,
+/// post-commit image deletion, and quota enforcement.
 pub fn record_text_clipboard(
     conn: &mut Connection,
     paths: &DataPaths,
@@ -109,7 +112,7 @@ pub fn record_text_clipboard(
         ));
     }
 
-    // Enforce minimum free disk space (fixes ST-13)
+    // Enforce minimum free disk space
     if let Some(avail) = available_disk_bytes(&paths.root)
         && avail < policy.min_free_disk_bytes
     {
@@ -153,7 +156,7 @@ pub fn record_text_clipboard(
         return Ok(Some(entry));
     }
 
-    let mut quota_imgs = enforce_size_quota_tx(&tx, policy, size_bytes)?;
+    let (_, mut quota_imgs) = enforce_size_quota_tx(&tx, policy, size_bytes)?;
     images_to_delete.append(&mut quota_imgs);
 
     let id = Uuid::new_v4().to_string();
@@ -192,10 +195,12 @@ pub fn prune_expired_clipboard(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage_err)?;
-    let (removed, imgs) = evict_expired_tx(&tx, policy)?;
+    let (expired, mut imgs) = evict_expired_tx(&tx, policy)?;
+    let (over_quota, excess) = enforce_size_quota_tx(&tx, policy, 0)?;
+    imgs.extend(excess);
     tx.commit().map_err(storage_err)?;
     delete_pending_images(paths, imgs);
-    Ok(removed)
+    Ok(expired + over_quota)
 }
 
 fn evict_expired_tx(
@@ -234,7 +239,7 @@ fn enforce_size_quota_tx(
     conn: &Connection,
     policy: &ClipboardPolicy,
     incoming_bytes: u64,
-) -> DomainResult<Vec<String>> {
+) -> DomainResult<(usize, Vec<String>)> {
     let (total_bytes, pinned_bytes): (i64, i64) = conn
         .query_row(
             "SELECT COALESCE(SUM(size_bytes), 0), COALESCE(SUM(CASE WHEN pinned = 1 THEN size_bytes ELSE 0 END), 0)
@@ -244,7 +249,10 @@ fn enforce_size_quota_tx(
         )
         .map_err(storage_err)?;
 
-    if (pinned_bytes as u64).saturating_add(incoming_bytes) > policy.max_storage_bytes {
+    // A reduced quota can be smaller than pinned content. A sweep still
+    // removes all eligible entries while incoming content remains blocked.
+    let limit = policy.max_storage_bytes.max(pinned_bytes as u64);
+    if (pinned_bytes as u64).saturating_add(incoming_bytes) > limit {
         return Err(DomainError::new(
             ErrorCode::QuotaExceeded,
             "pinned clipboard items have reached configured storage quota; unpin or increase quota",
@@ -252,14 +260,14 @@ fn enforce_size_quota_tx(
     }
 
     let mut current_total = total_bytes as u64;
-    if current_total.saturating_add(incoming_bytes) <= policy.max_storage_bytes {
-        return Ok(Vec::new());
+    if current_total.saturating_add(incoming_bytes) <= limit {
+        return Ok((0, Vec::new()));
     }
 
     let mut stmt = conn
         .prepare(
             "SELECT id, size_bytes, image_rel_path FROM clipboard_items
-             WHERE pinned = 0 ORDER BY last_used_at ASC",
+             WHERE pinned = 0 ORDER BY last_used_at ASC, rowid ASC",
         )
         .map_err(storage_err)?;
     let candidates: Vec<(String, u64, Option<String>)> = stmt
@@ -270,12 +278,14 @@ fn enforce_size_quota_tx(
         .collect::<Result<Vec<_>, _>>()
         .map_err(storage_err)?;
 
+    let mut removed = 0;
     let mut imgs = Vec::new();
     for (id, sz, img) in candidates {
-        if current_total.saturating_add(incoming_bytes) <= policy.max_storage_bytes {
+        if current_total.saturating_add(incoming_bytes) <= limit {
             break;
         }
-        conn.execute("DELETE FROM clipboard_items WHERE id = ?1", params![id])
+        removed += conn
+            .execute("DELETE FROM clipboard_items WHERE id = ?1", params![id])
             .map_err(storage_err)?;
         if let Some(rel) = img {
             imgs.push(rel);
@@ -283,13 +293,13 @@ fn enforce_size_quota_tx(
         current_total = current_total.saturating_sub(sz);
     }
 
-    if current_total.saturating_add(incoming_bytes) > policy.max_storage_bytes {
+    if current_total.saturating_add(incoming_bytes) > limit {
         return Err(DomainError::new(
             ErrorCode::QuotaExceeded,
             "clipboard storage quota exceeded",
         ));
     }
-    Ok(imgs)
+    Ok((removed, imgs))
 }
 
 /// Filters matching records before limiting results to bound memory use.
@@ -304,8 +314,11 @@ pub fn list_clipboard(
 /// A short list preview cannot accidentally be used as a full ClipboardEntry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClipboardPreview {
+    /// Stable ID used to load the full clipboard entry.
     pub id: String,
+    /// Short display text for the clipboard list.
     pub preview: Option<String>,
+    /// Whether the user has pinned this entry.
     pub pinned: bool,
 }
 
@@ -386,6 +399,7 @@ fn clipboard_rows(
     rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)
 }
 
+/// Changes whether an entry is pinned against ordinary cleanup.
 pub fn set_clipboard_pinned(conn: &Connection, id: &str, pinned: bool) -> DomainResult<()> {
     let changed = conn
         .execute(
@@ -430,7 +444,7 @@ pub fn delete_clipboard_entry(
     Ok(())
 }
 
-/// Transactional clipboard clear with post-commit safe image deletion (fixes ST-14).
+/// Transactional clipboard clear with post-commit safe image deletion.
 pub fn clear_clipboard(
     conn: &mut Connection,
     paths: &DataPaths,
@@ -464,6 +478,7 @@ pub fn clear_clipboard(
     Ok(count)
 }
 
+/// Reports clipboard usage and whether pinned entries exhaust the quota.
 pub fn clipboard_stats(
     conn: &Connection,
     policy: &ClipboardPolicy,

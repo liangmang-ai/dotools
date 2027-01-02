@@ -497,8 +497,18 @@ pub fn validate_expanded_url(raw: &str, declared: &[Permission]) -> DomainResult
 }
 
 fn path_within_root(path: &str, root: &str) -> bool {
-    let norm_p = path.replace('\\', "/");
-    let norm_r = root.replace('\\', "/");
+    // Check a Windows manifest consistently even in the offline macOS CLI.
+    // Dispatch still resolves both paths on the actual filesystem.
+    let normalize = |value: &str| {
+        let value = value.replace('\\', "/");
+        if windows_absolute(path) && windows_absolute(root) {
+            value.to_lowercase()
+        } else {
+            value
+        }
+    };
+    let norm_p = normalize(path);
+    let norm_r = normalize(root);
     let r = norm_r.trim_end_matches('/');
     if r.is_empty() {
         return false;
@@ -512,21 +522,49 @@ pub fn is_unsafe_display_char(c: char) -> bool {
         || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
+/// IDs become snapshot directories on both platforms. Windows device names
+/// remain reserved with a file extension, even when the manifest is authored elsewhere.
+pub fn portable_plugin_id(id: &str) -> bool {
+    let stem = id.split('.').next().unwrap_or_default();
+    (2..=64).contains(&id.len())
+        && id.as_bytes()[0].is_ascii_alphanumeric()
+        && !id.contains("..")
+        && !id.ends_with('.')
+        && id.bytes().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-')
+        })
+        && !matches!(stem, "con" | "prn" | "aux" | "nul")
+        && !matches!(
+            stem.as_bytes(),
+            [b'c', b'o', b'm', b'1'..=b'9'] | [b'l', b'p', b't', b'1'..=b'9']
+        )
+}
+
 /// Independent business-layer & permission consistency validation beyond JSON Schema syntax.
 pub fn validate_manifest(manifest: &PluginManifest) -> DomainResult<()> {
     let mut issues = Vec::new();
 
-    if !(2..=64).contains(&manifest.id.len())
-        || !manifest.id.as_bytes()[0].is_ascii_alphanumeric()
-        || manifest.id.contains("..")
-        || manifest.id.ends_with('.')
-        || !manifest.id.bytes().all(|c| {
-            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-')
-        })
-    {
+    validate_identity(manifest, &mut issues);
+    validate_runtime(manifest, &mut issues);
+    validate_triggers(manifest, &mut issues);
+    validate_actions(manifest, &mut issues);
+    validate_runtime_permissions(manifest, &mut issues);
+
+    if !issues.is_empty() {
+        return Err(DomainError::validation(
+            "plugin manifest failed business validation",
+            issues,
+        ));
+    }
+
+    Ok(())
+}
+
+fn validate_identity(manifest: &PluginManifest, issues: &mut Vec<ValidationIssue>) {
+    if !portable_plugin_id(&manifest.id) {
         issues.push(ValidationIssue::new(
             "/id", "unsafe_plugin_id", "plugin id cannot be used as a snapshot directory",
-            Some("Use 2–64 lowercase letters, digits, underscores, hyphens or single internal dots. Begin with a letter or digit.".into()),
+            Some("Use 2–64 lowercase letters, digits, underscores, hyphens or single internal dots. Begin with a letter or digit and avoid Windows device names.".into()),
         ));
     }
 
@@ -559,7 +597,9 @@ pub fn validate_manifest(manifest: &PluginManifest) -> DomainResult<()> {
             Some(format!("Set api_version to {CURRENT_API_VERSION}.")),
         ));
     }
+}
 
+fn validate_runtime(manifest: &PluginManifest, issues: &mut Vec<ValidationIssue>) {
     match manifest.runtime {
         PluginRuntime::Declarative => {
             if manifest.action.is_none() && manifest.workflow.is_none() {
@@ -580,7 +620,7 @@ pub fn validate_manifest(manifest: &PluginManifest) -> DomainResult<()> {
             }
         }
         PluginRuntime::Js | PluginRuntime::Stdio => match &manifest.entry {
-            Some(entry) => validate_relative_path("/entry", entry, &mut issues),
+            Some(entry) => validate_relative_path("/entry", entry, issues),
             None => issues.push(ValidationIssue::new(
                 "/entry",
                 "missing_entry",
@@ -589,7 +629,9 @@ pub fn validate_manifest(manifest: &PluginManifest) -> DomainResult<()> {
             )),
         },
     }
+}
 
+fn validate_triggers(manifest: &PluginManifest, issues: &mut Vec<ValidationIssue>) {
     // Alias metadata and prefixes reserve the same names as keywords.
     let bindings = manifest
         .triggers
@@ -644,7 +686,7 @@ pub fn validate_manifest(manifest: &PluginManifest) -> DomainResult<()> {
                 }
             }
             TriggerSpec::Regex { pattern } => {
-                if pattern.len() > 256 {
+                if pattern.chars().count() > 256 {
                     issues.push(ValidationIssue::new(
                         format!("{base}/pattern"),
                         "regex_too_long",
@@ -682,7 +724,156 @@ pub fn validate_manifest(manifest: &PluginManifest) -> DomainResult<()> {
             }
         }
     }
+}
 
+fn validate_workflow(
+    wf: &crate::WorkflowSpec,
+    permissions: &[Permission],
+    declared_targets: &HashSet<&str>,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    if wf.steps.is_empty() {
+        issues.push(ValidationIssue::new(
+            "/workflow/steps",
+            "empty_workflow",
+            "workflow must contain at least one step",
+            Some("Add one or more steps to `workflow.steps`.".into()),
+        ));
+    }
+    if wf.steps.len() > MAX_WORKFLOW_STEPS {
+        issues.push(ValidationIssue::new(
+            "/workflow/steps",
+            "too_many_steps",
+            format!(
+                "workflow has {} steps, exceeding maximum {}",
+                wf.steps.len(),
+                MAX_WORKFLOW_STEPS
+            ),
+            Some("Split into smaller workflows or use L2 JS runtime for complex logic.".into()),
+        ));
+    }
+    if let Some(max_dur) = wf.max_duration_ms
+        && max_dur > MAX_WORKFLOW_DURATION_MS
+    {
+        issues.push(ValidationIssue::new(
+            "/workflow/max_duration_ms",
+            "duration_exceeded",
+            format!("workflow max_duration_ms {max_dur} exceeds limit {MAX_WORKFLOW_DURATION_MS}"),
+            Some(format!(
+                "Set max_duration_ms <= {MAX_WORKFLOW_DURATION_MS}."
+            )),
+        ));
+    }
+    validate_steps(wf, permissions, declared_targets, issues);
+}
+
+fn validate_steps(
+    wf: &crate::WorkflowSpec,
+    permissions: &[Permission],
+    declared_targets: &HashSet<&str>,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    let mut seen_step_ids = HashSet::new();
+    let mut mandatory_delay = 0_u64;
+    let workflow_budget = wf.max_duration_ms.unwrap_or(MAX_WORKFLOW_DURATION_MS);
+    for (idx, step) in wf.steps.iter().enumerate() {
+        let base = format!("/workflow/steps/{idx}");
+        if let ActionSpec::Delay { duration_ms } = step.action {
+            // The executor checks the deadline before polling the action. A tie
+            // also times out. Do not add mutually exclusive branches together.
+            if duration_ms >= step.timeout_ms.unwrap_or(MAX_STEP_TIMEOUT_MS) {
+                issues.push(ValidationIssue::new(
+                    format!("{base}/action/duration_ms"),
+                    "delay_exceeds_step_budget",
+                    "delay must leave time before the step deadline",
+                    Some("Reduce the delay or increase timeout_ms.".into()),
+                ));
+            }
+            if step.when.is_none() {
+                mandatory_delay = mandatory_delay.saturating_add(duration_ms);
+            } else if duration_ms >= workflow_budget {
+                issues.push(ValidationIssue::new(
+                    format!("{base}/action/duration_ms"),
+                    "delay_exceeds_workflow_budget",
+                    "conditional delay must fit within the workflow deadline",
+                    None,
+                ));
+            }
+        }
+        if !seen_step_ids.insert(step.id.as_str()) {
+            issues.push(ValidationIssue::new(
+                format!("{base}/id"),
+                "duplicate_step_id",
+                format!("duplicate workflow step id `{}`", step.id),
+                Some("Ensure every workflow step has a unique `id`.".into()),
+            ));
+        }
+        if let Some(timeout) = step.timeout_ms
+            && timeout > MAX_STEP_TIMEOUT_MS
+        {
+            issues.push(ValidationIssue::new(
+                format!("{base}/timeout_ms"),
+                "step_timeout_exceeded",
+                format!("step timeout_ms {timeout} exceeds limit {MAX_STEP_TIMEOUT_MS}"),
+                Some(format!("Set timeout_ms <= {MAX_STEP_TIMEOUT_MS}.")),
+            ));
+        }
+        if let Some(cond) = &step.when {
+            match cond {
+                StepCondition::StepSucceeded { step_id }
+                | StepCondition::StepFailed { step_id }
+                | StepCondition::StepSkipped { step_id } => {
+                    if step_id == &step.id || !seen_step_ids.contains(step_id.as_str()) {
+                        issues.push(ValidationIssue::new(
+                            format!("{base}/when/step_id"),
+                            "invalid_condition_step_ref",
+                            format!(
+                                "condition references unknown or non-preceding step `{step_id}`"
+                            ),
+                            Some(
+                                "Reference the `id` of an earlier step in `workflow.steps`.".into(),
+                            ),
+                        ));
+                    }
+                }
+                StepCondition::Platform { .. } => {}
+            }
+        }
+        if let StepErrorPolicy::Retry { max_attempts } = step.on_error {
+            if step.is_effective_irreversible() {
+                issues.push(ValidationIssue::new(
+                        format!("{base}/on_error"),
+                        "irreversible_retry_forbidden",
+                        "non-idempotent or irreversible workflow steps must not configure automatic retry",
+                        Some("Use `stop`, `skip`, or `handover`; retry is only allowed on idempotent wait/delay steps.".into()),
+                    ));
+            } else if max_attempts == 0 || max_attempts > MAX_RETRY_ATTEMPTS {
+                issues.push(ValidationIssue::new(
+                    format!("{base}/on_error/retry/max_attempts"),
+                    "retry_limit_exceeded",
+                    format!("max_attempts must be between 1 and {MAX_RETRY_ATTEMPTS}"),
+                    Some(format!("Set max_attempts <= {MAX_RETRY_ATTEMPTS}.")),
+                ));
+            }
+        }
+        validate_action(
+            &format!("{base}/action"),
+            &step.action,
+            permissions,
+            declared_targets,
+            issues,
+        );
+    }
+    if mandatory_delay >= workflow_budget {
+        issues.push(ValidationIssue::new(
+            "/workflow/max_duration_ms",
+            "delay_exceeds_workflow_budget",
+            "unconditional delays must leave time before the workflow deadline",
+            Some("Reduce delays or increase max_duration_ms.".into()),
+        ));
+    }
+}
+fn validate_actions(manifest: &PluginManifest, issues: &mut Vec<ValidationIssue>) {
     let declared_targets: HashSet<&str> = manifest.targets.iter().map(|t| t.id.as_str()).collect();
     if let Some(action) = &manifest.action {
         validate_action(
@@ -690,148 +881,16 @@ pub fn validate_manifest(manifest: &PluginManifest) -> DomainResult<()> {
             action,
             &manifest.permissions,
             &declared_targets,
-            &mut issues,
+            issues,
         );
     }
 
     if let Some(wf) = &manifest.workflow {
-        if wf.steps.is_empty() {
-            issues.push(ValidationIssue::new(
-                "/workflow/steps",
-                "empty_workflow",
-                "workflow must contain at least one step",
-                Some("Add one or more steps to `workflow.steps`.".into()),
-            ));
-        }
-        if wf.steps.len() > MAX_WORKFLOW_STEPS {
-            issues.push(ValidationIssue::new(
-                "/workflow/steps",
-                "too_many_steps",
-                format!(
-                    "workflow has {} steps, exceeding maximum {}",
-                    wf.steps.len(),
-                    MAX_WORKFLOW_STEPS
-                ),
-                Some("Split into smaller workflows or use L2 JS runtime for complex logic.".into()),
-            ));
-        }
-        if let Some(max_dur) = wf.max_duration_ms
-            && max_dur > MAX_WORKFLOW_DURATION_MS
-        {
-            issues.push(ValidationIssue::new(
-                "/workflow/max_duration_ms",
-                "duration_exceeded",
-                format!(
-                    "workflow max_duration_ms {max_dur} exceeds limit {MAX_WORKFLOW_DURATION_MS}"
-                ),
-                Some(format!(
-                    "Set max_duration_ms <= {MAX_WORKFLOW_DURATION_MS}."
-                )),
-            ));
-        }
-
-        let mut seen_step_ids = HashSet::new();
-        let mut mandatory_delay = 0_u64;
-        let workflow_budget = wf.max_duration_ms.unwrap_or(MAX_WORKFLOW_DURATION_MS);
-        for (idx, step) in wf.steps.iter().enumerate() {
-            let base = format!("/workflow/steps/{idx}");
-            if let ActionSpec::Delay { duration_ms } = step.action {
-                // The executor checks the deadline before polling the action. A tie
-                // also times out. Do not add mutually exclusive branches together.
-                if duration_ms >= step.timeout_ms.unwrap_or(MAX_STEP_TIMEOUT_MS) {
-                    issues.push(ValidationIssue::new(
-                        format!("{base}/action/duration_ms"),
-                        "delay_exceeds_step_budget",
-                        "delay must leave time before the step deadline",
-                        Some("Reduce the delay or increase timeout_ms.".into()),
-                    ));
-                }
-                if step.when.is_none() {
-                    mandatory_delay = mandatory_delay.saturating_add(duration_ms);
-                } else if duration_ms >= workflow_budget {
-                    issues.push(ValidationIssue::new(
-                        format!("{base}/action/duration_ms"),
-                        "delay_exceeds_workflow_budget",
-                        "conditional delay must fit within the workflow deadline",
-                        None,
-                    ));
-                }
-            }
-            if !seen_step_ids.insert(step.id.as_str()) {
-                issues.push(ValidationIssue::new(
-                    format!("{base}/id"),
-                    "duplicate_step_id",
-                    format!("duplicate workflow step id `{}`", step.id),
-                    Some("Ensure every workflow step has a unique `id`.".into()),
-                ));
-            }
-            if let Some(timeout) = step.timeout_ms
-                && timeout > MAX_STEP_TIMEOUT_MS
-            {
-                issues.push(ValidationIssue::new(
-                    format!("{base}/timeout_ms"),
-                    "step_timeout_exceeded",
-                    format!("step timeout_ms {timeout} exceeds limit {MAX_STEP_TIMEOUT_MS}"),
-                    Some(format!("Set timeout_ms <= {MAX_STEP_TIMEOUT_MS}.")),
-                ));
-            }
-            if let Some(cond) = &step.when {
-                match cond {
-                    StepCondition::StepSucceeded { step_id }
-                    | StepCondition::StepFailed { step_id }
-                    | StepCondition::StepSkipped { step_id } => {
-                        if step_id == &step.id || !seen_step_ids.contains(step_id.as_str()) {
-                            issues.push(ValidationIssue::new(
-                                format!("{base}/when/step_id"),
-                                "invalid_condition_step_ref",
-                                format!(
-                                    "condition references unknown or non-preceding step `{step_id}`"
-                                ),
-                                Some(
-                                    "Reference the `id` of an earlier step in `workflow.steps`."
-                                        .into(),
-                                ),
-                            ));
-                        }
-                    }
-                    StepCondition::Platform { .. } => {}
-                }
-            }
-            if let StepErrorPolicy::Retry { max_attempts } = step.on_error {
-                if step.is_effective_irreversible() {
-                    issues.push(ValidationIssue::new(
-                        format!("{base}/on_error"),
-                        "irreversible_retry_forbidden",
-                        "non-idempotent or irreversible workflow steps must not configure automatic retry",
-                        Some("Use `stop`, `skip`, or `handover`; retry is only allowed on idempotent wait/delay steps.".into()),
-                    ));
-                } else if max_attempts == 0 || max_attempts > MAX_RETRY_ATTEMPTS {
-                    issues.push(ValidationIssue::new(
-                        format!("{base}/on_error/retry/max_attempts"),
-                        "retry_limit_exceeded",
-                        format!("max_attempts must be between 1 and {MAX_RETRY_ATTEMPTS}"),
-                        Some(format!("Set max_attempts <= {MAX_RETRY_ATTEMPTS}.")),
-                    ));
-                }
-            }
-            validate_action(
-                &format!("{base}/action"),
-                &step.action,
-                &manifest.permissions,
-                &declared_targets,
-                &mut issues,
-            );
-        }
-        if mandatory_delay >= workflow_budget {
-            issues.push(ValidationIssue::new(
-                "/workflow/max_duration_ms",
-                "delay_exceeds_workflow_budget",
-                "unconditional delays must leave time before the workflow deadline",
-                Some("Reduce delays or increase max_duration_ms.".into()),
-            ));
-        }
+        validate_workflow(wf, &manifest.permissions, &declared_targets, issues);
     }
+}
 
+fn validate_runtime_permissions(manifest: &PluginManifest, issues: &mut Vec<ValidationIssue>) {
     if manifest.runtime == PluginRuntime::Stdio
         && !manifest
             .permissions
@@ -845,15 +904,10 @@ pub fn validate_manifest(manifest: &PluginManifest) -> DomainResult<()> {
             Some("Add `{ \"kind\": \"local_program\" }` to `permissions`.".into()),
         ));
     }
+}
 
-    if !issues.is_empty() {
-        return Err(DomainError::validation(
-            "plugin manifest failed business validation",
-            issues,
-        ));
-    }
-
-    Ok(())
+fn has_parent_segment(path: &str) -> bool {
+    path.split(['/', '\\']).any(|part| part == "..")
 }
 
 fn validate_relative_path(path_ptr: &str, rel: &str, issues: &mut Vec<ValidationIssue>) {
@@ -861,7 +915,7 @@ fn validate_relative_path(path_ptr: &str, rel: &str, issues: &mut Vec<Validation
         || rel.contains('\0')
         || rel.starts_with('/')
         || rel.starts_with('\\')
-        || rel.contains("..")
+        || has_parent_segment(rel)
         || rel.contains(':')
     {
         issues.push(ValidationIssue::new(
@@ -873,7 +927,7 @@ fn validate_relative_path(path_ptr: &str, rel: &str, issues: &mut Vec<Validation
     }
 }
 
-fn validate_safe_target_path(path_ptr: &str, path: &str, issues: &mut Vec<ValidationIssue>) {
+fn windows_absolute(path: &str) -> bool {
     // Manifest validation must work offline on either platform. The host still
     // checks canonical paths and permission roots on the actual target OS.
     let windows_drive =
@@ -882,7 +936,11 @@ fn validate_safe_target_path(path_ptr: &str, path: &str, issues: &mut Vec<Valida
         rest.split_once(['\\', '/'])
             .is_some_and(|(server, share)| !server.is_empty() && !share.is_empty())
     });
-    if !path.starts_with('/') && !windows_drive && !windows_unc {
+    windows_drive || windows_unc
+}
+
+fn validate_safe_target_path(path_ptr: &str, path: &str, issues: &mut Vec<ValidationIssue>) {
+    if !path.starts_with('/') && !windows_absolute(path) {
         issues.push(ValidationIssue::new(
             path_ptr,
             "absolute_path_required",
@@ -890,7 +948,7 @@ fn validate_safe_target_path(path_ptr: &str, path: &str, issues: &mut Vec<Valida
             Some("Use a full path within an approved root.".into()),
         ));
     }
-    if path.trim().is_empty() || path.contains('\0') || path.contains("..") {
+    if path.trim().is_empty() || path.contains('\0') || has_parent_segment(path) {
         issues.push(ValidationIssue::new(
             path_ptr,
             "unsafe_target_path",

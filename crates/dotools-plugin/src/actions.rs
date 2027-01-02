@@ -10,6 +10,17 @@ use std::{path::Path, sync::Arc, time::Duration};
 pub trait ActionSink: Send + Sync {
     async fn perform(&self, action: &ActionSpec, grants: &[Permission])
     -> DomainResult<StepResult>;
+
+    /// A host may bind a caller-specific notifier for one run. Simulation sinks
+    /// continue to perform only their own simulated actions.
+    async fn perform_with_notifier(
+        &self,
+        action: &ActionSpec,
+        grants: &[Permission],
+        _notifier: Option<&dyn NotificationBackend>,
+    ) -> DomainResult<StepResult> {
+        self.perform(action, grants).await
+    }
 }
 
 /// No backend handles, filesystem access, timers, network, or user interaction.
@@ -125,6 +136,15 @@ impl ActionSink for PlatformActionSink {
         action: &ActionSpec,
         grants: &[Permission],
     ) -> DomainResult<StepResult> {
+        self.perform_with_notifier(action, grants, None).await
+    }
+
+    async fn perform_with_notifier(
+        &self,
+        action: &ActionSpec,
+        grants: &[Permission],
+        notifier: Option<&dyn NotificationBackend>,
+    ) -> DomainResult<StepResult> {
         permissions_cover_action(grants, action).map_err(|_| {
             DomainError::new(ErrorCode::PermissionDenied, "action outside approved scope")
         })?;
@@ -190,22 +210,35 @@ impl ActionSink for PlatformActionSink {
                     })??;
             }
             ActionSpec::Notify { title, body } => {
-                if !can_attempt_notification(self.notifications.permission_status().await) {
+                let notifier = notifier.unwrap_or(self.notifications.as_ref());
+                if !can_attempt_notification(notifier.permission_status().await) {
                     return Err(DomainError::new(
                         ErrorCode::PermissionDenied,
                         "notification permission unavailable",
                     ));
                 }
-                let receipt = self.notifications.send_now(title, body, None).await?;
-                return Ok(StepResult::Finished(match receipt.status {
-                    OccurrenceStatus::OutcomeUnknown => ExecutionOutcome::OutcomeUnknown,
-                    OccurrenceStatus::Submitted | OccurrenceStatus::Delivered
-                        if can_attempt_notification(receipt.permission_status) =>
-                    {
-                        ExecutionOutcome::Succeeded
+                let receipt = notifier.send_now(title, body, None).await?;
+                // Native backends can return a negative receipt without a transport error.
+                // Preserve a stable step code without exposing OS-provided details.
+                return match receipt.status {
+                    OccurrenceStatus::OutcomeUnknown => Err(DomainError::new(
+                        ErrorCode::OutcomeUnknown,
+                        "notification submission could not be confirmed",
+                    )),
+                    _ if !can_attempt_notification(receipt.permission_status) => {
+                        Err(DomainError::new(
+                            ErrorCode::PermissionDenied,
+                            "notification permission unavailable",
+                        ))
                     }
-                    _ => ExecutionOutcome::Failed,
-                }));
+                    OccurrenceStatus::Submitted | OccurrenceStatus::Delivered => {
+                        Ok(StepResult::Finished(ExecutionOutcome::Succeeded))
+                    }
+                    _ => Err(DomainError::new(
+                        ErrorCode::Internal,
+                        "notification submission failed",
+                    )),
+                };
             }
             ActionSpec::ClipboardSet { text } => {
                 let (clipboard, text) = (self.clipboard.clone(), text.clone());

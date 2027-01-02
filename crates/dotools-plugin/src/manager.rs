@@ -97,6 +97,7 @@ fn encode(value: &impl Serialize) -> DomainResult<String> {
 }
 fn parse_candidate(json: &str) -> DomainResult<PluginManifest> {
     let m = parse_strict_plugin_str(json)?;
+    m.require_current_platform()?;
     allowed(&m)?;
     canonical_manifest_json_and_hash(&m)?;
     Ok(m)
@@ -181,12 +182,6 @@ impl PluginManager {
         Ok(record)
     }
 
-    /// Host UI only. Route lock changes through the same writer as approvals.
-    pub fn set_plugin_locked_internal(&self, id: &str, locked: bool) -> DomainResult<PluginRecord> {
-        let _guard = writer()?;
-        self.store.set_plugin_locked(id, locked)
-    }
-
     /// Before editing or locking a draft in the native UI, permanently revoke
     /// the agent's lease. Clearing the lock later cannot revive that lease.
     pub fn take_over_draft_internal(
@@ -265,6 +260,7 @@ impl PluginManager {
                 "plugin inactive or permission binding mismatch",
             ));
         }
+        manifest.require_current_platform()?;
         allowed(&manifest)?;
         runnable_runtime(&manifest)?;
         Ok((record, manifest))
@@ -626,22 +622,10 @@ impl PluginManager {
             let number = match target {
                 Some(number) => number,
                 None if r.status == PluginStatus::Deleted => expected,
-                None => {
-                    let mut previous = expected;
-                    loop {
-                        previous = previous
-                            .checked_sub(1)
-                            .filter(|n| *n > 0)
-                            .ok_or_else(missing)?;
-                        let revision = self
-                            .store
-                            .get_plugin_revision(id, previous)?
-                            .ok_or_else(missing)?;
-                        if revision.content_hash != r.content_hash {
-                            break previous;
-                        }
-                    }
-                }
+                None => self
+                    .store
+                    .previous_content_revision(&r)?
+                    .ok_or_else(missing)?,
             };
             if number == 0 || number > expected {
                 return Err(missing());
@@ -670,6 +654,7 @@ impl PluginManager {
         allowed(&m)?;
         runnable_runtime(&m)?;
         if status == PluginStatus::Active {
+            m.require_current_platform()?;
             self.apps.validate(&m)?;
         }
         if status != PluginStatus::Deleted && !self.conflicts(&m)?.is_empty() {
@@ -947,6 +932,7 @@ impl PluginManager {
         runnable_runtime(&m)?;
         let change: Change = serde_json::from_str(&a.diff_summary).map_err(|_| corrupt())?;
         if change.after == PluginStatus::Active {
+            m.require_current_platform()?;
             self.apps.validate(&m)?;
         }
         let draft = if let Some((draft_id, revision)) = &change.draft {

@@ -2,22 +2,20 @@ use crate::builtins::evaluate_instant_builtins;
 use crate::reminders::ReminderService;
 use chrono::Utc;
 use dotools_platform::{
-    ClipboardBackend, DiscoveredApp, ForegroundWindowIdentity, McpClientStatus, McpClientTarget,
-    McpInstallOutcome, NoopPlatformSearch, NotificationBackend, OsClipboardBackend,
-    OsNotificationBackend, OsPlatformActions, PasteOutcome, PlatformActions, PlatformSearch,
-    detect_all_clients, discover_installed_apps, install_client_config,
-    resolve_custom_profile_data_dir, resolve_dotools_binary, uninstall_client_config,
+    ClipboardBackend, DiscoveredApp, McpClientStatus, McpClientTarget, McpInstallOutcome,
+    NoopPlatformSearch, NotificationBackend, OsClipboardBackend, OsNotificationBackend,
+    OsPlatformActions, PlatformActions, PlatformSearch, detect_all_clients,
+    discover_installed_apps, install_client_config, resolve_custom_profile_data_dir,
+    resolve_dotools_binary, uninstall_client_config,
 };
 use dotools_plugin::{
-    ApprovalPreview, MutationContext, PlatformActionSink, PluginManager, TriggerBindings,
-    WorkflowExecutor,
+    ApprovalPreview, PlatformActionSink, PluginManager, TriggerBindings, WorkflowExecutor,
 };
 use dotools_protocol::{
-    ActionExecutionResult, ActionSpec, ApprovalRecord, ClientPrivacyGrants, ClipboardEntry,
-    DiagnosticReport, DomainError, DomainResult, ErrorCode, ExecutionOutcome, HistoryEntry,
-    IpcCommand, IpcPayload, ItemKind, ItemTarget, OperationRecord, OperationStatus,
-    PLUGIN_JSON_SCHEMA_2020_12, PinnedItem, PlatformTarget, PluginManifest, PluginRecord,
-    PluginStatus, RequestMeta, SearchItem, sha256_hex,
+    ActionExecutionResult, ActionSpec, ApprovalRecord, ClientPrivacyGrants, DiagnosticReport,
+    DomainError, DomainResult, ErrorCode, ExecutionOutcome, HistoryEntry, ItemKind, ItemTarget,
+    OperationRecord, OperationStatus, PinnedItem, PlatformTarget, PluginManifest, PluginRecord,
+    PluginStatus, SearchItem,
 };
 use dotools_search::{IndexConfig, SearchIndex, SearchSession};
 use dotools_storage::{PluginStore, Storage};
@@ -29,9 +27,12 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 mod clipboard;
+mod dispatch;
 mod indexing;
 mod launcher;
+mod notifications;
 
+/// Host build version reported during IPC negotiation and in diagnostics.
 pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
 const HOST_SETTING_MCP_READ_ONLY: &str = "mcp_read_only";
 #[cfg(test)]
@@ -40,22 +41,31 @@ const WORKER_REQUEST_ID: &str = "host-js-1";
 /// Global MCP write-protection state exposed to the native host UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct McpWriteGuardStatus {
+    /// Whether writes are currently blocked by either policy source.
     pub read_only: bool,
+    /// Whether environment settings force read-only mode independently of the UI preference.
     pub enforced_by_env: bool,
 }
 
 /// Individual privacy grant fields toggleable atomically from the native host UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ClientGrantField {
+    /// Access to launch history, pinned results and usage-based ranking.
     HistoryRead,
+    /// Read access to stored clipboard entries.
     ClipboardRead,
+    /// Permission to change the system clipboard.
     ClipboardWrite,
+    /// Access to the contents of reminders created by other clients.
     RemindersBodyRead,
+    /// Permission to modify reminders and request notifications.
     RemindersWrite,
+    /// Permission to include file matches in search results.
     SearchFiles,
 }
 
 impl ClientGrantField {
+    /// Returns the label used on the native consent screen.
     pub fn display_label(self) -> &'static str {
         match self {
             Self::HistoryRead => "最近历史/置顶读取",
@@ -67,6 +77,8 @@ impl ClientGrantField {
         }
     }
 
+    /// Updates one field in memory. Use [AppService::update_client_grant_field_ui]
+    /// to save and audit a change.
     pub fn set(self, grants: &mut ClientPrivacyGrants, enabled: bool) {
         match self {
             Self::HistoryRead => grants.allow_history_read = enabled,
@@ -90,7 +102,30 @@ fn mcp_read_only_enforced_by_env() -> bool {
 }
 
 /// Single authoritative DoTools host service (PRD §11.1 & §13.1).
-/// All UI, MCP IPC, and CLI state mutations go through `AppService`.
+/// Share one instance between the launcher and the IPC server. Methods ending
+/// in `_ui` are for trusted local actions. Route client commands through
+/// [Self::dispatch_ipc_command] with the identity verified by the transport.
+///
+/// Storage and filesystem calls block, including those inside async methods.
+/// Schedule slow work away from the UI thread. When an edit returns
+/// `RevisionConflict`, reload the record before asking the user to retry.
+///
+/// # Examples
+///
+/// Subscribe before accepting requests. A host with no GUI reports the missing
+/// receiver so a command cannot claim that an invisible launcher opened.
+///
+/// ```
+/// use dotools_core::AppService;
+/// use dotools_protocol::ErrorCode;
+/// let dir = tempfile::tempdir().unwrap();
+/// let host = AppService::open_default(dir.path(), true).unwrap();
+/// let error = host.request_launcher().unwrap_err();
+/// assert_eq!(error.code, ErrorCode::PlatformUnsupported);
+/// let requests = host.subscribe_launcher_requests();
+/// host.request_launcher().unwrap();
+/// assert!(requests.has_changed().unwrap());
+/// ```
 pub struct AppService {
     pub(crate) storage: Storage,
     pub(crate) safe_mode: bool,
@@ -119,6 +154,8 @@ impl AppService {
         self.launcher_requests.subscribe()
     }
 
+    /// Signals the local GUI to show the launcher. Returns `PlatformUnsupported`
+    /// when the host has no subscribed UI.
     pub fn request_launcher(&self) -> DomainResult<()> {
         self.launcher_requests.send(()).map_err(|_| {
             DomainError::new(
@@ -128,6 +165,8 @@ impl AppService {
         })
     }
 
+    /// Opens the local data directory with OS backends and performs startup recovery.
+    /// This blocks on database migrations and filesystem access.
     pub fn open_default(data_root: impl AsRef<Path>, safe_mode: bool) -> DomainResult<Arc<Self>> {
         let storage = Storage::open(data_root)?;
         Self::with_backends(
@@ -140,6 +179,9 @@ impl AppService {
         )
     }
 
+    /// Constructs a shared host with the supplied storage and platform adapters.
+    /// Restores settings, reconciles interrupted work and populates the search index.
+    /// Call once at startup, before accepting commands.
     pub fn with_backends(
         storage: Storage,
         safe_mode: bool,
@@ -219,7 +261,7 @@ impl AppService {
     }
 
     /// Rebuilds in-memory Tier-1 index from history, pins, and active plugins (skipped in safe mode).
-    /// Also filters out history/pins referencing deleted or disabled plugins (P1-05).
+    /// Also filters out history/pins referencing deleted or disabled plugins.
     pub(crate) fn refresh_index_from_storage(&self) -> DomainResult<()> {
         let mut history = self.storage.list_recent_history(200)?;
         let mut pins = self.storage.list_pinned_items()?;
@@ -233,6 +275,9 @@ impl AppService {
         let mut manifests = Vec::new();
         for rec in active_plugins {
             if let Ok(manifest) = self.plugins.current_manifest(&rec) {
+                if manifest.require_current_platform().is_err() {
+                    continue;
+                }
                 // An application may have appeared after activation, including
                 // when OS discovery completes after the initial database load.
                 if rec.origin == dotools_protocol::PluginOrigin::AiCreated
@@ -296,23 +341,29 @@ impl AppService {
         Ok(apps.len())
     }
 
+    /// Discovers installed applications synchronously and indexes their launch targets.
     pub fn scan_os_apps(&self) -> DomainResult<usize> {
         let apps = discover_installed_apps();
         self.index_discovered_apps(&apps)
     }
 
+    /// Disables an automatically created shortcut only at the displayed revision,
+    /// then refreshes the launcher index.
     pub fn undo_auto_shortcut_ui(&self, id: &str, revision: u64) -> DomainResult<()> {
         self.plugins
             .disable_created_shortcut_internal(id, revision)?;
         self.refresh_index_from_storage()
     }
 
+    /// Updates the diagnostic flag after a hotkey registration attempt.
     pub fn set_hotkey_registered(&self, ok: bool) {
         if let Ok(mut flag) = self.hotkey_registered.write() {
             *flag = ok;
         }
     }
 
+    /// M2 backend integration hook. The shipping launcher uses search_local
+    /// and does not enable OS search providers or a persistent disk cache.
     pub fn new_search_session(&self) -> SearchSession {
         SearchSession::new(self.platform_search.clone())
     }
@@ -323,7 +374,7 @@ impl AppService {
     }
 
     /// Tier-1 search with explicit history isolation (`include_history = false` prevents
-    /// any history frecency, pin weighting, or history-only item leakage — P0-07).
+    /// usage weighting, pin boosts and results sourced only from history).
     pub fn search_local_with_history(
         &self,
         query: &str,
@@ -374,7 +425,21 @@ impl AppService {
                 }
             }
             ActionSpec::OpenPath { path } => {
-                self.platform_actions.open_path(path)?;
+                if let Err(error) = self.platform_actions.open_path(path) {
+                    // A failed launch must not create history or increment its
+                    // count. Only mark a confirmed missing path, never a denial.
+                    if !privacy_mode
+                        && matches!(item.kind, ItemKind::File | ItemKind::Directory)
+                        && error.code == ErrorCode::NotFound
+                        && matches!(Path::new(path).try_exists(), Ok(false))
+                    {
+                        self.storage.mark_history_stale(&item.id.0, true)?;
+                        if let Ok(mut index) = self.search_index.write() {
+                            index.mark_stale(&item.id, true);
+                        }
+                    }
+                    return Err(error);
+                }
                 ActionExecutionResult {
                     outcome: ExecutionOutcome::Succeeded,
                     message: format!("Opened {path}"),
@@ -432,7 +497,7 @@ impl AppService {
             }
         };
 
-        // P0-07: Never persist dynamic built-in command outputs (UUID/timestamp/calculator) into history.
+        // Never persist dynamic built-in command outputs (UUID/timestamp/calculator) into history.
         if result.outcome == ExecutionOutcome::Succeeded
             && !privacy_mode
             && !matches!(
@@ -468,25 +533,12 @@ impl AppService {
         self.storage.clipboard_page(query, offset, limit)
     }
 
+    /// Loads full text on demand. Non-text entries yield `None` and missing IDs yield `NotFound`.
     pub fn clipboard_text_ui(&self, id: &str) -> DomainResult<Option<String>> {
         let entry = self.storage.clipboard_entry(id)?.ok_or_else(|| {
             DomainError::new(ErrorCode::NotFound, "clipboard item no longer exists")
         })?;
         Ok(entry.text_content)
-    }
-
-    pub fn paste_clipboard_entry_safely(
-        &self,
-        entry: &ClipboardEntry,
-        expected_target: Option<&ForegroundWindowIdentity>,
-    ) -> DomainResult<PasteOutcome> {
-        let text = entry.text_content.as_deref().ok_or_else(|| {
-            DomainError::new(
-                ErrorCode::ValidationFailed,
-                "image clipboard pasting requires image bytes",
-            )
-        })?;
-        self.clipboard.verify_and_paste(text, expected_target)
     }
 
     // --- Host-UI-only Approval & Governance APIs (NEVER exposed to public IPC) ---
@@ -496,19 +548,24 @@ impl AppService {
         self.plugins.subscribe_approval_changes()
     }
 
+    /// Expires overdue requests before returning approvals awaiting a user decision.
     pub fn list_pending_approvals_ui(&self) -> DomainResult<Vec<ApprovalRecord>> {
         self.expire_approvals()?;
         self.storage.list_pending_approvals()
     }
 
+    /// Processes elapsed approval deadlines without requiring a launcher refresh.
     pub fn expire_approvals(&self) -> DomainResult<()> {
         self.plugins.expire_approvals_internal()
     }
 
+    /// Loads the proposed change for review without deciding it.
     pub fn preview_approval_ui(&self, operation_id: &str) -> DomainResult<ApprovalPreview> {
         self.plugins.approval_preview_internal(operation_id)
     }
 
+    /// Applies the local decision and attempts to refresh search. Inspect the returned
+    /// operation status because the approval may have expired during review.
     pub fn decide_approval_ui(
         &self,
         operation_id: &str,
@@ -537,18 +594,13 @@ impl AppService {
         Ok(record)
     }
 
-    pub fn set_plugin_locked_ui(
-        &self,
-        plugin_id: &str,
-        locked: bool,
-    ) -> DomainResult<PluginRecord> {
-        self.plugins.set_plugin_locked_internal(plugin_id, locked)
-    }
-
+    /// Replaces and audits a complete grant set. For independent toggles, prefer
+    /// [Self::update_client_grant_field_ui] to avoid overwriting concurrent edits.
     pub fn set_client_grants_ui(&self, grants: &ClientPrivacyGrants) -> DomainResult<()> {
         self.storage.save_client_grants(grants)
     }
 
+    /// Loads recent audit summaries for local review, omitting raw event details.
     pub fn recent_audit_entries_ui(&self) -> DomainResult<Vec<String>> {
         self.storage.recent_audit_entries()
     }
@@ -582,6 +634,7 @@ impl AppService {
         )
     }
 
+    /// Returns all locally stored client privacy settings.
     pub fn list_mcp_client_grants_ui(&self) -> DomainResult<Vec<ClientPrivacyGrants>> {
         self.storage.list_all_client_grants()
     }
@@ -596,20 +649,25 @@ impl AppService {
         self.storage.set_mcp_pairing(session, identity, linked)
     }
 
+    /// Loads client labels, last connection times, pairing state and grants for review.
     pub fn list_mcp_client_access_ui(&self) -> DomainResult<Vec<crate::McpClientAccess>> {
         self.storage.list_mcp_client_access()
     }
 
+    /// Returns an explicit profile path when the host uses a non-default data directory.
     pub fn custom_profile_data_dir(&self) -> Option<std::path::PathBuf> {
         resolve_custom_profile_data_dir(self.storage.paths().root.as_path())
     }
 
+    /// Inspects local MCP client configuration files for this host and profile.
     pub fn detect_mcp_clients_ui(&self) -> DomainResult<Vec<McpClientStatus>> {
         let bin = resolve_dotools_binary()?;
         let custom = self.custom_profile_data_dir();
         Ok(detect_all_clients(&bin, custom.as_deref()))
     }
 
+    /// Writes this host's configuration to the selected client, then audits the change.
+    /// The file may already have changed if audit logging fails.
     pub fn install_mcp_client_ui(
         &self,
         target: McpClientTarget,
@@ -629,6 +687,8 @@ impl AppService {
         Ok(outcome)
     }
 
+    /// Removes the selected client's matching DoTools configuration, then audits it.
+    /// The file may already have changed if audit logging fails.
     pub fn uninstall_mcp_client_ui(
         &self,
         target: McpClientTarget,
@@ -648,10 +708,12 @@ impl AppService {
         Ok(outcome)
     }
 
+    /// Writes text to the system clipboard for a local user action.
     pub fn copy_text_to_clipboard_ui(&self, text: &str) -> DomainResult<()> {
         self.clipboard.write_text(text)
     }
 
+    /// Combines the saved preference and current environment restrictions.
     pub fn mcp_write_guard(&self) -> McpWriteGuardStatus {
         let enforced_by_env = mcp_read_only_enforced_by_env();
         let read_only = enforced_by_env || self.mcp_read_only.load(Ordering::Relaxed);
@@ -661,10 +723,13 @@ impl AppService {
         }
     }
 
+    /// Returns the saved read-only preference before applying environment restrictions.
     pub fn persisted_mcp_read_only(&self) -> bool {
         self.mcp_read_only.load(Ordering::Relaxed)
     }
 
+    /// Persists and audits the preference, then returns the effective write policy.
+    /// An environment restriction remains in force when the preference is cleared.
     pub fn set_mcp_read_only_ui(&self, read_only: bool) -> DomainResult<McpWriteGuardStatus> {
         self.storage.set_host_setting_with_audit(
             HOST_SETTING_MCP_READ_ONLY,
@@ -689,6 +754,9 @@ impl AppService {
 
     // --- Plugin Execution & Logs ---
 
+    /// Executes one immutable plugin revision and returns operation ID, outcome and summary.
+    /// Supply the authenticated actor. The `host_ui` identity is reserved for the native
+    /// host. Safe mode disables execution and remote actors face extra permission checks.
     pub async fn run_plugin_by_id(
         &self,
         actor_client_id: &str,
@@ -731,6 +799,14 @@ impl AppService {
             ));
         }
 
+        let notifier = notifications::CallerNotifier::new(self, actor_client_id);
+        if manifest
+            .permissions
+            .contains(&dotools_protocol::Permission::Notify)
+        {
+            notifier.authorize()?;
+        }
+
         let op_id = Uuid::new_v4().to_string();
         let now = Utc::now();
         // Register cancellation channel before persisting Running status so immediate cancel works.
@@ -760,7 +836,13 @@ impl AppService {
 
         let exec_res = self
             .executor
-            .execute(&manifest, &manifest.permissions, input, cancel_rx)
+            .execute_with_notifier(
+                &manifest,
+                &manifest.permissions,
+                input,
+                cancel_rx,
+                Some(&notifier),
+            )
             .await;
 
         if let Ok(mut map) = self.active_cancellations.lock() {
@@ -875,6 +957,7 @@ impl AppService {
         ))
     }
 
+    /// Formats recent execution statuses, step outcomes and attempt counts for the UI.
     pub fn recent_plugin_runs_ui(&self) -> DomainResult<Vec<String>> {
         Ok(self
             .storage
@@ -916,6 +999,7 @@ impl AppService {
         }
     }
 
+    /// Returns at most `limit` recent redacted lines from this host's in-memory log.
     pub fn get_plugin_logs_redacted(&self, plugin_id: &str, limit: usize) -> Vec<String> {
         let Ok(logs) = self.plugin_logs.lock() else {
             return Vec::new();
@@ -927,534 +1011,8 @@ impl AppService {
         lines[start..].to_vec()
     }
 
-    // --- Authoritative IPC Command Dispatcher with Global Privacy Enforcement (PRD §12.2) ---
-
-    pub async fn dispatch_ipc_command(
-        &self,
-        authenticated_client_id: &str,
-        meta: &RequestMeta,
-        command: IpcCommand,
-    ) -> DomainResult<IpcPayload> {
-        let grants = self
-            .storage
-            .get_or_create_client_grants(authenticated_client_id)?;
-        if !command.is_read_only() && self.mcp_write_guard().read_only {
-            return Err(DomainError::new(
-                ErrorCode::PermissionDenied,
-                "MCP writes are paused by host global read-only mode",
-            ));
-        }
-        let ctx = MutationContext {
-            client_id: authenticated_client_id,
-            idempotency_key: meta.idempotency_key.as_deref(),
-        };
-
-        match command {
-            IpcCommand::Ping => Ok(IpcPayload::Pong {
-                host_version: HOST_VERSION.to_string(),
-            }),
-            IpcCommand::GetPluginSchema => Ok(IpcPayload::Schema {
-                json_schema: PLUGIN_JSON_SCHEMA_2020_12.to_string(),
-            }),
-            IpcCommand::ListPlugins {
-                runtime,
-                status,
-                keyword,
-            } => {
-                let plugins = self
-                    .plugins
-                    .list_plugins(runtime, status, keyword.as_deref())?;
-                Ok(IpcPayload::Plugins { plugins })
-            }
-            IpcCommand::GetPlugin { plugin_id } => {
-                let record = self.plugins.get_plugin(&plugin_id)?;
-                // Enforce PRD §12.2: only expose plugin source/manifest when client holds grant
-                // or is the original creator of this AI-created plugin.
-                let can_read_source =
-                    crate::ipc::may_read_plugin_source(&record, authenticated_client_id, &grants);
-                let (manifest, raw) = if can_read_source {
-                    let m = self.plugins.current_manifest(&record)?;
-                    let r = serde_json::to_string_pretty(&m).ok();
-                    (Some(m), r)
-                } else {
-                    (None, None)
-                };
-                Ok(IpcPayload::PluginDetail {
-                    record,
-                    manifest,
-                    raw_manifest_json: raw,
-                })
-            }
-            IpcCommand::CreatePlugin {
-                manifest_json,
-                as_draft,
-            } => {
-                let payload = self.plugins.create_plugin(ctx, &manifest_json, as_draft)?;
-                let _ = self.refresh_index_from_storage();
-                Ok(payload)
-            }
-            IpcCommand::UpdatePlugin {
-                plugin_id,
-                manifest_json,
-                expected_revision,
-                draft_id,
-            } => {
-                let payload = self.plugins.update_plugin(
-                    ctx,
-                    &plugin_id,
-                    &manifest_json,
-                    expected_revision,
-                    draft_id.as_deref(),
-                )?;
-                let _ = self.refresh_index_from_storage();
-                Ok(payload)
-            }
-            IpcCommand::CommitDraft {
-                draft_id,
-                expected_draft_revision,
-            } => {
-                let payload = self
-                    .plugins
-                    .commit_draft(ctx, &draft_id, expected_draft_revision)?;
-                let _ = self.refresh_index_from_storage();
-                Ok(payload)
-            }
-            IpcCommand::TogglePlugin {
-                plugin_id,
-                enabled,
-                expected_revision,
-            } => {
-                let payload =
-                    self.plugins
-                        .toggle_plugin(ctx, &plugin_id, enabled, expected_revision)?;
-                let _ = self.refresh_index_from_storage();
-                Ok(payload)
-            }
-            IpcCommand::DeletePlugin {
-                plugin_id,
-                expected_revision,
-            } => {
-                let payload = self
-                    .plugins
-                    .delete_plugin(ctx, &plugin_id, expected_revision)?;
-                let _ = self.refresh_index_from_storage();
-                Ok(payload)
-            }
-            IpcCommand::RestorePlugin {
-                plugin_id,
-                expected_revision,
-                target_revision,
-            } => {
-                let payload = self.plugins.restore_plugin(
-                    ctx,
-                    &plugin_id,
-                    expected_revision,
-                    target_revision,
-                )?;
-                let _ = self.refresh_index_from_storage();
-                Ok(payload)
-            }
-            IpcCommand::TestPlugin { target, mock_input } => {
-                let result = self
-                    .plugins
-                    .test_plugin(authenticated_client_id, target, mock_input.as_deref())
-                    .await?;
-                Ok(IpcPayload::TestResult { result })
-            }
-            IpcCommand::RunPlugin { plugin_id, input } => {
-                if !self.safe_mode
-                    && let Some(pending) = self
-                        .plugins
-                        .request_url_run(authenticated_client_id, &plugin_id)?
-                {
-                    return Ok(pending);
-                }
-                let (operation_id, outcome, message) = self
-                    .run_plugin_by_id(
-                        authenticated_client_id,
-                        &plugin_id,
-                        input.as_deref().unwrap_or(""),
-                    )
-                    .await?;
-                Ok(IpcPayload::RunResult {
-                    operation_id,
-                    outcome,
-                    message,
-                })
-            }
-            IpcCommand::GetPluginLogs { plugin_id, limit } => {
-                let lines = self.get_plugin_logs_redacted(&plugin_id, limit.unwrap_or(50));
-                Ok(IpcPayload::Logs { lines })
-            }
-            IpcCommand::GetOperation { operation_id } => {
-                self.expire_approvals()?;
-                let op = self.storage.get_operation(&operation_id)?.ok_or_else(|| {
-                    DomainError::new(
-                        ErrorCode::NotFound,
-                        format!("operation `{operation_id}` not found"),
-                    )
-                })?;
-                if op.client_id != authenticated_client_id {
-                    return Err(DomainError::new(
-                        ErrorCode::PermissionDenied,
-                        "cannot inspect another client's operation",
-                    ));
-                }
-                Ok(IpcPayload::Operation { operation: op })
-            }
-            IpcCommand::ListPendingOperations => {
-                self.expire_approvals()?;
-                let operations = self
-                    .storage
-                    .list_pending_operations(Some(authenticated_client_id))?;
-                Ok(IpcPayload::Operations { operations })
-            }
-            IpcCommand::CancelOperation { operation_id } => {
-                // Atomically cancel operation and any pending approval in one IMMEDIATE transaction.
-                let updated = self
-                    .storage
-                    .cancel_operation_and_approval(&operation_id, authenticated_client_id)?;
-                self.plugins.notify_approval_change();
-                let candidate = self.storage.paths().candidate_file(&operation_id);
-                if candidate.is_file()
-                    && let Err(err) = std::fs::remove_file(&candidate)
-                {
-                    tracing::warn!(
-                        operation_id = %operation_id,
-                        "failed removing cancelled candidate file: {err}"
-                    );
-                }
-                if let Ok(mut map) = self.active_cancellations.lock()
-                    && let Some(tx) = map.remove(&operation_id)
-                {
-                    let _ = tx.send(true);
-                }
-                Ok(IpcPayload::Operation { operation: updated })
-            }
-            IpcCommand::ListReminders {
-                include_inactive,
-                limit,
-                offset,
-            } => {
-                if !grants.allow_reminders_summary_read {
-                    return Err(DomainError::new(
-                        ErrorCode::PermissionDenied,
-                        "client is not authorized to read reminders",
-                    ));
-                }
-                let (mut reminders, mut occurrences, permission_status) =
-                    self.reminders.list_reminders(include_inactive).await?;
-                if !grants.allow_reminders_body_read {
-                    reminders.retain(|r| {
-                        r.created_by_client.as_deref() == Some(authenticated_client_id)
-                    });
-                    for r in &mut reminders {
-                        r.body = None;
-                    }
-                }
-                // Filter first so page size and next_offset do not reveal
-                // other clients' reminders. Bound escaped JSON and history.
-                let limit = limit.unwrap_or(50);
-                if !(1..=50).contains(&limit) {
-                    return Err(DomainError::new(
-                        ErrorCode::ValidationFailed,
-                        "reminder limit must be 1–50",
-                    ));
-                }
-                let end = offset.saturating_add(limit);
-                let next_offset = (end < reminders.len()).then_some(end);
-                let mut reminders: Vec<_> =
-                    reminders.into_iter().skip(offset).take(limit).collect();
-                for reminder in &mut reminders {
-                    // Oversized records from earlier versions remain reachable
-                    // by ID for editing or deletion.
-                    let title_end = reminder.title.char_indices().nth(200).map(|(pos, _)| pos);
-                    if let Some(pos) = title_end {
-                        reminder.title.truncate(pos);
-                    }
-                    if let Some(body) = &mut reminder.body {
-                        body.truncate(body.floor_char_boundary(4096));
-                    }
-                }
-                let mut counts: HashMap<_, _> = reminders
-                    .iter()
-                    .map(|r| (r.id.as_str(), (r.revision, 0usize)))
-                    .collect();
-                occurrences.reverse();
-                occurrences.retain_mut(|o| {
-                    o.error_message = None;
-                    counts
-                        .get_mut(o.reminder_id.as_str())
-                        .filter(|(revision, _)| *revision == o.definition_revision)
-                        .is_some_and(|(_, count)| {
-                            *count += 1;
-                            *count <= 8
-                        })
-                });
-                occurrences.reverse();
-                Ok(IpcPayload::Reminders {
-                    reminders,
-                    occurrences,
-                    next_offset,
-                    permission_status,
-                })
-            }
-            IpcCommand::CreateReminder {
-                title,
-                body,
-                schedule,
-                on_click_url,
-            } => {
-                if !grants.allow_reminders_write {
-                    return Err(DomainError::new(
-                        ErrorCode::PermissionDenied,
-                        "client is not authorized to create reminders",
-                    ));
-                }
-                let req_hash = sha256_hex(
-                    serde_json::json!({
-                        "op": "create_reminder",
-                        "title": title,
-                        "body": body,
-                        "schedule": schedule,
-                        "on_click_url": on_click_url,
-                    })
-                    .to_string()
-                    .as_bytes(),
-                );
-                // P1-01: Atomic single-transaction idempotent create
-                let (mut reminder, occurrence, permission_status) = self
-                    .reminders
-                    .create_reminder_idempotent(
-                        Some(authenticated_client_id.to_string()),
-                        meta.idempotency_key.as_deref(),
-                        Some(&req_hash),
-                        title,
-                        body,
-                        schedule,
-                        on_click_url,
-                    )
-                    .await?;
-                if !grants.allow_reminders_body_read {
-                    reminder.body = None;
-                }
-                Ok(IpcPayload::ReminderMutated {
-                    reminder,
-                    occurrence,
-                    permission_status,
-                })
-            }
-            IpcCommand::UpdateReminder {
-                reminder_id,
-                expected_revision,
-                title,
-                body,
-                schedule,
-            } => {
-                if !grants.allow_reminders_write {
-                    return Err(DomainError::new(
-                        ErrorCode::PermissionDenied,
-                        "client is not authorized to update reminders",
-                    ));
-                }
-                self.require_reminder_owner(&reminder_id, authenticated_client_id)?;
-                let (mut reminder, occurrence, permission_status) = self
-                    .reminders
-                    .update_reminder_as(
-                        dotools_storage::reminders::ReminderMutation {
-                            actor: authenticated_client_id,
-                            id: &reminder_id,
-                            expected_revision,
-                        },
-                        title,
-                        body,
-                        schedule,
-                    )
-                    .await?;
-                if !grants.allow_reminders_body_read {
-                    reminder.body = None;
-                }
-                Ok(IpcPayload::ReminderMutated {
-                    reminder,
-                    occurrence,
-                    permission_status,
-                })
-            }
-            IpcCommand::DeleteReminder {
-                reminder_id,
-                expected_revision,
-            } => {
-                if !grants.allow_reminders_write {
-                    return Err(DomainError::new(
-                        ErrorCode::PermissionDenied,
-                        "client is not authorized to delete reminders",
-                    ));
-                }
-                self.require_reminder_owner(&reminder_id, authenticated_client_id)?;
-                self.storage
-                    .cancel_reminder_as(dotools_storage::reminders::ReminderMutation {
-                        actor: authenticated_client_id,
-                        id: &reminder_id,
-                        expected_revision,
-                    })?;
-                Ok(IpcPayload::ReminderDeleted { reminder_id })
-            }
-            IpcCommand::SendNotification {
-                title,
-                body,
-                on_click_url,
-            } => {
-                if !grants.allow_reminders_write {
-                    return Err(DomainError::new(
-                        ErrorCode::PermissionDenied,
-                        "client is not authorized to send system notifications",
-                    ));
-                }
-                if title.trim().is_empty() {
-                    return Err(DomainError::new(
-                        ErrorCode::ValidationFailed,
-                        "notification title cannot be empty",
-                    ));
-                }
-                if on_click_url.is_some() {
-                    return Err(DomainError::new(
-                        ErrorCode::PlatformUnsupported,
-                        "notification on_click_url is unavailable",
-                    ));
-                }
-                let id = Uuid::new_v4().to_string();
-                self.storage.append_audit_log(
-                    authenticated_client_id,
-                    "send_notification",
-                    Some(&id),
-                    &serde_json::json!({}),
-                )?;
-                let result = self
-                    .notifier
-                    .send_now(&title, &body, on_click_url.as_deref())
-                    .await;
-                let status = match &result {
-                    Ok(receipt) => format!("{:?}", receipt.status),
-                    Err(err) => format!("{:?}", err.code),
-                };
-                self.audit_receipt(authenticated_client_id, "notification_result", &id, &status);
-                let receipt = result?;
-                Ok(IpcPayload::NotificationSent {
-                    status: receipt.status,
-                    permission_status: receipt.permission_status,
-                })
-            }
-            IpcCommand::SearchItems { query, limit } => {
-                // Prevent empty-query history leakage when allow_history_read is false (PRD §12.2)
-                if query.trim().is_empty() && !grants.allow_history_read {
-                    return Err(DomainError::new(
-                        ErrorCode::PermissionDenied,
-                        "empty search returns recent history which requires `allow_history_read` grant",
-                    ));
-                }
-                let items = self.search_filtered(
-                    &query,
-                    limit.unwrap_or(20),
-                    grants.allow_history_read,
-                    |kind| match kind {
-                        ItemKind::Application => grants.allow_search_apps,
-                        ItemKind::File | ItemKind::Directory => grants.allow_search_files,
-                        ItemKind::Clipboard => grants.allow_clipboard_read,
-                        ItemKind::Reminder => grants.allow_reminders_summary_read,
-                        _ => true,
-                    },
-                )?;
-                Ok(IpcPayload::SearchResults { items })
-            }
-            IpcCommand::ListRecentHistory { limit } => {
-                if !grants.allow_history_read {
-                    return Err(DomainError::new(
-                        ErrorCode::PermissionDenied,
-                        "client is not authorized to read recent history",
-                    ));
-                }
-                let entries = self.storage.list_recent_history(limit.unwrap_or(20))?;
-                Ok(IpcPayload::History { entries })
-            }
-            IpcCommand::ListPinnedItems => {
-                if !grants.allow_history_read {
-                    return Err(DomainError::new(
-                        ErrorCode::PermissionDenied,
-                        "client is not authorized to read pinned items",
-                    ));
-                }
-                let items = self.storage.list_pinned_items()?;
-                Ok(IpcPayload::Pinned { items })
-            }
-            IpcCommand::ClipboardRead { limit } => {
-                if !grants.allow_clipboard_read {
-                    return Err(DomainError::new(
-                        ErrorCode::PermissionDenied,
-                        "client is not authorized to read clipboard history",
-                    ));
-                }
-                const MAX_IPC_CLIPBOARD_LIMIT: usize = 50;
-                const MAX_IPC_CLIPBOARD_BYTES: usize = 512 * 1024;
-                const MAX_ENTRY_PREVIEW_BYTES: usize = 16 * 1024;
-                let bounded_limit = limit.unwrap_or(20).min(MAX_IPC_CLIPBOARD_LIMIT);
-                let raw_entries = self.storage.list_clipboard(None, bounded_limit)?;
-                let mut total_bytes = 0usize;
-                let mut entries = Vec::with_capacity(raw_entries.len());
-                for mut entry in raw_entries {
-                    if let Some(ref mut text) = entry.text_content
-                        && text.len() > MAX_ENTRY_PREVIEW_BYTES
-                    {
-                        let mut cut = MAX_ENTRY_PREVIEW_BYTES;
-                        while !text.is_char_boundary(cut) {
-                            cut -= 1;
-                        }
-                        text.truncate(cut);
-                        text.push('…');
-                    }
-                    let entry_bytes = serde_json::to_vec(&entry)
-                        .map_or(MAX_ENTRY_PREVIEW_BYTES, |v| v.len())
-                        .saturating_add(1);
-                    if !entries.is_empty()
-                        && total_bytes.saturating_add(entry_bytes) > MAX_IPC_CLIPBOARD_BYTES
-                    {
-                        break;
-                    }
-                    total_bytes = total_bytes.saturating_add(entry_bytes);
-                    entries.push(entry);
-                }
-                Ok(IpcPayload::ClipboardEntries { entries })
-            }
-            IpcCommand::ClipboardWrite { text } => {
-                if !grants.allow_clipboard_write {
-                    return Err(DomainError::new(
-                        ErrorCode::PermissionDenied,
-                        "client is not authorized to write clipboard",
-                    ));
-                }
-                let id = Uuid::new_v4().to_string();
-                self.storage.append_audit_log(
-                    authenticated_client_id,
-                    "clipboard_write",
-                    Some(&id),
-                    &serde_json::json!({}),
-                )?;
-                let written = self.clipboard.write_text(&text);
-                self.audit_receipt(
-                    authenticated_client_id,
-                    "clipboard_write_result",
-                    &id,
-                    if written.is_ok() { "ok" } else { "failed" },
-                );
-                written?;
-                Ok(IpcPayload::ClipboardWritten)
-            }
-            IpcCommand::GetDiagnostics => {
-                let report = self.diagnostics_report().await?;
-                Ok(IpcPayload::Diagnostics { report })
-            }
-        }
-    }
-
+    /// Collects host health, permissions and counts. The directory size scan and
+    /// SQLite queries block, so collect this report away from the UI thread.
     pub async fn diagnostics_report(&self) -> DomainResult<DiagnosticReport> {
         let policy = self.clipboard_policy();
         let clipboard_stats = self.storage.clipboard_stats(&policy)?;
@@ -1494,14 +1052,17 @@ impl AppService {
         })
     }
 
+    /// Loads up to `limit` recent successful launches for the local user.
     pub fn list_recent_history_ui(&self, limit: usize) -> DomainResult<Vec<HistoryEntry>> {
         self.storage.list_recent_history(limit)
     }
 
+    /// Lists the user's pinned targets in display order.
     pub fn list_pinned_ui(&self) -> DomainResult<Vec<PinnedItem>> {
         self.storage.list_pinned_items()
     }
 
+    /// Looks up the plugin and loads its active revision's manifest.
     pub fn get_active_manifest_ui(&self, plugin_id: &str) -> DomainResult<PluginManifest> {
         let rec = self.plugins.get_plugin(plugin_id)?;
         self.plugins.current_manifest(&rec)

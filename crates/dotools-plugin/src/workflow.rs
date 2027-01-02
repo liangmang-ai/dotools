@@ -67,7 +67,21 @@ impl WorkflowExecutor {
         manifest: &PluginManifest,
         grants: &[Permission],
         input: &str,
+        cancel: watch::Receiver<bool>,
+    ) -> DomainResult<ExecutionReport> {
+        self.execute_with_notifier(manifest, grants, input, cancel, None)
+            .await
+    }
+
+    /// Keep concurrency gates shared while binding notification permissions
+    /// and auditing to the requesting client for this invocation alone.
+    pub async fn execute_with_notifier(
+        &self,
+        manifest: &PluginManifest,
+        grants: &[Permission],
+        input: &str,
         mut cancel: watch::Receiver<bool>,
+        notifier: Option<&dyn dotools_platform::NotificationBackend>,
     ) -> DomainResult<ExecutionReport> {
         let start = Instant::now();
         validate_manifest(manifest)?;
@@ -178,7 +192,7 @@ impl WorkflowExecutor {
                     biased;
                     _ = cancelled(&mut cancel) => Err(DomainError::new(ErrorCode::OperationCancelled, "cancelled")),
                     _ = sleep_until(attempt_deadline) => Err(DomainError::new(ErrorCode::Timeout, "step deadline exceeded")),
-                    result = self.sink.perform(&action, grants) => result,
+                    result = self.sink.perform_with_notifier(&action, grants, notifier) => result,
                 };
                 trace.error_code = result.as_ref().err().map(|e| e.code);
                 let outcome = match result {

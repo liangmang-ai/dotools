@@ -1,0 +1,339 @@
+use super::*;
+
+pub(super) struct ReminderPage {
+    pub(super) busy: bool,
+    pub(super) info: HashMap<String, String>,
+    pub(super) editor: Option<reminder_details::Editor>,
+    pub(super) refresh: u64,
+    pub(super) perm: NotificationPermissionStatus,
+    pub(super) items: Vec<ReminderDefinition>,
+}
+
+impl ReminderPage {
+    pub(super) fn new() -> Self {
+        Self {
+            busy: false,
+            info: HashMap::new(),
+            editor: None,
+            refresh: 0,
+            perm: NotificationPermissionStatus::NotDetermined,
+            items: Vec::new(),
+        }
+    }
+}
+
+impl LauncherWindow {
+    /// Non-blocking async refresh via Tokio + GPUI `cx.spawn`.
+    pub(super) fn refresh_reminders_async(&mut self, cx: &mut Context<Self>) {
+        self.reminder_page.refresh = self.reminder_page.refresh.wrapping_add(1);
+        let generation = self.reminder_page.refresh;
+        let svc = self.service.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.tokio.spawn(async move {
+            let res = svc
+                .list_reminders_ui()
+                .await
+                .map(|(mut defs, events, perm)| {
+                    defs.retain(|def| {
+                        matches!(
+                            def.status,
+                            ReminderDefinitionStatus::Enabled
+                                | ReminderDefinitionStatus::Failed
+                                | ReminderDefinitionStatus::Completed
+                        )
+                    });
+                    defs.sort_by_key(|def| def.status == ReminderDefinitionStatus::Completed);
+                    let info = reminder_details::descriptions(&defs, &events);
+                    (defs, info, perm)
+                });
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    if generation != this.reminder_page.refresh {
+                        return;
+                    }
+                    match result {
+                        Ok((defs, info, perm)) => {
+                            this.reminder_page.info = info;
+                            this.reminder_page.items = defs;
+                            this.reminder_page.perm = perm;
+                            this.login_prompt = this
+                                .reminder_page
+                                .items
+                                .iter()
+                                .any(|def| def.status == ReminderDefinitionStatus::Enabled)
+                                && this.login_state == LoginState::Disabled
+                                && matches!(this.service.login_prompt_dismissed_ui(), Ok(false));
+                        }
+                        Err(e) => {
+                            this.state.status_message =
+                                Some(format!("读取提醒失败: {}", labels::error(&e)))
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn create_quick_reminder(&mut self, cx: &mut Context<Self>) {
+        if self.reminder_page.busy || self.search_input.read(cx).is_composing() {
+            return;
+        }
+        self.reminder_page.busy = true;
+        cx.notify();
+        let submitted = self.tab_inputs.get(&LauncherView::Reminders).cloned();
+        let raw = self.search_input.read(cx).text().trim().to_string();
+        let title = if raw.is_empty() {
+            "站起来喝水休息".to_string()
+        } else {
+            raw
+        };
+        let svc = self.service.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.tokio.spawn(async move {
+            let res = svc
+                .create_reminder_ui(title, ScheduleSpec::RelativeSeconds { delay_seconds: 600 })
+                .await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let result = rx.await;
+            let created = matches!(result, Ok(Ok(_)));
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(def)) => {
+                        this.state.status_message =
+                            Some(format!("已创建 10 分钟后提醒: {}", def.title));
+                        // Only clear the submitted draft, never a newly typed title.
+                        if this.tab_inputs.get(&LauncherView::Reminders) == submitted.as_ref() {
+                            this.tab_inputs.remove(&LauncherView::Reminders);
+                            if this.state.view == LauncherView::Reminders
+                                && !this.search_input.read(cx).is_composing()
+                            {
+                                this.restore_tab_input(cx);
+                            }
+                        }
+                        this.refresh_reminders_async(cx);
+                    }
+                    Ok(Err(e)) => {
+                        this.state.status_message =
+                            Some(format!("创建提醒失败: {}", labels::error(&e)))
+                    }
+                    Err(_) => this.state.status_message = Some("创建提醒任务已中断".into()),
+                }
+                cx.notify();
+            });
+            if created {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(500))
+                    .await;
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.reminder_page.busy = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn render_reminders_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(editor) = self.reminder_page.editor.as_ref() {
+            return self.render_editor(editor, cx);
+        }
+        let mut container = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .p(px(12.0))
+            .gap(px(8.0));
+        container = container.child(
+            div()
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .justify_between()
+                .p(px(8.0))
+                .rounded(px(8.0))
+                .bg(rgb(self.theme.panel))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(self.theme.secondary))
+                        .child(format!(
+                            "共 {} 项提醒 · 系统通知权限 {}",
+                            self.reminder_page.items.len(),
+                            labels::notification_permission(self.reminder_page.perm)
+                        )),
+                )
+                .child(controls::button("rem-refresh", "刷新", cx, |this, cx| {
+                    this.refresh_reminders_async(cx)
+                }))
+                .child(controls::button(
+                    "rem-new",
+                    "指定时间或周期",
+                    cx,
+                    |this, cx| this.open_reminder_editor(None, cx),
+                ))
+                .child(
+                    div()
+                        .id("rem-quick-add")
+                        .role(gpui::Role::Button)
+                        .aria_label("创建 10 分钟后的提醒")
+                        .debug_selector(|| "rem-quick-add".into())
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .bg(rgb(crate::theme::BLUE))
+                        .text_xs()
+                        .text_color(rgb(crate::theme::ON_BUTTON))
+                        .when(self.reminder_page.busy, |button| button.opacity(0.5))
+                        .on_click(cx.listener(|this, event: &gpui::ClickEvent, _window, cx| {
+                            if event.click_count() == 1 {
+                                this.create_quick_reminder(cx);
+                            }
+                        }))
+                        .child("+ 10分钟后提醒"),
+                ),
+        );
+
+        if self.login_prompt {
+            container = container.child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(8.))
+                    .p(px(8.))
+                    .rounded(px(6.))
+                    .bg(rgb(self.theme.selected))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(rgb(self.theme.primary))
+                            .child("提醒需要 DoTools 在后台运行。是否在登录时自动启动？"),
+                    )
+                    .child(controls::button(
+                        "login-enable",
+                        "开启登录启动",
+                        cx,
+                        |this, cx| this.set_login_item(true, cx),
+                    ))
+                    .child(controls::button(
+                        "login-later",
+                        "暂不开启",
+                        cx,
+                        Self::dismiss_login_prompt,
+                    )),
+            );
+        }
+
+        if self.reminder_page.items.is_empty() {
+            container = container.child(
+                div()
+                    .p(px(16.0))
+                    .text_sm()
+                    .text_color(rgb(self.theme.secondary))
+                    .child("暂无活跃提醒 — 可在顶部输入标题点「+ 10分钟后提醒」，或直接对话 AI 通过 MCP 创建。"),
+            );
+        } else {
+            let mut list = controls::scroll("reminder-scroll")
+                .role(gpui::Role::List)
+                .aria_label("提醒列表")
+                .track_scroll(&self.navigation.reminders);
+            for (idx, rem) in self.reminder_page.items.iter().enumerate() {
+                let rid = rem.id.clone();
+                let title = approval_details::quote(&rem.title);
+                let rev = rem.revision;
+                let edit = rem.clone();
+                let info = self
+                    .reminder_page
+                    .info
+                    .get(&rem.id)
+                    .cloned()
+                    .unwrap_or_default();
+                list = list.child(
+                    div()
+                        .id(("rem-row", idx))
+                        .role(gpui::Role::ListItem)
+                        .aria_label(single_line(&rem.title))
+                        .aria_description(info.clone())
+                        .gap(px(6.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(6.0))
+                        .bg(rgb(self.navigation.color(&rem.id, self.theme)))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_sm()
+                                        .text_color(rgb(self.theme.primary))
+                                        .child(single_line(&rem.title)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(self.theme.secondary))
+                                        .whitespace_normal()
+                                        .child(info),
+                                ),
+                        )
+                        .when(rem.status == ReminderDefinitionStatus::Enabled, |row| {
+                            row.child(controls::button(
+                                format!("reminder-edit-{idx}"),
+                                "编辑",
+                                cx,
+                                move |this, cx| this.open_reminder_editor(Some(&edit), cx),
+                            ))
+                        })
+                        .when(rem.status != ReminderDefinitionStatus::Completed, |row| {
+                            row.child(
+                                div()
+                                    .id(("rem-del", idx))
+                                    .role(gpui::Role::Button)
+                                    .aria_label(format!("取消提醒 {}", rem.title))
+                                    .flex_shrink_0()
+                                    .debug_selector(|| format!("reminder-delete-{idx}"))
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .bg(rgb(crate::theme::DANGER_BUTTON))
+                                    .text_xs()
+                                    .text_color(rgb(crate::theme::DANGER_TEXT))
+                                    .on_click(cx.listener(move |this, _, _window, cx| {
+                                        this.request_removal(
+                                            Removal::Reminder {
+                                                id: rid.clone(),
+                                                title: title.clone(),
+                                                revision: rev,
+                                            },
+                                            cx,
+                                        );
+                                    }))
+                                    .child("取消"),
+                            )
+                        }),
+                );
+            }
+            container = container.child(list);
+        }
+        container
+    }
+}

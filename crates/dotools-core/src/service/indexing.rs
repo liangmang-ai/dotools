@@ -85,8 +85,18 @@ impl AppService {
         Ok(result)
     }
 
+    /// Scans the selected directory synchronously and returns the number of files indexed.
     pub fn scan_user_directory(&self, dir: &Path) -> DomainResult<usize> {
-        self.update_files(|index| Ok(index.scan_directory(dir)?.indexed))
+        // Publish even an empty replacement so previously indexed paths vanish
+        // when a directory is replaced by a link. The monitor logs this error.
+        let report = self.update_files(|index| index.scan_directory(dir))?;
+        if report.root_skipped {
+            return Err(DomainError::new(
+                ErrorCode::PermissionDenied,
+                "index root skipped. Check for a missing, hidden, excluded or linked directory.",
+            ));
+        }
+        Ok(report.indexed)
     }
 
     /// Run on the host's blocking pool. Re-register periodically to recover
@@ -174,6 +184,23 @@ impl AppService {
 mod tests {
     use super::*;
     use std::{fs, thread};
+
+    #[test]
+    fn skipped_scan_root_is_reported_separately_from_an_empty_directory() {
+        let dir = std::env::temp_dir().join(format!("dotools-skipped-{}", Uuid::new_v4()));
+        let service = AppService::open_default(dir.join("data"), true).unwrap();
+        let empty = dir.join("empty");
+        let hidden = dir.join(".hidden");
+        fs::create_dir(&empty).unwrap();
+        fs::create_dir(&hidden).unwrap();
+        fs::write(hidden.join("private.txt"), []).unwrap();
+        let indexed = service.scan_user_directory(&empty).unwrap();
+        let skipped = service.scan_user_directory(&hidden);
+        drop(service);
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(indexed, 0);
+        assert!(skipped.unwrap_err().message.contains("root skipped"));
+    }
 
     #[test]
     fn detached_scan_publishes_files_without_blocking_or_reverting_the_catalog() {

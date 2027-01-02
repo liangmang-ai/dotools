@@ -46,7 +46,7 @@ impl LauncherWindow {
     }
 
     pub(super) fn refresh_clipboard(&mut self, cx: &mut Context<Self>) {
-        self.load_clipboard_page(self.clipboard_offset, cx);
+        self.load_clipboard_page(self.clipboard_page.offset, cx);
     }
 
     pub(super) fn load_clipboard_page(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -70,9 +70,9 @@ impl LauncherWindow {
         self.queries.pending = true;
         // Never allow a key or delayed click to activate the previous query.
         if clipboard {
-            self.clipboard_offset = offset;
-            self.clipboard_total = 0;
-            self.clipboard_items.clear();
+            self.clipboard_page.offset = offset;
+            self.clipboard_page.total = 0;
+            self.clipboard_page.items.clear();
         } else if typed {
             self.state.set_results(Vec::new());
         }
@@ -122,11 +122,11 @@ impl LauncherWindow {
                         offset,
                         total,
                     }) => {
-                        view.clipboard_enabled = enabled;
-                        view.clipboard_items = items;
-                        view.clipboard_offset = offset;
-                        view.clipboard_total = total;
-                        view.clipboard_scroll.scroll_to_top_of_item(0);
+                        view.clipboard_page.enabled = enabled;
+                        view.clipboard_page.items = items;
+                        view.clipboard_page.offset = offset;
+                        view.clipboard_page.total = total;
+                        view.clipboard_page.scroll.scroll_to_top_of_item(0);
                     }
                     Err(error) => {
                         let action = if clipboard {
@@ -144,7 +144,7 @@ impl LauncherWindow {
     }
 
     pub(super) fn copy_history_item(&mut self, id: &str, cx: &mut Context<Self>) {
-        if !self.clipboard_items.iter().any(|item| item.id == id) {
+        if !self.clipboard_page.items.iter().any(|item| item.id == id) {
             return;
         }
         let service = self.service.clone();

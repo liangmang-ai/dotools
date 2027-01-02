@@ -70,6 +70,7 @@ Increment `IPC_PROTOCOL_VERSION` for a new required field, incompatible wire sha
 - Host-managed metadata (`origin`, `locked`, `active_revision`, `approved_permissions`, `content_hash`) is stored solely in SQLite and never trusted from manifest payloads.
 
 ### 2.3 Atomic Storage & Immutable Revisions (`dotools-storage`)
+- Startup expires terminal operations and retry keys after 30 days and audit entries after 180 days. Expired drafts protected by a lock, takeover or pending review are retained. Each plugin keeps the latest 20 revision rows and 20 distinct snapshot files, plus active, review and draft references. Rollback can cross gaps left by retention. Clipboard size and age limits apply at startup, on policy changes and every five minutes. Pinned entries remain even if they exceed the limit.
 - SQLite runs in WAL mode with `IMMEDIATE` write transactions, mandatory optimistic concurrency (`expected_revision`) on updates, and paired `(client_id, idempotency_key)` deduplication with `IdempotencyConflict` detection.
 - Immutable revision snapshots are written exclusively (`create_new(true)`) and `fsync`'d under `store/revisions/<plugin_id>/rev_<n>/plugin.json` before SQLite activation; rollback guards clean up partial files if persistence fails.
 - Cancelled/expired/rejected approval candidate files are removed immediately and orphan candidates are swept at startup.
@@ -82,3 +83,17 @@ Increment `IPC_PROTOCOL_VERSION` for a new required field, incompatible wire sha
 ### 2.5 Conservative Privacy Defaults
 - **Clipboard History**: Disabled by default. When explicitly enabled by the user, sensitive password-manager markers are excluded fail-closed, unchanged clipboard generations are deduplicated without extending retention TTL, and expiration sweeps run independently on startup and periodic intervals.
 - **MCP Data Isolation**: Unauthorized MCP clients cannot read clipboard history, recent launch history, or other clients' reminder titles/bodies. Empty-query history search and history-weighted search ranking are isolated when `allow_history_read` is false.
+
+### 2.6 Which capabilities reach users
+
+The table records the current host behavior. M2 review items are design decisions still to make, with no promised release date.
+
+| Area | Current path | Remaining work |
+| --- | --- | --- |
+| Shortcut locks | The launcher confirms `ShortcutChange::Lock` against the reviewed revision through `manage_shortcut_ui`. Approval rechecks the lock. | Broader plugin management would need its own reviewed UI. The old ID-only lock setters have been removed. |
+| Clipboard | Selecting an entry copies its text and asks the user to paste. Native `verify_and_paste` also only copies, even for a matching target. | Automatic input injection is disabled. M2 review should cover target identity and explicit authorization before any change. |
+| Search | The launcher and MCP use the in-memory index. The default provider is `NoopPlatformSearch` and the host leaves `disk_cache_dir` unset. | `SearchSession` and disk spill are tested library facilities. M2 review should cover provider permissions, cache retention and cancellation before UI integration. |
+| History | Users can remove individual entries. Failed launches of confirmed missing files and directories mark existing history stale. A successful retry clears that flag. Private launches leave history unchanged. | `clear_history` is tested in storage and search only. A future bulk action needs explicit confirmation and must preserve pins. |
+| Reminders | New reminders use `DeliverOnWake`. Persisted `Paused` definitions stay inactive. For occurrences over five minutes late, `MarkMissedOnly` records a miss and `SummarizeOnWake` batches one notification. | These alternate settings have restart coverage but no UI or MCP controls. M2 review should define pause/resume scheduling and per-reminder policy selection. |
+| Automation | The immutable v1 migration reserves `target_bindings`. The host does not read or write bindings and blocks `invoke_target`. | Keep existing databases intact until a versioned migration and a local binding consent flow are designed. |
+| Data directories | Startup creates only the directories used by storage. Existing `plugins/`, `.trash/`, `logs/` and `cache/` directories are left untouched. | Future consumers should create their own directories on demand. Local diagnostics currently use standard error. |

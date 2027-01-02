@@ -29,11 +29,11 @@ impl ListNavigation {
         self.selected.as_deref() == Some(id)
     }
 
-    pub(super) fn color(&self, id: &str, normal: u32) -> u32 {
+    pub(super) fn color(&self, id: &str, theme: crate::theme::Palette) -> u32 {
         if self.is_selected(id) {
-            0x294a74
+            theme.highlight
         } else {
-            normal
+            theme.card
         }
     }
 }
@@ -64,7 +64,7 @@ impl LauncherWindow {
         let mods = event.keystroke.modifiers;
         let view = self.state.view;
         if view == LauncherView::Reminders
-            && let Some(editor) = self.reminder_editor.as_mut()
+            && let Some(editor) = self.reminder_page.editor.as_mut()
         {
             if key == "tab" {
                 editor.step(mods.shift);
@@ -124,12 +124,13 @@ impl LauncherWindow {
         }
         if view == LauncherView::Clipboard && matches!(key, "pageup" | "pagedown") {
             let offset = if key == "pageup" {
-                self.clipboard_offset
+                self.clipboard_page
+                    .offset
                     .saturating_sub(super::CLIPBOARD_PAGE_SIZE)
             } else {
-                self.clipboard_offset + self.clipboard_items.len()
+                self.clipboard_page.offset + self.clipboard_page.items.len()
             };
-            if offset != self.clipboard_offset && offset < self.clipboard_total {
+            if offset != self.clipboard_page.offset && offset < self.clipboard_page.total {
                 self.navigation.clear();
                 self.load_clipboard_page(offset, cx);
                 cx.notify();
@@ -149,11 +150,19 @@ impl LauncherWindow {
         }
         let (ids, scroll): (Vec<&str>, _) = match view {
             LauncherView::Clipboard => (
-                self.clipboard_items.iter().map(|r| r.id.as_str()).collect(),
-                &self.clipboard_scroll,
+                self.clipboard_page
+                    .items
+                    .iter()
+                    .map(|r| r.id.as_str())
+                    .collect(),
+                &self.clipboard_page.scroll,
             ),
             LauncherView::Reminders => (
-                self.reminders.iter().map(|r| r.id.as_str()).collect(),
+                self.reminder_page
+                    .items
+                    .iter()
+                    .map(|r| r.id.as_str())
+                    .collect(),
                 &self.navigation.reminders,
             ),
             LauncherView::Approvals => (
@@ -186,7 +195,7 @@ impl LauncherWindow {
             match view {
                 LauncherView::Clipboard => self.copy_history_item(&id, cx),
                 LauncherView::Reminders => {
-                    let rem = &self.reminders[index];
+                    let rem = &self.reminder_page.items[index];
                     if rem.status == super::ReminderDefinitionStatus::Completed {
                         return;
                     }

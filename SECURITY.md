@@ -1,5 +1,12 @@
 # Security Policy
 
+## Supported versions
+
+During development we apply security fixes to the current `main` branch. Older
+commits and temporary Actions builds have no separate maintenance branch.
+Include the exact commit or workflow run in a report, even if the problem only
+appears on an older build. For setup help use [Discussions](https://github.com/liangmang-ai/dotools/discussions).
+
 ## Security Model
 
 DoTools is a **local-first, zero-server** desktop launcher and authoritative MCP host. Key security boundaries include:
