@@ -21,10 +21,12 @@ pub mod startup {
         messages::runtime_error(error)
     }
     pub fn reopen(error: dotools_protocol::DomainError) -> String {
-        if error.code == dotools_protocol::ErrorCode::PlatformUnsupported {
-            messages::headless_host().into()
-        } else {
-            messages::reopen_error(error)
+        use dotools_protocol::ErrorCode;
+        match error.code {
+            ErrorCode::PlatformUnsupported => messages::headless_host().into(),
+            ErrorCode::Timeout => messages::reopen_timeout().into(),
+            ErrorCode::ProtocolMismatch => messages::reopen_mismatch().into(),
+            code => messages::reopen_error(super::labels::error_code(code)),
         }
     }
     pub fn lock(path: &std::path::Path, error: impl std::fmt::Display) -> String {
@@ -38,6 +40,21 @@ pub mod startup {
     }
     pub fn window(error: impl std::fmt::Display) -> String {
         messages::window_error(error)
+    }
+
+    #[test]
+    fn english_reopen_error_uses_the_code_not_the_hosts_language() {
+        use dotools_protocol::{DomainError, ErrorCode};
+        i18n::apply(i18n::Language::English);
+        for (code, expected) in [
+            (ErrorCode::Timeout, "timed out"),
+            (ErrorCode::ProtocolMismatch, "restart"),
+            (ErrorCode::PlatformUnsupported, "headless"),
+            (ErrorCode::PermissionDenied, "permission"),
+        ] {
+            let text = reopen(DomainError::new(code, "无法打开窗口")).to_lowercase();
+            assert!(text.is_ascii() && text.contains(expected), "{text}");
+        }
     }
 }
 pub mod input;

@@ -14,6 +14,59 @@ fn shortcut(keyword: &str, url: &str) -> String {
 }
 
 #[gpui::test]
+fn english_shortcut_status_actions_and_review_are_distinct(cx: &mut TestAppContext) {
+    use crate::i18n::{self, Language};
+    let (view, cx) = setup(cx);
+    cx.simulate_accessibility_activation();
+    i18n::apply(Language::English);
+    view.update(cx, |view, cx| {
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(&shortcut("docs", "https://example.org")).unwrap();
+        manifest["name"] = serde_json::json!(r#"Docs "link""#);
+        manifest["triggers"][0]["keywords"] = serde_json::json!(["docs", "docs2"]);
+        manifest["permissions"] =
+            serde_json::json!([{"kind":"open_url","schemes":["https"]},{"kind":"notify"}]);
+        view.service
+            .create_local_shortcut_ui(&manifest.to_string())
+            .unwrap();
+        view.switch_view(super::LauncherView::Shortcuts, cx);
+    });
+    fn labels(cx: &mut gpui::VisualTestContext) -> String {
+        let nodes = accessibility_nodes(cx);
+        let text = nodes
+            .iter()
+            .filter_map(|node| node["label"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text
+                .chars()
+                .any(|c| matches!(c, '\u{4e00}'..='\u{9fff}' | '「' | '」' | '、' | '；')),
+            "{text}"
+        );
+        text
+    }
+    let list = labels(cx);
+    assert!(
+        list.contains(" · Enabled · ") && list.lines().any(|s| s == "Disable"),
+        "{list}"
+    );
+    click(cx, "delete-0");
+    let details = labels(cx);
+    assert!(
+        details.contains(r#""docs", "docs2""#) && details.contains(r#""Docs \"link\"""#),
+        "{details}"
+    );
+    click(cx, "confirm-change");
+    wait_for(&view, cx, |v| !v.shortcuts.busy);
+    click(cx, "manage-trash");
+    click(cx, "history-0");
+    click(cx, "restore-1");
+    let restore = labels(cx);
+    assert!(restore.contains("as a new version · Disabled"), "{restore}");
+}
+
+#[gpui::test]
 async fn auto_created_shortcut_can_be_undone_from_the_banner(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx);
     let service = view.read_with(cx, |view, _| view.service.clone());

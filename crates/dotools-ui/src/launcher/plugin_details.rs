@@ -7,10 +7,15 @@ use dotools_protocol::{
 };
 
 pub(super) fn quote(value: &str) -> String {
-    let mut text = String::from("「");
+    let (open, close) = if crate::i18n::english() {
+        ('"', '"')
+    } else {
+        ('「', '」')
+    };
+    let mut text = String::from(open);
     for c in value.chars() {
         match c {
-            '「' | '」' | '\\' => {
+            c if c == open || c == close || c == '\\' => {
                 text.push('\\');
                 text.push(c);
             }
@@ -18,7 +23,7 @@ pub(super) fn quote(value: &str) -> String {
             _ => text.push(c),
         }
     }
-    text.push('」');
+    text.push(close);
     text
 }
 
@@ -27,7 +32,7 @@ fn list(values: &[String]) -> String {
         .iter()
         .map(|v| quote(v))
         .collect::<Vec<_>>()
-        .join("、")
+        .join(crate::messages::list_separator())
 }
 
 pub(super) fn permissions(m: &PluginManifest) -> String {
@@ -68,7 +73,7 @@ pub(super) fn permissions(m: &PluginManifest) -> String {
             Permission::LocalProgram => crate::messages::external().into(),
         })
         .collect::<Vec<_>>()
-        .join("；")
+        .join(crate::messages::clause_separator())
 }
 
 fn action(action: &ActionSpec) -> String {
@@ -217,7 +222,7 @@ fn triggers(m: &PluginManifest) -> String {
             items.push(crate::messages::alias(quote(value)));
         }
     }
-    items.join("；")
+    items.join(crate::messages::clause_separator())
 }
 
 pub(super) fn field(
@@ -262,7 +267,7 @@ pub(super) fn describe(before: Option<&PluginManifest>, after: &PluginManifest) 
                 .copied()
                 .map(platform)
                 .collect::<Vec<_>>()
-                .join("、")
+                .join(crate::messages::list_separator())
         }),
     ];
     for (label, old, new) in [
