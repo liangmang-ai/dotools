@@ -4,6 +4,7 @@ use dotools_protocol::{
 };
 use std::ops::Range;
 use std::time::{Duration, Instant};
+use unicode_segmentation::UnicodeSegmentation;
 
 /// Active top-level view inside the DoTools floating launcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -67,6 +68,7 @@ pub struct ImeBuffer {
     text: String,
     /// Selected byte range in `text` (cursor when start == end).
     selected_range: Range<usize>,
+    reversed: bool,
     /// Active IME composition byte range in `text` (preedit underlined text).
     marked_range: Option<Range<usize>>,
 }
@@ -82,6 +84,58 @@ impl ImeBuffer {
 
     pub fn selected_range_utf8(&self) -> Range<usize> {
         self.selected_range.clone()
+    }
+
+    pub fn selection_reversed(&self) -> bool {
+        self.reversed && !self.selected_range.is_empty()
+    }
+
+    pub fn caret(&self) -> usize {
+        if self.selection_reversed() {
+            self.selected_range.start
+        } else {
+            self.selected_range.end
+        }
+    }
+
+    pub fn move_to(&mut self, offset: usize, extend: bool) {
+        let offset = self.clamp_char_boundary(offset);
+        let anchor = if !extend {
+            offset
+        } else if self.selection_reversed() {
+            self.selected_range.end
+        } else {
+            self.selected_range.start
+        };
+        self.reversed = offset < anchor;
+        self.selected_range = offset.min(anchor)..offset.max(anchor);
+    }
+
+    pub fn move_horizontal(&mut self, right: bool, extend: bool) {
+        let next = if !extend && !self.selected_range.is_empty() {
+            if right {
+                self.selected_range.end
+            } else {
+                self.selected_range.start
+            }
+        } else if right {
+            let caret = self.caret();
+            caret
+                + self.text[caret..]
+                    .graphemes(true)
+                    .next()
+                    .map_or(0, str::len)
+        } else {
+            self.prev_char_boundary(self.caret())
+        };
+        self.move_to(next, extend);
+    }
+
+    pub fn delete_forward(&mut self) {
+        if self.selected_range.is_empty() {
+            self.move_horizontal(true, true);
+        }
+        self.replace_text_in_utf16_range(None, "");
     }
 
     pub fn marked_range_utf8(&self) -> Option<Range<usize>> {
@@ -186,6 +240,7 @@ impl ImeBuffer {
             self.marked_range = Some(range.start..marked_end);
         }
 
+        self.reversed = false;
         if let Some(rel_sel) = new_selected_range_utf16 {
             let base_utf16 = self.offset_to_utf16(range.start);
             let abs_sel = (base_utf16 + rel_sel.start)..(base_utf16 + rel_sel.end);
@@ -196,6 +251,7 @@ impl ImeBuffer {
     }
 
     pub fn set_selected_utf16_range(&mut self, range_utf16: Range<usize>) {
+        self.reversed = false;
         self.selected_range = self.range_from_utf16(&range_utf16);
     }
 
@@ -234,11 +290,10 @@ impl ImeBuffer {
     }
 
     fn prev_char_boundary(&self, offset: usize) -> usize {
-        let mut idx = offset.min(self.text.len()).saturating_sub(1);
-        while idx > 0 && !self.text.is_char_boundary(idx) {
-            idx -= 1;
-        }
-        idx
+        self.text[..offset]
+            .grapheme_indices(true)
+            .next_back()
+            .map_or(0, |(index, _)| index)
     }
 }
 

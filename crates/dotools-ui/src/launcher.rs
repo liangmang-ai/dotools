@@ -22,6 +22,8 @@ use tokio::runtime::Handle as TokioHandle;
 
 #[cfg(all(test, debug_assertions))]
 mod click_tests;
+#[cfg(all(test, debug_assertions))]
+mod editor_tests;
 
 const MAX_VISIBLE_SEARCH_ITEMS: usize = 9;
 const CLIPBOARD_PAGE_SIZE: usize = 30;
@@ -1061,6 +1063,7 @@ impl LauncherWindow {
             let next = self
                 .search_input
                 .update(cx, |inp, icx| inp.backspace_direct(icx));
+            window.notify_text_input_changed(&self.search_input.focus_handle(cx));
             self.on_query_updated(&next, cx);
             return;
         }
