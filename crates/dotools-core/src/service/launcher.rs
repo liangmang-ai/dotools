@@ -324,6 +324,11 @@ impl AppService {
         self.plugins.app_catalog().lookup(id)
     }
 
+    /// Indicates whether reminder data was skipped in the current session.
+    pub fn skipped_reminders_ui(&self) -> bool {
+        self.storage.skipped_reminders()
+    }
+
     /// Lists active and inactive reminders, delivery attempts and notification permission.
     pub async fn list_reminders_ui(
         &self,

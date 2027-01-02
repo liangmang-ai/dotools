@@ -99,6 +99,7 @@ impl AppService {
         // Subscribe before the first query. Changes during reconciliation or
         // between the deadline lookup and sleep remain visible to changed().
         let mut changes = self.reminders.subscribe_changes();
+        let mut permission_delay = Duration::from_secs(5);
         while !*shutdown.borrow() {
             let now = chrono::Utc::now();
             let delay = match self
@@ -109,9 +110,19 @@ impl AppService {
                 Ok((overdue, next)) => {
                     // While waiting for permission, retry overdue notifications
                     // without spinning or delaying an earlier new deadline.
+                    if !overdue {
+                        permission_delay = Duration::from_secs(5);
+                    }
                     let fallback = match (overdue, next) {
-                        (true, _) => Duration::from_secs(5),
-                        (false, Some(_)) => Duration::from_secs(60),
+                        (true, _) => {
+                            let delay = permission_delay;
+                            permission_delay = (permission_delay * 2).min(Duration::from_secs(300));
+                            delay
+                        }
+                        // Some monotonic clocks pause during sleep. Bound the
+                        // delay after wake or a wall-clock jump only while
+                        // there is a scheduled notification to deliver.
+                        (false, Some(_)) => Duration::from_secs(15),
                         (false, None) => Duration::from_secs(300),
                     };
                     next.map_or(fallback, |time| {
@@ -129,7 +140,7 @@ impl AppService {
             tokio::select! {
                 biased;
                 _ = shutdown.changed() => break,
-                _ = changes.changed() => {}
+                _ = changes.changed() => { permission_delay = Duration::from_secs(5); }
                 // Periodic wall-clock reconciliation covers sleep and time-zone changes.
                 _ = tokio::time::sleep(delay) => {}
             }
@@ -166,6 +177,57 @@ mod tests {
         let polls = (clip.await.unwrap(), reminders.await.unwrap());
         assert_eq!(polls, (2, 2), "clipboard, reminders");
         assert_eq!(Instant::now(), now);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_reminders_recheck_wall_clock_within_fifteen_seconds() {
+        let (svc, _, notifier) = make_service(false);
+        let def = svc
+            .create_reminder_ui(
+                "meeting".into(),
+                ScheduleSpec::RelativeSeconds {
+                    delay_seconds: 3600,
+                },
+            )
+            .await
+            .unwrap();
+        let (stop, rx) = watch::channel(false);
+        let worker = tokio::spawn(svc.clone().run_reminders(rx));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        // Move the wall-clock deadline into the past without a mutation
+        // signal, as on resume when the monotonic timer did not advance.
+        let due = chrono::Utc::now() - chrono::Duration::days(3);
+        rusqlite::Connection::open(&svc.storage.paths().db_path).unwrap().execute(
+            "UPDATE reminder_occurrences SET scheduled_for=?1, scheduled_for_ms=?2 WHERE reminder_id=?3",
+            rusqlite::params![due.to_rfc3339(), due.timestamp_millis(), def.id],
+        ).unwrap();
+        let start = Instant::now();
+        let (signal, attempt) = tokio::sync::oneshot::channel();
+        *notifier.on_permission_check.lock().unwrap() =
+            Some(Box::new(move || signal.send(Instant::now()).unwrap()));
+        let checked = tokio::time::timeout(Duration::from_secs(70), attempt)
+            .await
+            .unwrap()
+            .unwrap();
+        stop.send(true).unwrap();
+        worker.await.unwrap();
+        let delay = checked - start;
+        eprintln!("wall-clock recheck after simulated wake: {delay:?}");
+        assert!(delay <= Duration::from_secs(15), "delay {delay:?}");
+        let events = svc.storage.list_occurrences(Some(&def.id)).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].status, OccurrenceStatus::Submitted);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_reminder_queue_keeps_the_five_minute_backstop() {
+        let (svc, _, _) = make_service(false);
+        let (stop, rx) = watch::channel(false);
+        let worker = tokio::spawn(count_polls(svc.run_reminders(rx)));
+        tokio::time::sleep(Duration::from_secs(299)).await;
+        stop.send(true).unwrap();
+        assert_eq!(worker.await.unwrap(), 2, "only startup and shutdown");
     }
 
     #[tokio::test]

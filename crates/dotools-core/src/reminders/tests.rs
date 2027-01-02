@@ -132,7 +132,7 @@ async fn pending_permission_does_not_hide_future_deadlines_and_cancellation_wake
 
 #[tokio::test]
 async fn permission_prompt_precedes_due_time_and_never_consumes_a_delivery_attempt() {
-    use NotificationPermissionStatus::{Denied, Granted, NotDetermined};
+    use NotificationPermissionStatus::{Granted, NotDetermined};
     let notifier = Arc::new(Notifier {
         authorization: Some(Mutex::new(NotDetermined)),
         ..Default::default()
@@ -158,7 +158,11 @@ async fn permission_prompt_precedes_due_time_and_never_consumes_a_delivery_attem
     assert_eq!(service.reconcile_due(due).await.unwrap(), 0);
     drop(service);
     let service = ReminderService::new(Storage::open(path).unwrap(), notifier.clone());
-    for (delay, status) in [(10, NotDetermined), (75, NotDetermined), (90, Denied)] {
+    for (delay, status) in [
+        (10, NotDetermined),
+        (75, NotDetermined),
+        (90, NotDetermined),
+    ] {
         *notifier.authorization.as_ref().unwrap().lock().unwrap() = status;
         assert_eq!(
             service
@@ -591,7 +595,10 @@ async fn timezone_changes_retime_followers_only_and_preserve_overdue_on_restart(
         .unwrap();
     let ny = TimeZone::get("America/New_York").unwrap();
     let expected = next_daily_fire_time(8, 15, &ny, first).unwrap();
-    service.refresh_local_schedules(first, ny.clone()).unwrap();
+    // The move happens while these occurrences are still in the future.
+    service
+        .refresh_local_schedules(first - Duration::minutes(1), ny.clone())
+        .unwrap();
     let due = service.storage.list_due_occurrences(first).unwrap();
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].reminder_id, fixed);
@@ -609,6 +616,77 @@ async fn timezone_changes_retime_followers_only_and_preserve_overdue_on_restart(
         service.storage.list_due_occurrences(later).unwrap().len(),
         3
     );
+}
+
+#[tokio::test]
+async fn daily_clock_recovery_repairs_matching_wall_times_years_ahead() {
+    for restart in [false, true] {
+        let notifier = Arc::new(Notifier::default());
+        let mut service = ReminderService::new(database(), notifier.clone());
+        let (id, first) = daily(&service).await;
+        let path = service.storage.paths().root.clone();
+        let jumped = first + Duration::days(1095);
+        assert_eq!(service.reconcile_due(jumped).await.unwrap(), 1);
+        if restart {
+            drop(service);
+            service = ReminderService::new(Storage::open(path).unwrap(), notifier.clone());
+        }
+        let corrected = first - Duration::minutes(5);
+        assert_eq!(service.reconcile_due(corrected).await.unwrap(), 0);
+        let pending = service.storage.list_due_occurrences(first).unwrap();
+        assert_eq!(pending.len(), 1, "restart={restart}");
+        assert_eq!(pending[0].reminder_id, id);
+        assert_eq!(pending[0].scheduled_for, first);
+        for day in 0..30 {
+            let next = first + Duration::days(day);
+            assert_eq!(service.reconcile_due(next).await.unwrap(), 1);
+            assert_eq!(service.reconcile_due(next).await.unwrap(), 0);
+        }
+        assert_eq!(notifier.sent.lock().unwrap().len(), 31);
+    }
+}
+
+#[tokio::test]
+async fn daily_clock_recovery_delivers_original_occurrence_after_eastbound_sleep() {
+    for delay in [0, 1800] {
+        let notifier = Arc::new(Notifier::default());
+        let service = ReminderService::new(database(), notifier.clone());
+        let (def, first, _) = service
+            .create_reminder(
+                None,
+                "meeting".into(),
+                None,
+                ScheduleSpec::Daily {
+                    hour: 8,
+                    minute: 15,
+                    timezone: "UTC".into(),
+                    follow_current_timezone: true,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        // The saved wall time in the previous zone was three hours later in
+        // UTC than today's wall time here. Avoid changing the process TZ.
+        let old = first.scheduled_for + Duration::hours(3);
+        service
+            .storage
+            .retime_pending_reminders(|_, _| Ok(Some(old)))
+            .unwrap();
+        let wake = old + Duration::seconds(delay);
+        assert_eq!(service.reconcile_due(wake).await.unwrap(), 1);
+        assert_eq!(service.reconcile_due(wake).await.unwrap(), 0);
+        let events = service.storage.list_occurrences(Some(&def.id)).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].scheduled_for, old);
+        assert_eq!(events[0].status, OccurrenceStatus::Submitted);
+        assert_eq!(
+            events[1].scheduled_for,
+            compute_next_fire_time(&def.schedule, wake).unwrap()
+        );
+        assert_eq!(events[1].status, OccurrenceStatus::Scheduled);
+        assert_eq!(notifier.sent.lock().unwrap().len(), 1);
+    }
 }
 
 #[tokio::test]
@@ -751,5 +829,119 @@ async fn legacy_claim_without_a_daily_successor_recovers_once() {
         assert_eq!(occs.len(), 2);
         assert_eq!(occs[0].status, OccurrenceStatus::OutcomeUnknown);
         assert_eq!(occs[1].scheduled_for, first + Duration::days(1));
+    }
+}
+
+#[tokio::test]
+async fn receipt_write_failure_recovers_in_process_without_duplicate_delivery() {
+    for outcome in [OccurrenceStatus::Submitted, OccurrenceStatus::Failed] {
+        let notifier = Arc::new(Notifier {
+            replies: Mutex::new([outcome].into()),
+            ..Default::default()
+        });
+        let service = ReminderService::new(database(), notifier.clone());
+        let (def, event, _) = service
+            .create_reminder(
+                None,
+                "once".into(),
+                None,
+                ScheduleSpec::RelativeSeconds { delay_seconds: 1 },
+                None,
+            )
+            .await
+            .unwrap();
+        let now = event.scheduled_for;
+        let db = rusqlite::Connection::open(&service.storage.paths().db_path).unwrap();
+        db.execute_batch("CREATE TRIGGER fail_result BEFORE INSERT ON reminder_occurrences BEGIN SELECT RAISE(ABORT, 'receipt unavailable'); END;").unwrap();
+        assert!(service.reconcile_due(now).await.is_err());
+        assert_eq!(notifier.sent.lock().unwrap().len(), 1);
+        db.execute_batch("DROP TRIGGER fail_result").unwrap();
+        service.reconcile_due(now).await.unwrap();
+        assert_eq!(
+            service.storage.list_occurrences(Some(&def.id)).unwrap()[0].status,
+            outcome
+        );
+        service
+            .reconcile_due(now + Duration::seconds(12))
+            .await
+            .unwrap();
+        assert_eq!(
+            notifier.sent.lock().unwrap().len(),
+            if outcome == OccurrenceStatus::Failed {
+                2
+            } else {
+                1
+            }
+        );
+        assert_eq!(
+            service
+                .storage
+                .get_reminder(&def.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            ReminderDefinitionStatus::Completed
+        );
+    }
+}
+
+#[tokio::test]
+async fn rejected_notifications_do_not_burst_after_permission_changes() {
+    use NotificationPermissionStatus::{Denied, Granted, NotDetermined};
+    for status in [Denied, NotDetermined] {
+        let notifier = Arc::new(Notifier {
+            authorization: Some(Mutex::new(status)),
+            ..Default::default()
+        });
+        let service = ReminderService::new(database(), notifier.clone());
+        let (id, first) = daily(&service).await;
+        let mut once_ids = Vec::new();
+        for i in 0..3 {
+            let (def, _, _) = service
+                .create_reminder(
+                    None,
+                    format!("once-{i}"),
+                    None,
+                    ScheduleSpec::RelativeSeconds { delay_seconds: 1 },
+                    None,
+                )
+                .await
+                .unwrap();
+            once_ids.push(def.id);
+        }
+        let due = first + Duration::minutes(1);
+        service.reconcile_due(due).await.unwrap();
+        assert!(notifier.sent.lock().unwrap().is_empty());
+        if status == Denied {
+            for key in once_ids.iter().chain([&id]) {
+                let items = service.storage.list_occurrences(Some(key)).unwrap();
+                assert_eq!(items[0].status, OccurrenceStatus::Missed);
+                assert_eq!(items[0].permission_status, Denied);
+            }
+            assert!(!service.storage.reminder_deadline(due).unwrap().0);
+            service
+                .reconcile_due(due + Duration::days(14))
+                .await
+                .unwrap();
+        }
+        *notifier.authorization.as_ref().unwrap().lock().unwrap() = Granted;
+        let resumed = due + Duration::days(14) + Duration::seconds(1);
+        service.reconcile_due(resumed).await.unwrap();
+        service.reconcile_due(resumed).await.unwrap();
+        let sent = notifier.sent.lock().unwrap();
+        if status == Denied {
+            assert!(sent.is_empty());
+        } else {
+            assert_eq!(sent.len(), 1);
+            assert!(sent[0].0.contains("4 missed reminders"));
+        }
+        assert!(
+            service
+                .storage
+                .reminder_deadline(resumed)
+                .unwrap()
+                .1
+                .is_some()
+        );
     }
 }

@@ -29,14 +29,36 @@ fn validate_text(title: Option<&str>, body: Option<&str>) -> DomainResult<()> {
 #[cfg(test)]
 mod tests;
 
+// No title, body or click action is needed to retry a receipt write.
+struct PendingReceipt {
+    daily: bool,
+    occurrence: ReminderOccurrence,
+    attempted_at: DateTime<Utc>,
+}
+
+impl PendingReceipt {
+    fn new(
+        def: &ReminderDefinition,
+        occurrence: ReminderOccurrence,
+        attempted_at: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            daily: matches!(def.schedule, ScheduleSpec::Daily { .. }),
+            occurrence,
+            attempted_at,
+        }
+    }
+}
+
 /// Maintains definitions, scheduled occurrences and OS delivery outcomes
 /// across sleep and host restarts (PRD §8). SQLite calls are synchronous.
 /// The host is responsible for checking the caller's access before mutations.
 pub struct ReminderService {
     storage: Storage,
     notifier: Arc<dyn NotificationBackend>,
-    last_zone: Mutex<Option<TimeZone>>,
+    last_clock: Mutex<Option<(DateTime<Utc>, TimeZone)>>,
     changes: tokio::sync::watch::Sender<()>,
+    receipts: Mutex<std::collections::VecDeque<PendingReceipt>>,
 }
 
 impl ReminderService {
@@ -46,8 +68,9 @@ impl ReminderService {
         let service = Self {
             storage,
             notifier,
-            last_zone: Mutex::new(None),
+            last_clock: Mutex::new(None),
             changes: tokio::sync::watch::channel(()).0,
+            receipts: Mutex::default(),
         };
         service.recover_schedules();
         if let Err(error) = service.retime_daily_schedules(Utc::now(), None) {
@@ -344,14 +367,19 @@ impl ReminderService {
     }
 
     fn refresh_local_schedules(&self, now: DateTime<Utc>, zone: TimeZone) -> DomainResult<()> {
-        let mut previous = self.last_zone.lock().map_err(|_| {
+        let mut previous = self.last_clock.lock().map_err(|_| {
             DomainError::new(ErrorCode::Internal, "reminder time zone lock poisoned")
         })?;
-        if previous.as_ref() == Some(&zone) {
-            return Ok(());
+        let went_back = previous.as_ref().is_some_and(|(last, _)| now < *last);
+        if went_back {
+            // A forward jump may already have produced a successor years away,
+            // even for a fixed-zone reminder whose wall time still matches.
+            self.retime_daily_schedules(now, None)?;
         }
-        self.retime_daily_schedules(now, Some(&zone))?;
-        *previous = Some(zone);
+        if went_back || previous.as_ref().is_none_or(|(_, last)| *last != zone) {
+            self.retime_daily_schedules(now, Some(&zone))?;
+        }
+        *previous = Some((now, zone));
         Ok(())
     }
 
@@ -372,16 +400,24 @@ impl ReminderService {
             else {
                 return Ok(None);
             };
+            // An already due occurrence belongs to the previous schedule.
+            // Claim it with its original missed policy, then compute its
+            // successor from the current zone in claim_and_reschedule.
+            if old <= now {
+                return Ok(None);
+            }
             let follows = *follow_current_timezone || timezone.trim().eq_ignore_ascii_case("local");
             let target = match (follows, local) {
                 (true, Some(zone)) => zone,
                 (false, None) => &resolve_jiff_timezone(timezone, false)?,
                 _ => return Ok(None),
             };
-            // On restart a legitimate missed occurrence still belongs to the
-            // configured wall time. Keep it for the normal missed policy.
-            let before = old - Duration::nanoseconds(1);
-            if next_daily_fire_time(*hour, *minute, target, before)? == old {
+            // Leave room for daylight-saving transitions. A matching wall
+            // time alone cannot validate a daily date in the distant future.
+            if old - now <= Duration::hours(48)
+                && next_daily_fire_time(*hour, *minute, target, old - Duration::nanoseconds(1))?
+                    == old
+            {
                 return Ok(None);
             }
             next_daily_fire_time(*hour, *minute, target, now - Duration::nanoseconds(1)).map(Some)
@@ -392,14 +428,18 @@ impl ReminderService {
     /// before dispatch. An interrupted send stays unknown and is never replayed.
     /// The result counts processed attempts, including missed deliveries.
     pub async fn reconcile_due(&self, now: DateTime<Utc>) -> DomainResult<usize> {
+        // Flush before looking for new claims: a one-shot may be the only row
+        // and is deliberately absent from the due query after its claim.
+        self.store_receipts([])?;
         self.refresh_local_schedules(now, system_timezone())?;
         // Do not mark a send in-flight or advance a daily recurrence while
         // waiting for the first authorization. Skip OS calls on idle ticks.
-        if self.storage.list_due_occurrences(now)?.is_empty()
-            || !self
-                .notifier
-                .prepare_reminder(self.notifier.permission_status().await)
-        {
+        if self.storage.list_due_occurrences(now)?.is_empty() {
+            return Ok(0);
+        }
+        let permission = self.notifier.permission_status().await;
+        let denied = permission == NotificationPermissionStatus::Denied;
+        if !denied && !self.notifier.prepare_reminder(permission) {
             return Ok(0);
         }
         let mut processed = 0usize;
@@ -407,9 +447,18 @@ impl ReminderService {
 
         while let Some((def, mut occ)) = self.storage.claim_and_reschedule(now, |def, occ| {
             (occ.daily_retry == 0 && matches!(def.schedule, ScheduleSpec::Daily { .. }))
-                .then(|| daily_successor(def, now, occ.permission_status))
+                .then(|| daily_successor(def, now, permission))
                 .transpose()
         })? {
+            if denied {
+                occ.status = OccurrenceStatus::Missed;
+                occ.permission_status = permission;
+                occ.error_message = Some("notification permission denied".into());
+                occ.updated_at = now;
+                self.store_receipts([PendingReceipt::new(&def, occ, now)])?;
+                processed += 1;
+                continue;
+            }
             let overdue_secs = (now - occ.scheduled_for).num_seconds();
             if overdue_secs > 300 {
                 match def.missed_policy {
@@ -417,8 +466,18 @@ impl ReminderService {
                         occ.status = OccurrenceStatus::Missed;
                         occ.error_message = Some("missed during sleep or shutdown".into());
                         occ.updated_at = now;
-                        self.finalize(&def, &occ, now)?;
+                        self.store_receipts([PendingReceipt::new(&def, occ, now)])?;
                         processed += 1;
+                        continue;
+                    }
+                    MissedPolicy::DeliverOnWake
+                        if overdue_secs >= 86_400
+                            && permission == NotificationPermissionStatus::Granted
+                            && occ.permission_status != NotificationPermissionStatus::Granted =>
+                    {
+                        // Preserve ordinary wake-up delivery. Batch day-old items
+                        // first scheduled without permission after authorization.
+                        summary_items.push((def, occ));
                         continue;
                     }
                     MissedPolicy::SummarizeOnWake => {
@@ -440,7 +499,7 @@ impl ReminderService {
             occ.os_notification_id = receipt.os_notification_id;
             occ.error_message = receipt.detail;
             occ.updated_at = Utc::now();
-            self.finalize(&def, &occ, now)?;
+            self.store_receipts([PendingReceipt::new(&def, occ, now)])?;
             processed += 1;
         }
 
@@ -455,27 +514,38 @@ impl ReminderService {
                 .notifier
                 .send_now(&summary_title, &summary_body, None)
                 .await?;
-            for (def, mut occ) in summary_items {
+            // Queue the whole batch before the first database write.
+            processed += summary_items.len();
+            self.store_receipts(summary_items.into_iter().map(|(def, mut occ)| {
                 occ.status = receipt.status;
                 occ.permission_status = receipt.permission_status;
                 occ.os_notification_id = receipt.os_notification_id.clone();
                 occ.error_message = receipt.detail.clone();
                 occ.updated_at = Utc::now();
-                self.finalize(&def, &occ, now)?;
-                processed += 1;
-            }
+                PendingReceipt::new(&def, occ, now)
+            }))?;
         }
 
         Ok(processed)
     }
 
-    fn finalize(
+    fn store_receipts(
         &self,
-        def: &ReminderDefinition,
-        occ: &ReminderOccurrence,
-        now: DateTime<Utc>,
+        receipts: impl IntoIterator<Item = PendingReceipt>,
     ) -> DomainResult<()> {
-        let daily = matches!(def.schedule, ScheduleSpec::Daily { .. });
+        let mut queue = self.receipts.lock().unwrap_or_else(|err| err.into_inner());
+        queue.extend(receipts);
+        while let Some(pending) = queue.front() {
+            self.finalize(pending)?;
+            queue.pop_front();
+        }
+        Ok(())
+    }
+
+    fn finalize(&self, pending: &PendingReceipt) -> DomainResult<()> {
+        let occ = &pending.occurrence;
+        let daily = pending.daily;
+        let now = pending.attempted_at;
         // Only a definite failure is safe to retry. Count persisted attempts
         // for this revision so a restart cannot reset the backoff budget.
         if occ.status == OccurrenceStatus::Failed {
@@ -484,10 +554,10 @@ impl ReminderService {
                 usize::from(occ.daily_retry)
             } else {
                 self.storage
-                    .list_occurrences(Some(&def.id))?
+                    .list_occurrences(Some(&occ.reminder_id))?
                     .into_iter()
                     .filter(|old| {
-                        old.definition_revision == def.revision
+                        old.definition_revision == occ.definition_revision
                             && old.status == OccurrenceStatus::Failed
                     })
                     .count()
@@ -495,8 +565,8 @@ impl ReminderService {
             if let Some(delay) = RETRY_DELAYS_SECONDS.get(prior) {
                 let retry = ReminderOccurrence {
                     occurrence_id: Uuid::new_v4().to_string(),
-                    reminder_id: def.id.clone(),
-                    definition_revision: def.revision,
+                    reminder_id: occ.reminder_id.clone(),
+                    definition_revision: occ.definition_revision,
                     daily_retry: if daily { occ.daily_retry + 1 } else { 0 },
                     scheduled_for: now + Duration::seconds(*delay),
                     status: occurrence_status_for_permission(occ.permission_status),
@@ -513,7 +583,7 @@ impl ReminderService {
         self.storage.finalize_occurrence_and_schedule_next(
             occ,
             None,
-            (!daily).then_some(def.revision),
+            (!daily).then_some(occ.definition_revision),
         )
     }
 }

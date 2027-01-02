@@ -275,6 +275,15 @@ impl LauncherWindow {
             );
         }
 
+        if self.service.skipped_reminders_ui() {
+            container = container.child(
+                div()
+                    .debug_selector(|| "reminder-degraded".to_string())
+                    .flex_shrink_0()
+                    .text_xs()
+                    .child(crate::messages::reminder_degraded()),
+            );
+        }
         if self.reminder_page.items.is_empty() {
             container = container.child(
                 div()

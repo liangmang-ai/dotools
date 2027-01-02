@@ -129,6 +129,7 @@ labels! {
     save_changes => "保存指令修改", "Save shortcut changes";
     lock_hint => "锁定后需先解锁才能更改或删除", "Unlock before editing or deleting this shortcut";
     unlock_hint => "解锁后允许再次修改指令", "Unlock to allow changes";
+    reminder_degraded => "部分提醒数据损坏，已跳过，可能无法送达。请检查诊断信息和备份。", "Some damaged reminder data was skipped. Delivery may be affected. Check diagnostics and backups.";
     discard_hint => "删除后无法从回收站恢复。将隔离损坏记录并保留原 ID 和历史副本。", "Cannot be restored from Trash. The damaged record will be isolated and its ID and history retained.";
     delete_hint => "删除后指令停止生效，可从回收站恢复", "Deleting disables this shortcut. You can restore it from Trash.";
     enable_hint => "启用后可运行该指令", "Enable to run this shortcut";
@@ -271,6 +272,7 @@ labels! {
     submitted => "已提交系统，未确认送达", "Submitted to OS. Delivery unconfirmed.";
     delivered => "已送达", "Delivered";
     delivery_failed => "发送失败", "Delivery failed";
+    missed_denied => "未送达（通知权限已拒绝）", "Not delivered (notifications denied)";
     missed => "已错过", "Missed";
     outcome_unknown => "结果未知", "Unknown result";
     retry_due => "发送失败，等待重试", "Delivery failed. Retrying.";

@@ -255,7 +255,7 @@ fn paused_reminders_can_be_removed_or_rescheduled_with_a_new_time(cx: &mut TestA
     let (view, cx) = setup(cx);
     let storage = super::window_tests::fixture_storage(cx);
     let now = chrono::Utc::now();
-    for id in ["remove", "resume"] {
+    for id in ["remove", "resume", "damaged"] {
         storage
             .insert_reminder_with_occurrence(
                 &ReminderDefinition {
@@ -275,8 +275,16 @@ fn paused_reminders_can_be_removed_or_rescheduled_with_a_new_time(cx: &mut TestA
             )
             .unwrap();
     }
+    rusqlite::Connection::open(&storage.paths().db_path)
+        .unwrap()
+        .execute(
+            "UPDATE reminders SET schedule_json='broken' WHERE id='damaged'",
+            [],
+        )
+        .unwrap();
     view.update(cx, |v, cx| v.switch_view(LauncherView::Reminders, cx));
     wait_for(&view, cx, |v| v.reminder_page.items.len() == 2);
+    assert!(cx.debug_bounds("reminder-degraded").is_some());
     view.read_with(cx, |v, _| {
         let info = &v.reminder_page.info["resume"];
         assert!(
