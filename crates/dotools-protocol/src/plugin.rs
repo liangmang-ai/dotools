@@ -114,10 +114,9 @@ pub enum Permission {
 }
 
 impl Permission {
-    /// Strict PRD §12 risk classification.
-    /// Only explicit HTTPS `open_url` and `notify` are low-risk auto-approvable.
-    /// Empty schemes, plaintext `http`, clipboard access, window inspection,
-    /// app launches, filesystem access, and automation all require explicit approval.
+    /// MCP `run_plugin` rejects the whole manifest if any permission is
+    /// high-risk. Notifications and URLs restricted to HTTPS are low-risk.
+    /// Installing a shortcut does not grant permission to execute it.
     pub fn is_high_risk(&self) -> bool {
         match self {
             Self::OpenUrl { schemes } => {
