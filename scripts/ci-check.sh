@@ -140,3 +140,4 @@ assert gen.has_substantive_license_terms(full_mit), "full MIT license text must 
 print("Overview-only license rejection regression check OK")
 PY
 echo "Third-party notice generation OK (strict host 100% substantive coverage)"
+"$python" scripts/check-release.py
