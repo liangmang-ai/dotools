@@ -130,7 +130,14 @@ def exercise_proxy(proxy, previous=None):
     check(again == tool("toggle_plugin", plugin_id="smoke", enabled=False,
                         expected_revision=disabled["revision"], idempotency_key="repeat-off"),
           "An idempotent retry must keep the original undo metadata")
-    tool("toggle_plugin", plugin_id="smoke", enabled=True, expected_revision=again["revision"])
+    edit = tool("update_plugin", plugin_id="smoke", expected_revision=again["revision"],
+                manifest_json=json.dumps(dict(manifest, name="Disabled edit")))
+    undo = edit["rollback"]
+    check(undo["restores_as"] == "disabled", "Undo must preserve disabled status")
+    reverted = tool(undo["tool"], plugin_id=undo["plugin_id"], target_revision=undo["target_revision"],
+                    expected_revision=undo["expected_revision"])
+    check(reverted["record"]["status"] == "disabled", "Undo re-enabled a disabled plugin")
+    tool("toggle_plugin", plugin_id="smoke", enabled=True, expected_revision=reverted["revision"])
     activity = tool("get_activity", plugin_id="smoke")["activity"]
     check(activity["runs"] and activity["audit"] and
           {row["revision"] for row in activity["revisions"]} >=

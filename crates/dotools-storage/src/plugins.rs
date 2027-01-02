@@ -638,11 +638,27 @@ pub fn update_plugin_status_cas(
             "inconsistent current plugin revision",
         ));
     }
+    let ceiling: Option<i64> =
+        if new_status == PluginStatus::Deleted && current.origin == PluginOrigin::AiCreated {
+            Some(
+                tx.query_row(
+                    "SELECT COUNT(*) FROM plugins WHERE origin=?1 AND status<>?2",
+                    params![
+                        serde_json::to_string(&PluginOrigin::AiCreated).map_err(ser_err)?,
+                        serde_json::to_string(&PluginStatus::Deleted).map_err(ser_err)?
+                    ],
+                    |r| r.get(0),
+                )
+                .map_err(storage_err)?,
+            )
+        } else {
+            None
+        };
     let status_str = serde_json::to_string(&new_status).map_err(ser_err)?;
     tx.execute(
-        "INSERT INTO plugin_revisions (plugin_id, revision, content_hash, snapshot_path, manifest_json, created_at, source_client_id, revision_status, modified_by_ai)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, (SELECT source_client_id FROM plugin_revisions WHERE plugin_id=?1 AND revision=?7), ?8, ?9)",
-        params![plugin_id, next_rev, hash, previous.snapshot_path, canonical, now_str, current.active_revision as i64, status_str, actor_client_id != "host_ui"],
+        "INSERT INTO plugin_revisions (plugin_id, revision, content_hash, snapshot_path, manifest_json, created_at, source_client_id, revision_status, modified_by_ai, restore_ceiling)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, (SELECT source_client_id FROM plugin_revisions WHERE plugin_id=?1 AND revision=?7), ?8, ?9, ?10)",
+        params![plugin_id, next_rev, hash, previous.snapshot_path, canonical, now_str, current.active_revision as i64, status_str, actor_client_id != "host_ui", ceiling],
     ).map_err(storage_err)?;
 
     tx.execute(

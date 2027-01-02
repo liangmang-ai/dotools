@@ -504,6 +504,16 @@ pub enum DraftStatus {
     Expired,
 }
 
+impl PluginRevisionRecord {
+    /// Older snapshots without a known state must not silently enable an item.
+    pub fn restore_status(&self) -> PluginStatus {
+        match self.status {
+            Some(PluginStatus::Active) => PluginStatus::Active,
+            _ => PluginStatus::Disabled,
+        }
+    }
+}
+
 /// Host-managed draft state for stateless MCP iterative refinement (PRD §11.4 D1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraftRecord {

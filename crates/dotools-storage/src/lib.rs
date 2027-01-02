@@ -71,6 +71,9 @@ use std::sync::{
 /// std::fs::remove_dir_all(&dir).unwrap();
 /// ```
 pub trait PluginStore: Send + Sync {
+    /// Number of undeleted AI items immediately before the given deletion.
+    fn restore_ceiling(&self, record: &PluginRecord) -> DomainResult<usize>;
+
     /// Checks the caller's dedicated grant without creating a client or reading a manifest.
     fn check_manual_write(&self, client_id: &str) -> DomainResult<()>;
 
@@ -825,6 +828,13 @@ impl Storage {
 }
 
 impl PluginStore for Storage {
+    fn restore_ceiling(&self, record: &PluginRecord) -> DomainResult<usize> {
+        self.lock_conn()?.query_row(
+            "SELECT COALESCE(restore_ceiling,0) FROM plugin_revisions WHERE plugin_id=?1 AND revision=?2",
+            rusqlite::params![record.id,record.active_revision as i64], |r| r.get::<_,i64>(0)
+        ).map_err(plugins::storage_err).and_then(|n| usize::try_from(n).map_err(|_| corrupt_record("invalid restore ceiling")))
+    }
+
     fn check_manual_write(&self, client_id: &str) -> DomainResult<()> {
         let conn = self.lock_conn()?;
         plugins::check_manual_write(&conn, client_id)

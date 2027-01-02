@@ -116,7 +116,7 @@ fn lock_toggle_trash_and_restore_require_confirmation(cx: &mut TestAppContext) {
     click(cx, "history-0");
     click(cx, "restore-4");
     confirm(&launcher, cx);
-    assert_eq!(current().status, PluginStatus::Disabled);
+    assert_eq!(current().status, PluginStatus::Active);
     assert_eq!(current().active_revision, 5);
 }
 
@@ -294,7 +294,13 @@ async fn legacy_cleanup_via_ipc_rechecks_revision_and_idempotency(cx: &mut TestA
         };
         let send = || service.dispatch_ipc_command("legacy-client", &meta, cmd.clone());
         let result = send().await.unwrap();
-        assert!(matches!(result, IpcPayload::PluginMutated { .. }));
+        assert!(matches!(
+            result,
+            IpcPayload::PluginMutated {
+                rollback_error: Some(dotools_protocol::ErrorCode::ValidationFailed),
+                ..
+            }
+        ));
         assert_eq!(send().await.unwrap(), result);
         let row = current();
         assert_eq!(row.active_revision, index as u64 + 2);
@@ -309,6 +315,31 @@ async fn legacy_cleanup_via_ipc_rechecks_revision_and_idempotency(cx: &mut TestA
         assert_eq!(row.content_hash, hash);
         assert!(service.current_manifest_ui(&row).is_err());
     }
+}
+
+#[gpui::test]
+fn legacy_history_keeps_repaired_revisions_recoverable(cx: &mut TestAppContext) {
+    let (view, cx) = legacy(cx);
+    let service = view.read_with(cx, |v, _| v.service.clone());
+    click(cx, "edit-0");
+    click(cx, "preview-edit");
+    cx.simulate_keystrokes("tab ctrl-a");
+    cx.simulate_input("fixed");
+    click(cx, "preview-edit");
+    confirm(&view, cx);
+    click(cx, "delete-0");
+    confirm(&view, cx);
+    click(cx, "manage-trash");
+    click(cx, "history-0");
+    assert!(cx.debug_bounds("restore-2").is_some());
+    assert!(cx.debug_bounds("incompatible-revision-1").is_some());
+    assert!(cx.debug_bounds("restore-1").is_none());
+    click(cx, "restore-2");
+    confirm(&view, cx);
+    let row = service.plugin_record_ui("legacy-link").unwrap();
+    assert_eq!(row.active_revision, 4);
+    assert_ne!(row.status, PluginStatus::Deleted);
+    assert!(service.current_manifest_ui(&row).is_ok());
 }
 
 #[gpui::test]

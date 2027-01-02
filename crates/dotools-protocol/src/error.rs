@@ -242,6 +242,9 @@ impl DomainError {
             PlatformUnsupported => {
                 "Check the host OS and supported action types before editing the manifest."
             }
+            QuotaExceeded if self.message.starts_with("This profile has reached") => {
+                "Delete an unused AI-created shortcut or workflow before adding another one."
+            }
             StorageError | QuotaExceeded => {
                 "Check available space and profile permissions. Inspect the storage error ID if present."
             }

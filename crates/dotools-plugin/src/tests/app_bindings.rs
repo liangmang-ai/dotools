@@ -169,7 +169,7 @@ fn editing_and_restoring_recheck_only_new_app_bindings_in_both_editors() {
         content_hash: current.content_hash.clone(),
     };
     let restored = m.manage_shortcut_internal(&deleted, restore()).unwrap();
-    assert_eq!(restored.status, PluginStatus::Disabled);
+    assert_eq!(restored.status, PluginStatus::Active);
     m.delete_plugin(A, "repo", 5).unwrap();
     m.restore_plugin(A, "repo", 6, None).unwrap();
     let renamed = mutated(m.update_plugin(A, "repo", &low(), 7, None).unwrap());
