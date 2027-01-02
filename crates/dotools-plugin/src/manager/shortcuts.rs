@@ -51,10 +51,11 @@ impl PluginManager {
             current.status,
             PluginStatus::Active | PluginStatus::Disabled
         );
+        let before;
         let (manifest, status, action, copied_from_revision) = match change {
             ShortcutChange::Edit(m) if editable => {
                 verify_id(&m, id)?;
-                let before = self.inspect_manifest_internal(&current)?;
+                before = self.inspect_manifest_internal(&current)?;
                 // Editing never grants additional capabilities or changes the runtime.
                 if before.permissions != m.permissions
                     || before.runtime != m.runtime
@@ -76,6 +77,7 @@ impl PluginManager {
                 && revision > 0
                 && revision <= rev =>
             {
+                before = self.inspect_manifest_internal(&current)?;
                 let old = self.shortcut_revision_internal(id, revision)?;
                 if content_hash != old.content_hash {
                     return Err(corrupt());
@@ -138,7 +140,7 @@ impl PluginManager {
             manifest.require_current_platform()?;
             self.apps.validate(&manifest)?;
         }
-        self.check_native_bindings(&manifest, current.origin)?;
+        self.check_native_bindings(&manifest, current.origin, Some(&before))?;
         let (record, _) = self.store.activate_plugin(&ActivationPlan {
             approved_permissions: manifest.permissions.clone(),
             manifest,
@@ -188,7 +190,7 @@ impl PluginManager {
                 manifest.require_current_platform()?;
                 self.apps.validate(&manifest)?;
             }
-            self.check_native_bindings(&manifest, record.origin)?;
+            self.check_native_bindings(&manifest, record.origin, None)?;
             self.store.activate_plugin(&ActivationPlan {
                 approved_permissions: manifest.permissions.clone(),
                 manifest,

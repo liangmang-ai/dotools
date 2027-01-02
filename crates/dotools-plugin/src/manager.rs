@@ -135,7 +135,7 @@ impl PluginManager {
 
         let _guard = writer()?;
         let base = self.creation_base(&manifest.id)?;
-        self.check_native_bindings(&manifest, PluginOrigin::UserManual)?;
+        self.check_native_bindings(&manifest, PluginOrigin::UserManual, None)?;
         let (record, _) = self.store.activate_plugin(&ActivationPlan {
             approved_permissions: manifest.permissions.clone(),
             manifest,
@@ -258,14 +258,19 @@ impl PluginManager {
     /// Checks whether `m`'s trigger keywords/prefixes conflict with reserved system keywords
     /// or any existing non-deleted plugin.
     pub fn check_trigger_conflicts(&self, m: &PluginManifest) -> DomainResult<()> {
-        self.check_native_bindings(m, PluginOrigin::AiCreated)
+        self.check_native_bindings(m, PluginOrigin::AiCreated, None)
     }
 
-    fn check_native_bindings(&self, m: &PluginManifest, origin: PluginOrigin) -> DomainResult<()> {
+    fn check_native_bindings(
+        &self,
+        m: &PluginManifest,
+        origin: PluginOrigin,
+        previous: Option<&PluginManifest>,
+    ) -> DomainResult<()> {
         let conflicts = if origin == PluginOrigin::UserManual {
             self.plugin_conflicts(m)?
         } else {
-            self.conflicts(m)?
+            self.conflicts(m, previous, &mut Vec::new())?
         };
         if !conflicts.is_empty() {
             return Err(DomainError::new(
@@ -276,12 +281,15 @@ impl PluginManager {
         Ok(())
     }
 
-    fn conflicts(&self, m: &PluginManifest) -> DomainResult<Vec<String>> {
-        if let Some(collision) = self.apps.conflict(m)? {
-            return Ok(vec![format!(
-                "{} conflicts with installed application {}",
-                collision.field, collision.application
-            )]);
+    fn conflicts(
+        &self,
+        m: &PluginManifest,
+        previous: Option<&PluginManifest>,
+        warnings: &mut Vec<String>,
+    ) -> DomainResult<Vec<String>> {
+        let conflicts = self.apps.check_bindings(m, previous, warnings)?;
+        if !conflicts.is_empty() {
+            return Ok(conflicts);
         }
         self.plugin_conflicts(m)
     }
@@ -335,6 +343,15 @@ impl PluginManager {
             queue.retain(|old| old.id != record.id);
             queue.push_back(record.clone());
         }
+    }
+
+    // Replays and cleanup must still work when the application catalog is unavailable.
+    fn saved_warnings(&self, manifest: &PluginManifest) -> Vec<String> {
+        let mut warnings = manifest.runtime_warnings();
+        let _ = self
+            .apps
+            .check_bindings(manifest, Some(manifest), &mut warnings);
+        warnings
     }
 
     fn creation_base(&self, id: &str) -> DomainResult<Option<PluginRecord>> {
@@ -420,7 +437,7 @@ impl PluginManager {
                     return Ok(IpcPayload::PluginMutated {
                         warnings: self
                             .current_manifest(&record)
-                            .map(|m| m.runtime_warnings())
+                            .map(|m| self.saved_warnings(&m))
                             .unwrap_or_default(),
                         record,
                         previous,
@@ -474,7 +491,9 @@ impl PluginManager {
             let m = parse_candidate(json)?;
             self.apps.validate(&m)?;
             if as_draft {
-                let warnings = m.runtime_warnings();
+                let mut warnings = m.runtime_warnings();
+                // Drafts reserve no bindings. Commit and preview check conflicts.
+                self.apps.check_bindings(&m, None, &mut warnings)?;
                 self.unclaimed(&m.id)?;
                 let (manifest_json, content_hash) = canonical_manifest_json_and_hash(&m)?;
                 let now = Utc::now();
@@ -528,11 +547,12 @@ impl PluginManager {
                 if let Some(draft_id) = draft_id {
                     let (draft, _) = self.draft(draft_id, ctx.client_id, Some(expected))?;
                     verify_id(&m, &draft.plugin_id)?;
-                    let conflicts = self.conflicts(&m)?;
+                    let mut warnings = m.runtime_warnings();
+                    let conflicts = self.conflicts(&m, None, &mut warnings)?;
                     if !conflicts.is_empty() {
                         return Err(conflict(&conflicts));
                     }
-                    return self.edit_draft(draft, &m);
+                    return self.edit_draft(draft, &m, warnings);
                 }
                 let current = self.existing(id, expected)?;
                 if !matches!(
@@ -541,7 +561,6 @@ impl PluginManager {
                 ) {
                     return Err(missing());
                 }
-                self.inspect_manifest_internal(&current)?;
                 self.activate(
                     intent,
                     m,
@@ -554,15 +573,17 @@ impl PluginManager {
         )
     }
 
-    fn edit_draft(&self, mut draft: DraftRecord, m: &PluginManifest) -> DomainResult<IpcPayload> {
+    fn edit_draft(
+        &self,
+        mut draft: DraftRecord,
+        m: &PluginManifest,
+        warnings: Vec<String>,
+    ) -> DomainResult<IpcPayload> {
         (draft.manifest_json, draft.content_hash) = canonical_manifest_json_and_hash(m)?;
         draft.draft_revision = draft.draft_revision.checked_add(1).ok_or_else(corrupt)?;
         draft.updated_at = Utc::now();
         self.store.save_draft(&draft)?;
-        Ok(IpcPayload::DraftCreated {
-            draft,
-            warnings: m.runtime_warnings(),
-        })
+        Ok(IpcPayload::DraftCreated { draft, warnings })
     }
 
     pub fn commit_draft(
@@ -637,7 +658,7 @@ impl PluginManager {
         action: &str,
     ) -> DomainResult<IpcPayload> {
         self.check_manual_change(intent.ctx.client_id, current, None)?;
-        let warnings = self.inspect_manifest_internal(current)?.runtime_warnings();
+        let warnings = self.saved_warnings(&self.inspect_manifest_internal(current)?);
         let record = self.store.update_plugin_status_cas(
             &current.id,
             current.active_revision,
@@ -666,7 +687,6 @@ impl PluginManager {
     ) -> DomainResult<IpcPayload> {
         self.write(ctx, ("restore_plugin", id, expected, target), |intent| {
             let r = self.existing(id, expected)?;
-            self.inspect_manifest_internal(&r)?;
             let number = match target {
                 Some(number) => number,
                 None if r.status == PluginStatus::Deleted => expected,
@@ -736,19 +756,19 @@ impl PluginManager {
             m.require_current_platform()?;
             self.apps.validate(&m)?;
         }
-        // A later app installation only affects ranking. Toggling a verified
-        // revision cannot introduce a new trigger or claim an app's priority.
-        let conflicts = if action == "toggle_plugin" {
-            self.plugin_conflicts(&m)?
-        } else {
-            self.conflicts(&m)?
-        };
+        // Compare against the current verified revision, even on restore.
+        // Recreating a deleted ID cannot inherit the old bindings.
+        let creating = matches!(action, "create_plugin" | "commit_draft");
+        let previous = base
+            .filter(|_| !creating)
+            .map(|record| self.inspect_manifest_internal(record))
+            .transpose()?;
+        let mut warnings = m.runtime_warnings();
+        let conflicts = self.conflicts(&m, previous.as_ref(), &mut warnings)?;
         if !conflicts.is_empty() {
             return Err(conflict(&conflicts));
         }
         let client = intent.ctx.client_id;
-        let warnings = m.runtime_warnings();
-        let creating = matches!(action, "create_plugin" | "commit_draft");
         if let Some(d) = draft {
             check_draft(d, client, d.draft_revision)?;
         }

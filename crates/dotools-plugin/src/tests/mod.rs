@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::{fs, path::PathBuf, sync::Arc};
 use uuid::Uuid;
 
+mod app_bindings;
 mod execution;
 mod preview;
 mod quotas;

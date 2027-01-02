@@ -22,6 +22,7 @@ impl PluginManager {
             warnings: Vec::new(),
         };
         let stored = matches!(target, TestPluginTarget::ActivePlugin { .. });
+        let mut previous = None;
         let mut needs_slot = false;
         let m = match target {
             TestPluginTarget::ActivePlugin { plugin_id } => {
@@ -50,6 +51,8 @@ impl PluginManager {
                                     &mut result,
                                     invalid("use restore_plugin to preserve manual ownership"),
                                 );
+                            } else if !needs_slot {
+                                previous = Some(self.inspect_manifest_internal(&record)?);
                             }
                         }
                         m
@@ -88,19 +91,8 @@ impl PluginManager {
         {
             issue(&mut result, error);
         }
-        result.keyword_conflicts = if stored {
-            // Discovery may add a higher-ranked app after this revision was saved.
-            // Running an existing command does not claim a new binding.
-            if let Some(collision) = self.apps.conflict(&m)? {
-                result.warnings.push(format!(
-                    "{} overlaps with installed application {}. The application ranks first.",
-                    collision.field, collision.application
-                ));
-            }
-            self.plugin_conflicts(&m)?
-        } else {
-            self.conflicts(&m)?
-        };
+        let baseline = if stored { Some(&m) } else { previous.as_ref() };
+        result.keyword_conflicts = self.conflicts(&m, baseline, &mut result.warnings)?;
         if !result.keyword_conflicts.is_empty() {
             let error = conflict(&result.keyword_conflicts);
             issue(&mut result, error);
