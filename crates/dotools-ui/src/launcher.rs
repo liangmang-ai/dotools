@@ -2853,6 +2853,11 @@ impl Render for LauncherWindow {
                             .bg(rgb(0x2563eb))
                             .text_xs()
                             .text_color(rgb(0xffffff))
+                            .window_control_area(gpui::WindowControlArea::Drag)
+                            .cursor(gpui::CursorStyle::OpenHand)
+                            .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+                                window.start_window_move()
+                            })
                             .child("DT"),
                     )
                     .child(self.search_input.clone())

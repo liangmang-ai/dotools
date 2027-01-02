@@ -2,6 +2,7 @@ pub mod input;
 mod labels;
 pub mod launcher;
 mod login;
+mod position;
 pub mod state;
 pub mod tray;
 
@@ -190,6 +191,10 @@ pub fn run_gui(
                         hide_native_window(win, cx);
                     });
                 });
+            } else {
+                cx.update(|cx| {
+                    let _ = window_handle.update(cx, |_, win, _| center_launcher(win));
+                });
             }
 
             while let Some(event) = tokio::select! {
@@ -267,8 +272,33 @@ pub(crate) fn hide_native_window(window: &gpui::Window, cx: &mut gpui::App) {
     }
 }
 
+fn center_launcher(window: &gpui::Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    match handle.as_raw() {
+        #[cfg(windows)]
+        RawWindowHandle::Win32(win) => position::center_window(win.hwnd.get() as *mut _),
+        #[cfg(target_os = "macos")]
+        RawWindowHandle::AppKit(app) => {
+            // SAFETY: this is the retained native content view of the live window.
+            // We borrow it on the main thread for the duration of this call only.
+            let view = unsafe { app.ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
+            position::center_window(view);
+        }
+        _ => {}
+    }
+}
+
 /// Restores and activates the native launcher window on both macOS and Windows.
 pub(crate) fn show_native_window(window: &mut gpui::Window, cx: &mut gpui::App) {
+    #[cfg(test)]
+    if !cx.is_test() {
+        center_launcher(window);
+    }
+    #[cfg(not(test))]
+    center_launcher(window);
     #[cfg(windows)]
     {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
