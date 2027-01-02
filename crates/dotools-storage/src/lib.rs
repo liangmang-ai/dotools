@@ -358,6 +358,11 @@ impl Storage {
         clipboard::set_clipboard_pinned(&conn, id, pinned)
     }
 
+    pub fn delete_clipboard_entry(&self, id: &str) -> DomainResult<()> {
+        let mut conn = self.lock_conn()?;
+        clipboard::delete_clipboard_entry(&mut conn, &self.paths, id)
+    }
+
     pub fn clear_clipboard(&self, include_pinned: bool) -> DomainResult<usize> {
         let mut conn = self.lock_conn()?;
         clipboard::clear_clipboard(&mut conn, &self.paths, include_pinned)

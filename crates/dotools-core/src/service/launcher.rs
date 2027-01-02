@@ -38,6 +38,10 @@ impl AppService {
         self.storage.set_clipboard_pinned(id, pinned)
     }
 
+    pub fn delete_clipboard_entry_ui(&self, id: &str) -> DomainResult<()> {
+        self.storage.delete_clipboard_entry(id)
+    }
+
     pub fn clear_unpinned_clipboard_ui(&self) -> DomainResult<usize> {
         self.storage.clear_clipboard(false)
     }

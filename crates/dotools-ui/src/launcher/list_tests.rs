@@ -93,6 +93,8 @@ async fn long_clipboard_and_reminder_lists_scroll_to_their_last_row(cx: &mut Tes
     let last = cx.debug_bounds("reminder-delete-11").unwrap();
     assert!(last.is_contained_within(&cx.debug_bounds("reminder-scroll").unwrap()));
     cx.simulate_click(last.center(), Default::default());
+    let confirm = cx.debug_bounds("removal-confirm").unwrap().center();
+    cx.simulate_click(confirm, Default::default());
     wait_for(&view, cx, |view| view.reminders.len() == 11);
 }
 
@@ -155,4 +157,110 @@ fn clipboard_pin_and_capture_toggle_keep_the_current_filter(cx: &mut TestAppCont
             assert_eq!(v.clipboard_items[0].pinned, pinned);
         });
     }
+}
+
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    let target = cx.debug_bounds(selector).unwrap().center();
+    cx.simulate_click(target, Default::default());
+}
+
+#[gpui::test]
+fn clipboard_removal_requires_confirmation_and_preserves_unrelated_entries(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = setup(cx);
+    let storage = super::window_tests::fixture_storage(cx);
+    let policy = ClipboardPolicy {
+        enabled: true,
+        min_free_disk_bytes: 0,
+        ..Default::default()
+    };
+    for text in ["alpha", "beta", "gamma"] {
+        storage.record_text_clipboard(&policy, text, None).unwrap();
+    }
+    view.update(cx, |v, cx| v.switch_view(LauncherView::Clipboard, cx));
+    cx.simulate_input("alpha");
+    click(cx, "cb-pin-0");
+    click(cx, "cb-clear");
+    assert_eq!(storage.list_clipboard(None, 20).unwrap().len(), 3);
+    cx.simulate_keystrokes("escape");
+    assert_eq!(storage.list_clipboard(None, 20).unwrap().len(), 3);
+    click(cx, "cb-clear");
+    click(cx, "removal-confirm");
+    let items = storage.list_clipboard(None, 20).unwrap();
+    assert_eq!(items.len(), 1);
+    assert!(items[0].pinned);
+    storage
+        .record_text_clipboard(&policy, "keep", None)
+        .unwrap();
+    click(cx, "cb-delete-0");
+    click(cx, "removal-cancel");
+    assert_eq!(storage.list_clipboard(None, 20).unwrap().len(), 2);
+    click(cx, "cb-delete-0");
+    click(cx, "removal-confirm");
+    let remaining = storage.list_clipboard(None, 20).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].text_content.as_deref(), Some("keep"));
+    view.read_with(cx, |v, app| {
+        assert_eq!(v.search_input.read(app).text(), "alpha");
+        assert!(v.clipboard_items.is_empty());
+    });
+}
+
+#[gpui::test]
+fn stale_clipboard_pin_reports_the_error(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let storage = super::window_tests::fixture_storage(cx);
+    let policy = ClipboardPolicy {
+        enabled: true,
+        min_free_disk_bytes: 0,
+        ..Default::default()
+    };
+    storage
+        .record_text_clipboard(&policy, "alpha", None)
+        .unwrap();
+    view.update(cx, |v, cx| v.switch_view(LauncherView::Clipboard, cx));
+    cx.run_until_parked();
+    storage.clear_clipboard(false).unwrap();
+    click(cx, "cb-pin-0");
+    view.read_with(cx, |v, _| {
+        assert!(v.state.status_message.as_ref().unwrap().contains("失败"));
+        assert!(v.clipboard_items.is_empty());
+    });
+}
+
+#[gpui::test]
+async fn stale_reminder_cancellation_leaves_new_revision_intact(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let service = view.read_with(cx, |v, _| v.service.clone());
+    let def = service
+        .create_reminder_ui(
+            "Walk".into(),
+            ScheduleSpec::RelativeSeconds { delay_seconds: 600 },
+        )
+        .await
+        .unwrap();
+    view.update(cx, |v, cx| v.switch_view(LauncherView::Reminders, cx));
+    wait_for(&view, cx, |v| v.reminders.len() == 1);
+    click(cx, "reminder-delete-0");
+    super::window_tests::fixture_storage(cx)
+        .update_reminder_cas_with_occurrence(
+            dotools_storage::reminders::ReminderMutation {
+                id: &def.id,
+                expected_revision: def.revision,
+                actor: "host_ui",
+            },
+            Some("Walk later".into()),
+            None,
+            None,
+            |_, _| Ok(None),
+        )
+        .unwrap();
+    click(cx, "removal-confirm");
+    wait_for(&view, cx, |v| {
+        v.reminders.first().is_some_and(|r| r.title == "Walk later")
+    });
+    view.read_with(cx, |v, _| {
+        assert!(v.state.status_message.as_ref().unwrap().contains("更新"))
+    });
 }

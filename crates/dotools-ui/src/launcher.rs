@@ -41,7 +41,9 @@ mod list_tests;
 
 mod approval_details;
 mod management;
+mod removals;
 use approval_details::ApprovalDisplayItem;
+use removals::Removal;
 
 // The self-reported label can be arbitrarily long. Keep the host-issued ID
 // and time in a separate element so truncation never hides either one.
@@ -86,6 +88,7 @@ pub struct LauncherWindow {
     search_scroll: gpui::ScrollHandle,
     clipboard_scroll: gpui::ScrollHandle,
     trim_task: Option<gpui::Task<()>>,
+    pending_removal: Option<Removal>,
     clipboard_items: Vec<ClipboardEntry>,
     clipboard_offset: usize,
     clipboard_total: usize,
@@ -184,6 +187,7 @@ impl LauncherWindow {
             search_scroll: gpui::ScrollHandle::new(),
             clipboard_scroll: gpui::ScrollHandle::new(),
             trim_task: None,
+            pending_removal: None,
             clipboard_items: Vec::new(),
             clipboard_offset: 0,
             clipboard_total: 0,
@@ -254,6 +258,7 @@ impl LauncherWindow {
     }
 
     pub fn on_window_hidden(&mut self, cx: &mut Context<Self>) {
+        self.pending_removal = None;
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
         self.state.on_hide(Instant::now());
         // Arm one timer per hide, including Escape. Showing the window drops
@@ -282,6 +287,7 @@ impl LauncherWindow {
     }
 
     fn on_query_updated(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.pending_removal = None;
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
         self.state.on_query_changed();
         if self.state.view == LauncherView::Shortcuts && self.shortcuts.set_field(query) {
@@ -789,6 +795,7 @@ impl LauncherWindow {
     }
 
     pub fn switch_view(&mut self, view: LauncherView, cx: &mut Context<Self>) {
+        self.pending_removal = None;
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
         if self.state.view != view {
             self.state.view = view;
@@ -1101,6 +1108,14 @@ impl LauncherWindow {
             "enter" | "tab" | "backspace" | "escape" | "up" | "down"
         ) {
             cx.stop_propagation();
+        }
+
+        if self.pending_removal.is_some() {
+            if key == "escape" {
+                self.pending_removal = None;
+                cx.notify();
+            }
+            return;
         }
 
         if key == "escape" {
@@ -1617,6 +1632,7 @@ impl LauncherWindow {
                         .child(
                             div()
                                 .id("cb-clear")
+                                .debug_selector(|| "cb-clear".into())
                                 .px(px(8.0))
                                 .py(px(4.0))
                                 .rounded(px(6.0))
@@ -1625,18 +1641,7 @@ impl LauncherWindow {
                                 .text_xs()
                                 .text_color(rgb(0xfecaca))
                                 .on_click(cx.listener(|this, _, _window, cx| {
-                                    match this.service.clear_unpinned_clipboard_ui() {
-                                        Ok(n) => {
-                                            this.state.status_message =
-                                                Some(format!("已清空 {n} 条非置顶剪贴板记录"));
-                                            this.refresh_clipboard(cx);
-                                        }
-                                        Err(e) => {
-                                            this.state.status_message =
-                                                Some(format!("清空失败: {}", e.message));
-                                        }
-                                    }
-                                    cx.notify();
+                                    this.request_removal(Removal::UnpinnedClipboard, cx);
                                 }))
                                 .child("清空非置顶"),
                         )
@@ -1731,6 +1736,8 @@ impl LauncherWindow {
                 .take(128)
                 .map(|c| if c.is_whitespace() { ' ' } else { c })
                 .collect::<String>();
+            let deletion_id = entry.id.clone();
+            let deletion_preview = preview.clone();
             let copy_id = entry.id.clone();
             let entry_id = entry.id.clone();
             let next_pinned = !entry.pinned;
@@ -1795,8 +1802,12 @@ impl LauncherWindow {
                                 rgb(0x9ca3af)
                             })
                             .on_click(cx.listener(move |this, _, _window, cx| {
-                                let _ =
-                                    this.service.set_clipboard_pinned_ui(&entry_id, next_pinned);
+                                if let Err(error) =
+                                    this.service.set_clipboard_pinned_ui(&entry_id, next_pinned)
+                                {
+                                    this.state.status_message =
+                                        Some(removals::failure("置顶操作", error));
+                                }
                                 this.refresh_clipboard(cx);
                                 cx.notify();
                             }))
@@ -1805,7 +1816,21 @@ impl LauncherWindow {
                             } else {
                                 "置顶"
                             }),
-                    ),
+                    )
+                    .child(management::button(
+                        format!("cb-delete-{idx}"),
+                        "删除",
+                        cx,
+                        move |this, cx| {
+                            this.request_removal(
+                                Removal::Clipboard {
+                                    id: deletion_id.clone(),
+                                    preview: deletion_preview.clone(),
+                                },
+                                cx,
+                            );
+                        },
+                    )),
             );
         }
         container.child(list)
@@ -1906,6 +1931,7 @@ impl LauncherWindow {
                 .overflow_y_scroll();
             for (idx, rem) in self.reminders.iter().enumerate() {
                 let rid = rem.id.clone();
+                let title = approval_details::quote(&rem.title);
                 let rev = rem.revision;
                 list = list.child(
                     div()
@@ -1952,9 +1978,14 @@ impl LauncherWindow {
                                 .text_xs()
                                 .text_color(rgb(0xfecaca))
                                 .on_click(cx.listener(move |this, _, _window, cx| {
-                                    let _ = this.service.delete_reminder_ui(&rid, rev);
-                                    this.refresh_reminders_async(cx);
-                                    cx.notify();
+                                    this.request_removal(
+                                        Removal::Reminder {
+                                            id: rid.clone(),
+                                            title: title.clone(),
+                                            revision: rev,
+                                        },
+                                        cx,
+                                    );
                                 }))
                                 .child("取消"),
                         ),
@@ -2820,17 +2851,23 @@ impl Render for LauncherWindow {
                             })),
                     )
             }))
-            .child(match self.state.view {
-                LauncherView::Search => self.render_search_body(cx).into_any_element(),
-                LauncherView::QuickShortcutForm => {
-                    self.render_quick_shortcut_body(cx).into_any_element()
+            .child(if let Some(target) = &self.pending_removal {
+                self.render_removal(target, cx).into_any_element()
+            } else {
+                match self.state.view {
+                    LauncherView::Search => self.render_search_body(cx).into_any_element(),
+                    LauncherView::QuickShortcutForm => {
+                        self.render_quick_shortcut_body(cx).into_any_element()
+                    }
+                    LauncherView::Shortcuts => self.render_shortcuts(cx).into_any_element(),
+                    LauncherView::Clipboard => self.render_clipboard_body(cx).into_any_element(),
+                    LauncherView::Reminders => self.render_reminders_body(cx).into_any_element(),
+                    LauncherView::Approvals => self.render_approvals_body(cx).into_any_element(),
+                    LauncherView::Mcp => self.render_mcp_body(cx).into_any_element(),
+                    LauncherView::Diagnostics => {
+                        self.render_diagnostics_body(cx).into_any_element()
+                    }
                 }
-                LauncherView::Shortcuts => self.render_shortcuts(cx).into_any_element(),
-                LauncherView::Clipboard => self.render_clipboard_body(cx).into_any_element(),
-                LauncherView::Reminders => self.render_reminders_body(cx).into_any_element(),
-                LauncherView::Approvals => self.render_approvals_body(cx).into_any_element(),
-                LauncherView::Mcp => self.render_mcp_body(cx).into_any_element(),
-                LauncherView::Diagnostics => self.render_diagnostics_body(cx).into_any_element(),
             })
             .child(
                 // Footer status bar

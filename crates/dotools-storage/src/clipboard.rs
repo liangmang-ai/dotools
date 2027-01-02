@@ -367,6 +367,34 @@ pub fn set_clipboard_pinned(conn: &Connection, id: &str, pinned: bool) -> Domain
     Ok(())
 }
 
+/// Remove exactly one item, including pinned ones, then release its cached image.
+pub fn delete_clipboard_entry(
+    conn: &mut Connection,
+    paths: &DataPaths,
+    id: &str,
+) -> DomainResult<()> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage_err)?;
+    let image: Option<String> = tx
+        .query_row(
+            "SELECT image_rel_path FROM clipboard_items WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage_err)?
+        .ok_or_else(|| DomainError::new(ErrorCode::NotFound, "clipboard entry no longer exists"))?;
+    tx.execute("DELETE FROM clipboard_items WHERE id = ?1", params![id])
+        .map_err(storage_err)?;
+    tx.commit().map_err(storage_err)?;
+    crate::checkpoint_after_delete(conn);
+    if let Some(image) = image {
+        delete_pending_images(paths, vec![image]);
+    }
+    Ok(())
+}
+
 /// Transactional clipboard clear with post-commit safe image deletion (fixes ST-14).
 pub fn clear_clipboard(
     conn: &mut Connection,
