@@ -362,6 +362,9 @@ impl LauncherWindow {
                                         crate::messages::grant_reminder()
                                     }
                                     ClientGrantField::SearchFiles => crate::messages::grant_files(),
+                                    ClientGrantField::ManualPluginWrite => {
+                                        crate::messages::grant_manual_write()
+                                    }
                                 },
                             ));
                         }
@@ -691,7 +694,7 @@ impl LauncherWindow {
             for (idx, client) in self.mcp.grants.iter().enumerate() {
                 let grant = &client.grants;
                 let (label, connection) = mcp_client_heading(client);
-                let pills: [(ClientGrantField, &'static str, bool); 6] = [
+                let pills: [(ClientGrantField, &'static str, bool); 7] = [
                     (
                         ClientGrantField::HistoryRead,
                         crate::messages::recent_access(),
@@ -721,6 +724,11 @@ impl LauncherWindow {
                         ClientGrantField::SearchFiles,
                         crate::messages::file_search(),
                         grant.allow_search_files,
+                    ),
+                    (
+                        ClientGrantField::ManualPluginWrite,
+                        crate::messages::grant_manual_write(),
+                        grant.allow_manual_plugin_write,
                     ),
                 ];
                 let mut pill_row = div().flex().flex_wrap().gap(px(5.0));

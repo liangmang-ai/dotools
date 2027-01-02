@@ -71,6 +71,9 @@ use std::sync::{
 /// std::fs::remove_dir_all(&dir).unwrap();
 /// ```
 pub trait PluginStore: Send + Sync {
+    /// Checks the caller's dedicated grant without creating a client or reading a manifest.
+    fn check_manual_write(&self, client_id: &str) -> DomainResult<()>;
+
     /// Commits the snapshot, plugin record and any linked draft together.
     /// Supply the active revision for updates. A missing or stale revision yields
     /// `RevisionConflict`. An exact retry returns the cached record and its JSON in
@@ -822,6 +825,11 @@ impl Storage {
 }
 
 impl PluginStore for Storage {
+    fn check_manual_write(&self, client_id: &str) -> DomainResult<()> {
+        let conn = self.lock_conn()?;
+        plugins::check_manual_write(&conn, client_id)
+    }
+
     fn activate_plugin(
         &self,
         plan: &ActivationPlan,

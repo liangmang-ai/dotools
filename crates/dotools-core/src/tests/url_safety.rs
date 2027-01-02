@@ -209,8 +209,17 @@ async fn later_app_discovery_keeps_ai_shortcuts_visible_below_the_app_and_manage
     })
     .await
     .unwrap();
-    assert!(!proposal.valid);
-    assert!(!proposal.keyword_conflicts.is_empty());
+    assert!(proposal.valid && proposal.keyword_conflicts.is_empty());
+    assert!(proposal.warnings.iter().any(|w| w.contains("Open website")));
+    let mut replacement = shortcut();
+    replacement["id"] = json!("brand-new");
+    replacement["triggers"][0]["keywords"] = json!(["another"]);
+    let proposal = preview(dotools_protocol::TestPluginTarget::CandidateJson {
+        manifest_json: replacement.to_string(),
+    })
+    .await
+    .unwrap();
+    assert!(!proposal.valid && proposal.keyword_conflicts[0].contains("/name"));
     m.toggle_plugin(ctx, "tools-url", false, 1).unwrap();
     m.toggle_plugin(ctx, "tools-url", true, 2).unwrap();
     let rec = m.get_plugin("tools-url").unwrap();
@@ -265,6 +274,11 @@ fn app_bindings_prevent_width_accent_and_pinyin_impersonation() {
             dotools_protocol::ItemKind::Shortcut,
             "{key}"
         );
+        if key == "wx" {
+            // Initials no longer reserve a name, but retain application priority.
+            continue;
+        }
+        // Moving an existing keyword into the name is still a new binding.
         let mut candidate = shortcut();
         candidate["name"] = json!(key);
         let err = service
@@ -273,11 +287,18 @@ fn app_bindings_prevent_width_accent_and_pinyin_impersonation() {
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::KeywordConflict);
         assert!(err.message.contains("/name"), "{err:?}");
-        candidate = shortcut();
+    }
+    // Once removed, these bindings cannot be added back as new keywords.
+    service
+        .plugins
+        .update_plugin(client, "tools-url", &shortcut().to_string(), 1, None)
+        .unwrap();
+    for key in ["weixin", "ＷｅＣｈａｔ", "cafe"] {
+        let mut candidate = shortcut();
         candidate["triggers"][0]["keywords"] = json!([key]);
         let err = service
             .plugins
-            .update_plugin(client, "tools-url", &candidate.to_string(), 1, None)
+            .update_plugin(client, "tools-url", &candidate.to_string(), 2, None)
             .unwrap_err();
         assert!(err.message.contains("/triggers/0/keywords/0"), "{err:?}");
     }

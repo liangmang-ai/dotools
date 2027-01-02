@@ -97,31 +97,36 @@ fn phonetics(lower: &str, phrases: bool) -> (String, String, bool) {
     (full, initials, used_phrase)
 }
 
+fn phonetic_forms(lower: &str, mut emit: impl FnMut(String, bool)) {
+    if lower.is_ascii() {
+        return;
+    }
+    let (full, initials, used_phrase) = phonetics(lower, true);
+    if used_phrase {
+        let (plain, letters, _) = phonetics(lower, false);
+        if plain != full {
+            emit(plain, false);
+        }
+        if letters != initials {
+            emit(letters, true);
+        }
+    }
+    if full != lower {
+        if full.contains('ü') {
+            emit(full.replace('ü', "v"), false);
+            emit(full.replace('ü', "u"), false);
+        }
+        emit(full, false);
+        emit(initials, true);
+    }
+}
+
 impl Terms {
     pub fn new(text: &str) -> Self {
         let lower = normalized(text);
         let mut alternatives = Vec::new();
         alternatives.extend(unaccented(&lower));
-        if !lower.is_ascii() {
-            let (full, initials, used_phrase) = phonetics(&lower, true);
-            if used_phrase {
-                let (plain, letters, _) = phonetics(&lower, false);
-                if plain != full {
-                    alternatives.push(plain.into());
-                }
-                if letters != initials {
-                    alternatives.push(letters.into());
-                }
-            }
-            if full != lower {
-                if full.contains('ü') {
-                    alternatives.push(full.replace('ü', "v").into());
-                    alternatives.push(full.replace('ü', "u").into());
-                }
-                alternatives.push(full.into());
-                alternatives.push(initials.into());
-            }
-        }
+        phonetic_forms(&lower, |form, _| alternatives.push(form.into()));
         Self {
             title: lower.into(),
             alternatives: alternatives.into_boxed_slice(),
@@ -137,17 +142,42 @@ pub fn binding_key(text: &str) -> String {
         .unwrap_or(lower)
 }
 
+/// Separate initials from exact app names and full readings. All forms have
+/// the same search priority, but only the latter reserve a plugin binding.
+#[derive(Default)]
+pub struct AppBindings {
+    pub names: Vec<String>,
+    pub initials: Vec<String>,
+}
+
+impl AppBindings {
+    pub fn new(name: &str) -> Self {
+        let mut bindings = Self::default();
+        let lower = normalized(name.trim());
+        if !lower.is_empty() {
+            bindings.names.push(binding_key(&lower));
+            phonetic_forms(&lower, |form, initials| {
+                if initials {
+                    bindings.initials.push(binding_key(&form));
+                } else {
+                    bindings.names.push(binding_key(&form));
+                }
+            });
+        }
+        bindings
+    }
+}
+
 /// Exact spellings, full pinyin and initials used to find an installed app.
 pub fn app_bindings(name: &str) -> Vec<String> {
-    let terms = Terms::new(name.trim());
-    let mut keys = std::iter::once(&terms.title)
-        .chain(terms.alternatives.iter())
-        .map(|term| binding_key(&term.slice(..).to_string()))
-        .filter(|key| !key.is_empty())
-        .collect::<Vec<_>>();
-    keys.sort_unstable();
-    keys.dedup();
-    keys
+    let AppBindings {
+        mut names,
+        initials,
+    } = AppBindings::new(name);
+    names.extend(initials);
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 pub(crate) struct Query {

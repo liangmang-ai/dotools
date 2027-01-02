@@ -161,6 +161,28 @@ pub fn write_immutable_snapshot(
     Ok(target)
 }
 
+pub(crate) fn check_manual_write(conn: &Connection, client_id: &str) -> DomainResult<()> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT grants_json FROM mcp_clients WHERE client_id=?1",
+            [client_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage_err)?;
+    if let Some(raw) = raw
+        && crate::operations::decode_grants(&raw, client_id)
+            .map_err(storage_err)?
+            .allow_manual_plugin_write
+    {
+        return Ok(());
+    }
+    Err(DomainError::new(
+        ErrorCode::PermissionDenied,
+        "Manual shortcut protected. The user can grant this client access in Settings.",
+    ))
+}
+
 /// Atomically writes immutable snapshot + activates revision in SQLite IMMEDIATE transaction
 /// with mandatory CAS on updates, paired idempotency validation,
 /// rollback cleanup guard and authoritative re-read.
@@ -252,6 +274,9 @@ pub fn activate_plugin(
             }
             let parsed_origin: PluginOrigin =
                 serde_json::from_str(&stored_origin).map_err(crate::storage_decode_error)?;
+            if parsed_origin == PluginOrigin::UserManual && plan.actor_client_id != "host_ui" {
+                check_manual_write(&tx, &plan.actor_client_id)?;
+            }
             if parsed_origin == PluginOrigin::Builtin && plan.actor_client_id != "host_ui" {
                 return Err(DomainError::new(
                     ErrorCode::BuiltinProtected,
@@ -344,8 +369,8 @@ pub fn activate_plugin(
     .map_err(storage_err)?;
 
     tx.execute(
-        "INSERT INTO plugin_revisions (plugin_id, revision, content_hash, snapshot_path, manifest_json, created_at, source_client_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO plugin_revisions (plugin_id, revision, content_hash, snapshot_path, manifest_json, created_at, source_client_id, revision_status, modified_by_ai)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             plan.manifest.id,
             next_revision as i64,
@@ -354,6 +379,8 @@ pub fn activate_plugin(
             canonical_json,
             now_str,
             source_client,
+            status_str,
+            plan.actor_client_id != "host_ui",
         ],
     )
     .map_err(storage_err)?;
@@ -436,7 +463,9 @@ fn replay_record(
 pub fn get_plugin(conn: &Connection, plugin_id: &str) -> DomainResult<Option<PluginRecord>> {
     conn.query_row(
         "SELECT id, name, kind, runtime, origin, status, locked, active_revision,
-                content_hash, approved_permissions_json, created_by_client, created_at, updated_at
+                content_hash, approved_permissions_json, created_by_client, created_at, updated_at,
+                COALESCE((SELECT COALESCE(modified_by_ai, source_client_id != 'host_ui') FROM plugin_revisions
+                  WHERE plugin_id=plugins.id AND revision=plugins.active_revision), 0)
          FROM plugins WHERE id = ?1",
         params![plugin_id],
         row_to_plugin_record,
@@ -466,7 +495,9 @@ pub(crate) fn list_plugins_with_mode(
     let mut stmt = conn
         .prepare(
             "SELECT id, name, kind, runtime, origin, status, locked, active_revision,
-                    content_hash, approved_permissions_json, created_by_client, created_at, updated_at
+                    content_hash, approved_permissions_json, created_by_client, created_at, updated_at,
+                COALESCE((SELECT COALESCE(modified_by_ai, source_client_id != 'host_ui') FROM plugin_revisions
+                  WHERE plugin_id=plugins.id AND revision=plugins.active_revision), 0)
              FROM plugins ORDER BY updated_at DESC",
         )
         .map_err(storage_err)?;
@@ -507,7 +538,7 @@ pub fn get_plugin_revision(
     revision: u64,
 ) -> DomainResult<Option<PluginRevisionRecord>> {
     conn.query_row(
-        "SELECT plugin_id, revision, content_hash, snapshot_path, manifest_json, created_at
+        "SELECT plugin_id, revision, content_hash, snapshot_path, manifest_json, created_at, revision_status
          FROM plugin_revisions WHERE plugin_id = ?1 AND revision = ?2",
         params![plugin_id, revision as i64],
         |r| {
@@ -517,6 +548,7 @@ pub fn get_plugin_revision(
             let created_str: String = r.get(5)?;
             let created_at = parse_ts_strict(&created_str).map_err(|e| decode_sql_err(5, e))?;
             Ok(PluginRevisionRecord {
+                status: r.get::<_, Option<String>>(6)?.map(|s| serde_json::from_str(&s).map_err(|e| decode_sql_err(6,e))).transpose()?,
                 plugin_id: r.get(0)?,
                 revision: r.get::<_, i64>(1)? as u64,
                 content_hash: r.get(2)?,
@@ -570,6 +602,9 @@ pub fn update_plugin_status_cas(
             format!("plugin `{plugin_id}` is locked"),
         ));
     }
+    if current.origin == PluginOrigin::UserManual && actor_client_id != "host_ui" {
+        check_manual_write(&tx, actor_client_id)?;
+    }
     if current.origin == PluginOrigin::Builtin && actor_client_id != "host_ui" {
         return Err(DomainError::new(
             ErrorCode::BuiltinProtected,
@@ -603,13 +638,13 @@ pub fn update_plugin_status_cas(
             "inconsistent current plugin revision",
         ));
     }
+    let status_str = serde_json::to_string(&new_status).map_err(ser_err)?;
     tx.execute(
-        "INSERT INTO plugin_revisions (plugin_id, revision, content_hash, snapshot_path, manifest_json, created_at, source_client_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, (SELECT source_client_id FROM plugin_revisions WHERE plugin_id=?1 AND revision=?7))",
-        params![plugin_id, next_rev, hash, previous.snapshot_path, canonical, now_str, current.active_revision as i64],
+        "INSERT INTO plugin_revisions (plugin_id, revision, content_hash, snapshot_path, manifest_json, created_at, source_client_id, revision_status, modified_by_ai)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, (SELECT source_client_id FROM plugin_revisions WHERE plugin_id=?1 AND revision=?7), ?8, ?9)",
+        params![plugin_id, next_rev, hash, previous.snapshot_path, canonical, now_str, current.active_revision as i64, status_str, actor_client_id != "host_ui"],
     ).map_err(storage_err)?;
 
-    let status_str = serde_json::to_string(&new_status).map_err(ser_err)?;
     tx.execute(
         "UPDATE plugins SET status = ?1, active_revision = ?2, latest_revision = ?2, updated_at = ?3 WHERE id = ?4",
         params![status_str, next_rev, now_str, plugin_id],
@@ -887,6 +922,7 @@ fn row_to_plugin_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<PluginRecord>
         content_hash: r.get(8)?,
         approved_permissions: serde_json::from_str(&perms_s).map_err(|e| decode_sql_err(9, e))?,
         created_by_client: r.get(10)?,
+        modified_by_ai: r.get(13)?,
         created_at: parse_ts_strict(&created_s).map_err(|e| decode_sql_err(11, e))?,
         updated_at: parse_ts_strict(&updated_s).map_err(|e| decode_sql_err(12, e))?,
     })

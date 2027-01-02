@@ -226,7 +226,10 @@ pub fn get_or_create_client_grants(
     decode_grants(&raw, client_id).map_err(storage_err)
 }
 
-fn decode_grants(json: &str, expected_id: &str) -> rusqlite::Result<ClientPrivacyGrants> {
+pub(crate) fn decode_grants(
+    json: &str,
+    expected_id: &str,
+) -> rusqlite::Result<ClientPrivacyGrants> {
     let grants: ClientPrivacyGrants =
         serde_json::from_str(json).map_err(|e| decode_sql_err(0, e))?;
     if grants.client_id != expected_id {

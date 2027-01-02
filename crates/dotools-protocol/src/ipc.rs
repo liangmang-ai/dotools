@@ -443,6 +443,9 @@ pub struct ClientPrivacyGrants {
     pub allow_reminders_body_read: bool,
     pub allow_reminders_write: bool,
     pub allow_plugin_source_read: bool,
+    /// Independent of access to source. Older client profiles default to deny.
+    #[serde(default)]
+    pub allow_manual_plugin_write: bool,
 }
 
 impl ClientPrivacyGrants {
@@ -458,6 +461,7 @@ impl ClientPrivacyGrants {
             allow_reminders_body_read: false,
             allow_reminders_write: true,
             allow_plugin_source_read: false,
+            allow_manual_plugin_write: false,
         }
     }
 }

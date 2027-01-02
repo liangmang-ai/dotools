@@ -114,10 +114,9 @@ pub enum Permission {
 }
 
 impl Permission {
-    /// Strict PRD §12 risk classification.
-    /// Only explicit HTTPS `open_url` and `notify` are low-risk auto-approvable.
-    /// Empty schemes, plaintext `http`, clipboard access, window inspection,
-    /// app launches, filesystem access, and automation all require explicit approval.
+    /// MCP `run_plugin` rejects the whole manifest if any permission is
+    /// high-risk. Notifications and URLs restricted to HTTPS are low-risk.
+    /// Installing a shortcut does not grant permission to execute it.
     pub fn is_high_risk(&self) -> bool {
         match self {
             Self::OpenUrl { schemes } => {
@@ -475,6 +474,9 @@ pub struct PluginRecord {
     pub approved_permissions: Vec<Permission>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by_client: Option<String>,
+    /// Last revision writer, separate from ownership and source visibility.
+    #[serde(default)]
+    pub modified_by_ai: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -482,6 +484,9 @@ pub struct PluginRecord {
 /// Immutable activated revision metadata stored in SQLite.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginRevisionRecord {
+    /// Pre-upgrade historical revisions may not have a recorded status.
+    #[serde(default)]
+    pub status: Option<PluginStatus>,
     pub plugin_id: String,
     pub revision: u64,
     pub content_hash: String,

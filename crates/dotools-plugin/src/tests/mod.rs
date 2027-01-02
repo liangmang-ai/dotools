@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::{fs, path::PathBuf, sync::Arc};
 use uuid::Uuid;
 
+mod app_bindings;
 mod execution;
 mod preview;
 mod quotas;
@@ -664,12 +665,10 @@ fn direct_creation_and_undo_bind_revision_and_permissions_without_pending_files(
         vec![Permission::ClipboardWrite]
     );
     assert_eq!(m.take_new_shortcut_internal().unwrap(), original);
-    m.disable_created_shortcut_internal("repo", 1).unwrap();
+    m.undo_ai_change_internal("repo", 1).unwrap();
     assert_eq!(m.get_plugin("repo").unwrap().status, PluginStatus::Disabled);
     assert_eq!(
-        m.disable_created_shortcut_internal("repo", 1)
-            .unwrap_err()
-            .code,
+        m.undo_ai_change_internal("repo", 1).unwrap_err().code,
         ErrorCode::RevisionConflict
     );
     assert!(m.execution_manifest("repo").is_err());

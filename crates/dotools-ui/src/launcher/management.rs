@@ -557,6 +557,7 @@ impl LauncherWindow {
         let source = match record.origin {
             PluginOrigin::Builtin => crate::messages::built_in(),
             PluginOrigin::AiCreated => crate::messages::ai_created(),
+            PluginOrigin::UserManual if record.modified_by_ai => crate::messages::ai_edited(),
             PluginOrigin::UserManual => crate::messages::manual_creation(),
             PluginOrigin::Community => crate::messages::community(),
         };

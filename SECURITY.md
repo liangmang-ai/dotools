@@ -9,12 +9,53 @@ appears on an older build. For setup help use [Discussions](https://github.com/l
 
 ## Security Model
 
-DoTools is a **local-first, zero-server** desktop launcher and authoritative MCP host. Key security boundaries include:
+The local DoTools host enforces the following rules on `main`. The
+[v0.1.0 preview](https://github.com/liangmang-ai/dotools/releases/tag/v0.1.0)
+used an earlier authorization model.
 
-1. **OS-Verified Local IPC**: Unix domain sockets (`0700` user directory + peer UID/PID check) on macOS/Unix and Named Pipes with explicit current-user DACL + peer SID/PID verification on Windows.
-2. **Native UI Approval Gate**: High-risk plugin permissions (`launch_app`, `fs_read`, `fs_write`, `http`, `clipboard_read`, `clipboard_write`) and plugin deletion always require explicit user confirmation inside the native GPUI UI.
-3. **Process-Isolated L2 JS Worker**: JavaScript plugins run strictly inside `dotools-plugin-worker` (QuickJS) with 32 MiB memory and 3s wall-time caps, never in-process inside the host.
-4. **Fail-Closed Sensitive Clipboard Protection**: Password manager concealed/transient markers are skipped atomically before capture.
+### MCP writes and execution
+
+An authenticated AI client can create shortcuts and update, enable, disable,
+delete or restore unlocked AI-created shortcuts. Valid changes take effect
+immediately, without a local approval prompt. The host checks the manifest,
+permissions and revision where applicable. A stale `expected_revision` blocks
+a conflicting change. A matching revision only confirms the edit is current.
+
+- **User-created shortcuts.** Writing to a `user_manual` shortcut requires
+  a separate per-client grant, off by default. Granting source access alone
+  does not allow edits. Review any change to a familiar shortcut before
+  launching it, since its action can change while its name stays the same.
+- **Locks.** A locked shortcut rejects MCP changes even from a client with
+  write access. Locking a shortcut leaves its execution policy unchanged.
+  To prevent execution and remote reactivation, disable it and then lock it.
+- **Execution.** MCP `run_plugin` rejects a manifest that declares any high-risk
+  permission. A user must trigger such a shortcut in the local launcher.
+  Examples include launching an application (`launch_app`), opening a file
+  (`open_path`) and setting clipboard text (`clipboard_set`). Only HTTPS links
+  and notifications (`notify`) qualify as low-risk permissions. Notifications
+  also require the client's reminder write grant and OS support.
+- **Separate tools.** The MCP `clipboard_write` tool can replace system
+  clipboard text when explicitly enabled for that client. This grant is off
+  by default and independent of clipboard history, read access and the
+  `run_plugin` restriction.
+- **Global read-only mode.** Enable it in Settings or set
+  `DOTOOLS_MCP_READ_ONLY=1` or `DOTOOLS_MCP_ALLOW_WRITES=0` on the host to
+  block new MCP writes and execution across all clients. Permitted reads,
+  `test_plugin` simulations and local launcher actions remain available.
+- **Recovery.** Use `get_activity` to identify a retained revision and
+  `restore_plugin` to restore it as a new revision. The same write checks
+  apply. Restoring a configuration cannot recall a notification, close an
+  opened application or undo other external effects.
+
+### Local boundaries
+
+- The host verifies the local IPC peer using Unix socket credentials on macOS
+  or a current-user pipe ACL and peer identity checks on Windows.
+- Clipboard history is off by default. Capture skips recognized sensitive
+  markers. Detection depends on the OS and the application that made the copy.
+- The host does not activate JavaScript plugins. The separate offline
+  `dotools-plugin-worker` limits the QuickJS heap to 32 MiB and script
+  execution to three seconds.
 
 ## Reporting a Vulnerability
 

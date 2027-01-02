@@ -61,6 +61,8 @@ pub enum ClientGrantField {
     RemindersWrite,
     /// Permission to include file matches in search results.
     SearchFiles,
+    /// Permission to edit user-created shortcuts without granting source access.
+    ManualPluginWrite,
 }
 
 impl ClientGrantField {
@@ -74,6 +76,7 @@ impl ClientGrantField {
             Self::RemindersBodyRead => grants.allow_reminders_body_read = enabled,
             Self::RemindersWrite => grants.allow_reminders_write = enabled,
             Self::SearchFiles => grants.allow_search_files = enabled,
+            Self::ManualPluginWrite => grants.allow_manual_plugin_write = enabled,
         }
     }
 }
@@ -281,7 +284,15 @@ impl AppService {
                 if manifest.require_current_platform().is_err() {
                     continue;
                 }
-                manifests.push((manifest, rec.origin));
+                // Display and rank the last writer without transferring ownership.
+                let display_origin = if rec.origin == dotools_protocol::PluginOrigin::UserManual
+                    && rec.modified_by_ai
+                {
+                    dotools_protocol::PluginOrigin::AiCreated
+                } else {
+                    rec.origin
+                };
+                manifests.push((manifest, display_origin));
             }
         }
         Ok(manifests)
@@ -397,11 +408,10 @@ impl AppService {
         Ok(apps.len())
     }
 
-    /// Disables an automatically created shortcut only at the displayed revision,
-    /// then refreshes the launcher index.
+    /// Undoes the advertised AI change only at the displayed revision.
+    /// New AI items are disabled. Manual items return to their prior state.
     pub fn undo_auto_shortcut_ui(&self, id: &str, revision: u64) -> DomainResult<()> {
-        self.plugins
-            .disable_created_shortcut_internal(id, revision)?;
+        self.plugins.undo_ai_change_internal(id, revision)?;
         self.refresh_plugin_index()
     }
 

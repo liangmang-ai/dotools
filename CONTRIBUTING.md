@@ -24,13 +24,22 @@ python3 -m unittest benchmarks/test_benchmark.py
 
 1. **Single Authoritative Host**: `dotools-mcp` MUST ONLY depend on `dotools-protocol` and `dotools-platform` (never `dotools-core` or `dotools-storage`). Verified automatically by `scripts/ci-check.sh`.
 2. **Conservative Privacy Defaults**: Clipboard history is disabled by default and must never capture sensitive/concealed OS markers. Unauthorized MCP clients must never see history weights or reminder bodies.
-3. **Human-in-the-Loop Approvals**: High-risk plugin permissions and deletions must always be approved inside the native GPUI UI, never bypassed via MCP.
-4. **Zero-Server Local-First**: Core capabilities must remain 100% functional offline.
+3. **MCP changes.** Apply permitted writes directly without a local approval
+   prompt. Preserve manifest validation, revision checks and the global
+   read-only guard. Reject MCP changes to locked shortcuts. Changing
+   `user_manual` shortcuts also requires a separate per-client write grant,
+   off by default. Apply the same protections to `restore_plugin`.
+4. **Plugin execution.** Check the exact revision being run. MCP `run_plugin`
+   must reject any high-risk permission, even when the client could write
+   that revision. Only the local launcher may run these shortcuts. Test
+   authorized changes and denied execution separately. See the
+   [security model](./SECURITY.md#mcp-writes-and-execution).
+5. **Offline operation.** Core capabilities must remain functional offline.
 
 ## Submitting Community Plugins
 
 Read the [plugin author guide](./docs/PLUGIN_DEVELOPMENT.md) for the v1 manifest,
-examples, permissions, approval rules, runtime limits and error codes. Editors can
+examples, permissions, execution limits and error codes. Editors can
 use [schema/plugin.v1.json](./schema/plugin.v1.json) directly. The CLI, host and
 MCP schema resource use this same file. Run `cargo test --locked -p dotools-protocol`
 after changing the schema or examples.

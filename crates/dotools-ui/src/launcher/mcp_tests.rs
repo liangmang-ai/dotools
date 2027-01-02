@@ -91,6 +91,10 @@ async fn clipboard_and_file_grants_are_independent_and_reversible(cx: &mut TestA
                 "mcp-grant-client-SearchFiles",
                 super::ClientGrantField::SearchFiles,
             ),
+            (
+                "mcp-grant-client-ManualPluginWrite",
+                super::ClientGrantField::ManualPluginWrite,
+            ),
         ] {
             click(cx, selector);
             wait_for(&launcher, cx, |view| view.mcp.grant_in_flight == 0);
