@@ -56,6 +56,13 @@ fn unavailable_template(item: &SearchItem) -> bool {
         .is_some_and(|label| label.sends_query && label.destination.is_none())
 }
 
+// A result row can elide a long domain or an entire workflow step. The
+// expanded view uses only fixed, protocol-verified template destinations.
+pub(super) fn template_targets(item: &SearchItem) -> Option<&str> {
+    let label = item.shortcut_label.as_ref()?;
+    label.destination.as_deref().filter(|_| label.sends_query)
+}
+
 pub(super) fn launch_description(item: &SearchItem, target: &str) -> String {
     if !item
         .shortcut_label
@@ -297,7 +304,11 @@ impl LauncherWindow {
                 .home_launch_targets()
                 .any(|(_, shown)| shown == preview)
         } else {
-            !self.row_is_visible(index, cx)
+            // A number shortcut can point at a visible row whose full
+            // destination list has not yet been selected for review.
+            (index != self.state.selected_index
+                && template_targets(&self.state.items[index]).is_some())
+                || !self.row_is_visible(index, cx)
         }
     }
 

@@ -72,6 +72,14 @@ impl LauncherWindow {
             } else {
                 0.
             }
+            + if query_empty {
+                0.
+            } else {
+                self.state
+                    .selected_item()
+                    .and_then(super::search::template_targets)
+                    .map_or(0., super::search_list::template_height)
+            }
             + if self.has_content_bar() { 42.0 } else { 0.0 }
             + 2.0
             + if self.nav_menu_open { NAV_HEIGHT } else { 0.0 }

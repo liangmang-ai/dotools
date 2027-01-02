@@ -84,6 +84,22 @@ impl LauncherWindow {
         let mods = event.keystroke.modifiers;
         let view = self.state.view;
         if view == LauncherView::Search
+            && !self.content.blocks_results()
+            && !self.is_home_grid_active(cx)
+            && matches!(key, "pageup" | "pagedown")
+            && self
+                .state
+                .selected_item()
+                .and_then(super::search::template_targets)
+                .is_some()
+        {
+            self.scroll_home_target(key == "pagedown");
+            cx.stop_propagation();
+            window.prevent_default();
+            cx.notify();
+            return true;
+        }
+        if view == LauncherView::Search
             && self.pending_removal.is_none()
             && self.navigate_file_tools(event, window, cx)
         {
