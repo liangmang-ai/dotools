@@ -817,6 +817,21 @@ impl AppService {
         }
     }
 
+    fn require_reminder_owner(&self, id: &str, client: &str) -> DomainResult<()> {
+        if self
+            .storage
+            .get_reminder(id)?
+            .is_some_and(|r| r.created_by_client.as_deref() == Some(client))
+        {
+            return Ok(());
+        }
+        // Don't disclose whether a reminder owned by another client exists.
+        Err(DomainError::new(
+            ErrorCode::PermissionDenied,
+            "cannot change another owner's reminder",
+        ))
+    }
+
     fn append_plugin_log(&self, plugin_id: &str, line: String) {
         if let Ok(mut logs) = self.plugin_logs.lock() {
             let entry = logs.entry(plugin_id.to_string()).or_default();
@@ -1169,19 +1184,7 @@ impl AppService {
                         "client is not authorized to update reminders",
                     ));
                 }
-                // P0-03: Enforce ownership before mutating another client's or user's reminder
-                let existing = self.storage.get_reminder(&reminder_id)?.ok_or_else(|| {
-                    DomainError::new(
-                        ErrorCode::NotFound,
-                        format!("reminder `{reminder_id}` not found"),
-                    )
-                })?;
-                if existing.created_by_client.as_deref() != Some(authenticated_client_id) {
-                    return Err(DomainError::new(
-                        ErrorCode::PermissionDenied,
-                        "cannot modify a reminder created by another client or user without approval",
-                    ));
-                }
+                self.require_reminder_owner(&reminder_id, authenticated_client_id)?;
                 let (mut reminder, occurrence, permission_status) = self
                     .reminders
                     .update_reminder(&reminder_id, expected_revision, title, body, schedule)
@@ -1205,18 +1208,7 @@ impl AppService {
                         "client is not authorized to delete reminders",
                     ));
                 }
-                let existing = self.storage.get_reminder(&reminder_id)?.ok_or_else(|| {
-                    DomainError::new(
-                        ErrorCode::NotFound,
-                        format!("reminder `{reminder_id}` not found"),
-                    )
-                })?;
-                if existing.created_by_client.as_deref() != Some(authenticated_client_id) {
-                    return Err(DomainError::new(
-                        ErrorCode::PermissionDenied,
-                        "cannot delete a reminder created by another client or user without approval",
-                    ));
-                }
+                self.require_reminder_owner(&reminder_id, authenticated_client_id)?;
                 self.reminders
                     .delete_reminder(&reminder_id, expected_revision)?;
                 Ok(IpcPayload::ReminderDeleted { reminder_id })

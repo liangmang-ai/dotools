@@ -167,14 +167,6 @@ impl Storage {
         )
     }
 
-    pub fn claim_due_occurrences(
-        &self,
-        now: DateTime<Utc>,
-    ) -> DomainResult<Vec<(ReminderDefinition, ReminderOccurrence)>> {
-        let mut conn = self.lock_conn()?;
-        reminders::claim_due_occurrences(&mut conn, now)
-    }
-
     pub fn claim_next_due_occurrence(
         &self,
         now: DateTime<Utc>,
