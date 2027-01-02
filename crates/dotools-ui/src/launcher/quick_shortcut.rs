@@ -101,27 +101,22 @@ impl LauncherWindow {
             .child(self.render_field("sc-kw", 1, cx))
             .child(self.render_field("sc-url", 2, cx))
             .child(
-                div()
-                    .id("sc-submit")
-                    .role(gpui::Role::Button)
-                    .aria_label(crate::messages::create_shortcut())
-                    .debug_selector(|| "sc-submit".into())
-                    .mt(px(6.0))
-                    .px(px(12.0))
-                    .py(px(7.0))
-                    .rounded(px(6.0))
-                    .cursor_pointer()
-                    .bg(rgb(crate::theme::BLUE))
-                    .text_sm()
-                    .text_color(rgb(crate::theme::ON_BUTTON))
-                    .on_click(cx.listener(|this, _, _window, cx| {
-                        this.submit_quick_shortcut(cx);
-                    }))
-                    .child(if self.shortcut_busy {
+                controls::button(
+                    "sc-submit",
+                    if self.shortcut_busy {
                         crate::messages::creating()
                     } else {
                         crate::messages::create_shortcut()
-                    }),
+                    },
+                    cx,
+                    Self::submit_quick_shortcut,
+                )
+                .mt(px(6.0))
+                .px(px(12.0))
+                .py(px(7.0))
+                .rounded(px(6.0))
+                .bg(rgb(crate::theme::BLUE))
+                .text_sm(),
             )
     }
 }

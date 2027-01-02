@@ -26,7 +26,7 @@ mod storage_error_tests;
 pub use clipboard::ClipboardPreview;
 pub use operations::McpClientAccess;
 pub use paths::DataPaths;
-pub use plugins::{ActivationPlan, IdempotencyLookup, IdempotencyRecord};
+pub use plugins::{ActivationPlan, IdempotencyLookup, IdempotencyRecord, PluginInventory};
 pub use storage_error::{corrupt_record, io as storage_io_error, json as storage_decode_error};
 
 use chrono::{DateTime, Utc};
@@ -95,6 +95,8 @@ pub trait PluginStore: Send + Sync {
         status: Option<PluginStatus>,
         keyword: Option<&str>,
     ) -> DomainResult<Vec<PluginRecord>>;
+    /// Isolate malformed rows for conflict checks without ignoring occupied slots.
+    fn plugin_inventory(&self) -> DomainResult<PluginInventory>;
     /// Looks up a single stored revision, even when it is no longer active.
     fn get_plugin_revision(
         &self,
@@ -226,8 +228,13 @@ impl Storage {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Read-only listing for search and user-facing lists. The PluginStore
-    /// operation stays strict for all mutation and authorization decisions.
+    /// Locally discard an unreadable, unprotected row, retaining the ID and revisions.
+    pub fn discard_unreadable_plugin(&self, id: &str) -> DomainResult<()> {
+        let mut conn = self.lock_conn()?;
+        plugins::discard_unreadable(&mut conn, id)
+    }
+
+    /// Read-only listing for search and user-facing lists. Per-ID reads stay strict.
     pub fn list_display_plugins(
         &self,
         runtime: Option<PluginRuntime>,
@@ -828,6 +835,10 @@ impl Storage {
 }
 
 impl PluginStore for Storage {
+    fn plugin_inventory(&self) -> DomainResult<PluginInventory> {
+        let conn = self.lock_conn()?;
+        plugins::inventory(&conn, Some(&self.skipped_records))
+    }
     fn restore_ceiling(&self, record: &PluginRecord) -> DomainResult<usize> {
         self.lock_conn()?.query_row(
             "SELECT COALESCE(restore_ceiling,0) FROM plugin_revisions WHERE plugin_id=?1 AND revision=?2",
