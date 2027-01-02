@@ -1578,7 +1578,7 @@ impl LauncherWindow {
                         .flex_1()
                         .min_w_0()
                         .child(if policy.enabled {
-                            "剪贴板历史已启用（本地 SQLite 存储，自动跳过敏感密码标记）"
+                            "剪贴板历史已启用。点击记录复制，再到目标应用手动粘贴。"
                         } else {
                             "剪贴板历史默认关闭（保护隐私），点击右侧按钮显式开启"
                         }),
@@ -1724,6 +1724,7 @@ impl LauncherWindow {
                             .id(("cb-copy", idx))
                             .min_w_0()
                             .truncate()
+                            .debug_selector(|| format!("cb-copy-{idx}"))
                             .flex_1()
                             .cursor_pointer()
                             .text_sm()
@@ -1738,7 +1739,7 @@ impl LauncherWindow {
                                     match this.service.clipboard.write_text(txt) {
                                         Ok(()) => {
                                             this.state.status_message =
-                                                Some("已安全复制到剪贴板".into());
+                                                Some("已复制，请在目标应用手动粘贴".into());
                                         }
                                         Err(e) => {
                                             this.state.status_message =
