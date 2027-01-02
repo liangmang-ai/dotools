@@ -177,14 +177,7 @@ pub fn resolve_dotools_binary() -> DomainResult<PathBuf> {
 pub fn build_mcp_args(target: McpClientTarget, custom_data_dir: Option<&Path>) -> Vec<String> {
     let mut args = Vec::new();
     if let Some(dir) = custom_data_dir {
-        let resolved = if dir.is_absolute() {
-            dir.to_path_buf()
-        } else if let Ok(cwd) = std::env::current_dir() {
-            cwd.join(dir)
-        } else {
-            dir.to_path_buf()
-        };
-        let resolved = fs::canonicalize(&resolved).unwrap_or(resolved);
+        let resolved = crate::normalize_path_absolute(dir);
         let dir_str = resolved.to_string_lossy().into_owned();
         if !dir_str.is_empty() {
             args.push("--data-dir".to_string());
@@ -414,10 +407,14 @@ fn upsert_codex_toml(
     }
 
     if let Some(dotools_tbl) = servers.get_mut("dotools").and_then(Item::as_table_like_mut) {
-        if dotools_tbl.contains_key("url") {
+        if dotools_tbl.contains_key("url")
+            || dotools_tbl
+                .get("type")
+                .is_some_and(|v| v.as_str() != Some("stdio"))
+        {
             return Err(DomainError::new(
                 ErrorCode::ValidationFailed,
-                "existing `[mcp_servers.dotools]` uses HTTP `url` transport; refusing to mix stdio `command` with `url`",
+                "existing `[mcp_servers.dotools]` uses non-stdio transport (`url` / `type`); refusing to overwrite",
             ));
         }
         // Update ONLY `command` and `args`, preserving all user-managed fields (`enabled`,
@@ -531,8 +528,7 @@ fn upsert_json_config(
     if entry.contains_key("url")
         || entry
             .get("type")
-            .and_then(Value::as_str)
-            .is_some_and(|t| t != "stdio")
+            .is_some_and(|v| v.as_str() != Some("stdio"))
     {
         return Err(DomainError::new(
             ErrorCode::ValidationFailed,
@@ -849,13 +845,7 @@ fn in_process_locks() -> &'static (Mutex<HashSet<PathBuf>>, Condvar) {
 }
 
 fn canonical_lock_key(path: &Path) -> PathBuf {
-    if let Some(parent) = path.parent()
-        && let Ok(canon_parent) = fs::canonicalize(parent)
-        && let Some(name) = path.file_name()
-    {
-        return canon_parent.join(name);
-    }
-    path.to_path_buf()
+    crate::normalize_path_absolute(path)
 }
 
 fn acquire_config_lock(config_path: &Path) -> DomainResult<ConfigPathLock> {
@@ -1080,7 +1070,11 @@ fn create_unique_temp_file(
 }
 
 #[cfg(windows)]
-fn replace_existing_file_preserving_acl(tmp_path: &Path, dest: &Path) -> std::io::Result<()> {
+fn replace_existing_file_preserving_acl(
+    tmp_path: &Path,
+    dest: &Path,
+    backup_path: Option<&Path>,
+) -> std::io::Result<()> {
     use std::ptr::null;
     use widestring::U16CString;
     use windows_sys::Win32::Storage::FileSystem::{REPLACEFILE_WRITE_THROUGH, ReplaceFileW};
@@ -1090,11 +1084,22 @@ fn replace_existing_file_preserving_acl(tmp_path: &Path, dest: &Path) -> std::io
     })?;
     let tmp_w = U16CString::from_os_str(tmp_path)
         .map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "temp path contains NUL"))?;
+    let bak_w = backup_path
+        .map(|p| {
+            U16CString::from_os_str(p).map_err(|_| {
+                std::io::Error::new(ErrorKind::InvalidInput, "backup path contains NUL")
+            })
+        })
+        .transpose()?;
+    let bak_ptr = bak_w.as_ref().map_or(null(), |s| s.as_ptr());
+    // When `backup_path` is supplied, `ReplaceFileW` atomically moves the original `dest`
+    // (retaining its exact NTFS ACL/DACL/owner) to `backup_path` AND copies `dest`'s original
+    // security descriptor onto the replacing `tmp_path` in a single kernel operation.
     let ok = unsafe {
         ReplaceFileW(
             dest_w.as_ptr(),
             tmp_w.as_ptr(),
-            null(),
+            bak_ptr,
             REPLACEFILE_WRITE_THROUGH,
             null(),
             null(),
@@ -1110,6 +1115,7 @@ fn replace_existing_file_preserving_acl(tmp_path: &Path, dest: &Path) -> std::io
 fn write_and_replace_atomically(
     dest: &Path,
     dest_existed: bool,
+    windows_backup: Option<&Path>,
     bytes: &[u8],
     existing_perms: Option<&fs::Permissions>,
 ) -> DomainResult<()> {
@@ -1143,16 +1149,17 @@ fn write_and_replace_atomically(
 
     // On Unix `rename(2)` atomically replaces `dest` with `tmp_path`'s preserved mode.
     // On Windows, `ReplaceFileW` atomically replaces an existing `dest` while preserving its
-    // original NTFS ACL/DACL/owner; for brand-new files `fs::rename` publishes atomically.
+    // original NTFS ACL/DACL/owner on BOTH the updated file and its `.dotools.bak` backup.
     #[cfg(windows)]
     let replace_res = if dest_existed {
-        replace_existing_file_preserving_acl(&tmp_path, dest)
+        replace_existing_file_preserving_acl(&tmp_path, dest, windows_backup)
     } else {
+        let _ = windows_backup;
         fs::rename(&tmp_path, dest)
     };
     #[cfg(not(windows))]
     let replace_res = {
-        let _ = dest_existed;
+        let _ = (dest_existed, windows_backup);
         fs::rename(&tmp_path, dest)
     };
 
@@ -1173,8 +1180,7 @@ fn write_and_replace_atomically(
 /// Atomically writes `updated_bytes` to `target`:
 /// 1. Validates parent/target/backup are free of symlinks/reparse points.
 /// 2. Preserves existing file permissions (Unix mode or Windows NTFS ACL via `ReplaceFileW`).
-/// 3. If `target` existed (even 0 bytes), atomically writes original bytes to `.dotools.bak`
-///    via a unique temp file + atomic replacement (never following a backup symlink).
+/// 3. If `target` existed (even 0 bytes), writes `.dotools.bak` preserving the original ACL/mode.
 /// 4. Atomically replaces `target` via a unique temp file + `sync_all` + atomic replacement.
 fn write_config_atomically(
     target: &Path,
@@ -1215,17 +1221,52 @@ fn write_config_atomically(
         ));
     }
 
-    let backup_path = if existed {
-        let bak = backup_path_for(target);
-        let bak_existed = reject_symlink_or_reparse(&bak)?.is_some();
-        write_and_replace_atomically(&bak, bak_existed, original_bytes, existing_perms.as_ref())?;
-        Some(bak)
-    } else {
-        None
-    };
+    #[cfg(windows)]
+    {
+        let _ = original_bytes;
+        let backup_path = if existed {
+            let bak = backup_path_for(target);
+            reject_symlink_or_reparse(&bak)?;
+            Some(bak)
+        } else {
+            None
+        };
+        write_and_replace_atomically(
+            target,
+            existed,
+            backup_path.as_deref(),
+            updated_bytes,
+            existing_perms.as_ref(),
+        )?;
+        Ok(backup_path)
+    }
 
-    write_and_replace_atomically(target, existed, updated_bytes, existing_perms.as_ref())?;
-    Ok(backup_path)
+    #[cfg(not(windows))]
+    {
+        let backup_path = if existed {
+            let bak = backup_path_for(target);
+            let bak_existed = reject_symlink_or_reparse(&bak)?.is_some();
+            write_and_replace_atomically(
+                &bak,
+                bak_existed,
+                None,
+                original_bytes,
+                existing_perms.as_ref(),
+            )?;
+            Some(bak)
+        } else {
+            None
+        };
+
+        write_and_replace_atomically(
+            target,
+            existed,
+            None,
+            updated_bytes,
+            existing_perms.as_ref(),
+        )?;
+        Ok(backup_path)
+    }
 }
 
 #[cfg(test)]
@@ -1539,7 +1580,7 @@ mod tests {
             PathBuf::from("/opt/my-codex/config.toml")
         );
 
-        // Existing HTTP `url` entry in Codex config must fail closed rather than mixing `url` + `command`
+        // Existing HTTP `url` or non-stdio `type` in Codex config must fail closed
         let err = upsert_codex_toml(
             "[mcp_servers.dotools]\nurl = \"https://example.invalid/mcp\"\n",
             Path::new("/opt/dotools"),
@@ -1548,7 +1589,15 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::ValidationFailed);
 
-        // Existing HTTP `url` entry in JSON config must also fail closed
+        let err_type = upsert_codex_toml(
+            "[mcp_servers.dotools]\ntype = \"http\"\n",
+            Path::new("/opt/dotools"),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err_type.code, ErrorCode::ValidationFailed);
+
+        // Existing HTTP `url` or non-string `type` in JSON config must also fail closed
         let err_json = upsert_json_config(
             McpClientTarget::ClaudeCode,
             r#"{"mcpServers":{"dotools":{"type":"http","url":"https://example.invalid/mcp"}}}"#,
@@ -1559,13 +1608,32 @@ mod tests {
         .unwrap_err();
         assert_eq!(err_json.code, ErrorCode::ValidationFailed);
 
-        // Relative custom_data_dir must be resolved to an absolute path in generated args
-        let args = build_mcp_args(McpClientTarget::Codex, Some(Path::new("rel-profile")));
+        let err_json_num_type = upsert_json_config(
+            McpClientTarget::Cursor,
+            r#"{"mcpServers":{"dotools":{"type":123}}}"#,
+            true,
+            Path::new("/opt/dotools"),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err_json_num_type.code, ErrorCode::ValidationFailed);
+
+        // Relative custom_data_dir must be resolved to a clean absolute path without `/./`
+        let args = build_mcp_args(McpClientTarget::Codex, Some(Path::new("./rel-profile")));
         assert_eq!(args[0], "--data-dir");
         assert!(
-            Path::new(&args[1]).is_absolute(),
-            "generated --data-dir must be absolute: {}",
+            Path::new(&args[1]).is_absolute() && !args[1].contains("/./"),
+            "generated --data-dir must be normalized absolute: {}",
             args[1]
         );
+
+        // Lock key must stay identical before and after parent directory creation
+        let root = std::env::temp_dir().join(format!("dotools-lockkey-{}", Uuid::new_v4()));
+        let nested = root.join("sub").join("mcp.json");
+        let before = canonical_lock_key(&nested);
+        fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        let after = canonical_lock_key(&nested);
+        assert_eq!(before, after);
+        let _ = fs::remove_dir_all(&root);
     }
 }

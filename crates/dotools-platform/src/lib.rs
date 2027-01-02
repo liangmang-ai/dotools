@@ -43,23 +43,59 @@ pub fn default_data_dir() -> PathBuf {
     unconfigured_default_data_dir()
 }
 
-/// If `active_data_dir` points to a non-default profile (via `--data-dir` or `DOTOOLS_DATA_DIR`),
-/// returns its resolved absolute path so generated MCP configs bind to that exact profile.
-pub fn resolve_custom_profile_data_dir(active_data_dir: &Path) -> Option<PathBuf> {
-    let abs_active = absolutize_path(active_data_dir);
-    let abs_default = absolutize_path(&unconfigured_default_data_dir());
-    (abs_active != abs_default).then_some(abs_active)
-}
-
-fn absolutize_path(path: &Path) -> PathBuf {
-    let joined = if path.is_absolute() {
+/// Normalizes `path` into a stable absolute path by resolving relative paths against the current
+/// working directory, collapsing `.` / `..`, canonicalizing the deepest existing ancestor, and
+/// re-appending any not-yet-created suffix components.
+pub fn normalize_path_absolute(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let abs = if path.is_absolute() {
         path.to_path_buf()
     } else if let Ok(cwd) = std::env::current_dir() {
         cwd.join(path)
     } else {
         path.to_path_buf()
     };
-    std::fs::canonicalize(&joined).unwrap_or(joined)
+
+    let mut clean = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                clean.pop();
+            }
+            other => clean.push(other.as_os_str()),
+        }
+    }
+
+    let mut existing = clean.as_path();
+    let mut suffix: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut base = loop {
+        match std::fs::canonicalize(existing) {
+            Ok(canon) => break canon,
+            Err(_) => {
+                if let Some(name) = existing.file_name() {
+                    suffix.push(name);
+                    if let Some(parent) = existing.parent() {
+                        existing = parent;
+                        continue;
+                    }
+                }
+                break existing.to_path_buf();
+            }
+        }
+    };
+    for part in suffix.into_iter().rev() {
+        base.push(part);
+    }
+    base
+}
+
+/// If `active_data_dir` points to a non-default profile (via `--data-dir` or `DOTOOLS_DATA_DIR`),
+/// returns its resolved absolute path so generated MCP configs bind to that exact profile.
+pub fn resolve_custom_profile_data_dir(active_data_dir: &Path) -> Option<PathBuf> {
+    let abs_active = normalize_path_absolute(active_data_dir);
+    let abs_default = normalize_path_absolute(&unconfigured_default_data_dir());
+    (abs_active != abs_default).then_some(abs_active)
 }
 
 /// Platform action abstraction injected into `dotools-plugin` / `dotools-core` for testability.

@@ -43,9 +43,11 @@ pub struct LauncherWindow {
     mcp_guard: McpWriteGuardStatus,
     mcp_refresh_epoch: u64,
     mcp_guard_epoch: u64,
-    mcp_grant_epochs: HashMap<String, u64>,
+    mcp_guard_in_flight: usize,
+    mcp_grant_mutation_epoch: u64,
+    mcp_grant_in_flight: usize,
+    mcp_field_epochs: HashMap<(String, ClientGrantField), u64>,
     mcp_busy_targets: HashSet<McpClientTarget>,
-    mcp_busy_grant_clients: HashSet<String>,
     diagnostics: Option<DiagnosticReport>,
 }
 
@@ -88,9 +90,11 @@ impl LauncherWindow {
             mcp_guard,
             mcp_refresh_epoch: 0,
             mcp_guard_epoch: 0,
-            mcp_grant_epochs: HashMap::new(),
+            mcp_guard_in_flight: 0,
+            mcp_grant_mutation_epoch: 0,
+            mcp_grant_in_flight: 0,
+            mcp_field_epochs: HashMap::new(),
             mcp_busy_targets: HashSet::new(),
-            mcp_busy_grant_clients: HashSet::new(),
             diagnostics: None,
         };
         this.refresh_search("");
@@ -282,13 +286,18 @@ impl LauncherWindow {
     }
 
     /// Non-blocking MCP client detection + per-client privacy grants refresh.
-    /// Uses independent epochs for refresh, global guard, and per-client grants so stale
-    /// refreshes never clobber newer mutations and independent mutations never drop each other.
+    /// Uses independent epochs and in-flight mutation counters so a refresh started before or
+    /// during any pending mutation can never clobber the mutation's newer state.
     fn refresh_mcp_state_async(&mut self, cx: &mut Context<Self>) {
         self.mcp_refresh_epoch = self.mcp_refresh_epoch.wrapping_add(1);
         let req_refresh_epoch = self.mcp_refresh_epoch;
         let req_guard_epoch = self.mcp_guard_epoch;
-        self.mcp_guard = self.service.mcp_write_guard();
+        let req_grant_mutation_epoch = self.mcp_grant_mutation_epoch;
+        let guard_was_idle = self.mcp_guard_in_flight == 0;
+        let grants_were_idle = self.mcp_grant_in_flight == 0;
+        if guard_was_idle {
+            self.mcp_guard = self.service.mcp_write_guard();
+        }
         let svc = self.service.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio.spawn_blocking(move || {
@@ -303,7 +312,10 @@ impl LauncherWindow {
                     if this.mcp_refresh_epoch != req_refresh_epoch {
                         return;
                     }
-                    if this.mcp_guard_epoch == req_guard_epoch {
+                    if guard_was_idle
+                        && this.mcp_guard_in_flight == 0
+                        && this.mcp_guard_epoch == req_guard_epoch
+                    {
                         this.mcp_guard = guard;
                     }
                     match clients {
@@ -313,11 +325,16 @@ impl LauncherWindow {
                                 Some(format!("检测 AI 客户端失败: {}", e.message));
                         }
                     }
-                    match grants {
-                        Ok(list) => this.mcp_grants = list,
-                        Err(e) => {
-                            this.state.status_message =
-                                Some(format!("读取 MCP 权限失败: {}", e.message));
+                    if grants_were_idle
+                        && this.mcp_grant_in_flight == 0
+                        && this.mcp_grant_mutation_epoch == req_grant_mutation_epoch
+                    {
+                        match grants {
+                            Ok(list) => this.mcp_grants = list,
+                            Err(e) => {
+                                this.state.status_message =
+                                    Some(format!("读取 MCP 权限失败: {}", e.message));
+                            }
                         }
                     }
                     cx.notify();
@@ -328,6 +345,9 @@ impl LauncherWindow {
     }
 
     fn toggle_mcp_read_only(&mut self, cx: &mut Context<Self>) {
+        if self.mcp_guard_in_flight > 0 {
+            return;
+        }
         let current = self.service.mcp_write_guard();
         if current.enforced_by_env {
             self.state.status_message = Some(
@@ -338,7 +358,7 @@ impl LauncherWindow {
             return;
         }
         let next = !current.read_only;
-        self.mcp_refresh_epoch = self.mcp_refresh_epoch.wrapping_add(1);
+        self.mcp_guard_in_flight += 1;
         self.mcp_guard_epoch = self.mcp_guard_epoch.wrapping_add(1);
         let req_guard_epoch = self.mcp_guard_epoch;
         let svc = self.service.clone();
@@ -350,6 +370,7 @@ impl LauncherWindow {
         cx.spawn(async move |this, cx| {
             if let Ok(result) = rx.await {
                 let _ = this.update(cx, |this, cx| {
+                    this.mcp_guard_in_flight = this.mcp_guard_in_flight.saturating_sub(1);
                     if this.mcp_guard_epoch != req_guard_epoch {
                         return;
                     }
@@ -494,16 +515,14 @@ impl LauncherWindow {
         next_enabled: bool,
         cx: &mut Context<Self>,
     ) {
-        if !self.mcp_busy_grant_clients.insert(client_id.clone()) {
-            return;
-        }
-        self.mcp_refresh_epoch = self.mcp_refresh_epoch.wrapping_add(1);
-        let client_epoch = self
-            .mcp_grant_epochs
-            .entry(client_id.clone())
+        self.mcp_grant_in_flight += 1;
+        self.mcp_grant_mutation_epoch = self.mcp_grant_mutation_epoch.wrapping_add(1);
+        let key = (client_id.clone(), field);
+        let req_field_epoch = *self
+            .mcp_field_epochs
+            .entry(key.clone())
             .and_modify(|e| *e = e.wrapping_add(1))
             .or_insert(1);
-        let req_client_epoch = *client_epoch;
 
         let svc = self.service.clone();
         let cid_for_worker = client_id.clone();
@@ -515,18 +534,21 @@ impl LauncherWindow {
         cx.spawn(async move |this, cx| {
             if let Ok(result) = rx.await {
                 let _ = this.update(cx, |this, cx| {
-                    this.mcp_busy_grant_clients.remove(&client_id);
-                    if this.mcp_grant_epochs.get(&client_id).copied() != Some(req_client_epoch) {
+                    this.mcp_grant_in_flight = this.mcp_grant_in_flight.saturating_sub(1);
+                    this.mcp_grant_mutation_epoch = this.mcp_grant_mutation_epoch.wrapping_add(1);
+                    if this.mcp_field_epochs.get(&key).copied() != Some(req_field_epoch) {
                         return;
                     }
                     match result {
-                        Ok(updated) => {
+                        Ok(_updated) => {
+                            // Update ONLY the mutated field on the cached row so concurrent
+                            // toggles of sibling fields on the same client never clobber each other.
                             if let Some(slot) = this
                                 .mcp_grants
                                 .iter_mut()
                                 .find(|g| g.client_id == client_id)
                             {
-                                *slot = updated;
+                                field.set(slot, next_enabled);
                             }
                             this.state.status_message = Some(format!(
                                 "已{} `{client_id}` 的{}权限",

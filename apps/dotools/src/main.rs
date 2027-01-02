@@ -3,8 +3,9 @@ use dotools_core::{AppService, ipc::serve_local_ipc};
 use dotools_mcp::{AutoWakeConfig, HostClient, run_stdio_server};
 use dotools_platform::{
     McpClientTarget, SingleInstanceLock, default_data_dir, detect_all_clients,
-    install_client_config, render_snippet, resolve_custom_profile_data_dir, resolve_dotools_binary,
-    transport::LocalIpcListener, uninstall_client_config,
+    install_client_config, normalize_path_absolute, render_snippet,
+    resolve_custom_profile_data_dir, resolve_dotools_binary, transport::LocalIpcListener,
+    uninstall_client_config,
 };
 use dotools_protocol::IpcCommand;
 use std::path::{Path, PathBuf};
@@ -121,9 +122,10 @@ fn init_stderr_logging() {
 }
 
 fn resolve_data_dir(cli_dir: Option<PathBuf>) -> PathBuf {
-    cli_dir
+    let raw = cli_dir
         .or_else(|| std::env::var_os("DOTOOLS_DATA_DIR").map(PathBuf::from))
-        .unwrap_or_else(default_data_dir)
+        .unwrap_or_else(default_data_dir);
+    normalize_path_absolute(&raw)
 }
 
 fn build_auto_wake(enabled: bool, headless: bool, data_dir: &Path) -> AutoWakeConfig {

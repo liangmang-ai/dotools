@@ -41,7 +41,7 @@ pub struct McpWriteGuardStatus {
 }
 
 /// Individual privacy grant fields toggleable atomically from the native host UI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ClientGrantField {
     HistoryRead,
     ClipboardRead,
