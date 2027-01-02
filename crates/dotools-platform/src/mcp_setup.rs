@@ -1500,13 +1500,13 @@ mod tests {
         // Dotted key input must update in place without duplicate table errors
         fs::write(&cfg, "mcp_servers.dotools.command = \"old\"\n").unwrap();
         let bin = Path::new("/opt/dotools");
-        let custom_dir = Path::new("/tmp/custom-profile");
+        let custom_dir = dir.join("custom-profile");
         let out = install_client_config_at_path_with_root(
             McpClientTarget::Codex,
             &cfg,
             Some(&dir),
             bin,
-            Some(custom_dir),
+            Some(&custom_dir),
             false,
         )
         .unwrap();
@@ -1518,8 +1518,18 @@ mod tests {
             dotools.get("command").and_then(Item::as_str),
             Some("/opt/dotools")
         );
-        assert!(content.contains("--data-dir"));
-        assert!(content.contains("/tmp/custom-profile"));
+        let args_arr: Vec<&str> = dotools
+            .get("args")
+            .and_then(Item::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        let expected_profile = crate::normalize_path_absolute(&custom_dir)
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(args_arr[0], "--data-dir");
+        assert_eq!(args_arr[1], expected_profile);
 
         // Orphan env subtable alone (without command) must NOT be reported as Configured
         fs::write(&cfg, "[mcp_servers.dotools.env]\nFOO = \"bar\"\n").unwrap();
