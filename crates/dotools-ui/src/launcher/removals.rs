@@ -17,11 +17,11 @@ pub(super) enum Removal {
 
 pub(super) fn failure(action: &str, error: DomainError) -> String {
     let reason = match error.code {
-        ErrorCode::RevisionConflict => "记录已被更新，请核对新版本后重试",
-        ErrorCode::NotFound => "记录已不存在，已刷新列表",
-        _ => &error.message,
+        ErrorCode::RevisionConflict => crate::messages::changed_record(),
+        ErrorCode::NotFound => crate::messages::removed_record(),
+        _ => crate::labels::error(&error),
     };
-    format!("{action}失败 · {reason}")
+    crate::messages::removal_failed(action, reason)
 }
 
 impl LauncherWindow {
@@ -38,20 +38,21 @@ impl LauncherWindow {
             Removal::UnpinnedClipboard => {
                 let result = self.service.clear_unpinned_clipboard_ui();
                 self.refresh_clipboard(cx);
-                result.map(|n| format!("已清空 {n} 条非置顶剪贴板记录"))
+                result.map(crate::messages::cleared)
             }
             Removal::Clipboard { id, .. } => {
                 let result = self.service.delete_clipboard_entry_ui(&id);
                 self.refresh_clipboard(cx);
-                result.map(|_| "已删除所选剪贴板记录".into())
+                result.map(|_| crate::messages::deleted_clipboard().into())
             }
             Removal::Reminder { id, revision, .. } => {
                 let result = self.service.delete_reminder_ui(&id, revision);
                 self.refresh_reminders_async(cx);
-                result.map(|_| "已取消提醒".into())
+                result.map(|_| crate::messages::canceled_reminder().into())
             }
         };
-        self.state.status_message = Some(message.unwrap_or_else(|error| failure("移除", error)));
+        self.state.status_message =
+            Some(message.unwrap_or_else(|error| failure(crate::messages::remove(), error)));
         cx.notify();
     }
 
@@ -62,16 +63,16 @@ impl LauncherWindow {
     ) -> impl IntoElement {
         let (warning, confirm) = match target {
             Removal::UnpinnedClipboard => (
-                "清空全部未置顶的剪贴板记录？包括当前筛选范围以外的记录，无法撤销。".to_owned(),
-                "确认清空",
+                crate::messages::clear_warning().to_owned(),
+                crate::messages::confirm_clear(),
             ),
             Removal::Clipboard { preview, .. } => (
-                format!("删除这条剪贴板记录？此操作无法撤销。\n{preview}"),
-                "确认删除",
+                crate::messages::delete_warning(preview),
+                crate::messages::confirm_delete(),
             ),
             Removal::Reminder { title, .. } => (
-                format!("取消这条提醒？后续将不再通知。\n{title}"),
-                "确认取消提醒",
+                crate::messages::cancel_warning(title),
+                crate::messages::confirm_cancel(),
             ),
         };
         div()
@@ -97,7 +98,7 @@ impl LauncherWindow {
                     .flex_shrink_0()
                     .child(controls::button(
                         "removal-cancel",
-                        "返回",
+                        crate::messages::back(),
                         cx,
                         |this, cx| {
                             this.pending_removal = None;

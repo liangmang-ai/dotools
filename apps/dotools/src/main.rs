@@ -268,6 +268,9 @@ fn main() -> ExitCode {
     }
     init_stderr_logging();
     let cli = parsed.unwrap_or_else(|err| err.exit());
+    if cli.command.is_none() {
+        dotools_ui::startup::initialize(None);
+    }
     let data_dir = resolve_data_dir(cli.data_dir);
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -278,7 +281,7 @@ fn main() -> ExitCode {
         Err(e) => {
             return startup_failure(
                 cli.command.is_none() && !cli.headless && !cli.hidden,
-                format!("无法启动异步运行时：{e}"),
+                dotools_ui::startup::runtime(e),
             );
         }
     };
@@ -426,7 +429,7 @@ fn main() -> ExitCode {
 fn startup_failure(show_dialog: bool, details: String) -> ExitCode {
     eprintln!("{details}");
     if show_dialog {
-        dotools_platform::show_startup_error(&details);
+        dotools_platform::show_startup_error(dotools_ui::startup::title(), &details);
     }
     ExitCode::FAILURE
 }
@@ -447,34 +450,31 @@ fn run_host(
         Ok(None) if interactive => {
             return match rt.block_on(dotools_core::ipc::request_running_launcher(&data_dir)) {
                 Ok(()) => ExitCode::SUCCESS,
-                Err(e) => failure(format!("无法打开已运行的 DoTools 窗口：{e}")),
+                Err(e) => failure(dotools_ui::startup::reopen(e)),
             };
         }
         Ok(None) => return failure("DoTools host is already running".into()),
         Err(e) => {
-            return failure(format!(
-                "无法锁定数据目录 {}，请检查访问权限。{e}",
-                data_dir.display()
-            ));
+            return failure(dotools_ui::startup::lock(&data_dir, e));
         }
     };
 
     let service: Arc<AppService> = match AppService::open_default(&data_dir, safe_mode) {
         Ok(svc) => svc,
         Err(e) => {
-            return failure(format!(
-                "无法初始化 DoTools 数据目录 {}。{e}",
-                data_dir.display()
-            ));
+            return failure(dotools_ui::startup::profile(&data_dir, e));
         }
     };
 
+    if !headless {
+        dotools_ui::startup::initialize(Some(&service));
+    }
     let launcher_requests = (!headless).then(|| service.subscribe_launcher_requests());
 
     // Bind local IPC listener BEFORE starting background workers so failed bind exits cleanly.
     let listener = match rt.block_on(LocalIpcListener::bind_for_startup(&data_dir)) {
         Ok(l) => l,
-        Err(e) => return failure(format!("无法启动本地 IPC 服务。{e}")),
+        Err(e) => return failure(dotools_ui::startup::ipc(e)),
     };
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -542,7 +542,7 @@ fn run_host(
             requests,
             finish,
             move |error| {
-                let _ = startup_failure(interactive, format!("无法启动 DoTools 窗口。{error}"));
+                let _ = startup_failure(interactive, dotools_ui::startup::window(error));
             },
         ) {
             Ok(()) => ExitCode::SUCCESS,

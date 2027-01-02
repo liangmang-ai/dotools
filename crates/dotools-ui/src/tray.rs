@@ -40,12 +40,12 @@ fn parse_key(input: &str) -> Result<HotKey, &'static str> {
     let key = input
         .trim()
         .parse::<HotKey>()
-        .map_err(|_| "格式无效，请输入如 Ctrl+Shift+K 的组合键")?;
+        .map_err(|_| crate::messages::invalid_key())?;
     if !key
         .mods
         .intersects(Modifiers::ALT | Modifiers::CONTROL | Modifiers::META)
     {
-        return Err("请包含 Ctrl、Alt 或 Cmd 等修饰键");
+        return Err(crate::messages::missing_modifier());
     }
     Ok(key)
 }
@@ -85,7 +85,7 @@ pub struct HostShellHandles {
     pub(crate) toggle_hotkey_id: Arc<AtomicU32>,
     pub _tray_icon: Option<TrayIcon>,
     pub menu_ids: Option<TrayMenuIds>,
-    open_item: Option<MenuItem>,
+    items: Option<[MenuItem; 3]>,
 }
 
 impl HostShellHandles {
@@ -100,7 +100,7 @@ impl HostShellHandles {
         if let Some((icon, ids, open)) = build_tray_icon(&shell.open_label()) {
             shell._tray_icon = Some(icon);
             shell.menu_ids = Some(ids);
-            shell.open_item = Some(open);
+            shell.items = Some(open);
         }
         shell
     }
@@ -121,7 +121,7 @@ impl HostShellHandles {
             toggle_hotkey_id: Arc::new(AtomicU32::new(active.map_or(0, |k| k.id()))),
             _tray_icon: None,
             menu_ids: None,
-            open_item: None,
+            items: None,
         }
     }
 
@@ -131,8 +131,8 @@ impl HostShellHandles {
 
     pub(crate) fn open_label(&self) -> String {
         match self.active_name() {
-            Some(name) => format!("打开 DoTools ({name})"),
-            None => "打开 DoTools（热键未注册）".into(),
+            Some(name) => crate::messages::open(name),
+            None => crate::messages::open_no_key().into(),
         }
     }
 
@@ -140,8 +140,17 @@ impl HostShellHandles {
         self.active = active;
         self.toggle_hotkey_id
             .store(active.map_or(0, |k| k.id()), Ordering::Release);
-        if let Some(item) = &self.open_item {
-            item.set_text(self.open_label());
+        self.refresh_labels();
+    }
+
+    pub(crate) fn refresh_labels(&self) {
+        if let Some([open, settings, quit]) = &self.items {
+            open.set_text(self.open_label());
+            settings.set_text(crate::messages::settings());
+            quit.set_text(crate::messages::quit());
+        }
+        if let Some(tray) = &self._tray_icon {
+            let _ = tray.set_tooltip(Some(crate::messages::tray_name()));
         }
     }
 
@@ -155,35 +164,35 @@ impl HostShellHandles {
         let mgr = self
             .registrar
             .as_ref()
-            .ok_or("系统热键服务不可用，请通过托盘打开")?;
+            .ok_or(crate::messages::no_registrar())?;
         if self.active == Some(key) {
             return Ok(key_name(key));
         }
         if !mgr.register(key) {
-            return Err("热键被占用或不可用，请换一个组合键");
+            return Err(crate::messages::conflict_key());
         }
         if let Some(old) = self.active
             && !mgr.unregister(old)
         {
             mgr.unregister(key);
-            return Err("原热键释放失败，请重试");
+            return Err(crate::messages::release_key());
         }
         if !save(&key.to_string()) {
             mgr.unregister(key);
             let restored = self.active.filter(|old| mgr.register(*old));
             self.publish(restored);
-            return Err("热键设置保存失败，请重试");
+            return Err(crate::messages::save_key_error());
         }
         self.publish(Some(key));
         Ok(key_name(key))
     }
 }
 
-fn build_tray_icon(open_label: &str) -> Option<(TrayIcon, TrayMenuIds, MenuItem)> {
+fn build_tray_icon(open_label: &str) -> Option<(TrayIcon, TrayMenuIds, [MenuItem; 3])> {
     let menu = Menu::new();
     let open = MenuItem::new(open_label, true, None);
-    let settings = MenuItem::new("设置", true, None);
-    let quit = MenuItem::new("退出 DoTools", true, None);
+    let settings = MenuItem::new(crate::messages::settings(), true, None);
+    let quit = MenuItem::new(crate::messages::quit(), true, None);
     let sep = PredefinedMenuItem::separator();
 
     if menu.append_items(&[&open, &settings, &sep, &quit]).is_err() {
@@ -201,12 +210,12 @@ fn build_tray_icon(open_label: &str) -> Option<(TrayIcon, TrayMenuIds, MenuItem)
     };
 
     match TrayIconBuilder::new()
-        .with_tooltip("DoTools — Local AI Launcher")
+        .with_tooltip(crate::messages::tray_name())
         .with_icon(icon)
         .with_menu(Box::new(menu))
         .build()
     {
-        Ok(tray) => Some((tray, ids, open)),
+        Ok(tray) => Some((tray, ids, [open, settings, quit])),
         Err(e) => {
             tracing::warn!("system tray icon unavailable: {e}");
             None

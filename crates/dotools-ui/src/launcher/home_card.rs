@@ -51,9 +51,9 @@ fn card_description(path: &str, stale: bool) -> String {
     if !stale {
         path
     } else if path.is_empty() {
-        "已失效".into()
+        crate::messages::stale().into()
     } else {
-        format!("已失效 · {path}")
+        crate::messages::stale_file(path)
     }
 }
 

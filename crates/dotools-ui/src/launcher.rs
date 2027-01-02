@@ -32,7 +32,7 @@ mod mcp_tests;
 
 const MAX_VISIBLE_SEARCH_ITEMS: usize = 9;
 const CLIPBOARD_PAGE_SIZE: usize = 30;
-const SEARCH_HINT: &str = "搜索应用、文件、快捷指令...";
+
 const HOTKEY_NOTIFICATION_TAG: &str = "hotkey-conflict";
 
 #[cfg(all(test, debug_assertions))]
@@ -116,7 +116,8 @@ pub struct LauncherWindow {
     login_prompt: bool,
     diagnostics: Option<DiagnosticReport>,
     file_index_roots: Vec<(std::path::PathBuf, usize, bool)>,
-    recent_runs: Vec<String>,
+    recent_runs: Vec<dotools_protocol::OperationRecord>,
+    language: crate::i18n::Language,
     audit_entries: Vec<String>,
 }
 
@@ -127,7 +128,9 @@ impl LauncherWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search_input = cx.new(|input_cx| SearchInputView::new(SEARCH_HINT, input_cx));
+        let language = crate::i18n::saved(&service);
+        let search_input =
+            cx.new(|input_cx| SearchInputView::new(crate::messages::search_hint(), input_cx));
         // Subscribe asynchronously via GPUI EventEmitter instead of synchronous parent re-entry
         let input_sub = cx.subscribe(&search_input, |this, _input, ev: &InputChanged, cx| {
             this.on_query_updated(&ev.0, cx);
@@ -244,11 +247,12 @@ impl LauncherWindow {
             status_expanded: false,
             _plugin_watcher: plugin_watcher,
             _index_watcher: index_watcher,
-            login_state: LoginState::Unavailable("登录项不可用"),
+            login_state: LoginState::Unavailable(crate::messages::login_unavailable()),
             login_prompt: false,
             diagnostics: None,
             file_index_roots: Vec::new(),
             recent_runs: Vec::new(),
+            language,
             audit_entries: Vec::new(),
         };
         this.refresh_search(cx);
@@ -257,11 +261,11 @@ impl LauncherWindow {
             .is_some_and(|shell| shell.0.active_name().is_none())
         {
             this.switch_view(LauncherView::Settings, cx);
-            this.state.status_message = Some("热键不可用，请在设置中更换组合键".into());
+            this.state.status_message = Some(crate::messages::hotkey_unavailable().into());
             cx.show_system_notification(gpui::SystemNotification {
                 tag: HOTKEY_NOTIFICATION_TAG.into(),
-                title: "DoTools · 启动热键未注册".into(),
-                body: "组合键可能被占用。点击通知或通过托盘打开设置更换。".into(),
+                title: crate::messages::key_notification().into(),
+                body: crate::messages::key_help().into(),
                 actions: Vec::new(),
             });
         }
@@ -620,7 +624,7 @@ impl LauncherWindow {
                 .is_some_and(|item| !item.pinned && !AppService::can_pin_item(item.kind))
             {
                 self.state.actions_panel_open = false;
-                self.state.status_message = Some("即时结果可按回车复制，无法置顶".into());
+                self.state.status_message = Some(crate::messages::instant_copy().into());
             } else {
                 self.item_action = Default::default();
                 self.state.locked_item_id = self.state.selected_item().map(|item| item.id.clone());
@@ -734,22 +738,22 @@ impl Render for LauncherWindow {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .child(format!("AI 已添加「{}」", record.name)),
+                            .child(crate::messages::added_by_ai(&record.name)),
                     )
                     .child(
                         div()
                             .id("undo-shortcut")
                             .role(gpui::Role::Button)
-                            .aria_label("撤销并停用快捷指令")
+                            .aria_label(crate::messages::undo_and_disable())
                             .debug_selector(|| "undo-shortcut".into())
                             .cursor_pointer()
-                            .child("撤销（停用）")
+                            .child(crate::messages::undo())
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.state.status_message =
                                     Some(match view.service.undo_auto_shortcut_ui(&id, revision) {
-                                        Ok(()) => "已停用指令".into(),
+                                        Ok(()) => crate::messages::shortcut_disabled().into(),
                                         Err(error) => {
-                                            format!("撤销失败，{}", labels::error(&error))
+                                            crate::messages::undo_error(labels::error(&error))
                                         }
                                     });
                                 view.new_shortcut = view.service.take_new_shortcut_ui();
@@ -763,9 +767,9 @@ impl Render for LauncherWindow {
                         div()
                             .id("dismiss-shortcut")
                             .role(gpui::Role::Button)
-                            .aria_label("知道了")
+                            .aria_label(crate::messages::dismiss())
                             .cursor_pointer()
-                            .child("知道了")
+                            .child(crate::messages::dismiss())
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.new_shortcut = view.service.take_new_shortcut_ui();
                                 cx.notify();
@@ -823,7 +827,7 @@ impl Render for LauncherWindow {
                                 .text_xs()
                                 .text_color(rgb(self.theme.secondary))
                                 .child(if self.pending_removal.is_some() {
-                                    "Ctrl+回车 确认 · Esc 返回".into()
+                                    crate::messages::confirm_keys().into()
                                 } else {
                                     labels::footer(self.state.view)
                                 }),

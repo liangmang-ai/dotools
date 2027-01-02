@@ -192,7 +192,7 @@ impl LauncherWindow {
     /// Always permits unpinning legacy pinned items, while rejecting new pins of dynamic items (#95).
     pub(super) fn toggle_pin_item(&mut self, item: SearchItem, cx: &mut Context<Self>) {
         if !item.pinned && !is_pinnable_item(&item) {
-            self.state.status_message = Some("即时结果可按回车复制，无法固定".into());
+            self.state.status_message = Some(crate::messages::cannot_pin().into());
             cx.notify();
             return;
         }
@@ -219,14 +219,14 @@ impl LauncherWindow {
                         this.refresh_search(cx);
                         this.state.actions_panel_open = false;
                         this.state.status_message = Some(if next_pinned {
-                            format!("已固定到首页: {title}")
+                            crate::messages::pinned_home(title)
                         } else {
-                            format!("已取消固定: {title}")
+                            crate::messages::unpinned(title)
                         });
                     }
                     Err(e) => {
                         this.state.status_message =
-                            Some(format!("固定操作失败: {}", labels::error(&e)));
+                            Some(crate::messages::pin_error(labels::error(&e)));
                     }
                 }
                 cx.notify();
@@ -265,7 +265,7 @@ impl LauncherWindow {
                     && this.view_generation == req_gen
                 {
                     this.state.status_message =
-                        Some(format!("保存主题设置失败: {}", labels::error(&e)));
+                        Some(crate::messages::theme_error(labels::error(&e)));
                     cx.notify();
                 }
             });
@@ -422,7 +422,7 @@ impl LauncherWindow {
         let menu_btn = div()
             .id("nav-menu-toggle")
             .role(gpui::Role::Button)
-            .aria_label("功能菜单与设置")
+            .aria_label(crate::messages::nav_menu())
             .debug_selector(|| "nav-menu-toggle".into())
             .flex_shrink_0()
             .flex()
@@ -500,7 +500,7 @@ impl LauncherWindow {
         div()
             .id("launcher-tabs")
             .role(gpui::Role::TabList)
-            .aria_label("功能页签")
+            .aria_label(crate::messages::tabs())
             .flex()
             .flex_shrink_0()
             .items_center()
@@ -519,25 +519,25 @@ impl LauncherWindow {
                     .gap(px(4.0))
                     .child(tab(
                         "tab-search",
-                        "搜索".into(),
+                        crate::messages::search().into(),
                         LauncherView::Search,
                         self.state.view == LauncherView::Search,
                     ))
                     .child(tab(
                         "tab-clipboard",
-                        "剪贴板".into(),
+                        crate::messages::clipboard().into(),
                         LauncherView::Clipboard,
                         self.state.view == LauncherView::Clipboard,
                     ))
                     .child(tab(
                         "tab-reminders",
-                        "提醒".into(),
+                        crate::messages::reminders().into(),
                         LauncherView::Reminders,
                         self.state.view == LauncherView::Reminders,
                     ))
                     .child(tab(
                         "tab-shortcut",
-                        "快捷指令".into(),
+                        crate::messages::shortcuts().into(),
                         LauncherView::QuickShortcutForm,
                         matches!(
                             self.state.view,
@@ -546,7 +546,7 @@ impl LauncherWindow {
                     ))
                     .child(tab(
                         "tab-settings",
-                        "设置".into(),
+                        crate::messages::settings().into(),
                         LauncherView::Settings,
                         self.state.view == LauncherView::Settings,
                     )),
@@ -563,7 +563,7 @@ impl LauncherWindow {
             let mut scroll = div()
                 .id("home-scroll")
                 .role(gpui::Role::ListBox)
-                .aria_label("启动器首页")
+                .aria_label(crate::messages::home())
                 .debug_selector(|| "home-scroll".into())
                 .track_scroll(&self.home_scroll)
                 .flex()
@@ -587,7 +587,7 @@ impl LauncherWindow {
                         .px(px(4.0))
                         .text_xs()
                         .text_color(rgb(self.theme.secondary))
-                        .child("最近使用"),
+                        .child(crate::messages::recent()),
                 );
 
                 // Direct scroll children 1..=recent_rows: each 8-column row is addressable by `scroll_to_item`
@@ -621,7 +621,7 @@ impl LauncherWindow {
                             div()
                                 .text_xs()
                                 .text_color(rgb(self.theme.secondary))
-                                .child("已固定"),
+                                .child(crate::messages::pinned()),
                         )
                         .child(
                             div()
@@ -650,9 +650,9 @@ impl LauncherWindow {
 
             if !has_recent && !has_pinned {
                 let hint = if self.queries.pending {
-                    "正在加载首页…"
+                    crate::messages::loading_home()
                 } else {
-                    "打开过的应用会出现在这里"
+                    crate::messages::empty_recent()
                 };
                 scroll = scroll.child(
                     div()
@@ -668,7 +668,7 @@ impl LauncherWindow {
             let mut scroll = div()
                 .id("search-scroll")
                 .role(gpui::Role::ListBox)
-                .aria_label("搜索结果")
+                .aria_label(crate::messages::results())
                 .debug_selector(|| "search-scroll".into())
                 .track_scroll(&self.search_scroll)
                 .flex()
@@ -687,9 +687,9 @@ impl LauncherWindow {
                         .text_sm()
                         .text_color(rgb(self.theme.secondary))
                         .child(if self.queries.pending {
-                            "正在搜索…"
+                            crate::messages::searching()
                         } else {
-                            "暂无匹配结果"
+                            crate::messages::no_matches()
                         }),
                 );
             } else {
@@ -761,7 +761,11 @@ impl LauncherWindow {
                             .role(gpui::Role::ListBoxOption)
                             .aria_label(format!(
                                 "{}{} · {badge}",
-                                if item.pinned { "已固定 " } else { "" },
+                                if item.pinned {
+                                    crate::messages::pinned_prefix()
+                                } else {
+                                    ""
+                                },
                                 single_line(&item.title)
                             ))
                             .aria_description(subtitle)
@@ -846,7 +850,7 @@ impl LauncherWindow {
                             .truncate()
                             .text_xs()
                             .text_color(rgb(self.theme.accent))
-                            .child(format!("操作面板 · {}", single_line(&selected.title))),
+                            .child(crate::messages::actions(single_line(&selected.title))),
                     )
                     .child(self.item_actions(&selected, false, cx))
             });
@@ -977,9 +981,9 @@ impl LauncherWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let pin_label = if item.pinned {
-            "取消固定"
+            crate::messages::unpin()
         } else {
-            "固定到「已固定」"
+            crate::messages::pin()
         };
         let action = |name: &'static str, label: &'static str, kind: ItemAction| {
             let item = item.clone();
@@ -1017,9 +1021,13 @@ impl LauncherWindow {
                     .text_color(rgb(crate::theme::ON_BUTTON)),
             )
             .child(
-                action("act-rm-hist", "移出最近使用", ItemAction::RemoveRecent)
-                    .bg(rgb(crate::theme::DANGER_BUTTON))
-                    .text_color(rgb(crate::theme::DANGER_TEXT)),
+                action(
+                    "act-rm-hist",
+                    crate::messages::remove_recent(),
+                    ItemAction::RemoveRecent,
+                )
+                .bg(rgb(crate::theme::DANGER_BUTTON))
+                .text_color(rgb(crate::theme::DANGER_TEXT)),
             )
     }
 

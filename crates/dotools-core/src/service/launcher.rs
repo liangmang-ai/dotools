@@ -8,6 +8,7 @@ use dotools_protocol::{
 
 const HOTKEY_SETTING: &str = "launcher.hotkey";
 const LOGIN_PROMPT_DISMISSED: &str = "launcher.dismissed-login-prompt";
+const LANGUAGE_SETTING: &str = "launcher.language";
 const THEME_MODE_SETTING: &str = "launcher.theme-mode";
 
 fn synthesize_home_item(
@@ -66,6 +67,22 @@ impl AppService {
     /// Returns the local cache directory path under the profile data root.
     pub fn cache_dir_ui(&self) -> std::path::PathBuf {
         self.storage.paths().root.join("cache")
+    }
+
+    /// Returns the saved locale or None before the first language change.
+    pub fn launcher_language_ui(&self) -> DomainResult<Option<String>> {
+        self.storage.get_host_setting(LANGUAGE_SETTING)
+    }
+
+    /// Save a supported language preference for subsequent desktop launches.
+    pub fn set_launcher_language_ui(&self, mode: &str) -> DomainResult<()> {
+        if !matches!(mode, "system" | "zh-CN" | "en-US") {
+            return Err(dotools_protocol::DomainError::new(
+                dotools_protocol::ErrorCode::ValidationFailed,
+                "unsupported launcher language",
+            ));
+        }
+        self.storage.set_host_setting(LANGUAGE_SETTING, mode)
     }
 
     /// Reads the saved launcher theme mode preference (`"system"`, `"light"`, or `"dark"`).

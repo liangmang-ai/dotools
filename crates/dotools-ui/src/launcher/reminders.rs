@@ -73,7 +73,7 @@ impl LauncherWindow {
                                 && this.view_generation == req_gen
                             {
                                 this.state.status_message =
-                                    Some(format!("读取提醒失败: {}", labels::error(&e)));
+                                    Some(crate::messages::reminders_error(labels::error(&e)));
                             }
                         }
                     }
@@ -94,7 +94,7 @@ impl LauncherWindow {
         let submitted = self.tab_inputs.get(&LauncherView::Reminders).cloned();
         let raw = submitted.as_deref().unwrap_or_default().trim().to_owned();
         let title = if raw.is_empty() {
-            "站起来喝水休息".to_string()
+            crate::messages::break_title().to_string()
         } else {
             raw
         };
@@ -116,7 +116,7 @@ impl LauncherWindow {
                     Ok(Ok(def)) => {
                         if show_status {
                             this.state.status_message =
-                                Some(format!("已创建 10 分钟后提醒: {}", def.title));
+                                Some(crate::messages::quick_created(def.title));
                         }
                         // Only clear the submitted draft, never a newly typed title.
                         if this.tab_inputs.get(&LauncherView::Reminders) == submitted.as_ref() {
@@ -133,12 +133,13 @@ impl LauncherWindow {
                     Ok(Err(e)) => {
                         if show_status {
                             this.state.status_message =
-                                Some(format!("创建提醒失败: {}", labels::error(&e)));
+                                Some(crate::messages::reminder_error(labels::error(&e)));
                         }
                     }
                     Err(_) => {
                         if show_status {
-                            this.state.status_message = Some("创建提醒任务已中断".into());
+                            this.state.status_message =
+                                Some(crate::messages::reminder_interrupted().into());
                         }
                     }
                 }
@@ -177,19 +178,18 @@ impl LauncherWindow {
                 .p(px(8.0))
                 .rounded(px(8.0))
                 .bg(rgb(self.theme.panel))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(self.theme.secondary))
-                        .child(format!(
-                            "共 {} 项提醒 · 系统通知权限 {}",
-                            self.reminder_page.items.len(),
-                            labels::notification_permission(self.reminder_page.perm)
-                        )),
-                )
-                .child(controls::button("rem-refresh", "刷新", cx, |this, cx| {
-                    this.refresh_reminders_async(cx)
-                })),
+                .child(div().text_xs().text_color(rgb(self.theme.secondary)).child(
+                    crate::messages::reminder_count(
+                        self.reminder_page.items.len(),
+                        labels::notification_permission(self.reminder_page.perm),
+                    ),
+                ))
+                .child(controls::button(
+                    "rem-refresh",
+                    crate::messages::refresh(),
+                    cx,
+                    |this, cx| this.refresh_reminders_async(cx),
+                )),
         );
         container = container.child(
             div()
@@ -204,7 +204,7 @@ impl LauncherWindow {
                 )
                 .child(controls::button(
                     "rem-new",
-                    "指定时间或周期",
+                    crate::messages::schedule(),
                     cx,
                     |this, cx| this.open_reminder_editor(None, cx),
                 ))
@@ -212,7 +212,7 @@ impl LauncherWindow {
                     div()
                         .id("rem-quick-add")
                         .role(gpui::Role::Button)
-                        .aria_label("创建 10 分钟后的提醒")
+                        .aria_label(crate::messages::quick_reminder_time())
                         .debug_selector(|| "rem-quick-add".into())
                         .px(px(10.0))
                         .py(px(4.0))
@@ -227,7 +227,7 @@ impl LauncherWindow {
                                 this.create_quick_reminder(cx);
                             }
                         }))
-                        .child("+ 10分钟后提醒"),
+                        .child(crate::messages::quick_reminder()),
                 ),
         );
 
@@ -238,7 +238,7 @@ impl LauncherWindow {
                     .flex_shrink_0()
                     .text_xs()
                     .text_color(rgb(self.theme.warning))
-                    .child("通知已关闭。请在系统设置 → 通知 → DoTools 中允许通知，然后刷新。"),
+                    .child(crate::messages::enable_notifications()),
             );
         }
 
@@ -257,17 +257,17 @@ impl LauncherWindow {
                             .flex_1()
                             .text_xs()
                             .text_color(rgb(self.theme.primary))
-                            .child("提醒需要 DoTools 在后台运行。是否在登录时自动启动？"),
+                            .child(crate::messages::login_hint()),
                     )
                     .child(controls::button(
                         "login-enable",
-                        "开启登录启动",
+                        crate::messages::enable_login(),
                         cx,
                         |this, cx| this.set_login_item(true, cx),
                     ))
                     .child(controls::button(
                         "login-later",
-                        "暂不开启",
+                        crate::messages::later(),
                         cx,
                         Self::dismiss_login_prompt,
                     )),
@@ -280,12 +280,12 @@ impl LauncherWindow {
                     .p(px(16.0))
                     .text_sm()
                     .text_color(rgb(self.theme.secondary))
-                    .child("暂无活跃提醒。输入标题按回车可创建 10 分钟后提醒。"),
+                    .child(crate::messages::no_reminders()),
             );
         } else {
             let mut list = controls::scroll("reminder-scroll")
                 .role(gpui::Role::List)
-                .aria_label("提醒列表")
+                .aria_label(crate::messages::reminder_list())
                 .track_scroll(&self.navigation.reminders);
             for (idx, rem) in self.reminder_page.items.iter().enumerate() {
                 let rid = rem.id.clone();
@@ -337,7 +337,7 @@ impl LauncherWindow {
                         .when(rem.status == ReminderDefinitionStatus::Enabled, |row| {
                             row.child(controls::button(
                                 format!("reminder-edit-{idx}"),
-                                "编辑",
+                                crate::messages::edit(),
                                 cx,
                                 move |this, cx| this.open_reminder_editor(Some(&edit), cx),
                             ))
@@ -347,7 +347,7 @@ impl LauncherWindow {
                                 div()
                                     .id(("rem-del", idx))
                                     .role(gpui::Role::Button)
-                                    .aria_label(format!("取消提醒 {}", rem.title))
+                                    .aria_label(crate::messages::cancel_item(&rem.title))
                                     .flex_shrink_0()
                                     .debug_selector(|| format!("reminder-delete-{idx}"))
                                     .px(px(8.0))
@@ -367,7 +367,7 @@ impl LauncherWindow {
                                             cx,
                                         );
                                     }))
-                                    .child("取消"),
+                                    .child(crate::messages::cancel()),
                             )
                         }),
                 );

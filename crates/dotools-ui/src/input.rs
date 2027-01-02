@@ -36,7 +36,7 @@ impl SearchInputView {
         Self {
             buffer: ImeBuffer::default(),
             focus_handle: cx.focus_handle(),
-            accessible_label: "搜索",
+            accessible_label: crate::messages::search(),
             accessible_role: gpui::Role::SearchInput,
             placeholder: placeholder.into(),
             selector: "launcher-input".into(),

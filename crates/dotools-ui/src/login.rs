@@ -30,14 +30,14 @@ fn windows_command(program: &str, profile: Option<&str>) -> Result<String, &'sta
         format!("\"{value}{}\"", "\\".repeat(trailing))
     };
     if program.contains('"') || profile.is_some_and(|p| p.contains('"')) {
-        return Err("登录项路径无效");
+        return Err(crate::messages::login_path());
     }
     let mut command = format!("{} --hidden", quote(program));
     if let Some(profile) = profile {
         command.push_str(&format!(" --data-dir {}", quote(profile)));
     }
     if command.encode_utf16().count() > 260 {
-        return Err("登录项命令过长，请将 DoTools 移到较短路径");
+        return Err(crate::messages::command_too_long());
     }
     Ok(command)
 }
@@ -53,8 +53,6 @@ mod windows {
 
     const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const NAME: &str = "DoTools";
-    const READ_ERROR: &str = "无法读取当前用户的登录项";
-    const WRITE_ERROR: &str = "无法更改当前用户的登录项";
 
     // Only offer to take over entries matching our portable launch command.
     // A foreign command under the same Run value name must remain untouched.
@@ -77,13 +75,16 @@ mod windows {
 
     impl NativeLoginItem {
         fn command(&self) -> Result<String, &'static str> {
-            let binary = std::env::current_exe().map_err(|_| "无法定位 DoTools")?;
+            let binary = std::env::current_exe().map_err(|_| crate::messages::locate_error())?;
             let profile = self
                 .profile
                 .as_ref()
-                .map(|p| p.to_str().ok_or("数据目录路径无效"))
+                .map(|p| p.to_str().ok_or(crate::messages::profile_error()))
                 .transpose()?;
-            windows_command(binary.to_str().ok_or("程序路径无效")?, profile)
+            windows_command(
+                binary.to_str().ok_or(crate::messages::binary_error())?,
+                profile,
+            )
         }
 
         fn registered(&self, run: &str) -> Result<LoginState, &'static str> {
@@ -93,9 +94,9 @@ mod windows {
             match current {
                 Ok(value) if self.command().as_ref() == Ok(&value) => Ok(LoginState::Registered),
                 Ok(value) if is_portable_command(&value) => Ok(LoginState::Previous(value)),
-                Ok(_) => Err("登录项包含无法识别的命令，已保留原设置"),
+                Ok(_) => Err(crate::messages::invalid_login()),
                 Err(e) if e.kind() == ErrorKind::NotFound => Ok(LoginState::Disabled),
-                Err(_) => Err(READ_ERROR),
+                Err(_) => Err(crate::messages::read_login()),
             }
         }
     }
@@ -119,7 +120,7 @@ mod windows {
         ) -> Result<(), &'static str> {
             let current = self.registered(run)?;
             if &current != expected {
-                return Err("登录项已变化，请确认后重试");
+                return Err(crate::messages::login_changed());
             }
             if matches!(
                 (current, enabled),
@@ -131,14 +132,15 @@ mod windows {
             if enabled {
                 let (key, _) = user
                     .create_subkey_with_flags(run, KEY_SET_VALUE)
-                    .map_err(|_| WRITE_ERROR)?;
+                    .map_err(|_| crate::messages::write_login())?;
                 key.set_value(NAME, &self.command()?)
-                    .map_err(|_| WRITE_ERROR)?;
+                    .map_err(|_| crate::messages::write_login())?;
             } else {
                 let key = user
                     .open_subkey_with_flags(run, KEY_SET_VALUE)
-                    .map_err(|_| WRITE_ERROR)?;
-                key.delete_value(NAME).map_err(|_| WRITE_ERROR)?;
+                    .map_err(|_| crate::messages::write_login())?;
+                key.delete_value(NAME)
+                    .map_err(|_| crate::messages::write_login())?;
             }
             Ok(())
         }
@@ -200,13 +202,13 @@ mod macos {
     impl NativeLoginItem {
         fn check_bundle(&self) -> Result<(), &'static str> {
             if !objc2::available!(macos = 13.0) {
-                return Err("登录启动需要 macOS 13 或更高版本");
+                return Err(crate::messages::login_version());
             }
             if self.profile.is_some() {
-                return Err("macOS 登录项仅支持默认数据目录");
+                return Err(crate::messages::login_profile());
             }
             if !std::env::current_exe().is_ok_and(|p| p.ends_with("Contents/MacOS/dotools")) {
-                return Err("请使用已签名的 DoTools.app 设置登录启动");
+                return Err(crate::messages::login_sign());
             }
             Ok(())
         }
@@ -223,7 +225,7 @@ mod macos {
                 SMAppServiceStatus::Enabled => LoginState::Registered,
                 SMAppServiceStatus::NotRegistered => LoginState::Disabled,
                 SMAppServiceStatus::RequiresApproval => LoginState::RequiresApproval,
-                _ => LoginState::Unavailable("请检查 DoTools.app 的位置和签名"),
+                _ => LoginState::Unavailable(crate::messages::check_bundle()),
             }
         }
 
@@ -236,11 +238,11 @@ mod macos {
                 if enabled {
                     service
                         .registerAndReturnError()
-                        .map_err(|_| "无法登记登录项，请检查应用签名和系统设置")
+                        .map_err(|_| crate::messages::register_error())
                 } else {
                     service
                         .unregisterAndReturnError()
-                        .map_err(|_| "无法取消登录项，请检查系统设置")
+                        .map_err(|_| crate::messages::unregister_error())
                 }
             }
         }
@@ -251,10 +253,10 @@ mod macos {
 impl LoginItem for NativeLoginItem {
     fn state(&self) -> LoginState {
         let _ = &self.profile;
-        LoginState::Unavailable("此系统暂不支持登录启动")
+        LoginState::Unavailable(crate::messages::login_unsupported())
     }
     fn set_enabled(&self, _: bool, _: &LoginState) -> Result<(), &'static str> {
-        Err("此系统暂不支持登录启动")
+        Err(crate::messages::login_unsupported())
     }
 }
 
