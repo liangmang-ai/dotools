@@ -4,6 +4,8 @@ pub mod ipc;
 pub mod mcp_setup;
 pub mod notifications;
 pub mod search;
+mod startup;
+pub use startup::show_startup_error;
 #[cfg(target_os = "windows")]
 mod windows;
 
@@ -192,6 +194,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dotools-lock-test-{}", Uuid::new_v4()));
         let lock1 = SingleInstanceLock::try_acquire(&dir).expect("first lock succeeds");
         assert!(SingleInstanceLock::try_acquire(&dir).is_err());
+        assert!(
+            SingleInstanceLock::try_acquire_or_running(&dir)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            matches!(SingleInstanceLock::try_acquire_or_running(lock1.lock_path()),
+            Err(error) if error.code == dotools_protocol::ErrorCode::StorageError)
+        );
         drop(lock1);
         let lock2 = SingleInstanceLock::try_acquire(&dir).expect("re-acquire after drop");
         drop(lock2);

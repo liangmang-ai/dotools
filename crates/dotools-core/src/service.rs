@@ -105,6 +105,7 @@ pub struct AppService {
     clipboard_capture: Mutex<clipboard::Capture>,
     pub(crate) ipc_online: AtomicBool,
     mcp_read_only: AtomicBool,
+    launcher_requests: watch::Sender<()>,
     active_cancellations: Mutex<HashMap<String, watch::Sender<bool>>>,
     plugin_logs: Mutex<HashMap<String, Vec<String>>>,
     hotkey_registered: RwLock<bool>,
@@ -112,6 +113,20 @@ pub struct AppService {
 }
 
 impl AppService {
+    /// Subscribe before binding IPC so requests during GUI startup are retained.
+    pub fn subscribe_launcher_requests(&self) -> watch::Receiver<()> {
+        self.launcher_requests.subscribe()
+    }
+
+    pub fn request_launcher(&self) -> DomainResult<()> {
+        self.launcher_requests.send(()).map_err(|_| {
+            DomainError::new(
+                ErrorCode::PlatformUnsupported,
+                "DoTools 正以无界面模式运行。请先退出无界面宿主，再打开桌面版。",
+            )
+        })
+    }
+
     pub fn open_default(data_root: impl AsRef<Path>, safe_mode: bool) -> DomainResult<Arc<Self>> {
         let storage = Storage::open(data_root)?;
         Self::with_backends(
@@ -191,6 +206,7 @@ impl AppService {
             clipboard_capture: Mutex::new(capture),
             ipc_online: AtomicBool::new(false),
             mcp_read_only: AtomicBool::new(persisted_read_only),
+            launcher_requests: watch::channel(()).0,
             active_cancellations: Mutex::new(HashMap::new()),
             plugin_logs: Mutex::new(HashMap::new()),
             hotkey_registered: RwLock::new(false),

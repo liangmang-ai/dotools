@@ -43,6 +43,12 @@ fn releasing_host_lock_does_not_wait_for_inherited_descriptors() {
 
 impl SingleInstanceLock {
     pub fn try_acquire(data_root: &Path) -> DomainResult<Self> {
+        Self::try_acquire_or_running(data_root)?
+            .ok_or_else(|| DomainError::new(ErrorCode::Internal, "DoTools host is already running"))
+    }
+
+    /// Only lock contention returns None. I/O failures must be reported as such.
+    pub fn try_acquire_or_running(data_root: &Path) -> DomainResult<Option<Self>> {
         let run_dir = data_root.join("run");
         fs::create_dir_all(&run_dir).map_err(|e| {
             DomainError::new(
@@ -84,12 +90,16 @@ impl SingleInstanceLock {
                 )
             })?;
 
-        file.try_lock().map_err(|e| {
-            DomainError::new(
-                ErrorCode::Internal,
-                format!("failed acquiring host single-instance lock: {e}"),
-            )
-        })?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(fs::TryLockError::Error(error)) => {
+                return Err(DomainError::new(
+                    ErrorCode::StorageError,
+                    format!("failed acquiring host single-instance lock: {error}"),
+                ));
+            }
+        }
 
         file.set_len(0).map_err(|e| {
             DomainError::new(
@@ -110,10 +120,10 @@ impl SingleInstanceLock {
             )
         })?;
 
-        Ok(Self {
+        Ok(Some(Self {
             lock_path,
             _file: file,
-        })
+        }))
     }
 
     pub fn lock_path(&self) -> &Path {

@@ -195,6 +195,42 @@ async fn write_frame(
     .map_err(|_| DomainError::new(ErrorCode::Timeout, "IPC write timed out"))?
 }
 
+/// The first process can hold the lock while it is still opening the database.
+pub async fn request_running_launcher(root: &std::path::Path) -> DomainResult<()> {
+    timeout(Duration::from_secs(4), async {
+        let mut stream = loop {
+            match dotools_platform::transport::connect_local_ipc(root).await {
+                Ok(stream) => break stream,
+                Err(error) if error.code == ErrorCode::HostNotRunning => {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        let request = JsonRpcRequest::show_launcher("reopen");
+        dotools_platform::write_jsonrpc_request(&mut stream, &request).await?;
+        match dotools_platform::read_jsonrpc_response(&mut BufReader::new(stream)).await? {
+            JsonRpcResponse::Ok { id, result, .. }
+                if id == request.id && matches!(*result, IpcResult::LauncherRequested) =>
+            {
+                Ok(())
+            }
+            JsonRpcResponse::Err { id, error, .. } if id == request.id => Err(error.data),
+            _ => Err(DomainError::new(
+                ErrorCode::ProtocolMismatch,
+                "DoTools 未确认唤窗请求。请重启已运行的 DoTools。",
+            )),
+        }
+    })
+    .await
+    .map_err(|_| {
+        DomainError::new(
+            ErrorCode::Timeout,
+            "DoTools 已在运行，但唤窗请求超时。请从托盘打开或重启 DoTools。",
+        )
+    })?
+}
+
 async fn handle_connection(
     host: Arc<Host>,
     stream: impl AsyncRead + AsyncWrite + Unpin,
@@ -207,6 +243,22 @@ async fn handle_connection(
         return Ok(());
     };
     let id = first.id.clone();
+    // A local OS-verified peer may raise the launcher. This one-shot request
+    // neither creates a client record nor opens a command session.
+    if let IpcParams::ShowLauncher { pid } = &first.params {
+        let response = if peer.peer_pid.is_some_and(|actual| actual != *pid) {
+            JsonRpcResponse::err(
+                id,
+                DomainError::new(ErrorCode::PermissionDenied, "launcher PID mismatch"),
+            )
+        } else {
+            match host.service.request_launcher() {
+                Ok(()) => JsonRpcResponse::ok(id, IpcResult::LauncherRequested),
+                Err(error) => JsonRpcResponse::err(id, error),
+            }
+        };
+        return write_frame(&mut w, response).await;
+    }
     let (hello, label) = match identify(&peer, first, host.service.safe_mode) {
         Ok(hello) => hello,
         Err(e) => return write_frame(&mut w, JsonRpcResponse::err(id, e)).await,
@@ -867,6 +919,28 @@ mod tests {
         .unwrap();
         supervisor.abort();
         assert!(supervisor.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn native_reopen_distinguishes_headless_from_running_gui() {
+        let f = Fixture::new();
+        let mut request = JsonRpcRequest::show_launcher("reopen");
+        request.params = IpcParams::ShowLauncher { pid: 24 };
+        let error = exchange(&mut f.connect(), request).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        let service = &f.0.service;
+        let root = &service.storage.paths().root;
+        let listener = LocalIpcListener::bind(root).unwrap();
+        let server = tokio::spawn(serve_local_ipc(service.clone(), listener));
+        let error = request_running_launcher(root).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::PlatformUnsupported);
+        let mut show = service.subscribe_launcher_requests();
+        request_running_launcher(root).await.unwrap();
+        assert!(show.has_changed().unwrap());
+        show.borrow_and_update();
+        assert!(service.storage.list_mcp_clients().unwrap().is_empty());
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 
     #[tokio::test]

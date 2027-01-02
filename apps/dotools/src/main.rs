@@ -236,8 +236,10 @@ fn main() -> ExitCode {
     {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("failed to start async runtime: {e}");
-            return ExitCode::FAILURE;
+            return startup_failure(
+                cli.command.is_none() && !cli.headless && !cli.hidden,
+                format!("无法启动异步运行时：{e}"),
+            );
         }
     };
 
@@ -354,6 +356,14 @@ fn main() -> ExitCode {
     }
 }
 
+fn startup_failure(show_dialog: bool, details: String) -> ExitCode {
+    eprintln!("{details}");
+    if show_dialog {
+        dotools_platform::show_startup_error(&details);
+    }
+    ExitCode::FAILURE
+}
+
 fn run_host(
     rt: tokio::runtime::Runtime,
     data_dir: PathBuf,
@@ -363,29 +373,41 @@ fn run_host(
     index_dirs: Option<Vec<PathBuf>>,
     exit_on_stdin_close: bool,
 ) -> ExitCode {
-    let _instance_lock = match SingleInstanceLock::try_acquire(&data_dir) {
-        Ok(lock) => lock,
+    let interactive = !headless && !start_hidden;
+    let failure = |details| startup_failure(interactive, details);
+    let _instance_lock = match SingleInstanceLock::try_acquire_or_running(&data_dir) {
+        Ok(Some(lock)) => lock,
+        Ok(None) if interactive => {
+            return match rt.block_on(dotools_core::ipc::request_running_launcher(&data_dir)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => failure(format!("无法打开已运行的 DoTools 窗口：{e}")),
+            };
+        }
+        Ok(None) => return failure("DoTools host is already running".into()),
         Err(e) => {
-            eprintln!("DoTools host already running or lock failed: {e}");
-            return ExitCode::FAILURE;
+            return failure(format!(
+                "无法锁定数据目录 {}，请检查访问权限。{e}",
+                data_dir.display()
+            ));
         }
     };
 
     let service: Arc<AppService> = match AppService::open_default(&data_dir, safe_mode) {
         Ok(svc) => svc,
         Err(e) => {
-            eprintln!("Failed to initialize DoTools host: {e}");
-            return ExitCode::FAILURE;
+            return failure(format!(
+                "无法初始化 DoTools 数据目录 {}。{e}",
+                data_dir.display()
+            ));
         }
     };
+
+    let launcher_requests = (!headless).then(|| service.subscribe_launcher_requests());
 
     // P1-09: Bind local IPC listener BEFORE starting background workers so failed bind exits cleanly.
     let listener = match rt.block_on(async { LocalIpcListener::bind(&data_dir) }) {
         Ok(l) => l,
-        Err(e) => {
-            eprintln!("Failed to bind local IPC listener: {e}");
-            return ExitCode::FAILURE;
-        }
+        Err(e) => return failure(format!("无法启动本地 IPC 服务。{e}")),
     };
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -429,7 +451,13 @@ fn run_host(
         })
     };
 
-    let exit_code = if headless {
+    let exit_code = if let Some(requests) = launcher_requests {
+        let handle = rt.handle().clone();
+        match dotools_ui::run_gui(service, handle, start_hidden, requests) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => failure(format!("无法启动 DoTools 窗口。{e}")),
+        }
+    } else {
         tracing::info!(
             "DoTools headless host running (data_dir={})",
             data_dir.display()
@@ -438,15 +466,6 @@ fn run_host(
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("headless shutdown signal failed: {error}");
-                ExitCode::FAILURE
-            }
-        }
-    } else {
-        let handle = rt.handle().clone();
-        match dotools_ui::run_gui(service, handle, start_hidden) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("GPUI launcher exited with error: {e}");
                 ExitCode::FAILURE
             }
         }
