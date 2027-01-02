@@ -302,8 +302,16 @@ fn changing_language_refreshes_login_errors_and_long_footer_messages(cx: &mut Te
     );
     assert!(footer.right() <= px(720.) && footer.bottom() <= px(480.));
     click(cx, "tab-settings");
+    let previous = launcher.update(cx, |view, _| {
+        view.reminder_page
+            .info
+            .insert("a".into(), "Tomorrow".into());
+        view.reminder_page.refresh
+    });
     click(cx, "language-zh");
     launcher.read_with(cx, |view, _| {
+        assert!(view.reminder_page.info.is_empty());
+        assert_ne!(previous, view.reminder_page.refresh);
         assert_eq!(view.login_state, LoginState::Unavailable("登录项不可用"));
     });
 }

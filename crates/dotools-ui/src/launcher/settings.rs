@@ -315,6 +315,10 @@ impl LauncherWindow {
         } else {
             self.language = mode;
             i18n::apply(mode);
+            // Descriptions are localized before delivery from the reminder task.
+            // Drop both cached values and replies pending in the previous locale.
+            self.reminder_page.info.clear();
+            self.reminder_page.refresh = self.reminder_page.refresh.wrapping_add(1);
             // Login errors are localized by the platform when querying the state.
             self.login_state = cx
                 .try_global::<crate::LoginGlobal>()
