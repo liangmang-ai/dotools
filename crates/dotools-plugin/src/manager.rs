@@ -164,9 +164,7 @@ impl PluginManager {
         }
 
         let _guard = writer()?;
-        if let Some(existing) = self.store.get_plugin(&manifest.id)? {
-            return Err(DomainError::revision_conflict(0, existing.active_revision));
-        }
+        let base = self.creation_base(&manifest.id)?;
         let conflicts = self.plugin_conflicts(&manifest)?;
         if !conflicts.is_empty() {
             return Err(DomainError::new(
@@ -177,7 +175,7 @@ impl PluginManager {
         let (record, _) = self.store.activate_plugin(&ActivationPlan {
             approved_permissions: manifest.permissions.clone(),
             manifest,
-            expected_revision: Some(0),
+            expected_revision: Some(base.map_or(0, |record| record.active_revision)),
             origin: PluginOrigin::UserManual,
             status: PluginStatus::Active,
             actor_client_id: "host_ui".into(),
@@ -315,10 +313,22 @@ impl PluginManager {
         Ok(bindings.conflicts(m))
     }
 
-    fn unclaimed(&self, id: &str) -> DomainResult<()> {
+    fn creation_base(&self, id: &str) -> DomainResult<Option<PluginRecord>> {
         if let Some(current) = self.store.get_plugin(id)? {
             protect(&current)?;
+            if current.status == PluginStatus::Deleted {
+                return Ok(Some(current));
+            }
             return Err(DomainError::revision_conflict(0, current.active_revision));
+        }
+        Ok(None)
+    }
+
+    fn unclaimed(&self, id: &str) -> DomainResult<()> {
+        if self.creation_base(id)?.is_some() {
+            return Err(invalid(
+                "deleted ID: use create_plugin without as_draft to request recreation",
+            ));
         }
         Ok(())
     }
@@ -407,8 +417,8 @@ impl PluginManager {
         self.write(ctx, ("create_plugin", json, as_draft), |intent| {
             let m = parse_candidate(json)?;
             self.apps.validate(&m)?;
-            self.unclaimed(&m.id)?;
             if as_draft {
+                self.unclaimed(&m.id)?;
                 let (manifest_json, content_hash) = canonical_manifest_json_and_hash(&m)?;
                 let now = Utc::now();
                 let draft = DraftRecord {
@@ -431,11 +441,12 @@ impl PluginManager {
                 self.store.save_draft(&draft)?;
                 return Ok(IpcPayload::DraftCreated { draft });
             }
+            let base = self.creation_base(&m.id)?;
             self.submit(
                 intent,
                 m,
                 ApprovalAction::CreatePlugin,
-                None,
+                base.as_ref(),
                 PluginStatus::Active,
                 None,
             )
@@ -911,7 +922,12 @@ impl PluginManager {
         };
         let valid = match a.action {
             ApprovalAction::CreatePlugin => {
-                draft.is_none() && a.base_revision.is_none() && change.after == PluginStatus::Active
+                draft.is_none()
+                    && change.after == PluginStatus::Active
+                    && base.as_ref().map_or_else(
+                        || a.base_revision.is_none(),
+                        |record| record.status == PluginStatus::Deleted,
+                    )
             }
             ApprovalAction::CommitDraft => {
                 draft.is_some() && a.base_revision.is_none() && change.after == PluginStatus::Active
@@ -950,7 +966,11 @@ impl PluginManager {
         } else {
             self.store.activate_plugin(&ActivationPlan {
                 manifest: m,
-                origin: base.as_ref().map_or(PluginOrigin::AiCreated, |r| r.origin),
+                origin: if a.action == ApprovalAction::CreatePlugin {
+                    PluginOrigin::AiCreated
+                } else {
+                    base.as_ref().map_or(PluginOrigin::AiCreated, |r| r.origin)
+                },
                 status: change.after,
                 approved_permissions: a.requested_permissions.clone(),
                 expected_revision: Some(a.base_revision.unwrap_or(0)),
