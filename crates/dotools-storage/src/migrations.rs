@@ -3,7 +3,9 @@ use chrono::Utc;
 use dotools_protocol::{DomainError, DomainResult, ErrorCode};
 use rusqlite::Connection;
 
-pub const LATEST_DB_VERSION: i64 = 2;
+// Append only. Release versions start at 1 and cannot have gaps.
+const MIGRATIONS: &[(i64, &str)] = &[(1, MIGRATION_V1), (2, MIGRATION_V2)];
+pub const LATEST_DB_VERSION: i64 = MIGRATIONS.len() as i64;
 
 const MIGRATION_V2: &str = r#"
 CREATE TABLE IF NOT EXISTS host_settings (
@@ -13,188 +15,7 @@ CREATE TABLE IF NOT EXISTS host_settings (
 );
 "#;
 
-const MIGRATION_V1: &str = r#"
-CREATE TABLE IF NOT EXISTS schema_migrations (
-    version INTEGER PRIMARY KEY,
-    applied_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS plugins (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    runtime TEXT NOT NULL,
-    origin TEXT NOT NULL,
-    status TEXT NOT NULL,
-    locked INTEGER NOT NULL DEFAULT 0,
-    active_revision INTEGER NOT NULL,
-    latest_revision INTEGER NOT NULL,
-    content_hash TEXT NOT NULL,
-    approved_permissions_json TEXT NOT NULL,
-    created_by_client TEXT,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS plugin_revisions (
-    plugin_id TEXT NOT NULL,
-    revision INTEGER NOT NULL,
-    content_hash TEXT NOT NULL,
-    snapshot_path TEXT NOT NULL,
-    manifest_json TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    PRIMARY KEY (plugin_id, revision)
-);
-
-CREATE TABLE IF NOT EXISTS plugin_drafts (
-    draft_id TEXT PRIMARY KEY,
-    plugin_id TEXT NOT NULL,
-    status TEXT NOT NULL,
-    origin TEXT NOT NULL,
-    locked INTEGER NOT NULL DEFAULT 0,
-    base_revision INTEGER,
-    draft_revision INTEGER NOT NULL,
-    client_id TEXT NOT NULL,
-    content_hash TEXT NOT NULL,
-    manifest_json TEXT NOT NULL,
-    user_taken_over INTEGER NOT NULL DEFAULT 0,
-    expires_at TEXT NOT NULL,
-    revoked_at TEXT,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS approvals (
-    operation_id TEXT PRIMARY KEY,
-    plugin_id TEXT NOT NULL,
-    client_id TEXT NOT NULL,
-    action TEXT NOT NULL,
-    action_summary TEXT NOT NULL,
-    base_revision INTEGER,
-    target_revision INTEGER NOT NULL,
-    candidate_snapshot_path TEXT,
-    content_hash TEXT NOT NULL,
-    requested_permissions_json TEXT NOT NULL,
-    diff_summary TEXT NOT NULL,
-    status TEXT NOT NULL,
-    expires_at TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    decided_at TEXT
-);
-
-CREATE TABLE IF NOT EXISTS operations (
-    operation_id TEXT PRIMARY KEY,
-    client_id TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    status TEXT NOT NULL,
-    summary TEXT,
-    result_json TEXT,
-    error_json TEXT,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS idempotency_records (
-    client_id TEXT NOT NULL,
-    idempotency_key TEXT NOT NULL,
-    request_hash TEXT NOT NULL,
-    response_json TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    PRIMARY KEY (client_id, idempotency_key)
-);
-
-CREATE TABLE IF NOT EXISTS audit_logs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    actor_client_id TEXT NOT NULL,
-    action TEXT NOT NULL,
-    target_id TEXT,
-    detail_json TEXT NOT NULL,
-    created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS history_entries (
-    item_id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    title TEXT NOT NULL,
-    subtitle TEXT,
-    target_json TEXT NOT NULL,
-    use_count INTEGER NOT NULL DEFAULT 1,
-    last_used_at TEXT NOT NULL,
-    stale INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS pinned_items (
-    item_id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    title TEXT NOT NULL,
-    subtitle TEXT,
-    target_json TEXT NOT NULL,
-    sort_order INTEGER NOT NULL,
-    pinned_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS clipboard_items (
-    id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    content_hash TEXT NOT NULL UNIQUE,
-    text_content TEXT,
-    image_rel_path TEXT,
-    size_bytes INTEGER NOT NULL,
-    source_app TEXT,
-    pinned INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL,
-    last_used_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS reminders (
-    id TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
-    body TEXT,
-    schedule_json TEXT NOT NULL,
-    status TEXT NOT NULL,
-    missed_policy TEXT NOT NULL,
-    on_click_action_json TEXT,
-    revision INTEGER NOT NULL,
-    created_by_client TEXT,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS reminder_occurrences (
-    occurrence_id TEXT PRIMARY KEY,
-    reminder_id TEXT NOT NULL,
-    definition_revision INTEGER NOT NULL,
-    scheduled_for TEXT NOT NULL,
-    status TEXT NOT NULL,
-    permission_status TEXT NOT NULL,
-    os_notification_id TEXT,
-    error_message TEXT,
-    updated_at TEXT NOT NULL,
-    FOREIGN KEY (reminder_id) REFERENCES reminders(id) ON DELETE CASCADE
-);
-
-CREATE TABLE IF NOT EXISTS mcp_clients (
-    client_id TEXT PRIMARY KEY,
-    grants_json TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS target_bindings (
-    target_key TEXT PRIMARY KEY,
-    plugin_id TEXT NOT NULL,
-    target_id TEXT NOT NULL,
-    binding_json TEXT NOT NULL,
-    verified_at TEXT,
-    updated_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_history_last_used ON history_entries(last_used_at DESC);
-CREATE INDEX IF NOT EXISTS idx_clipboard_last_used ON clipboard_items(pinned DESC, last_used_at DESC);
-CREATE INDEX IF NOT EXISTS idx_occurrences_scheduled ON reminder_occurrences(status, scheduled_for ASC);
-CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_operations_client ON operations(client_id, status, updated_at DESC);
-"#;
+const MIGRATION_V1: &str = include_str!("migrations/001_initial.sql");
 
 pub fn configure_connection(conn: &Connection) -> DomainResult<()> {
     conn.execute_batch(
@@ -206,110 +27,164 @@ pub fn configure_connection(conn: &Connection) -> DomainResult<()> {
     .map_err(|e| DomainError::new(ErrorCode::StorageError, format!("PRAGMA init failed: {e}")))
 }
 
-/// Checks migration table existence properly (fixes ST-01), rejects newer DB versions,
-/// and performs a consistent WAL-safe `VACUUM INTO` backup before upgrading (fixes ST-02).
+/// Apply the pending migrations in a single transaction. SQLite rolls back both
+/// the DDL and the version records on failure, including on an interrupted upgrade.
 pub fn run_migrations(conn: &mut Connection, paths: &DataPaths) -> DomainResult<()> {
-    let has_table: i64 = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|e| {
-            DomainError::new(
-                ErrorCode::StorageError,
-                format!("failed probing schema_migrations: {e}"),
-            )
-        })?;
+    migrate(conn, paths, MIGRATIONS)
+}
 
-    let applied_version: i64 = if has_table != 0 {
-        conn.query_row(
-            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|e| {
-            DomainError::new(
+fn migration_error(context: &str, error: rusqlite::Error) -> DomainError {
+    DomainError::new(ErrorCode::StorageError, format!("{context}: {error}"))
+}
+
+fn migrate(conn: &mut Connection, paths: &DataPaths, plan: &[(i64, &str)]) -> DomainResult<()> {
+    for (index, (version, sql)) in plan.iter().enumerate() {
+        if *version != index as i64 + 1 || sql.trim().is_empty() {
+            return Err(DomainError::new(
                 ErrorCode::StorageError,
-                format!("failed reading schema_migrations version: {e}"),
-            )
-        })?
+                "invalid migration plan",
+            ));
+        }
+    }
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')",
+        [], |r| r.get(0)
+    ).map_err(|e| migration_error("probe migration history", e))?;
+    let applied = if exists {
+        let (count, min, max): (i64, i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(MIN(version), 0), COALESCE(MAX(version), 0) FROM schema_migrations",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).map_err(|e| migration_error("read migration history", e))?;
+        if max > plan.len() as i64 {
+            return Err(DomainError::new(
+                ErrorCode::ProtocolMismatch,
+                format!(
+                    "database schema version {max} is newer than supported version {}",
+                    plan.len()
+                ),
+            ));
+        }
+        if count != max || (count > 0 && min != 1) {
+            return Err(DomainError::new(
+                ErrorCode::StorageError,
+                "incomplete migration history",
+            ));
+        }
+        max as usize
     } else {
         0
     };
-
-    if applied_version > LATEST_DB_VERSION {
-        return Err(DomainError::new(
-            ErrorCode::ProtocolMismatch,
-            format!(
-                "database schema version {applied_version} is newer than supported version {LATEST_DB_VERSION}"
-            ),
-        ));
-    }
-
-    if applied_version == LATEST_DB_VERSION {
+    if applied == plan.len() {
         return Ok(());
     }
+    if applied > 0 {
+        // VACUUM INTO includes committed WAL frames. Each retry gets a new backup.
+        let path = paths
+            .backups_dir
+            .join(format!("data_v{applied}_{}.db.bak", uuid::Uuid::new_v4()));
+        let path = path
+            .to_str()
+            .ok_or_else(|| DomainError::new(ErrorCode::StorageError, "invalid backup path"))?;
+        conn.execute("VACUUM INTO ?1", [path])
+            .map_err(|e| migration_error("back up database before migration", e))?;
+    }
+    let tx = conn
+        .transaction()
+        .map_err(|e| migration_error("begin migration", e))?;
+    for &(version, sql) in &plan[applied..] {
+        tx.execute_batch(sql)
+            .map_err(|e| migration_error(&format!("apply migration v{version}"), e))?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            rusqlite::params![version, Utc::now().to_rfc3339()],
+        )
+        .map_err(|e| migration_error(&format!("record migration v{version}"), e))?;
+    }
+    tx.commit()
+        .map_err(|e| migration_error("commit migrations", e))
+}
 
-    // Consistent WAL-safe backup before upgrading an existing schema (ST-02)
-    if applied_version > 0 {
-        let backup_name = format!(
-            "data_v{applied_version}_{}.db.bak",
-            Utc::now().format("%Y%m%dT%H%M%SZ")
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_v1(test: impl FnOnce(&mut Connection, &DataPaths)) {
+        let paths = DataPaths::from_root(
+            std::env::temp_dir().join(format!("dp-upgrade-{}", uuid::Uuid::new_v4())),
         );
-        let backup_path = paths.backups_dir.join(backup_name);
-        let escaped = backup_path.to_string_lossy().replace('\'', "''");
-        conn.execute(&format!("VACUUM INTO '{escaped}'"), [])
-            .map_err(|e| {
-                DomainError::new(
-                    ErrorCode::StorageError,
-                    format!("consistent pre-migration backup failed: {e}"),
-                )
-            })?;
+        paths.ensure_dirs().unwrap();
+        let mut db = Connection::open(&paths.db_path).unwrap();
+        configure_connection(&db).unwrap();
+        db.execute_batch(MIGRATION_V1).unwrap();
+        db.execute_batch(include_str!("../tests/fixtures/v1.sql"))
+            .unwrap();
+        test(&mut db, &paths);
+        drop(db);
+        std::fs::remove_dir_all(&paths.root).unwrap();
     }
 
-    let tx = conn.transaction().map_err(|e| {
-        DomainError::new(
-            ErrorCode::StorageError,
-            format!("migration tx start failed: {e}"),
-        )
-    })?;
-    let now = Utc::now().to_rfc3339();
-    if applied_version < 1 {
-        tx.execute_batch(MIGRATION_V1).map_err(|e| {
-            DomainError::new(ErrorCode::StorageError, format!("migration v1 failed: {e}"))
-        })?;
-        tx.execute(
-            "INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
-            rusqlite::params![now],
-        )
-        .map_err(|e| {
-            DomainError::new(
-                ErrorCode::StorageError,
-                format!("failed to record migration v1: {e}"),
-            )
-        })?;
+    fn inspect(db: &Connection) -> (i64, String) {
+        db.query_row("SELECT MAX(version), (SELECT title FROM history_entries WHERE item_id='note') FROM schema_migrations",
+            [], |r|Ok((r.get(0)?,r.get(1)?))).unwrap()
     }
-    if applied_version < 2 {
-        tx.execute_batch(MIGRATION_V2).map_err(|e| {
-            DomainError::new(ErrorCode::StorageError, format!("migration v2 failed: {e}"))
-        })?;
-        tx.execute(
-            "INSERT INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
-            rusqlite::params![now],
-        )
-        .map_err(|e| {
-            DomainError::new(
-                ErrorCode::StorageError,
-                format!("failed to record migration v2: {e}"),
-            )
-        })?;
+
+    #[test]
+    fn upgrades_v1_once_preserving_wal_data_and_backup() {
+        with_v1(|db, paths| {
+            run_migrations(db, paths).unwrap();
+            run_migrations(db, paths).unwrap();
+            assert_eq!(inspect(db), (LATEST_DB_VERSION, "Notes".into()));
+            db.execute("INSERT INTO host_settings VALUES ('test','yes','2026')", [])
+                .unwrap();
+            let files: Vec<_> = std::fs::read_dir(&paths.backups_dir).unwrap().collect();
+            assert_eq!(files.len(), 1);
+            let backup = Connection::open(files[0].as_ref().unwrap().path()).unwrap();
+            assert_eq!(inspect(&backup), (1, "Notes".into()));
+        });
     }
-    tx.commit().map_err(|e| {
-        DomainError::new(
-            ErrorCode::StorageError,
-            format!("migration commit failed: {e}"),
-        )
-    })?;
-    Ok(())
+
+    #[test]
+    fn failed_upgrade_rolls_back_ddl_data_and_versions_before_retry() {
+        with_v1(|db, paths| {
+            let plan = [
+                (1, MIGRATION_V1),
+                (2, MIGRATION_V2),
+                (
+                    3,
+                    "DELETE FROM history_entries; INSERT INTO missing VALUES(1);",
+                ),
+            ];
+            assert!(migrate(db, paths, &plan).is_err());
+            assert_eq!(inspect(db), (1, "Notes".into()));
+            assert!(db.prepare("SELECT * FROM host_settings").is_err());
+            run_migrations(db, paths).unwrap();
+            assert_eq!(inspect(db), (LATEST_DB_VERSION, "Notes".into()));
+        });
+    }
+
+    #[test]
+    fn refuses_newer_versions_and_missing_steps_without_touching_data() {
+        with_v1(|db, paths| {
+            db.execute(
+                "UPDATE schema_migrations SET version=?1",
+                [LATEST_DB_VERSION + 1],
+            )
+            .unwrap();
+            assert_eq!(
+                run_migrations(db, paths).unwrap_err().code,
+                ErrorCode::ProtocolMismatch
+            );
+            db.execute(
+                "UPDATE schema_migrations SET version=?1",
+                [LATEST_DB_VERSION],
+            )
+            .unwrap();
+            assert_eq!(
+                run_migrations(db, paths).unwrap_err().code,
+                ErrorCode::StorageError
+            );
+            assert_eq!(inspect(db), (LATEST_DB_VERSION, "Notes".into()));
+            assert_eq!(std::fs::read_dir(&paths.backups_dir).unwrap().count(), 0);
+        });
+    }
 }
