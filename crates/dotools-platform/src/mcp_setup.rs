@@ -136,6 +136,8 @@ impl McpClientTarget {
 pub enum McpClientInstallState {
     /// Config file exists and already contains a valid `dotools` MCP server entry with `command`.
     Configured,
+    /// An entry exists but points to a missing or different executable.
+    NeedsUpdate,
     /// Client directory or config file is present on disk, but `dotools` is not configured yet.
     InstalledNotConfigured,
     /// Neither config file nor parent client directory was detected.
@@ -266,7 +268,7 @@ pub fn detect_client_at_path(
     binary_path: &Path,
     custom_data_dir: Option<&Path>,
 ) -> McpClientStatus {
-    let state = inspect_install_state(target, config_path);
+    let state = inspect_install_state(target, config_path, binary_path);
     McpClientStatus {
         target,
         display_name: target.display_name().to_string(),
@@ -277,17 +279,27 @@ pub fn detect_client_at_path(
     }
 }
 
-fn inspect_install_state(target: McpClientTarget, config_path: &Path) -> McpClientInstallState {
+fn inspect_install_state(
+    target: McpClientTarget,
+    config_path: &Path,
+    binary_path: &Path,
+) -> McpClientInstallState {
     if config_path.is_file() {
-        if let Ok(raw) = fs::read_to_string(config_path) {
-            let configured = if target.is_toml() {
-                has_dotools_entry_toml(&raw)
+        if let Ok(raw) = fs::read_to_string(config_path)
+            && let Some(command) = configured_command(target, &raw)
+        {
+            let path = Path::new(&command);
+            return if path.is_absolute()
+                && path.is_file()
+                && path.canonicalize().is_ok_and(|actual| {
+                    binary_path
+                        .canonicalize()
+                        .is_ok_and(|expected| actual == expected)
+                }) {
+                McpClientInstallState::Configured
             } else {
-                has_dotools_entry_json(&raw)
+                McpClientInstallState::NeedsUpdate
             };
-            if configured {
-                return McpClientInstallState::Configured;
-            }
         }
         return McpClientInstallState::InstalledNotConfigured;
     }
@@ -309,30 +321,43 @@ fn inspect_install_state(target: McpClientTarget, config_path: &Path) -> McpClie
     }
 }
 
-fn has_dotools_entry_json(raw: &str) -> bool {
-    let Ok(val) = serde_json::from_str::<Value>(raw) else {
-        return false;
+fn configured_command(target: McpClientTarget, raw: &str) -> Option<String> {
+    let command = if target.is_toml() {
+        let doc = raw.parse::<DocumentMut>().ok()?;
+        doc.get("mcp_servers")?
+            .as_table_like()?
+            .get("dotools")?
+            .as_table_like()?
+            .get("command")?
+            .as_str()?
+            .to_owned()
+    } else {
+        let val = serde_json::from_str::<Value>(raw).ok()?;
+        val.get("mcpServers")?
+            .get("dotools")?
+            .get("command")?
+            .as_str()?
+            .to_owned()
     };
-    val.get("mcpServers")
-        .and_then(Value::as_object)
-        .and_then(|servers| servers.get("dotools"))
-        .and_then(Value::as_object)
-        .and_then(|entry| entry.get("command"))
-        .and_then(Value::as_str)
-        .is_some_and(|cmd| !cmd.trim().is_empty())
+    (!command.trim().is_empty()).then_some(command)
 }
 
-fn has_dotools_entry_toml(raw: &str) -> bool {
-    let Ok(doc) = raw.parse::<DocumentMut>() else {
-        return false;
-    };
-    doc.get("mcp_servers")
-        .and_then(Item::as_table_like)
-        .and_then(|servers| servers.get("dotools"))
-        .and_then(Item::as_table_like)
-        .and_then(|entry| entry.get("command"))
-        .and_then(Item::as_str)
-        .is_some_and(|cmd| !cmd.trim().is_empty())
+/// Actionable error for an executable running from a temporary macOS location.
+pub const MCP_MOVE_TO_APPLICATIONS: &str =
+    "Move DoTools.app to Applications and reopen it before configuring MCP";
+
+#[cfg(any(target_os = "macos", test))]
+fn check_install_location(binary_path: &Path) -> DomainResult<()> {
+    if binary_path
+        .components()
+        .any(|part| part.as_os_str() == "AppTranslocation")
+    {
+        return Err(DomainError::new(
+            ErrorCode::ValidationFailed,
+            MCP_MOVE_TO_APPLICATIONS,
+        ));
+    }
+    Ok(())
 }
 
 fn make_toml_args(args: &[String]) -> Array {
@@ -642,6 +667,8 @@ fn install_client_config_at_path_with_root(
     custom_data_dir: Option<&Path>,
     dry_run: bool,
 ) -> DomainResult<McpInstallOutcome> {
+    #[cfg(target_os = "macos")]
+    check_install_location(binary_path)?;
     let _tx_lock = acquire_config_lock(config_path)?;
     validate_safe_config_path(config_path, trusted_base_root)?;
 
@@ -670,15 +697,7 @@ fn install_client_config_at_path_with_root(
         String::new()
     };
 
-    let currently_installed = if existed {
-        if target.is_toml() {
-            has_dotools_entry_toml(&existing)
-        } else {
-            has_dotools_entry_json(&existing)
-        }
-    } else {
-        false
-    };
+    let currently_installed = configured_command(target, &existing).is_some();
 
     let (updated, changed) = if target.is_toml() {
         upsert_codex_toml(&existing, binary_path, custom_data_dir)?
@@ -796,11 +815,7 @@ fn uninstall_client_config_at_path_with_root(
         )
     })?;
 
-    let currently_installed = if target.is_toml() {
-        has_dotools_entry_toml(&existing)
-    } else {
-        has_dotools_entry_json(&existing)
-    };
+    let currently_installed = configured_command(target, &existing).is_some();
 
     let (updated, changed) = if target.is_toml() {
         remove_codex_toml(&existing)?
@@ -1413,6 +1428,51 @@ fn write_config_atomically(
 mod tests {
     use super::*;
     use uuid::Uuid;
+
+    #[test]
+    fn temporary_app_translocation_is_rejected_before_writing() {
+        assert!(
+            check_install_location(Path::new(
+                "/private/var/folders/foo/AppTranslocation/abc/d/DoTools.app/Contents/MacOS/dotools"
+            ))
+            .is_err()
+        );
+        assert!(
+            check_install_location(Path::new(
+                "/Applications/DoTools.app/Contents/MacOS/dotools"
+            ))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn moved_or_missing_command_needs_an_update_for_all_clients() {
+        let dir = std::env::temp_dir().join(format!("mcp-move-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let current = dir.join("current");
+        let old = dir.join("old");
+        fs::write(&current, []).unwrap();
+        for target in McpClientTarget::ALL {
+            let cfg = dir.join(target.id());
+            let state = || detect_client_at_path(target, &cfg, &current, None).state;
+            fs::write(&cfg, render_snippet(target, &old, None)).unwrap();
+            assert_ne!(state(), McpClientInstallState::Configured);
+            fs::write(&old, []).unwrap();
+            assert_ne!(state(), McpClientInstallState::Configured);
+            install_client_config_at_path_with_root(
+                target,
+                &cfg,
+                Some(&dir),
+                &current,
+                None,
+                false,
+            )
+            .unwrap();
+            assert_eq!(state(), McpClientInstallState::Configured);
+            fs::remove_file(&old).unwrap();
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn codex_toml_preserves_arrays_comments_subtables_security_settings_and_crlf() {

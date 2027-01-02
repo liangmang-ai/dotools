@@ -288,8 +288,24 @@ async fn disabled_missing_binary_and_startup_deadline_never_write_host_data() {
 #[cfg(unix)] // Uses /bin/sh as the stub launcher.
 #[tokio::test]
 async fn auto_wake_launches_host_polls_and_negotiates() {
+    check_auto_wake(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn auto_wake_recovers_when_stale_lock_names_a_live_unrelated_process() {
+    check_auto_wake(true).await;
+}
+
+#[cfg(unix)]
+async fn check_auto_wake(stale_pid: bool) {
     let root = Root::new();
     fs::create_dir_all(&root.0).unwrap();
+    if stale_pid {
+        let lock = SingleInstanceLock::try_acquire(&root.0).unwrap();
+        drop(lock);
+        fs::write(root.0.join("run/host.lock"), std::process::id().to_string()).unwrap();
+    }
     let wake = AutoWakeConfig::Enabled {
         binary: "/bin/sh".into(),
         args: vec![

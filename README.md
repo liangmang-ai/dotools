@@ -65,9 +65,9 @@
 
 | 平台 | v0.1.0 下载 | 启动方式 |
 | --- | --- | --- |
-| Windows x64 | [dotools-0.1.0-windows-x64.zip](https://github.com/liangmang-ai/dotools/releases/download/v0.1.0/dotools-0.1.0-windows-x64.zip) | 完整解压，保留两个 EXE 在同一目录，运行 `dotools.exe` |
-| macOS Apple Silicon | [dotools-0.1.0-macos-arm64.tar.gz](https://github.com/liangmang-ai/dotools/releases/download/v0.1.0/dotools-0.1.0-macos-arm64.tar.gz) | 解压后打开 `DoTools.app` |
-| macOS Intel | [dotools-0.1.0-macos-x64.tar.gz](https://github.com/liangmang-ai/dotools/releases/download/v0.1.0/dotools-0.1.0-macos-x64.tar.gz) | 解压后打开 `DoTools.app` |
+| Windows x64 | [dotools-0.1.0-windows-x64.zip](https://github.com/liangmang-ai/dotools/releases/download/v0.1.0/dotools-0.1.0-windows-x64.zip) | 完整解压到固定目录，保留两个 EXE 在同一目录，运行 `dotools.exe` |
+| macOS Apple Silicon | [dotools-0.1.0-macos-arm64.tar.gz](https://github.com/liangmang-ai/dotools/releases/download/v0.1.0/dotools-0.1.0-macos-arm64.tar.gz) | 解压后先移至「应用程序」，再打开 `DoTools.app` |
+| macOS Intel | [dotools-0.1.0-macos-x64.tar.gz](https://github.com/liangmang-ai/dotools/releases/download/v0.1.0/dotools-0.1.0-macos-x64.tar.gz) | 解压后先移至「应用程序」，再打开 `DoTools.app` |
 
 用 Windows PowerShell 的 `Get-FileHash` 或 macOS 的 `shasum -a 256` 计算压缩包摘要，与 [SHA256SUMS.txt](https://github.com/liangmang-ai/dotools/releases/download/v0.1.0/SHA256SUMS.txt) 比对。可用 GitHub CLI 验证构建来源，替换为实际下载的文件名。
 

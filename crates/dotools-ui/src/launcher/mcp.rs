@@ -480,18 +480,24 @@ impl LauncherWindow {
                 let target = client.target;
                 let (badge_text, badge_color) = match client.state {
                     McpClientInstallState::Configured => ("已配置", rgb(self.theme.success)),
+                    McpClientInstallState::NeedsUpdate => ("需要更新", rgb(self.theme.warning)),
                     McpClientInstallState::InstalledNotConfigured => {
                         ("已检测到", rgb(self.theme.warning))
                     }
                     McpClientInstallState::NotDetected => ("未检测到", rgb(self.theme.secondary)),
                 };
                 let install_label = match client.state {
-                    McpClientInstallState::Configured => "更新配置",
+                    McpClientInstallState::Configured | McpClientInstallState::NeedsUpdate => {
+                        "更新配置"
+                    }
                     _ => "一键接入",
                 };
                 let display_name = client.display_name.clone();
                 let snippet = client.snippet.clone();
-                let is_configured = client.state == McpClientInstallState::Configured;
+                let is_configured = matches!(
+                    client.state,
+                    McpClientInstallState::Configured | McpClientInstallState::NeedsUpdate
+                );
 
                 let mut actions_row = div()
                     .flex()

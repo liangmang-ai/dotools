@@ -192,7 +192,7 @@ impl HostClient {
             binary,
             args,
             poll_interval,
-            ..
+            timeout: _budget,
         } = &self.wake
         else {
             return Err(unavailable());
@@ -203,7 +203,20 @@ impl HostClient {
             result => return result,
         }
         if self.host_starting()? {
+            #[cfg(windows)]
             return self.wait_for_host(*poll_interval).await;
+            // A live Unix PID can belong to an unrelated process after a
+            // crash. Give a starting host a head start, then let the real
+            // exclusive lock arbitrate the launch within the original budget.
+            #[cfg(unix)]
+            if let Ok(result) = timeout(
+                (*_budget / 3).min(Duration::from_secs(1)),
+                self.wait_for_host(*poll_interval),
+            )
+            .await
+            {
+                return result;
+            }
         }
         if !binary.is_absolute() {
             return Err(DomainError::new(
