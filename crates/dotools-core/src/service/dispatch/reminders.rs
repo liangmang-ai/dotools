@@ -178,13 +178,13 @@ impl Request<'_> {
         }
         self.service
             .require_reminder_owner(&reminder_id, self.client)?;
-        self.service
-            .storage
-            .cancel_reminder_as(dotools_storage::reminders::ReminderMutation {
+        self.service.reminders.delete_reminder_as(
+            dotools_storage::reminders::ReminderMutation {
                 actor: self.client,
                 id: &reminder_id,
                 expected_revision,
-            })?;
+            },
+        )?;
         Ok(IpcPayload::ReminderDeleted { reminder_id })
     }
 

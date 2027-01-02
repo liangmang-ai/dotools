@@ -178,7 +178,6 @@ impl PluginManager {
             "ui_undo_auto_activation",
             None,
         )?;
-        self.plugin_changes.send_replace(());
         Ok(())
     }
 }

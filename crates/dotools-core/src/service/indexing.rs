@@ -3,13 +3,25 @@ use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watche
 use std::{
     io,
     path::PathBuf,
-    sync::mpsc::{self, RecvTimeoutError},
     time::{Duration, Instant},
 };
 
-const APP_REFRESH: Duration = Duration::from_secs(60);
+use tokio::{
+    sync::mpsc,
+    time::{Instant as Deadline, sleep_until},
+};
+
+// Recover from dropped events and missing roots. Packaged applications do
+// not reliably produce Start menu events, so periodically reconcile those too.
+const APP_REFRESH: Duration = Duration::from_secs(10 * 60);
 const FILE_REFRESH: Duration = Duration::from_secs(300);
 const DEBOUNCE: Duration = Duration::from_millis(200);
+
+// Watch registration and discovery use synchronous OS calls. Do not start
+// the next batch of I/O if the host asked us to stop during the last one.
+fn stopping(shutdown: &watch::Receiver<bool>) -> bool {
+    *shutdown.borrow() || shutdown.has_changed().unwrap_or(true)
+}
 
 fn roots(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut paths: Vec<_> = paths
@@ -42,7 +54,7 @@ fn roots(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 
 fn watch_files(
     roots: &[PathBuf],
-    tx: mpsc::SyncSender<notify::Result<Event>>,
+    tx: mpsc::Sender<notify::Result<Event>>,
     overflow: Arc<AtomicBool>,
 ) -> notify::Result<RecommendedWatcher> {
     let mut watcher = RecommendedWatcher::new(
@@ -71,6 +83,67 @@ fn watch_files(
     Ok(watcher)
 }
 
+// One wakeup covers an installation burst, but keep the affected paths for
+// localized display names. If events are lost, discard only the name cache.
+#[derive(Default)]
+struct ApplicationChanges {
+    paths: Vec<PathBuf>,
+    incomplete: bool,
+}
+
+impl ApplicationChanges {
+    fn record(&mut self, change: notify::Result<Event>) {
+        match change {
+            Ok(event)
+                if !event.need_rescan()
+                    && !event.paths.is_empty()
+                    && self.paths.len() + event.paths.len() <= 128 =>
+            {
+                self.paths.extend(event.paths)
+            }
+            _ => self.incomplete = true,
+        }
+    }
+
+    fn take(&mut self) -> Vec<PathBuf> {
+        let batch = std::mem::take(self);
+        if batch.incomplete {
+            Vec::new()
+        } else {
+            batch.paths
+        }
+    }
+}
+
+fn watch_applications(
+    paths: &[PathBuf],
+    tx: mpsc::Sender<()>,
+    changes: Arc<Mutex<ApplicationChanges>>,
+) -> notify::Result<RecommendedWatcher> {
+    let mut watcher = RecommendedWatcher::new(
+        move |event: notify::Result<Event>| {
+            if event
+                .as_ref()
+                .is_ok_and(|e| !e.need_rescan() && matches!(e.kind, EventKind::Access(_)))
+            {
+                return;
+            }
+            // Publish the wakeup and its paths together. The monitor drains
+            // both under the same lock and releases it before discovery.
+            let mut batch = changes.lock().unwrap_or_else(|err| err.into_inner());
+            batch.record(event);
+            let _ = tx.try_send(());
+        },
+        Config::default().with_follow_symlinks(false),
+    )?;
+    for root in paths {
+        if root.is_dir() && watcher.watch(root, RecursiveMode::Recursive).is_err() {
+            tracing::warn!("application watcher unavailable, using periodic discovery");
+        }
+    }
+    Ok(watcher)
+}
+
 impl AppService {
     // Only scans serialize with each other. Queries, history and plugin updates
     // continue to use the live index throughout filesystem I/O.
@@ -80,17 +153,32 @@ impl AppService {
     ) -> DomainResult<T> {
         let poisoned = || DomainError::new(ErrorCode::Internal, "search index lock poisoned");
         let _scanning = self.file_scanner.lock().map_err(|_| poisoned())?;
+        #[cfg(debug_assertions)]
+        let started = Instant::now();
         let mut snapshot = self
             .search_index
             .read()
             .map_err(|_| poisoned())?
             .file_snapshot();
+        #[cfg(debug_assertions)]
+        let previous = snapshot.file_snapshot();
         let result = update(&mut snapshot).map_err(|err| {
             DomainError::new(
                 ErrorCode::StorageError,
                 format!("directory scan failed: {err}"),
             )
         })?;
+        #[cfg(debug_assertions)]
+        {
+            let (scanned, changed) = snapshot.file_refresh_counts(&previous);
+            tracing::debug!(
+                target: "dotools_index",
+                scanned,
+                changed,
+                elapsed_us = started.elapsed().as_micros() as u64,
+                "files"
+            );
+        }
         self.search_index
             .write()
             .map_err(|_| poisoned())?
@@ -123,40 +211,103 @@ impl AppService {
     /// Run on the host's blocking pool. Re-register periodically to recover
     /// roots that were unavailable, deleted or replaced during a prior scan.
     pub fn monitor_indexes(&self, paths: Vec<PathBuf>, shutdown: watch::Receiver<bool>) {
-        self.monitor(roots(paths), shutdown, || self.scan_os_apps())
+        let mut discovery = dotools_platform::apps::AppDiscovery::default();
+        let apps = roots(dotools_platform::apps::application_directories());
+        let future = self.monitor(roots(paths), apps, shutdown, |full, changes| {
+            if !full {
+                discovery.invalidate_display_names(changes);
+            }
+            self.refresh_os_apps(|| discovery.scan(full))
+        });
+        // This method runs on a blocking worker. Use the host's existing
+        // timer driver, or a local driver for standalone callers.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.block_on(future);
+        } else if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+        {
+            runtime.block_on(future);
+        } else {
+            tracing::error!("could not start index monitor");
+        }
     }
 
-    fn monitor(
+    async fn monitor(
         &self,
         roots: Vec<PathBuf>,
-        shutdown: watch::Receiver<bool>,
-        scan_apps: impl Fn() -> DomainResult<usize>,
+        app_roots: Vec<PathBuf>,
+        mut shutdown: watch::Receiver<bool>,
+        mut scan_apps: impl FnMut(bool, &[PathBuf]) -> DomainResult<usize>,
     ) {
-        let (tx, rx) = mpsc::sync_channel(128);
+        let (tx, mut rx) = mpsc::channel(128);
+        let (app_tx, mut app_rx) = mpsc::channel(1);
+        let app_changes = Arc::new(Mutex::new(ApplicationChanges::default()));
         let overflow = Arc::new(AtomicBool::new(false));
         let mut _watcher = None;
-        let mut next_apps = Instant::now();
+        let mut _app_watcher = None;
+        let mut next_apps = Deadline::now();
         let mut next_files = next_apps;
-        while !*shutdown.borrow() && !shutdown.has_changed().unwrap_or(true) {
-            if Instant::now() >= next_apps {
-                if let Err(err) = scan_apps() {
+        let mut app_change = None;
+        while !stopping(&shutdown) {
+            let full = Deadline::now() >= next_apps;
+            if full || app_change.is_some_and(|deadline| Deadline::now() >= deadline) {
+                if full && !app_roots.is_empty() {
+                    _app_watcher =
+                        watch_applications(&app_roots, app_tx.clone(), app_changes.clone())
+                            .map_err(|_| {
+                                tracing::warn!(
+                                    "application watcher unavailable, using periodic discovery"
+                                )
+                            })
+                            .ok();
+                }
+                if stopping(&shutdown) {
+                    return;
+                }
+                app_change = None;
+                let changed = {
+                    let mut batch = app_changes.lock().unwrap_or_else(|err| err.into_inner());
+                    let _ = app_rx.try_recv();
+                    batch.take()
+                };
+                if let Err(err) = scan_apps(full, &changed) {
                     tracing::warn!("OS app scan failed: {err}");
                 }
-                next_apps = Instant::now() + APP_REFRESH;
+                if full {
+                    next_apps = Deadline::now() + APP_REFRESH;
+                }
             }
-            if Instant::now() >= next_files {
+            if Deadline::now() >= next_files {
+                if stopping(&shutdown) {
+                    return;
+                }
                 _watcher = watch_files(&roots, tx.clone(), overflow.clone())
                     .map_err(|err| {
                         tracing::warn!("file watcher unavailable, using periodic scan: {err}");
                     })
                     .ok();
+                if stopping(&shutdown) {
+                    return;
+                }
                 if let Err(err) = self.update_files(|index| index.scan_directories(&roots)) {
                     tracing::warn!("directory scan failed: {err}");
                 }
-                next_files = Instant::now() + FILE_REFRESH;
+                next_files = Deadline::now() + FILE_REFRESH;
             }
-            let Ok(mut change) = rx.recv_timeout(DEBOUNCE) else {
-                continue;
+            let next = next_apps
+                .min(next_files)
+                .min(app_change.unwrap_or(next_apps));
+            let mut change = tokio::select! {
+                biased;
+                _ = shutdown.changed() => return,
+                _ = sleep_until(next) => continue,
+                Some(()) = app_rx.recv(), if app_change.is_none() => {
+                    // Bound installation bursts without extending the fallback deadline.
+                    app_change = Some(Deadline::now() + DEBOUNCE);
+                    continue;
+                }
+                Some(change) = rx.recv() => change,
             };
             let mut batch = Event::new(EventKind::Any);
             let mut rescan = false;
@@ -171,11 +322,12 @@ impl AppService {
                 if batch.paths.len() >= 256 || start.elapsed() >= Duration::from_secs(1) {
                     break;
                 }
-                match rx.recv_timeout(DEBOUNCE) {
-                    Ok(next) => change = next,
-                    Err(RecvTimeoutError::Timeout) => break,
-                    Err(RecvTimeoutError::Disconnected) => return,
-                }
+                change = tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => return,
+                    _ = tokio::time::sleep(DEBOUNCE) => break,
+                    Some(next) = rx.recv() => next,
+                };
             }
             rescan |= overflow.swap(false, Ordering::AcqRel);
             // Some backends report canonical paths for aliased watch roots.
@@ -184,12 +336,18 @@ impl AppService {
                 .iter()
                 .any(|path| !roots.iter().any(|root| path.starts_with(root)));
             if rescan {
+                if stopping(&shutdown) {
+                    return;
+                }
                 if let Err(err) = self.update_files(|index| index.scan_directories(&roots)) {
                     tracing::warn!("file index refresh failed: {err}");
                 }
                 continue;
             }
             for root in &roots {
+                if stopping(&shutdown) {
+                    return;
+                }
                 let result = if batch.paths.iter().any(|path| path.starts_with(root)) {
                     self.update_files(|index| index.compensate(root, &batch).map(|_| ()))
                 } else {
@@ -207,6 +365,97 @@ impl AppService {
 mod tests {
     use super::*;
     use std::{fs, thread};
+
+    #[test]
+    fn unchanged_app_refresh_ignores_order_and_preserves_live_pins_and_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = AppService::open_default(dir.path(), true).unwrap();
+        let app = |name: &str| DiscoveredApp {
+            app_id: format!("app:{name}"),
+            name: name.to_owned(),
+            path: format!("/apps/{name}"),
+            localized_name: None,
+            icon: None,
+        };
+        let mut notes = app("Notes");
+        let mail = app("Mail");
+        let mut changes = service.subscribe_index_changes_ui();
+        assert_eq!(
+            service
+                .publish_apps(&[notes.clone(), mail.clone()])
+                .unwrap(),
+            2
+        );
+        let first = *changes.borrow_and_update();
+        let item = service.search_local("mail", 1).unwrap().remove(0);
+        service.set_item_pinned_ui(&item, true).unwrap();
+        assert_eq!(
+            service
+                .publish_apps(&[mail.clone(), notes.clone()])
+                .unwrap(),
+            0
+        );
+        assert_eq!(*changes.borrow_and_update(), first);
+        assert!(service.search_local("mail", 1).unwrap()[0].pinned);
+        notes.localized_name = Some("Journal".into());
+        assert_eq!(
+            service
+                .publish_apps(&[mail.clone(), notes.clone()])
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            service.search_local("journal", 1).unwrap()[0].title,
+            "Journal"
+        );
+        notes.icon = Some("updated-icon".into());
+        assert_eq!(
+            service
+                .publish_apps(&[mail.clone(), notes.clone()])
+                .unwrap(),
+            1
+        );
+        let indexed = service.search_local("journal", 1).unwrap().remove(0);
+        assert_eq!(indexed.icon, notes.icon);
+        notes.path = "/new/Notes".into();
+        assert_eq!(
+            service
+                .publish_apps(&[mail.clone(), notes.clone()])
+                .unwrap(),
+            1
+        );
+        assert!(service.search_local("mail", 1).unwrap()[0].pinned);
+        notes.name = "Notebook".into();
+        assert_eq!(service.publish_apps(&[notes.clone()]).unwrap(), 2);
+        assert_eq!(service.publish_apps(&[]).unwrap(), 1);
+        assert_eq!(service.publish_apps(&[]).unwrap(), 0);
+        assert!(service.publish_apps(&[mail.clone(), mail]).is_err());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn file_refresh_counts_track_replacements_without_recording_file_contents() {
+        let root = tempfile::Builder::new()
+            .prefix("dotools-refresh-")
+            .tempdir()
+            .unwrap();
+        let path = root.path().join("first.txt");
+        fs::write(&path, "old").unwrap();
+        let previous = SearchIndex::default();
+        let mut next = previous.file_snapshot();
+        next.scan_directories(&[root.path().to_owned()]).unwrap();
+        assert_eq!(next.file_refresh_counts(&previous), (2, 1));
+        let mut previous = next;
+        fs::write(&path, "new").unwrap();
+        let mut next = previous.file_snapshot();
+        next.scan_directories(&[root.path().to_owned()]).unwrap();
+        assert_eq!(next.file_refresh_counts(&previous), (2, 0));
+        fs::rename(&path, root.path().join("renamed.txt")).unwrap();
+        previous = next;
+        let mut next = previous.file_snapshot();
+        next.scan_directories(&[root.path().to_owned()]).unwrap();
+        assert_eq!(next.file_refresh_counts(&previous), (2, 2));
+    }
 
     #[test]
     fn desktop_keeps_first_share_after_root_deduplication() {
@@ -274,6 +523,140 @@ mod tests {
     }
 
     #[test]
+    fn application_event_batches_preserve_paths_or_request_a_name_reset() {
+        let mut changes = ApplicationChanges::default();
+        let event = |path: &str| Ok(Event::new(EventKind::Any).add_path(path.into()));
+        changes.record(event("Editor.app/Contents/Info.plist"));
+        changes.record(event("desktop.ini"));
+        assert_eq!(
+            changes.take(),
+            [
+                PathBuf::from("Editor.app/Contents/Info.plist"),
+                PathBuf::from("desktop.ini")
+            ]
+        );
+        for _ in 0..129 {
+            changes.record(event("Editor.app"));
+        }
+        assert!(changes.take().is_empty());
+        changes.record(event("New.app"));
+        assert_eq!(changes.take(), [PathBuf::from("New.app")]);
+        changes.record(event("Other.app"));
+        changes.record(Ok(Event::new(EventKind::Any)));
+        assert!(changes.take().is_empty());
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_app_discovery_skips_the_pending_file_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = AppService::open_default(dir.path().join("profile"), true).unwrap();
+        let documents = dir.path().join("documents");
+        fs::create_dir(&documents).unwrap();
+        fs::write(documents.join("Budget.txt"), []).unwrap();
+        let (stop, rx) = watch::channel(false);
+
+        // Both scans are due at startup. Simulate a quit while the first one
+        // is blocked on application discovery, before it can check shutdown.
+        service
+            .monitor(vec![documents], Vec::new(), rx, |full, _| {
+                assert!(full);
+                stop.send(true).unwrap();
+                Ok(0)
+            })
+            .await;
+        assert!(service.file_index_roots_ui().is_empty());
+        assert!(service.search_local("Budget", 1).unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_monitor_waits_for_deadlines_and_shutdown_wakes_it_immediately() {
+        use std::cell::Cell;
+        let dir = tempfile::tempdir().unwrap();
+        let service = AppService::open_default(dir.path(), true).unwrap();
+        let (stop, rx) = watch::channel(false);
+        let scans = Cell::new(0);
+        let monitor = service.monitor(Vec::new(), Vec::new(), rx, |full, _| {
+            assert!(full);
+            scans.set(scans.get() + 1);
+            Ok(0)
+        });
+        let check = async {
+            tokio::time::sleep(Duration::from_secs(301)).await;
+            assert_eq!(
+                scans.get(),
+                1,
+                "a quiet desktop should not re-enumerate every minute"
+            );
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            assert_eq!(scans.get(), 2, "reconcile missed events and Store apps");
+            stop.send(true).unwrap();
+            Deadline::now()
+        };
+        let (_, sent) = tokio::join!(monitor, check);
+        assert_eq!(sent.elapsed(), Duration::ZERO);
+    }
+
+    #[test]
+    fn application_directory_events_refresh_search_without_polling_or_store_enumeration() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = AppService::open_default(dir.path().join("profile"), true).unwrap();
+        let apps = dir.path().join("applications");
+        fs::create_dir(&apps).unwrap();
+        let item = apps.join("WatchSample.app");
+        let (stop, rx) = watch::channel(false);
+        let (reported, events) = std::sync::mpsc::channel();
+        let worker = service.clone();
+        let target = item.clone();
+        let task = thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            runtime.block_on(worker.monitor(Vec::new(), vec![apps], rx, |full, _| {
+                let snapshot = if target.is_dir() {
+                    vec![DiscoveredApp {
+                        app_id: "app:watch-sample".into(),
+                        name: "WatchSample".into(),
+                        localized_name: None,
+                        path: target.to_string_lossy().into_owned(),
+                        icon: None,
+                    }]
+                } else {
+                    Vec::new()
+                };
+                worker.publish_apps(&snapshot)?;
+                reported.send((full, snapshot.len())).unwrap();
+                Ok(snapshot.len())
+            }));
+        });
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(8)).unwrap(),
+            (true, 0)
+        );
+        fs::create_dir(&item).unwrap();
+        let wait_for = |expected| {
+            let start = Instant::now();
+            loop {
+                let remaining = Duration::from_secs(8).saturating_sub(start.elapsed());
+                let (full, count) = events.recv_timeout(remaining).unwrap();
+                assert!(!full, "directory events should not enumerate Store apps");
+                if count == expected {
+                    break;
+                }
+            }
+            assert_eq!(
+                service.search_local("WatchSample", 1).unwrap().len(),
+                expected
+            );
+        };
+        wait_for(1);
+        fs::remove_dir(&item).unwrap();
+        wait_for(0);
+        stop.send(true).unwrap();
+        task.join().unwrap();
+    }
+
+    #[test]
     fn native_watcher_tracks_create_rename_and_delete_in_extra_root() {
         let dir = std::env::temp_dir().join(format!("dotools-watcher-{}", Uuid::new_v4()));
         let service = AppService::open_default(dir.join("data"), true).unwrap();
@@ -291,7 +674,13 @@ mod tests {
         assert_eq!(paths.len(), 2);
         let (stop, rx) = watch::channel(false);
         let worker = service.clone();
-        let task = thread::spawn(move || worker.monitor(paths, rx, || Ok(0)));
+        let task = thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+                .block_on(worker.monitor(paths, Vec::new(), rx, |_, _| Ok(0)))
+        });
         let wait_for = |name: &str, present: bool| {
             let start = Instant::now();
             while service.search_local(name, 1).unwrap().is_empty() == present {

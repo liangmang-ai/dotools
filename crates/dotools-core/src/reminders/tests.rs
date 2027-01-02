@@ -87,6 +87,50 @@ async fn once(
 }
 
 #[tokio::test]
+async fn pending_permission_does_not_hide_future_deadlines_and_cancellation_wakes_the_scheduler() {
+    let (service, id, first) = once([]).await;
+    let mut changes = service.subscribe_changes();
+    let (later, event, _) = service
+        .create_reminder(
+            None,
+            "later".into(),
+            None,
+            ScheduleSpec::RelativeSeconds { delay_seconds: 30 },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(changes.has_changed().unwrap());
+    changes.borrow_and_update();
+    let at = first + Duration::seconds(1);
+    assert_eq!(
+        service.storage.reminder_deadline(at).unwrap(),
+        (true, Some(event.scheduled_for))
+    );
+    assert!(service.delete_reminder(&id, 42).is_err());
+    assert!(!changes.has_changed().unwrap());
+    service.delete_reminder(&id, 1).unwrap();
+    assert!(changes.has_changed().unwrap());
+    changes.borrow_and_update();
+    assert_eq!(
+        service.storage.reminder_deadline(at).unwrap(),
+        (false, Some(event.scheduled_for))
+    );
+    service
+        .delete_reminder_as(dotools_storage::reminders::ReminderMutation {
+            actor: "client",
+            id: &later.id,
+            expected_revision: later.revision,
+        })
+        .unwrap();
+    assert!(changes.has_changed().unwrap());
+    assert_eq!(
+        service.storage.reminder_deadline(at).unwrap(),
+        (false, None)
+    );
+}
+
+#[tokio::test]
 async fn permission_prompt_precedes_due_time_and_never_consumes_a_delivery_attempt() {
     use NotificationPermissionStatus::{Denied, Granted, NotDetermined};
     let notifier = Arc::new(Notifier {

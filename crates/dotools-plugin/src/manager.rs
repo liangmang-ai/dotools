@@ -50,7 +50,6 @@ pub struct PluginManager {
     store: Arc<dyn PluginStore>,
     reserved: TriggerBindings,
     apps: crate::AppCatalog,
-    plugin_changes: tokio::sync::watch::Sender<()>,
     new_shortcuts: Arc<Mutex<std::collections::VecDeque<PluginRecord>>>,
 }
 
@@ -92,14 +91,8 @@ impl PluginManager {
             store,
             reserved: TriggerBindings::default(),
             apps: crate::AppCatalog::default(),
-            plugin_changes: tokio::sync::watch::Sender::new(()),
             new_shortcuts: Default::default(),
         }
-    }
-
-    /// Invalidate UI caches only after a successful commit.
-    pub fn subscribe_plugin_changes(&self) -> tokio::sync::watch::Receiver<()> {
-        self.plugin_changes.subscribe()
     }
 
     pub fn with_bindings(mut self, reserved: TriggerBindings) -> Self {
@@ -617,7 +610,6 @@ impl PluginManager {
             action,
             intent.ctx.idempotency_key.zip(intent.hash.as_deref()),
         )?;
-        self.plugin_changes.send_replace(());
         Ok(IpcPayload::PluginMutated {
             record,
             previous: Some(current.into()),
@@ -743,7 +735,6 @@ impl PluginManager {
         if creating && let Ok(mut queue) = self.new_shortcuts.lock() {
             queue.push_back(record.clone());
         }
-        self.plugin_changes.send_replace(());
         Ok(IpcPayload::PluginMutated {
             record,
             previous: base.map(Into::into),

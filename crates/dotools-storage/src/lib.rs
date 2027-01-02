@@ -419,6 +419,15 @@ impl Storage {
         reminders::list_occurrences(&conn, reminder_id)
     }
 
+    /// Reports remaining overdue work and the first future delivery for enabled revisions.
+    pub fn reminder_deadline(
+        &self,
+        after: DateTime<Utc>,
+    ) -> DomainResult<(bool, Option<DateTime<Utc>>)> {
+        let conn = self.lock_conn()?;
+        reminders::reminder_deadline(&conn, after)
+    }
+
     /// Reads due attempts for active revisions without claiming them.
     /// Use [Self::claim_and_reschedule] before delivering a notification.
     pub fn list_due_occurrences(

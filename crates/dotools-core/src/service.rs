@@ -120,17 +120,22 @@ pub struct AppService {
     pub(crate) executor: WorkflowExecutor,
     pub(crate) reminders: ReminderService,
     pub(crate) search_index: Arc<RwLock<SearchIndex>>,
+    index_refresh: Mutex<()>,
     file_scanner: Mutex<()>,
+    // A failed publication must be retried even when discovery returns the same IDs.
+    apps_published: Mutex<bool>,
     pub(crate) platform_actions: Arc<dyn PlatformActions>,
     pub(crate) notifier: Arc<dyn NotificationBackend>,
     pub(crate) clipboard: Arc<dyn ClipboardBackend>,
     clipboard_capture: Mutex<clipboard::Capture>,
+    clipboard_changes: watch::Sender<()>,
     pub(crate) ipc_online: AtomicBool,
     index_degraded: AtomicBool,
     reminder_worker: workers::Health,
     clipboard_worker: workers::Health,
     mcp_read_only: AtomicBool,
     launcher_requests: watch::Sender<()>,
+    plugin_changes: watch::Sender<()>,
     index_changes: watch::Sender<u64>,
     active_cancellations: Mutex<HashMap<String, watch::Sender<bool>>>,
     plugin_logs: Mutex<HashMap<String, Vec<String>>>,
@@ -231,17 +236,21 @@ impl AppService {
             executor,
             reminders,
             search_index,
+            index_refresh: Mutex::new(()),
             file_scanner: Mutex::new(()),
+            apps_published: Mutex::new(false),
             platform_actions,
             notifier,
             clipboard,
             clipboard_capture: Mutex::new(capture),
+            clipboard_changes: watch::channel(()).0,
             ipc_online: AtomicBool::new(false),
             index_degraded: AtomicBool::new(false),
             reminder_worker: workers::Health::default(),
             clipboard_worker: workers::Health::default(),
             mcp_read_only: AtomicBool::new(persisted_read_only),
             launcher_requests: watch::channel(()).0,
+            plugin_changes: watch::channel(()).0,
             index_changes: watch::channel(0).0,
             active_cancellations: Mutex::new(HashMap::new()),
             plugin_logs: Mutex::new(HashMap::new()),
@@ -281,6 +290,12 @@ impl AppService {
     /// Rebuilds in-memory Tier-1 index from history, pins, and active plugins (skipped in safe mode).
     /// Also filters out history/pins referencing deleted or disabled plugins.
     pub(crate) fn refresh_index_from_storage(&self) -> DomainResult<()> {
+        // Serialize snapshot construction through publication so a slower
+        // refresh cannot overwrite a newer revision. Searches may still read
+        // the current index while the database snapshot is being assembled.
+        let _refresh = self.index_refresh.lock().map_err(|_| {
+            DomainError::new(ErrorCode::Internal, "search index refresh lock poisoned")
+        })?;
         let mut history = self.storage.list_recent_history(200)?;
         let mut pins = self.storage.list_pinned_items()?;
 
@@ -321,11 +336,25 @@ impl AppService {
 
     /// Indexes discovered OS applications into Tier-1 search index (run off UI thread).
     pub fn index_discovered_apps(&self, apps: &[DiscoveredApp]) -> DomainResult<usize> {
+        self.publish_apps(apps)?;
+        Ok(apps.len())
+    }
+
+    fn publish_apps(&self, apps: &[DiscoveredApp]) -> DomainResult<usize> {
+        // Serialize catalog and search updates without holding the live index
+        // lock during OS discovery, comparison or alias construction.
+        let mut published = self.apps_published.lock().map_err(|_| {
+            DomainError::new(ErrorCode::Internal, "application update lock poisoned")
+        })?;
+        let changed = self.plugins.app_catalog().replace_counted(apps)?;
+        if changed == 0 && *published {
+            return Ok(0);
+        }
+        *published = false;
         let mut snapshot = SearchIndex::default();
         for app in apps {
             snapshot.index_app(app);
         }
-        self.plugins.app_catalog().replace(apps)?;
         let mut idx = self
             .search_index
             .write()
@@ -337,13 +366,35 @@ impl AppService {
             *cnt = apps.len();
         }
         self.index_changes.send_modify(|n| *n = n.wrapping_add(1));
-        Ok(apps.len())
+        *published = true;
+        Ok(changed)
     }
 
     /// Discovers installed applications synchronously and indexes their launch targets.
     pub fn scan_os_apps(&self) -> DomainResult<usize> {
-        let apps = discover_installed_apps();
-        self.index_discovered_apps(&apps)
+        self.refresh_os_apps(discover_installed_apps)
+    }
+
+    fn refresh_os_apps(
+        &self,
+        discover: impl FnOnce() -> Vec<DiscoveredApp>,
+    ) -> DomainResult<usize> {
+        #[cfg(debug_assertions)]
+        let started = std::time::Instant::now();
+        let apps = discover();
+        #[cfg(debug_assertions)]
+        let discovery_us = started.elapsed().as_micros() as u64;
+        let _changed = self.publish_apps(&apps)?;
+        #[cfg(debug_assertions)]
+        tracing::debug!(
+            target: "dotools_index",
+            scanned = apps.len(),
+            changed = _changed,
+            discovery_us,
+            elapsed_us = started.elapsed().as_micros() as u64,
+            "apps"
+        );
+        Ok(apps.len())
     }
 
     /// Disables an automatically created shortcut only at the displayed revision,
@@ -351,7 +402,7 @@ impl AppService {
     pub fn undo_auto_shortcut_ui(&self, id: &str, revision: u64) -> DomainResult<()> {
         self.plugins
             .disable_created_shortcut_internal(id, revision)?;
-        self.refresh_index_from_storage()
+        self.refresh_plugin_index()
     }
 
     /// Updates the diagnostic flag after a hotkey registration attempt.
@@ -543,9 +594,19 @@ impl AppService {
         Ok(entry.text_content)
     }
 
-    /// Signals committed plugin changes and new shortcut undo notifications.
+    /// Signals IPC changes and shortcut undo once their search results are
+    /// visible. Native editors refresh directly on completion.
     pub fn subscribe_plugin_changes_ui(&self) -> watch::Receiver<()> {
-        self.plugins.subscribe_plugin_changes()
+        self.plugin_changes.subscribe()
+    }
+
+    fn refresh_plugin_index(&self) -> DomainResult<()> {
+        self.refresh_index_from_storage().inspect_err(|err| {
+            self.index_degraded.store(true, Ordering::Relaxed);
+            tracing::warn!("search index refresh after plugin change failed: {err}");
+        })?;
+        self.plugin_changes.send_replace(());
+        Ok(())
     }
 
     /// Applies only an explicitly reviewed native change. Locked records and

@@ -811,6 +811,38 @@ pub(crate) fn finalize_occurrence_and_schedule_next(
     Ok(())
 }
 
+pub(crate) fn reminder_deadline(
+    conn: &Connection,
+    after: DateTime<Utc>,
+) -> DomainResult<(bool, Option<DateTime<Utc>>)> {
+    // Use the indexed millisecond column for ordering, then the original
+    // timestamp to avoid a tight retry in the final fraction of a millisecond.
+    let mut stmt = conn
+        .prepare(
+            r#"SELECT o.scheduled_for
+        FROM reminder_occurrences o JOIN reminders r
+          ON r.id = o.reminder_id AND r.revision = o.definition_revision
+        WHERE r.status = '"enabled"' AND o.status IN ('"pending_schedule"', '"scheduled"')
+          AND o.scheduled_for_ms IS NOT NULL ORDER BY o.scheduled_for_ms ASC"#,
+        )
+        .map_err(storage_err)?;
+    let times = stmt
+        .query_map([], |r| {
+            let time: String = r.get(0)?;
+            parse_ts_strict(&time).map_err(|e| decode_sql_err(0, e))
+        })
+        .map_err(storage_err)?;
+    let mut overdue = false;
+    for row in times {
+        let Some(time) = readable(row)? else { continue };
+        if time > after {
+            return Ok((overdue, Some(time)));
+        }
+        overdue = true;
+    }
+    Ok((overdue, None))
+}
+
 /// Queries due occurrences by JOINing `reminders` and enforcing `Enabled` + matching `revision`.
 pub fn list_due_occurrences(
     conn: &Connection,

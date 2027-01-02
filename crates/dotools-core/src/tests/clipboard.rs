@@ -316,6 +316,40 @@ async fn clipboard_monitor_recovers_after_a_blocking_backend_panic() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn policy_wakes_dormant_monitor_without_capturing_disabled_or_paused_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let clipboard = Arc::new(CountingClipboard::default());
+    let svc = reopen(dir.path(), clipboard.clone());
+    let (shutdown, rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(svc.clone().monitor_clipboard(rx));
+    tokio::task::yield_now().await;
+    let mut policy = svc.clipboard_policy();
+    for n in 1..=2 {
+        clipboard.write_text("before consent").unwrap();
+        policy.enabled = true;
+        policy.paused = false;
+        svc.set_clipboard_policy(policy.clone()).unwrap();
+        clipboard.write_text(&format!("visible{n}")).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while svc.storage.list_clipboard(None, 10).unwrap().len() < n {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("monitor did not resume");
+        policy.paused = true;
+        svc.set_clipboard_policy(policy.clone()).unwrap();
+        tokio::task::yield_now().await;
+    }
+    shutdown.send(true).unwrap();
+    task.await.unwrap();
+    assert_eq!(clipboard.reads.load(Ordering::SeqCst), 2);
+    for entry in svc.storage.list_clipboard(None, 10).unwrap() {
+        assert!(entry.text_content.unwrap().starts_with("visible"));
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn clipboard_monitor_runs_blocking_reads_off_the_async_worker_and_stops() {
     let root = std::env::temp_dir().join(format!("clipboard-{}", uuid::Uuid::new_v4()));
     let (sender, mut reader) = tokio::sync::mpsc::unbounded_channel();

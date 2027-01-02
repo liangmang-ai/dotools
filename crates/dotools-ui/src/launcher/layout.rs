@@ -51,8 +51,7 @@ impl LauncherWindow {
         if self.state.view != LauncherView::Search || self.pending_removal.is_some() {
             return 480.0;
         }
-        // The previous query is cleared immediately to prevent stale actions.
-        // Retain its geometry until the matching results or error arrive.
+        // Retain the previous frame's geometry while its results are still visible.
         if self.queries.pending {
             return self.last_applied_height;
         }

@@ -46,7 +46,6 @@ impl LauncherWindow {
                 match res {
                     Ok(()) => {
                         this.refresh_search(cx);
-                        this.state.actions_panel_open = false;
                         this.state.status_message = Some(if next_pinned {
                             crate::messages::pinned_home(title)
                         } else {
@@ -83,7 +82,23 @@ impl LauncherWindow {
             .is_home_grid_active(cx)
             .then(|| index >= self.visible_recent_count());
         self.item_action = ItemAction::default();
-        self.item_menu = Some((position, item.clone()));
+        self.item_menu = Some(position);
+        cx.notify();
+    }
+
+    // A same-query refresh can reorder rows or change their pin state. Use
+    // the current snapshot of the locked target. If it disappears, keep the
+    // menu open until dismissed so Enter cannot launch its replacement.
+    fn action_target(&self) -> Option<&SearchItem> {
+        self.state.selected_item().filter(|item| {
+            self.state.locked_item_id.as_ref() == Some(&item.id)
+                && (item.pinned || is_pinnable_item(item))
+        })
+    }
+
+    fn dismiss_actions(&mut self, cx: &mut Context<Self>) {
+        self.item_menu = None;
+        self.state.actions_panel_open = false;
         cx.notify();
     }
 
@@ -107,12 +122,8 @@ impl LauncherWindow {
                 };
             }
             "enter" => {
-                if !event.is_held
-                    && !self.queries.pending
-                    && let Some(item) = self.state.selected_item().cloned()
-                    && self.state.locked_item_id.as_ref() == Some(&item.id)
-                {
-                    self.perform_item_action(self.item_action, item, cx);
+                if !event.is_held && !self.queries.pending {
+                    self.perform_item_action(self.item_action, cx);
                 }
             }
             _ => return,
@@ -121,35 +132,43 @@ impl LauncherWindow {
         cx.notify();
     }
 
-    fn perform_item_action(
-        &mut self,
-        action: ItemAction,
-        item: SearchItem,
-        cx: &mut Context<Self>,
-    ) {
-        self.item_menu = None;
-        self.state.actions_panel_open = false;
-        match action {
-            ItemAction::TogglePin => self.toggle_pin_item(item, cx),
-            ItemAction::RemoveRecent => self.remove_history_item(item, cx),
+    fn perform_item_action(&mut self, action: ItemAction, cx: &mut Context<Self>) {
+        let target = self.action_target().cloned();
+        self.dismiss_actions(cx);
+        if let Some(item) = target {
+            match action {
+                ItemAction::TogglePin => self.toggle_pin_item(item, cx),
+                ItemAction::RemoveRecent => self.remove_history_item(item, cx),
+            }
         }
-        cx.notify();
     }
 
     /// Keyboard actions and the pointer menu use identical targets and rules.
-    fn item_actions(
-        &self,
-        item: &SearchItem,
-        vertical: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn item_actions(&self, vertical: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(item) = self.action_target() else {
+            return div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_xs()
+                .text_color(rgb(self.theme.primary))
+                .child(crate::messages::stale())
+                .child(super::controls::button(
+                    "dismiss-unavailable-action",
+                    crate::messages::dismiss(),
+                    cx,
+                    Self::dismiss_actions,
+                ))
+                .into_any_element();
+        };
         let pin_label = if item.pinned {
             crate::messages::unpin()
         } else {
             crate::messages::pin()
         };
+        let epoch = self.queries.ready_epoch();
         let action = |name: &'static str, label: &'static str, kind: ItemAction| {
-            let item = item.clone();
+            let target = item.id.clone();
             let selected = kind == self.item_action;
             div()
                 .id(gpui::SharedString::from(format!("{name}:{}", item.id.0)))
@@ -164,7 +183,12 @@ impl LauncherWindow {
                     self.theme.panel
                 }))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.perform_item_action(kind, item.clone(), cx);
+                    if this.queries.accepts_click(epoch)
+                        && (this.item_menu.is_some() || this.state.actions_panel_open)
+                        && this.state.locked_item_id.as_ref() == Some(&target)
+                    {
+                        this.perform_item_action(kind, cx);
+                    }
                 }))
                 .px(px(8.0))
                 .py(px(3.0))
@@ -192,50 +216,48 @@ impl LauncherWindow {
                 .bg(rgb(crate::theme::DANGER_BUTTON))
                 .text_color(rgb(crate::theme::DANGER_TEXT)),
             )
+            .into_any_element()
     }
 
     pub(super) fn action_panel(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        (self.state.actions_panel_open)
-            .then(|| self.state.selected_item().cloned())
-            .flatten()
-            .filter(|selected| selected.pinned || is_pinnable_item(selected))
-            .map(|selected| {
-                div()
-                    .id(gpui::SharedString::from(format!(
-                        "search-actions:{}",
-                        selected.id.0
-                    )))
-                    .debug_selector(|| "search-actions".into())
-                    .flex_shrink_0()
-                    .mx(px(10.0))
-                    .mb(px(6.0))
-                    .mt(px(4.0))
-                    .p(px(8.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(rgb(crate::theme::FOCUS_BORDER))
-                    .bg(rgb(self.theme.panel))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(rgb(self.theme.accent))
-                            .child(crate::messages::actions(single_line(&selected.title))),
-                    )
-                    .child(self.item_actions(&selected, false, cx))
-            })
+        self.state.actions_panel_open.then(|| {
+            let title = self
+                .action_target()
+                .map(|item| crate::messages::actions(single_line(&item.title)))
+                .unwrap_or_default();
+            div()
+                .id("search-actions")
+                .debug_selector(|| "search-actions".into())
+                .flex_shrink_0()
+                .mx(px(10.0))
+                .mb(px(6.0))
+                .mt(px(4.0))
+                .p(px(8.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(rgb(crate::theme::FOCUS_BORDER))
+                .bg(rgb(self.theme.panel))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(self.theme.accent))
+                        .child(title),
+                )
+                .child(self.item_actions(false, cx))
+        })
     }
 
     pub(super) fn context_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        self.item_menu.as_ref().map(|(position, item)| {
+        self.item_menu.map(|position| {
             gpui::anchored()
-                .position(*position)
+                .position(position)
                 .snap_to_window_with_margin(px(4.0))
                 .child(
                     div()
@@ -256,7 +278,7 @@ impl LauncherWindow {
                                 cx.notify();
                             },
                         ))
-                        .child(self.item_actions(item, true, cx)),
+                        .child(self.item_actions(true, cx)),
                 )
         })
     }

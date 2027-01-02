@@ -161,7 +161,6 @@ impl LauncherWindow {
                 match res {
                     Ok(_) => {
                         this.refresh_search(cx);
-                        this.state.actions_panel_open = false;
                         this.state.status_message = Some(crate::messages::removed_recent(title));
                     }
                     Err(e) => {

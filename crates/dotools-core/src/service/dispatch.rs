@@ -161,6 +161,11 @@ impl AppService {
                     .client_activity(authenticated_client_id, plugin_id.as_deref())?,
             }),
         }?;
+        // Drafts have no live index entry. For published changes the database
+        // commit is authoritative even if rebuilding the search cache fails.
+        if matches!(payload, IpcPayload::PluginMutated { .. }) {
+            let _ = self.refresh_plugin_index();
+        }
         let current = self
             .storage
             .get_or_create_client_grants(authenticated_client_id)?;

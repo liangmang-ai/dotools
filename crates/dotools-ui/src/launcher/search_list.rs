@@ -134,6 +134,7 @@ impl LauncherWindow {
             .child(badge);
 
         let row_selector = format!("search-row-{idx}");
+        let epoch = self.queries.ready_epoch();
         let hover_bg = rgb(self.theme.card);
         div()
             .id(gpui::SharedString::from(format!(
@@ -173,12 +174,14 @@ impl LauncherWindow {
             .on_mouse_down(
                 gpui::MouseButton::Right,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
-                    this.open_item_menu(idx, event.position, cx);
+                    if this.queries.accepts_click(epoch) {
+                        this.open_item_menu(idx, event.position, cx);
+                    }
                 }),
             )
             .on_click(
                 cx.listener(move |this, event: &gpui::ClickEvent, _window, cx| {
-                    if event.click_count() == 1 {
+                    if event.click_count() == 1 && this.queries.accepts_click(epoch) {
                         this.activate_item(item_clone.clone(), cx);
                     }
                 }),

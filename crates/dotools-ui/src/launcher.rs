@@ -94,7 +94,7 @@ pub struct LauncherWindow {
     hovered_home: Option<usize>,
     nav_menu_open: bool,
     item_action: item_actions::ItemAction,
-    item_menu: Option<(gpui::Point<gpui::Pixels>, SearchItem)>,
+    item_menu: Option<gpui::Point<gpui::Pixels>>,
     search_feedback: Option<(String, gpui::Task<()>)>,
     icon_cache: icons::IconMemoryCache,
     #[cfg(target_os = "macos")]
@@ -363,6 +363,7 @@ impl LauncherWindow {
         self.search_feedback = None;
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
         self.view_generation = self.view_generation.wrapping_add(1);
+        self.queries.displayed_query.clear();
         self.state.on_hide(Instant::now());
         // Arm one timer per hide, including Escape. Showing the window drops
         // the task and cancels it. Long-hidden windows need no periodic wakeup.
@@ -573,6 +574,15 @@ impl LauncherWindow {
         // accidentally execute invisible search results.
         if self.state.view != LauncherView::Search {
             self.on_tab_key(event, cx);
+            return;
+        }
+
+        // The old rows are visual placeholders. In particular, Tab must not
+        // lock one of them or intercept Enter for the new query.
+        if self.showing_previous_query(cx) {
+            if key == "enter" {
+                self.enter_search(cx);
+            }
             return;
         }
 

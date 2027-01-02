@@ -75,6 +75,7 @@ Increment `IPC_PROTOCOL_VERSION` for a new required field, incompatible wire sha
 - SQLite runs in WAL mode with `IMMEDIATE` write transactions, mandatory optimistic concurrency (`expected_revision`) on updates, and paired `(client_id, idempotency_key)` deduplication with `IdempotencyConflict` detection.
 - Immutable revision snapshots are written exclusively (`create_new(true)`) and `fsync`'d under `store/revisions/<plugin_id>/rev_<n>/plugin.json` before SQLite activation; rollback guards clean up partial files if persistence fails.
 - Startup retires legacy pending requests without executing them and sweeps orphaned candidates.
+- The reminder worker sleeps until the next active occurrence or a committed schedule change. It checks the wall clock at least once a minute with upcoming reminders and every five minutes when idle. Errors and overdue notifications awaiting permission retry after five seconds.
 
 ### 2.4 Plugin Security & Runtime Scope (`dotools-plugin`, `dotools-core`)
 - **L1 declarative shortcuts and workflows**. Permitted local actions apply immediately after schema, binding, lock, permission and revision checks. The global read-only switch blocks MCP mutations and execution. Use `get_activity` for scoped runs, audit events and retained revision metadata. `restore_plugin` restores a configuration, without reversing external effects. AI cannot enable `shell_exec` or `local_program`.
@@ -82,7 +83,7 @@ Increment `IPC_PROTOCOL_VERSION` for a new required field, incompatible wire sha
 - **L2 Isolated QuickJS Worker (`dotools-plugin-worker`)**: Runs in a separate child process with a 32 MiB QuickJS runtime heap cap, 512 KiB stack cap, 3-second interrupt deadline, and bounded JSON-RPC stdio frames. In v0.1.0, L2 JS host activation and execution are intentionally disabled; offline `dotools plugin validate|pack` and direct worker testing remain available.
 
 ### 2.5 Conservative Privacy Defaults
-- **Clipboard History**: Disabled by default. When explicitly enabled by the user, sensitive password-manager markers are excluded fail-closed, unchanged clipboard generations are deduplicated without extending retention TTL, and expiration sweeps run independently on startup and periodic intervals.
+- **Clipboard History** is disabled by default. Capture polling stops when disabled or paused. Resuming sets a new baseline so earlier copies stay private. Active capture excludes sensitive password-manager markers, skips unreadable markers and deduplicates unchanged generations without extending retention. Expiration sweeps run independently.
 - **MCP Data Isolation**: Unauthorized MCP clients cannot read clipboard history, recent launch history, or other clients' reminder titles/bodies. Empty-query history search and history-weighted search ranking are isolated when `allow_history_read` is false.
 
 ### 2.6 Which capabilities reach users

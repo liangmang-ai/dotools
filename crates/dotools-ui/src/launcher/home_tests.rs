@@ -1198,8 +1198,15 @@ fn typing_retains_height_until_results_settle_and_fits_the_last_row(cx: &mut Tes
     let mut settled = apply_requested_size(cx);
     assert!(settled.height < px(480.));
     for part in ["A", "p", "p", "0", "2"] {
+        let pending = launcher.read_with(cx, |view, _| view.queries.hold_search());
         cx.simulate_input(part);
         assert_eq!(apply_requested_size(cx), settled, "pending {part}");
+        if part == "A" {
+            assert!(cx.debug_bounds("home-recent-card-0").is_some());
+        } else {
+            assert!(cx.debug_bounds("search-row-8").is_some());
+        }
+        drop(pending);
         settle_query(cx);
         settled = apply_requested_size(cx);
         let first = cx.debug_bounds("search-row-0").unwrap();
@@ -1259,15 +1266,26 @@ fn quick_launch_last_of_nine_subtitled_results_on_first_keypress(cx: &mut TestAp
 }
 
 #[gpui::test]
-fn fast_enter_activates_once_after_the_same_debounced_query(cx: &mut TestAppContext) {
+fn fast_enter_activates_once_after_the_same_pending_query(cx: &mut TestAppContext) {
     let (launcher, cx) = setup(cx);
     seed_recent_apps(&launcher, cx, 3);
-    for delay in [0, 20, 39] {
+    for (delay, busy) in [
+        (0, false),
+        (20, false),
+        (39, false),
+        (0, true),
+        (20, true),
+        (39, true),
+    ] {
+        let pending = busy.then(|| launcher.read_with(cx, |view, _| view.queries.hold_search()));
         cx.simulate_input("App02");
         cx.executor()
             .advance_clock(std::time::Duration::from_millis(delay));
         cx.simulate_keystrokes("enter enter");
-        assert_no_launches(cx);
+        if busy {
+            assert_no_launches(cx);
+        }
+        drop(pending);
         settle_query(cx);
         wait_for(&launcher, cx, |view| !view.is_visible());
         cx.read(|app| {
@@ -1284,19 +1302,26 @@ fn fast_enter_activates_once_after_the_same_debounced_query(cx: &mut TestAppCont
 fn pending_enter_does_not_survive_edits_escape_or_hiding(cx: &mut TestAppContext) {
     let (launcher, cx) = setup(cx);
     seed_recent_apps(&launcher, cx, 3);
+    let pending = launcher.read_with(cx, |view, _| view.queries.hold_search());
     cx.simulate_input("App");
     cx.simulate_keystrokes("enter");
     cx.simulate_input("01");
+    drop(pending);
     settle_query(cx);
     assert_no_launches(cx);
     cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    let pending = launcher.read_with(cx, |view, _| view.queries.hold_search());
     cx.simulate_input("App02");
     cx.simulate_keystrokes("enter escape");
+    drop(pending);
     settle_query(cx);
     assert_no_launches(cx);
+    let pending = launcher.read_with(cx, |view, _| view.queries.hold_search());
     cx.simulate_input("App03");
     cx.simulate_keystrokes("enter");
     launcher.update(cx, |view, cx| view.on_window_hidden(cx));
+    drop(pending);
     settle_query(cx);
     assert_no_launches(cx);
 }
@@ -1429,6 +1454,91 @@ fn action_panel_keyboard_controls_never_launch_the_app(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn menu_refresh_preserves_the_target_and_uses_the_new_pin_state(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    seed_recent_apps(&launcher, cx, 3);
+    let storage = fixture_storage(cx);
+    right_click(cx, "home-recent-card-1");
+    assert!(cx.debug_bounds("item-context-menu").is_some());
+    let target = launcher.update(cx, |view, cx| {
+        let item = view.state.selected_item().unwrap().clone();
+        // A concurrent change shifts the selected card and changes its action.
+        view.service
+            .remove_history_ui(&view.state.items[0].id.0)
+            .unwrap();
+        view.service.set_item_pinned_ui(&item, true).unwrap();
+        view.refresh_search(cx);
+        item.id
+    });
+    settle_query(cx);
+    launcher.read_with(cx, |view, _| {
+        assert_eq!(view.state.selected_item().unwrap().id, target);
+        assert_eq!(view.state.selected_index, 0);
+    });
+    cx.simulate_keystrokes("enter");
+    assert_no_launches(cx);
+    assert!(storage.list_pinned_items().unwrap().is_empty());
+    assert!(cx.debug_bounds("item-context-menu").is_none());
+}
+
+#[gpui::test]
+fn menu_refresh_ignores_pending_clicks_and_rebinds_search_actions(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    seed_recent_apps(&launcher, cx, 3);
+    let storage = fixture_storage(cx);
+    cx.simulate_input("App");
+    settle_query(cx);
+    right_click(cx, "search-row-1");
+    let pending = launcher.read_with(cx, |view, _| view.queries.hold_search());
+    let target = launcher.update(cx, |view, cx| {
+        let item = view.state.selected_item().unwrap().clone();
+        view.service.set_item_pinned_ui(&item, true).unwrap();
+        view.refresh_search(cx);
+        item.id
+    });
+    cx.run_until_parked();
+    click(cx, "act-pin");
+    cx.simulate_keystrokes("enter");
+    assert_no_launches(cx);
+    assert_eq!(storage.list_pinned_items().unwrap()[0].item_id, target);
+    drop(pending);
+    settle_query(cx);
+    click(cx, "act-pin");
+    assert_no_launches(cx);
+    assert!(storage.list_pinned_items().unwrap().is_empty());
+}
+
+#[gpui::test]
+fn menu_refresh_never_confirms_a_replacement_row(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    seed_recent_apps(&launcher, cx, 4);
+    let storage = fixture_storage(cx);
+    for pointer in [false, true] {
+        if pointer {
+            right_click(cx, "home-recent-card-0");
+        } else {
+            cx.simulate_keystrokes("tab");
+        }
+        assert!(cx.debug_bounds("act-pin").is_some());
+        launcher.update(cx, |view, cx| {
+            let item = view.state.selected_item().unwrap();
+            view.service.remove_history_ui(&item.id.0).unwrap();
+            view.refresh_search(cx);
+        });
+        settle_query(cx);
+        assert!(cx.debug_bounds("act-pin").is_none());
+        assert!(cx.debug_bounds("act-rm-hist").is_none());
+        assert!(cx.debug_bounds("dismiss-unavailable-action").is_some());
+        cx.simulate_keystrokes("enter");
+        assert_no_launches(cx);
+        assert!(storage.list_pinned_items().unwrap().is_empty());
+        assert!(cx.debug_bounds("item-context-menu").is_none());
+        assert!(cx.debug_bounds("search-actions").is_none());
+    }
+    assert_eq!(storage.list_recent_history(10).unwrap().len(), 2);
+}
+
+#[gpui::test]
 fn search_actions_remain_outside_scroll_after_switching_from_home(cx: &mut TestAppContext) {
     let (launcher, cx) = setup(cx);
     seed_recent_apps(&launcher, cx, 12);
@@ -1452,4 +1562,114 @@ fn search_actions_remain_outside_scroll_after_switching_from_home(cx: &mut TestA
     assert!(cx.debug_bounds("search-actions").is_none());
     assert!(cx.debug_bounds("search-row-0").is_some());
     assert_no_launches(cx);
+}
+
+#[gpui::test]
+fn input_to_first_search_row_latency_sample(cx: &mut TestAppContext) {
+    // Time GPUI input through layout, excluding OS key delivery and display scanout.
+    // No timing threshold: shared CI hosts have variable scheduling and load.
+    use std::time::Instant;
+    let (launcher, cx) = setup(cx);
+    let apps: Vec<_> = (0..10_000)
+        .map(|i| DiscoveredApp {
+            app_id: format!("app:{i}"),
+            name: format!("Report meeting notes {i:05}"),
+            localized_name: None,
+            path: format!("/Applications/Meeting{i:05}.app"),
+            icon: None,
+        })
+        .collect();
+    launcher.read_with(cx, |view, _| {
+        view.service.index_discovered_apps(&apps).unwrap()
+    });
+    cx.run_until_parked();
+    let mut times = vec![];
+    for i in 0..33 {
+        cx.simulate_keystrokes("ctrl-a");
+        let start = Instant::now();
+        cx.simulate_input(&format!("Report meeting notes {i:05}"));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("search-row-0").is_some());
+        let micros = start.elapsed().as_micros();
+        launcher.read_with(cx, |v, _| {
+            assert_eq!(
+                v.state.items[0].title,
+                format!("Report meeting notes {i:05}")
+            )
+        });
+        if i >= 3 {
+            times.push(micros);
+        }
+    }
+    times.sort_unstable();
+    eprintln!(
+        "first row (10k apps, 30 samples) p50={} µs p95={} µs",
+        times[14], times[28]
+    );
+}
+
+#[gpui::test]
+fn first_search_and_later_edits_render_without_advancing_a_timer(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    seed_recent_apps(&launcher, cx, 3);
+    for (part, matches) in [("App", 3), ("02", 1)] {
+        cx.simulate_input(part);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("search-row-0").is_some());
+        launcher.read_with(cx, |view, _| {
+            assert!(!view.queries.pending);
+            assert_eq!(view.state.items.len(), matches);
+        });
+    }
+    assert_no_launches(cx);
+}
+
+#[gpui::test]
+fn typing_ahead_keeps_old_rows_inert_and_enter_targets_only_the_latest_query(
+    cx: &mut TestAppContext,
+) {
+    let (launcher, cx) = setup(cx);
+    seed_recent_apps(&launcher, cx, 3);
+    cx.simulate_input("App01");
+    cx.run_until_parked();
+    let old = launcher.read_with(cx, |view, _| view.queries.ready_epoch());
+    let pending = launcher.read_with(cx, |view, _| view.queries.hold_search());
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("App");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("0");
+    cx.simulate_input("2");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(120));
+    cx.run_until_parked();
+    launcher.read_with(cx, |view, _| {
+        assert!(view.queries.pending);
+        assert_eq!(view.state.items[0].title, "App01");
+        assert!(!view.queries.accepts_click(old));
+    });
+    click(cx, "search-row-0");
+    right_click(cx, "search-row-0");
+    assert!(cx.debug_bounds("item-context-menu").is_none());
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-1"
+    } else {
+        "ctrl-1"
+    });
+    cx.simulate_keystrokes("tab");
+    assert!(cx.debug_bounds("search-actions").is_none());
+    cx.simulate_keystrokes("enter enter");
+    assert_no_launches(cx);
+    drop(pending);
+    cx.run_until_parked();
+    launcher.read_with(cx, |view, _| {
+        assert!(!view.queries.pending);
+        assert!(!view.queries.accepts_click(old));
+        assert_eq!(view.state.items[0].title, "App02");
+    });
+    wait_for(&launcher, cx, |view| !view.is_visible());
+    cx.read(|app| {
+        let launches = &app.global::<Fixture>().launches;
+        assert_eq!(launches.try_recv().unwrap(), "/Applications/App02.app");
+        assert!(launches.try_recv().is_err());
+    });
 }

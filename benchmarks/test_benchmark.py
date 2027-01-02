@@ -8,12 +8,46 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 if __package__:
-    from . import benchmark as bench
+    from . import benchmark as bench, index_idle
 else:
-    import benchmark as bench
+    import benchmark as bench, index_idle
 
 
 class ProcessMetricsTests(unittest.TestCase):
+    def test_idle_probe_only_emits_index_counts_and_durations(self):
+        log = (
+            b"noise unrelated files scanned=99 changed=0 elapsed_us=3\n"
+            b"DEBUG dotools_index: apps scanned=2 changed=0 discovery_us=70 elapsed_us=72 private-name\n"
+            b"DEBUG dotools_index: files scanned=3 changed=1 elapsed_us=9 /private\n"
+            b"DEBUG dotools_index: files scanned=0 changed=1\n"
+        )
+        self.assertEqual(list(index_idle.refreshes(log)), [
+            "apps scanned=2 changed=0 elapsed_us=72 discovery_us=70",
+            "files scanned=3 changed=1 elapsed_us=9",
+        ])
+
+    def test_idle_probe_reads_only_its_child_and_releases_the_query_handle(self):
+        child = Mock(pid=123)
+        child.poll.return_value = None
+        api = Mock()
+        api.open.return_value = 42
+
+        def read_io(handle, pointer):
+            self.assertEqual(handle, 42)
+            pointer._obj.read_bytes = 12345
+            return True
+
+        def read_times(handle, created, exited, kernel, user):
+            self.assertEqual(handle, 42)
+            kernel._obj.value = 2_500_000
+            user._obj.value = 5_000_000
+            return True
+
+        self.assertEqual(index_idle.process_counters(child, api, read_io, read_times),
+                         (12345, 0.75))
+        api.open.assert_called_once_with(0x1000, False, 123)
+        api.close.assert_called_once_with(42)
+
     def test_calculator_samples_are_labeled_and_reject_a_non_calculator_hit(self):
         def rpc(request_id, method, params):
             self.assertEqual(method, "tools/call")

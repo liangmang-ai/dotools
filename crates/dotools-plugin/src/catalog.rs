@@ -55,6 +55,11 @@ impl AppCatalog {
     }
 
     pub fn replace(&self, apps: &[DiscoveredApp]) -> DomainResult<()> {
+        self.replace_counted(apps).map(|_| ())
+    }
+
+    /// Publish the new catalog and count added, changed and removed application IDs.
+    pub fn replace_counted(&self, apps: &[DiscoveredApp]) -> DomainResult<usize> {
         let mut entries = Snapshot::default();
         for app in apps {
             if app.app_id.is_empty()
@@ -69,6 +74,13 @@ impl AppCatalog {
                     "duplicate or invalid discovered application",
                 ));
             }
+        }
+        // Discovery order can change without any user-visible changes. Compare
+        // whole records, including localized names, icons and launch paths.
+        if self.0.read().map_err(|_| unavailable())?.apps == entries.apps {
+            return Ok(0);
+        }
+        for app in apps {
             for name in app.search_names() {
                 for key in app_bindings(&name) {
                     entries
@@ -78,8 +90,19 @@ impl AppCatalog {
                 }
             }
         }
-        *self.0.write().map_err(|_| unavailable())? = entries;
-        Ok(())
+        let mut live = self.0.write().map_err(|_| unavailable())?;
+        let before = std::mem::replace(&mut *live, entries);
+        let changed = live
+            .apps
+            .iter()
+            .filter(|(id, app)| before.apps.get(*id) != Some(*app))
+            .count()
+            + before
+                .apps
+                .keys()
+                .filter(|id| !live.apps.contains_key(*id))
+                .count();
+        Ok(changed)
     }
 
     pub fn lookup(&self, id: &str) -> DomainResult<DiscoveredApp> {
