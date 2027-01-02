@@ -792,6 +792,9 @@ pub(crate) fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) ->
             }
         }
         IpcPayload::SearchResults { items } => {
+            let timing = tracing::enabled!(target: "dotools_mcp_search", tracing::Level::DEBUG)
+                .then(std::time::Instant::now);
+            let before = items.len();
             items.retain_mut(|item| {
                 item.launch_preview = None;
                 item.launch_manifest_digest = None;
@@ -830,6 +833,11 @@ pub(crate) fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) ->
                 }
                 true
             });
+            if let Some(start) = timing {
+                tracing::debug!(target: "dotools_mcp_search",
+                    project_ns = start.elapsed().as_nanos() as u64,
+                    revoked = before - items.len(), returned = items.len());
+            }
         }
         IpcPayload::Diagnostics { report } => {
             report

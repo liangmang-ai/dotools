@@ -1522,6 +1522,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "windows 0.62.2",
  "windows-sys 0.61.2",
 ]
 
@@ -1604,6 +1605,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "toml_edit 0.25.22+spec-1.1.0",
+ "tracing",
  "uuid",
  "widestring",
  "windows 0.62.2",

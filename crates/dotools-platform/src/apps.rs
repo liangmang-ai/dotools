@@ -534,6 +534,15 @@ fn scan_directories(roots: &[PathBuf], names: &mut DisplayNames) -> Vec<Discover
     apps
 }
 
+/// Keep COM alive on this thread for one batch of synchronous shell-link
+/// checks. Inner lookups still read each link and verify its current target.
+/// No COM objects, target path or validation decisions survive this call.
+pub fn with_shortcut_batch<R>(check: impl FnOnce() -> R) -> R {
+    #[cfg(windows)]
+    let _com = ShellApartment::new();
+    check()
+}
+
 #[cfg(windows)]
 struct ShellApartment(bool);
 
@@ -551,7 +560,7 @@ impl ShellApartment {
 impl Drop for ShellApartment {
     fn drop(&mut self) {
         if self.0 {
-            // SAFETY: the guard is scoped to discover_apps_in on this thread.
+            // SAFETY: the guard is dropped on the same thread that called new().
             unsafe { windows_sys::Win32::System::Com::CoUninitialize() }
         }
     }

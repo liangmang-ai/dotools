@@ -338,12 +338,20 @@ pub async fn write_jsonrpc_response<W>(writer: &mut W, resp: &JsonRpcResponse) -
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
+    let search = tracing::enabled!(target: "dotools_mcp_search", tracing::Level::DEBUG)
+        && matches!(resp, JsonRpcResponse::Ok { result, .. }
+            if matches!(result.as_ref(), dotools_protocol::IpcResult::Payload(payload)
+                if matches!(payload.as_ref(), dotools_protocol::IpcPayload::SearchResults { .. })));
+    let timing = search.then(std::time::Instant::now);
     let bytes = serde_json::to_vec(resp).map_err(|e| {
         DomainError::new(
             ErrorCode::Internal,
             format!("failed to encode JSON-RPC response: {e}"),
         )
     })?;
+    if let Some(start) = timing {
+        tracing::debug!(target: "dotools_mcp_search", encode_ns = start.elapsed().as_nanos() as u64);
+    }
     if bytes.len() > MAX_IPC_FRAME_BYTES {
         return Err(DomainError::new(
             ErrorCode::PayloadTooLarge,
