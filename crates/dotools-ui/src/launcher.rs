@@ -6,7 +6,8 @@ use dotools_core::{
 };
 use dotools_protocol::{
     ApprovalRecord, ClientPrivacyGrants, ClipboardEntry, DiagnosticReport, ItemKind,
-    NotificationPermissionStatus, OperationStatus, ReminderDefinition, ScheduleSpec, SearchItem,
+    NotificationPermissionStatus, OperationStatus, ReminderDefinition, ReminderDefinitionStatus,
+    ScheduleSpec, SearchItem,
 };
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
@@ -212,14 +213,21 @@ impl LauncherWindow {
         let svc = self.service.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio.spawn(async move {
-            let res = svc.reminders.list_reminders(false).await;
+            let res = svc.reminders.list_reminders(true).await;
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
             if let Ok(result) = rx.await {
                 let _ = this.update(cx, |this, cx| {
                     match result {
-                        Ok((defs, _, perm)) => {
+                        Ok((mut defs, _, perm)) => {
+                            defs.retain(|rem| {
+                                matches!(
+                                    rem.status,
+                                    ReminderDefinitionStatus::Enabled
+                                        | ReminderDefinitionStatus::Failed
+                                )
+                            });
                             this.reminders = defs;
                             this.reminder_perm = perm;
                         }
@@ -1495,12 +1503,13 @@ impl LauncherWindow {
                                         .text_color(rgb(0xf3f4f6))
                                         .child(rem.title.clone()),
                                 )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(0x9ca3af))
-                                        .child(format!("rev {} · {:?}", rem.revision, rem.status)),
-                                ),
+                                .child(div().text_xs().text_color(rgb(0x9ca3af)).child(
+                                    if rem.status == ReminderDefinitionStatus::Failed {
+                                        "通知发送失败，已停止重试".to_string()
+                                    } else {
+                                        format!("版本 {} · 已启用", rem.revision)
+                                    },
+                                )),
                         )
                         .child(
                             div()

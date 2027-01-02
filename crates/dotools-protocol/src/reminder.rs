@@ -13,6 +13,8 @@ pub enum ReminderDefinitionStatus {
     Enabled,
     Paused,
     Completed,
+    /// A one-shot reminder exhausted its bounded notification retries.
+    Failed,
     Cancelled,
 }
 

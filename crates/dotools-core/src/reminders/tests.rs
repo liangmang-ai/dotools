@@ -7,6 +7,7 @@ use tokio::sync::Notify;
 struct Notifier {
     started: Notify,
     stall: bool,
+    replies: Mutex<std::collections::VecDeque<OccurrenceStatus>>,
 }
 
 #[async_trait]
@@ -25,11 +26,17 @@ impl NotificationBackend for Notifier {
         if self.stall {
             std::future::pending::<()>().await;
         }
+        let status = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(OccurrenceStatus::Submitted);
         Ok(NotificationReceipt {
-            status: OccurrenceStatus::Submitted,
+            status,
             permission_status: self.permission_status().await,
             os_notification_id: None,
-            detail: None,
+            detail: (status == OccurrenceStatus::Failed).then(|| "delivery unavailable".into()),
         })
     }
 }
@@ -37,6 +44,101 @@ impl NotificationBackend for Notifier {
 fn database() -> Storage {
     Storage::open(std::env::temp_dir().join(format!("dotools-reminders-{}", Uuid::new_v4())))
         .unwrap()
+}
+
+async fn once(
+    replies: impl IntoIterator<Item = OccurrenceStatus>,
+) -> (ReminderService, String, DateTime<Utc>) {
+    let notifier = Notifier {
+        replies: Mutex::new(replies.into_iter().collect()),
+        ..Default::default()
+    };
+    let service = ReminderService::new(database(), Arc::new(notifier));
+    let (def, occ, _) = service
+        .create_reminder(
+            None,
+            "once".into(),
+            None,
+            ScheduleSpec::RelativeSeconds { delay_seconds: 1 },
+            None,
+        )
+        .await
+        .unwrap();
+    (service, def.id, occ.scheduled_for)
+}
+
+#[tokio::test]
+async fn one_shot_retries_failures_with_backoff_across_restart() {
+    let (service, id, now) = once([OccurrenceStatus::Failed]).await;
+    assert_eq!(service.reconcile_due(now).await.unwrap(), 1);
+    let def = service.storage.get_reminder(&id).unwrap().unwrap();
+    assert_eq!(def.status, ReminderDefinitionStatus::Enabled);
+    let events = service.storage.list_occurrences(Some(&id)).unwrap();
+    assert_eq!(events[0].status, OccurrenceStatus::Failed);
+    assert_eq!(
+        events[0].error_message.as_deref(),
+        Some("delivery unavailable")
+    );
+    assert_eq!(events[1].scheduled_for, now + Duration::seconds(10));
+    assert_eq!(
+        service
+            .reconcile_due(now + Duration::seconds(9))
+            .await
+            .unwrap(),
+        0
+    );
+    let path = service.storage.paths().root.clone();
+    drop(service);
+    let service = ReminderService::new(Storage::open(path).unwrap(), Arc::new(Notifier::default()));
+    let time = now + Duration::seconds(60);
+    assert_eq!(service.reconcile_due(time).await.unwrap(), 1);
+    assert_eq!(service.reconcile_due(time).await.unwrap(), 0);
+    assert_eq!(
+        service.storage.get_reminder(&id).unwrap().unwrap().status,
+        ReminderDefinitionStatus::Completed
+    );
+}
+
+#[tokio::test]
+async fn one_shot_exhaustion_is_visible_and_final() {
+    let (service, id, now) = once([OccurrenceStatus::Failed; 4]).await;
+    for seconds in [0, 10, 70] {
+        let time = now + Duration::seconds(seconds);
+        assert_eq!(service.reconcile_due(time).await.unwrap(), 1);
+        assert_eq!(service.reconcile_due(time).await.unwrap(), 0);
+    }
+    assert_eq!(
+        service
+            .reconcile_due(now + Duration::days(1))
+            .await
+            .unwrap(),
+        0
+    );
+    let (defs, occurrences, _) = service.list_reminders(true).await.unwrap();
+    assert_eq!(defs[0].id, id);
+    assert_eq!(defs[0].status, ReminderDefinitionStatus::Failed);
+    assert_eq!(occurrences.len(), 3);
+    assert!(
+        occurrences
+            .iter()
+            .all(|o| o.status == OccurrenceStatus::Failed)
+    );
+}
+
+#[tokio::test]
+async fn one_shot_never_retries_ambiguous_delivery() {
+    let (service, id, now) = once([OccurrenceStatus::OutcomeUnknown]).await;
+    assert_eq!(service.reconcile_due(now).await.unwrap(), 1);
+    assert_eq!(
+        service
+            .reconcile_due(now + Duration::days(1))
+            .await
+            .unwrap(),
+        0
+    );
+    let events = service.storage.list_occurrences(Some(&id)).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].status, OccurrenceStatus::OutcomeUnknown);
 }
 
 #[test]

@@ -327,9 +327,12 @@ pub fn update_reminder_cas_with_occurrence(
             format!("reminder `{reminder_id}` not found"),
         )
     })?;
-    if current.status == ReminderDefinitionStatus::Cancelled
-        || current.status == ReminderDefinitionStatus::Completed
-    {
+    if matches!(
+        current.status,
+        ReminderDefinitionStatus::Cancelled
+            | ReminderDefinitionStatus::Completed
+            | ReminderDefinitionStatus::Failed
+    ) {
         return Err(DomainError::new(
             ErrorCode::RevisionConflict,
             format!(
@@ -677,8 +680,7 @@ pub(crate) fn retime_pending_reminders(
     tx.commit().map_err(storage_err)
 }
 
-/// Atomically records an occurrence's final delivery outcome AND either marks a one-shot
-/// definition Completed or inserts the next recurring occurrence in ONE IMMEDIATE transaction (P1-01).
+/// Commit the receipt together with a retry or the terminal one-shot status.
 pub fn finalize_occurrence_and_schedule_next(
     conn: &mut Connection,
     occ: &ReminderOccurrence,
@@ -689,19 +691,27 @@ pub fn finalize_occurrence_and_schedule_next(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage_err)?;
     upsert_occurrence_in_conn(&tx, occ)?;
-    if let Some(next) = next_occ {
+    if let Some(next) = next_occ
+        && let Some(def) = get_reminder(&tx, &occ.reminder_id)?
+        && def.revision == occ.definition_revision
+        && def.status == ReminderDefinitionStatus::Enabled
+    {
         upsert_occurrence_in_conn(&tx, next)?;
     }
     if let Some(rev) = complete_def_revision {
-        let completed_s =
-            serde_json::to_string(&ReminderDefinitionStatus::Completed).map_err(ser_err)?;
+        let terminal = if occ.status == OccurrenceStatus::Failed {
+            ReminderDefinitionStatus::Failed
+        } else {
+            ReminderDefinitionStatus::Completed
+        };
+        let terminal_s = serde_json::to_string(&terminal).map_err(ser_err)?;
         let enabled_s =
             serde_json::to_string(&ReminderDefinitionStatus::Enabled).map_err(ser_err)?;
         tx.execute(
             "UPDATE reminders SET status = ?1, updated_at = ?2
              WHERE id = ?3 AND revision = ?4 AND status = ?5",
             params![
-                completed_s,
+                terminal_s,
                 Utc::now().to_rfc3339(),
                 occ.reminder_id,
                 rev as i64,

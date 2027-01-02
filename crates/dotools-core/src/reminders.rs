@@ -313,7 +313,7 @@ impl ReminderService {
                         occ.status = OccurrenceStatus::Missed;
                         occ.error_message = Some("missed during sleep or shutdown".into());
                         occ.updated_at = now;
-                        self.finalize(&def, &occ)?;
+                        self.finalize(&def, &occ, now)?;
                         processed += 1;
                         continue;
                     }
@@ -336,7 +336,7 @@ impl ReminderService {
             occ.os_notification_id = receipt.os_notification_id;
             occ.error_message = receipt.detail;
             occ.updated_at = Utc::now();
-            self.finalize(&def, &occ)?;
+            self.finalize(&def, &occ, now)?;
             processed += 1;
         }
 
@@ -357,7 +357,7 @@ impl ReminderService {
                 occ.os_notification_id = receipt.os_notification_id.clone();
                 occ.error_message = receipt.detail.clone();
                 occ.updated_at = Utc::now();
-                self.finalize(&def, &occ)?;
+                self.finalize(&def, &occ, now)?;
                 processed += 1;
             }
         }
@@ -365,11 +365,49 @@ impl ReminderService {
         Ok(processed)
     }
 
-    fn finalize(&self, def: &ReminderDefinition, occ: &ReminderOccurrence) -> DomainResult<()> {
-        let complete =
-            (!matches!(def.schedule, ScheduleSpec::Daily { .. })).then_some(def.revision);
+    fn finalize(
+        &self,
+        def: &ReminderDefinition,
+        occ: &ReminderOccurrence,
+        now: DateTime<Utc>,
+    ) -> DomainResult<()> {
+        if matches!(def.schedule, ScheduleSpec::Daily { .. }) {
+            return self
+                .storage
+                .finalize_occurrence_and_schedule_next(occ, None, None);
+        }
+        // Only a definite failure is safe to retry. Count persisted attempts
+        // for this revision so a restart cannot reset the backoff budget.
+        if occ.status == OccurrenceStatus::Failed {
+            const RETRY_DELAYS_SECONDS: [i64; 2] = [10, 60];
+            let prior = self
+                .storage
+                .list_occurrences(Some(&def.id))?
+                .into_iter()
+                .filter(|old| {
+                    old.definition_revision == def.revision
+                        && old.status == OccurrenceStatus::Failed
+                })
+                .count();
+            if let Some(delay) = RETRY_DELAYS_SECONDS.get(prior) {
+                let retry = ReminderOccurrence {
+                    occurrence_id: Uuid::new_v4().to_string(),
+                    reminder_id: def.id.clone(),
+                    definition_revision: def.revision,
+                    scheduled_for: now + Duration::seconds(*delay),
+                    status: occurrence_status_for_permission(occ.permission_status),
+                    permission_status: occ.permission_status,
+                    os_notification_id: None,
+                    error_message: None,
+                    updated_at: now,
+                };
+                return self
+                    .storage
+                    .finalize_occurrence_and_schedule_next(occ, Some(&retry), None);
+            }
+        }
         self.storage
-            .finalize_occurrence_and_schedule_next(occ, None, complete)
+            .finalize_occurrence_and_schedule_next(occ, None, Some(def.revision))
     }
 }
 
