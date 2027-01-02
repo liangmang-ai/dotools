@@ -61,7 +61,7 @@ async fn refresh_grant_and_revoke_enforce_history_for_only_one_client(cx: &mut T
         let status = if enabled { "Enabled" } else { "Disabled" };
         assert_eq!(
             launcher.read_with(cx, |v, _| v.state.status_message.clone()),
-            Some(format!("Read history and pins for `second` · {status}"))
+            Some(format!("Read recent launches for `second` · {status}"))
         );
         let result = history(&service, "second").await;
         if enabled {

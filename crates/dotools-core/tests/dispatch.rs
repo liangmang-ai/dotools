@@ -50,16 +50,22 @@ async fn write_guard_and_per_client_read_limits_survive_domain_dispatch() {
         .update_client_grant_field_ui("example-a", ClientGrantField::HistoryRead, true)
         .unwrap();
     assert!(matches!(
-        dispatch("example-a", IpcCommand::ListPinnedItems)
-            .await
-            .unwrap(),
-        IpcPayload::Pinned { .. }
+        dispatch(
+            "example-a",
+            IpcCommand::ListRecentHistory { limit: Some(1) }
+        )
+        .await
+        .unwrap(),
+        IpcPayload::History { .. }
     ));
     assert_eq!(
-        dispatch("example-b", IpcCommand::ListPinnedItems)
-            .await
-            .unwrap_err()
-            .code,
+        dispatch(
+            "example-b",
+            IpcCommand::ListRecentHistory { limit: Some(1) }
+        )
+        .await
+        .unwrap_err()
+        .code,
         ErrorCode::PermissionDenied
     );
     assert_eq!(

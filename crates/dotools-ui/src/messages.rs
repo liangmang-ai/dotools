@@ -103,7 +103,6 @@ labels! {
     delete => "删除", "Delete";
     confirm_delete => "确认删除", "Confirm deletion";
     stale => "已失效", "Unavailable";
-    cannot_pin => "即时结果可按回车复制，无法固定", "Press Enter to copy. This result cannot be pinned.";
     nav_menu => "功能菜单与设置", "Navigation and settings";
     tabs => "功能页签", "Sections";
     clipboard => "剪贴板", "Clipboard";
@@ -112,9 +111,8 @@ labels! {
     settings => "设置", "Settings";
     home => "启动器首页", "Launcher home";
     recent => "最近使用", "Recent";
-    pinned => "已固定", "Pinned";
     loading_home => "正在加载首页…", "Loading home…";
-    empty_recent => "打开过的应用会出现在这里", "Apps you open will appear here";
+    empty_recent => "最近打开的应用、文件和快捷指令会出现在这里", "Recently opened apps, files and shortcuts will appear here.";
     results => "搜索结果", "Search results";
     searching => "正在搜索…", "Searching…";
     no_matches => "暂无匹配结果", "No matches";
@@ -123,14 +121,10 @@ labels! {
     calc_parentheses => "括号不匹配", "Unmatched parentheses";
     calc_unsupported => "不支持的运算或格式，请使用 + − × ÷ 和括号", "Unsupported operator or format. Use + − × ÷ and parentheses.";
     calc_limit => "算式过长或括号嵌套过深", "The expression is too long or has too many nested parentheses.";
-    pinned_prefix => "已固定 ", "Pinned ";
-    unpin => "取消固定", "Unpin";
-    pin => "固定到「已固定」", "Pin to home";
-    remove_recent => "移出最近使用", "Remove from Recent";
     filter_clipboard => "筛选剪贴板", "Filter clipboard";
     filter_shortcuts => "筛选快捷指令", "Filter shortcuts";
     search_shortcuts => "搜索名称或 ID", "Search by name or ID";
-    search_hint => "搜索应用、文件、快捷指令...", "Search apps, files, shortcuts...";
+    search_hint => "搜索应用、文件、快捷指令", "Search apps, files, shortcuts";
     shortcut_name => "指令名称", "Shortcut name";
     example_name => "例如：DoTools GitHub 仓库", "e.g. DoTools on GitHub";
     trigger_keyword => "触发关键词", "Keyword";
@@ -205,7 +199,7 @@ labels! {
     backup => "（已自动备份原配置）", " (previous settings backed up)";
     on => "开启", "Enable";
     off => "关闭", "Disable";
-    grant_history => "最近历史/置顶读取", "Read history and pins";
+    grant_history => "读取最近使用记录", "Read recent launches";
     grant_read => "剪贴板读取", "Read clipboard";
     grant_write => "剪贴板写入", "Write clipboard";
     grant_body => "全部提醒正文读取", "Read all reminder bodies";
@@ -307,7 +301,7 @@ labels! {
     shortcut_created => "快捷指令已创建并立即生效！", "Shortcut created and ready to use";
     keyword_taken => "关键词或指令已存在，请更换关键词或查看管理指令", "Shortcut or keyword already exists. Choose another keyword or open Manage.";
     create_interrupted => "创建快捷指令任务已中断", "Shortcut creation interrupted";
-    new_https => "创建 HTTPS 快捷指令 · Tab 切换字段，回车创建", "Create HTTPS shortcut · Tab to switch fields · Enter to create";
+    new_https => "新建 HTTPS 快捷指令", "New HTTPS shortcut";
     create_shortcut => "创建快捷指令", "Create shortcut";
     creating => "正在创建…", "Creating…";
     invalid_zone => "请输入有效的 IANA 时区名称、UTC 或 Local", "Enter an IANA time zone, UTC or Local";
@@ -444,7 +438,6 @@ labels! {
     hotkey_unavailable => "热键不可用，请在设置中更换组合键", "Hotkey unavailable. Change it in Settings.";
     key_notification => "DoTools · 启动热键未注册", "DoTools · Launcher hotkey unavailable";
     key_help => "组合键可能被占用。点击通知或通过托盘打开设置更换。", "The hotkey may be in use. Click here or open Settings from the tray to change it.";
-    instant_copy => "即时结果可按回车复制，无法置顶", "Press Enter to copy. Instant results cannot be pinned.";
     undo_and_disable => "撤销并停用快捷指令", "Undo and disable shortcut";
     undo => "撤销（停用）", "Undo (disable)";
     shortcut_disabled => "已停用指令", "Shortcut disabled";
@@ -531,11 +524,7 @@ messages! {
     selected_target(target) => "当前选中 · {target}", "Selected · {target}";
     selected_long_target(target) => "当前选中 · PgUp/PgDn 滚动 · {target}", "Selected · PgUp/PgDn to scroll · {target}";
     hover_target(target) => "鼠标指向 · {target}", "Under pointer · {target}";
-    pinned_home(title) => "已固定到首页: {title}", "Pinned to home · {title}";
-    unpinned(title) => "已取消固定: {title}", "Unpinned · {title}";
-    pin_error(arg1) => "固定操作失败: {arg1}", "Cannot update pin · {arg1}";
     theme_error(arg1) => "保存主题设置失败: {arg1}", "Cannot save theme · {arg1}";
-    actions(arg1) => "操作面板 · {arg1}", "Actions · {arg1}";
     incompatible(arg1, arg2) => "不兼容，需要修复或重建 · {arg1} · {arg2}", "Incompatible. Repair or rebuild · {arg1} · {arg2}";
     invalid_version(arg1) => "无法核验版本 · {arg1}", "Cannot verify version · {arg1}";
     load_error(arg1) => "加载指令失败 ({arg1})", "Cannot load shortcuts ({arg1})";
@@ -644,8 +633,6 @@ messages! {
     stale_item(subtitle) => "已失效 · {subtitle}", "Unavailable · {subtitle}";
     starting(title) => "正在执行 {title}…", "Running {title}…";
     run_error(arg1) => "执行失败: {arg1}", "Run failed · {arg1}";
-    removed_recent(title) => "已从最近历史移除: {title}", "Removed from Recent · {title}";
-    history_remove_error(arg1) => "移除历史失败: {arg1}", "Cannot remove from Recent · {arg1}";
     clock_reading(utc, local) => "UTC {utc} · 本地 {local}", "UTC {utc} · Local {local}";
     step_attempts(status, arg1, arg2) => "\n  {arg1} · {arg2} 次 · {status}", "\n  {arg1} · Attempts {arg2} · {status}";
     diagnostics_error(arg1) => "读取诊断失败: {arg1}", "Cannot load diagnostics · {arg1}";

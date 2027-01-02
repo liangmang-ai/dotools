@@ -31,7 +31,7 @@ pub enum ItemKind {
     BuiltinCommand,
 }
 
-/// Structured target reference shared across search results, recent history, and pinned items.
+/// Structured target reference shared across search results and recent history.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "target_kind", rename_all = "snake_case")]
 pub enum ItemTarget {
@@ -81,8 +81,6 @@ pub struct SearchItem {
     pub icon: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub badge: Option<String>,
-    #[serde(default)]
-    pub pinned: bool,
     #[serde(default)]
     pub stale: bool,
     pub primary_action: ActionSpec,

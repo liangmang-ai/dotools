@@ -1,6 +1,6 @@
 use crate::clipboard::{ClipboardEntry, ClipboardStats};
 use crate::error::{DomainError, DomainResult, ErrorCode, ValidationIssue};
-use crate::history::{HistoryEntry, PinnedItem};
+use crate::history::HistoryEntry;
 use crate::plugin::{
     ApprovalRecord, DraftRecord, Permission, PluginManifest, PluginRecord, PluginRuntime,
     PluginStatus,
@@ -713,7 +713,6 @@ pub enum IpcCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<usize>,
     },
-    ListPinnedItems,
     ClipboardRead {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<usize>,
@@ -745,7 +744,6 @@ impl IpcCommand {
             | Self::ListReminders { .. }
             | Self::SearchItems { .. }
             | Self::ListRecentHistory { .. }
-            | Self::ListPinnedItems
             | Self::ClipboardRead { .. }
             | Self::GetDiagnostics
             | Self::GetActivity { .. } => true,
@@ -789,7 +787,6 @@ impl IpcCommand {
             Self::SendNotification { .. } => "send_notification",
             Self::SearchItems { .. } => "search_items",
             Self::ListRecentHistory { .. } => "list_recent_history",
-            Self::ListPinnedItems => "list_pinned_items",
             Self::ClipboardRead { .. } => "clipboard_read",
             Self::ClipboardWrite { .. } => "clipboard_write",
             Self::GetDiagnostics => "get_diagnostics",
@@ -886,9 +883,6 @@ pub enum IpcPayload {
     },
     History {
         entries: Vec<HistoryEntry>,
-    },
-    Pinned {
-        items: Vec<PinnedItem>,
     },
     ClipboardEntries {
         entries: Vec<ClipboardEntry>,

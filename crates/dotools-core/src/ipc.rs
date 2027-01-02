@@ -615,7 +615,7 @@ fn project_reminder(reminder: &mut ReminderDefinition, grants: &ClientPrivacyGra
         .filter(|id| id == &grants.client_id);
 }
 
-// History, pins and search use the same targets. A history grant alone does
+// History and search use the same targets. A history grant alone does
 // not authorize file paths, which may also occur in the item ID and subtitle.
 fn project_target(
     grants: &ClientPrivacyGrants,
@@ -644,7 +644,7 @@ fn project_target(
             }
             grants.allow_search_apps
         }
-        // URL targets in this index are reconstructed from stored history/pins.
+        // URL targets in this index are reconstructed from stored history.
         ItemTarget::Url { url } => {
             grants.allow_history_read
                 && (grants.allow_search_files
@@ -658,7 +658,7 @@ fn project_target(
 pub(crate) fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) -> DomainResult<()> {
     // Permission may have been revoked while an asynchronous command ran.
     let authorized = match payload {
-        IpcPayload::History { .. } | IpcPayload::Pinned { .. } => grants.allow_history_read,
+        IpcPayload::History { .. } => grants.allow_history_read,
         IpcPayload::ClipboardEntries { .. } => grants.allow_clipboard_read,
         IpcPayload::Reminders { .. } => grants.allow_reminders_summary_read,
         _ => true,
@@ -774,17 +774,6 @@ pub(crate) fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) ->
                 )
             });
         }
-        IpcPayload::Pinned { items } => {
-            items.retain_mut(|item| {
-                project_target(
-                    grants,
-                    item.kind,
-                    &mut item.target,
-                    &mut item.item_id,
-                    &mut item.subtitle,
-                )
-            });
-        }
         IpcPayload::ClipboardEntries { entries } if !grants.allow_search_files => {
             for entry in entries {
                 entry.image_rel_path = None;
@@ -814,7 +803,6 @@ pub(crate) fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) ->
                     {
                         return false;
                     }
-                    item.pinned = false;
                     item.stale = false;
                 }
                 if !grants.allow_search_files {
@@ -2100,7 +2088,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn history_and_pins_require_separate_path_access() {
+    async fn history_requires_separate_path_access() {
         let f = Fixture::new();
         let service = &f.0.service;
         for (kind, target, title) in [
@@ -2125,31 +2113,23 @@ mod tests {
                 .storage
                 .record_history_launch(&id, kind, title, Some("/private"), &target)
                 .unwrap();
-            service
-                .storage
-                .pin_item(&id, kind, title, Some("/private"), &target)
-                .unwrap();
         }
-        for command in [
-            IpcCommand::ListRecentHistory { limit: None },
-            IpcCommand::ListPinnedItems,
-        ] {
-            let mut grants = ClientPrivacyGrants::conservative_default("reader");
-            grants.allow_history_read = true;
-            service.set_client_grants_ui(&grants).unwrap();
-            let restricted = json!(f.command("reader", command.clone()).await.unwrap()).to_string();
-            assert!(restricted.contains("Demo"));
-            assert!(!restricted.contains("private") && !restricted.contains("notes"));
-            grants.allow_search_files = true;
-            service.set_client_grants_ui(&grants).unwrap();
-            let mut payload = f.command("reader", command).await.unwrap();
-            assert!(json!(payload).to_string().contains("/private/notes"));
-            grants.allow_history_read = false;
-            assert_eq!(
-                project(&mut payload, &grants).unwrap_err().code,
-                ErrorCode::PermissionDenied
-            );
-        }
+        let command = IpcCommand::ListRecentHistory { limit: None };
+        let mut grants = ClientPrivacyGrants::conservative_default("reader");
+        grants.allow_history_read = true;
+        service.set_client_grants_ui(&grants).unwrap();
+        let restricted = json!(f.command("reader", command.clone()).await.unwrap()).to_string();
+        assert!(restricted.contains("Demo"));
+        assert!(!restricted.contains("private") && !restricted.contains("notes"));
+        grants.allow_search_files = true;
+        service.set_client_grants_ui(&grants).unwrap();
+        let mut payload = f.command("reader", command).await.unwrap();
+        assert!(json!(payload).to_string().contains("/private/notes"));
+        grants.allow_history_read = false;
+        assert_eq!(
+            project(&mut payload, &grants).unwrap_err().code,
+            ErrorCode::PermissionDenied
+        );
     }
 
     #[tokio::test]

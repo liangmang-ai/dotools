@@ -1,5 +1,5 @@
 //! Keep native Tab focus on buttons across redraws without taking Tab away
-//! from the search action panel or the dedicated inline editor field cycle.
+//! from the dedicated inline editor field cycle.
 use super::{LauncherView, LauncherWindow};
 use gpui::{App, Context, FocusHandle, Focusable, KeyDownEvent, Modifiers, ScrollHandle, Window};
 use std::cell::RefCell;

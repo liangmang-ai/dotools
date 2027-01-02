@@ -104,7 +104,7 @@ sdk = Path("sdk/dotools.d.ts").read_text(encoding="utf-8")
 declared = re.findall(r'target_kind\s*:\s*"([^"]+)"', sdk)
 check(sorted(declared) == sorted(targets), f"SDK ItemTarget coverage mismatch: {declared}")
 items = [
-    {"id": kind, "title": kind, "pinned": False, "stale": False,
+    {"id": kind, "title": kind, "stale": False,
      "kind": {"builtin": "builtin_command", "url": "shortcut"}.get(kind, kind),
      "target": {"target_kind": kind, **fields},
      "primary_action": {"type": "clipboard_set", "text": kind}}

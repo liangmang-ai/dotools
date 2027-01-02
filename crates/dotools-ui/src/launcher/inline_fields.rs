@@ -241,9 +241,13 @@ impl LauncherWindow {
             .flex()
             .flex_shrink_0()
             .items_center()
-            .px(px(10.))
-            .py(px(2.))
-            .rounded(px(6.))
+            .px(px(12.))
+            .py(px(if self.state.view == LauncherView::QuickShortcutForm {
+                6.
+            } else {
+                2.
+            }))
+            .rounded(px(9.))
             .border_1()
             .border_color(rgb(
                 if self.button_focus.is_none() && self.field_index() == idx {
@@ -264,8 +268,12 @@ impl LauncherWindow {
             )
             .child(
                 div()
-                    .text_xs()
-                    .text_color(rgb(self.theme.accent))
+                    .text_size(px(13.))
+                    .when(
+                        self.state.view == LauncherView::QuickShortcutForm,
+                        |label| label.w(px(110.)).flex_shrink_0(),
+                    )
+                    .text_color(rgb(self.theme.secondary))
                     .child(input.read(cx).accessible_label),
             )
             .child(input.clone())

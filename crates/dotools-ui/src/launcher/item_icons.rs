@@ -116,18 +116,27 @@ impl LauncherWindow {
         size_px: f32,
         radius_px: f32,
     ) -> AnyElement {
+        // macOS app artwork includes transparent margins. Match the visible
+        // size while keeping the outer box stable as native icons load.
+        let scale = if cfg!(target_os = "macos") { 0.82 } else { 1.0 };
         div()
-            .w(px(size_px))
-            .h(px(size_px))
+            .size(px(size_px))
             .flex_shrink_0()
-            .rounded(px(radius_px))
-            .bg(rgb(color_hex))
             .flex()
             .items_center()
             .justify_center()
-            .text_color(rgb(fallback_glyph_color(color_hex)))
-            .text_size(px((size_px * 0.44).max(12.0)))
-            .child(glyph)
+            .child(
+                div()
+                    .size(px((size_px * scale).round()))
+                    .rounded(px(radius_px * scale))
+                    .bg(rgb(color_hex))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(rgb(fallback_glyph_color(color_hex)))
+                    .text_size(px((size_px * 0.42).max(12.0)))
+                    .child(glyph),
+            )
             .into_any_element()
     }
 

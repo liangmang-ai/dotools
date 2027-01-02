@@ -1,7 +1,8 @@
 //! Place the launcher on the screen under the pointer. Windows reports physical
 //! monitor rectangles, while AppKit's screen and window frames are both in points.
 
-pub(super) const MAX_HEIGHT: f32 = 480.;
+pub(super) const LAUNCHER_WIDTH: f32 = 800.;
+pub(super) const MAX_HEIGHT: f32 = 620.;
 
 #[cfg(any(windows, target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -13,8 +14,9 @@ struct Rect {
 }
 
 #[cfg(any(windows, target_os = "macos", test))]
-fn centered(work: Rect, width: f64, height: f64, scale: f64) -> Rect {
-    let width = (width * scale).round().min(work.width);
+fn centered(work: Rect, height: f64, scale: f64) -> Rect {
+    // Restore the standard width when reopening on a larger monitor.
+    let width = (f64::from(LAUNCHER_WIDTH) * scale).round().min(work.width);
     let height = (height * scale).round().min(work.height);
     // Reserve room for the full results list, even when opening on the short
     // empty home page. A shorter window must not move the search field down.
@@ -32,10 +34,10 @@ fn centered(work: Rect, width: f64, height: f64, scale: f64) -> Rect {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn appkit_frame(work: Rect, width: f64, height: f64) -> Rect {
+fn appkit_frame(work: Rect, height: f64) -> Rect {
     // AppKit's y axis points up. Mirror the offset within the visible frame,
     // not within the primary display, which may be on a different desktop.
-    let frame = centered(work, width, height, 1.);
+    let frame = centered(work, height, 1.);
     let top = work.y + work.height - (frame.y - work.y);
     Rect {
         y: top - frame.height,
@@ -55,16 +57,10 @@ fn appkit_resize(frame: Rect, desired: f64, bottom: f64) -> Rect {
 }
 
 #[cfg(any(windows, test))]
-fn windows_frame(work: Rect, width: f64, height: f64, source_dpi: u32, dpi: u32) -> Rect {
-    // The old window dimensions are physical pixels on its source screen.
-    // The 480-point expansion allowance uses only the destination DPI.
+fn windows_frame(work: Rect, height: f64, source_dpi: u32, dpi: u32) -> Rect {
+    // Only the previous height is in physical pixels on the source screen.
     let source_scale = f64::from(source_dpi) / 96.;
-    centered(
-        work,
-        width / source_scale,
-        height / source_scale,
-        f64::from(dpi) / 96.,
-    )
+    centered(work, height / source_scale, f64::from(dpi) / 96.)
 }
 
 #[cfg(windows)]
@@ -112,7 +108,6 @@ pub(super) fn center_window(hwnd: windows_sys::Win32::Foundation::HWND) {
                 width: (work.right - work.left).into(),
                 height: (work.bottom - work.top).into(),
             },
-            (frame.right - frame.left).into(),
             (frame.bottom - frame.top).into(),
             source_dpi,
             dpi,
@@ -162,7 +157,6 @@ pub(super) fn center_window(view: &objc2_app_kit::NSView) {
                 width: work.size.width,
                 height: work.size.height,
             },
-            size.width,
             size.height,
         );
         window.setFrame_display(
@@ -189,34 +183,42 @@ pub(super) fn resize_window(window: &mut gpui::Window, height: f32, cx: &mut gpu
     {
         // SAFETY: the view belongs to the live GPUI window on the main thread.
         let view = unsafe { app.ns_view.cast::<NSView>().as_ref() };
-        if let Some(panel) = view.window() {
-            let old = panel.frame();
-            let bottom = panel
-                .screen()
-                .map_or(f64::NEG_INFINITY, |s| s.visibleFrame().origin.y);
-            let rect = appkit_resize(
-                Rect {
-                    x: old.origin.x,
-                    y: old.origin.y,
-                    width: old.size.width,
-                    height: old.size.height,
-                },
-                f64::from(height),
-                bottom,
-            );
-            let frame = NSRect::new(
-                NSPoint::new(rect.x, rect.y),
-                NSSize::new(rect.width, rect.height),
-            );
-            if frame != old {
-                panel.setFrame_display(frame, true);
-                window.bounds_changed(cx);
-            }
-            return;
-        }
+        // AppKit reports the new size synchronously. A Window::defer closure
+        // still borrows the GPUI app, so the resize callback cannot update it.
+        // Run on the next main-thread turn and read the current screen then.
+        let view = objc2::rc::Weak::new(view);
+        cx.foreground_executor()
+            .spawn(async move {
+                let Some(panel) = view.load().and_then(|view| view.window()) else {
+                    return;
+                };
+                let old = panel.frame();
+                let bottom = panel
+                    .screen()
+                    .map_or(f64::NEG_INFINITY, |s| s.visibleFrame().origin.y);
+                let rect = appkit_resize(
+                    Rect {
+                        x: old.origin.x,
+                        y: old.origin.y,
+                        width: old.size.width,
+                        height: old.size.height,
+                    },
+                    f64::from(height),
+                    bottom,
+                );
+                let frame = NSRect::new(
+                    NSPoint::new(rect.x, rect.y),
+                    NSSize::new(rect.width, rect.height),
+                );
+                if frame != old {
+                    panel.setFrame_display(frame, true);
+                }
+            })
+            .detach();
+        return;
     }
     // The GPUI test platform has no native panel.
-    window.resize(gpui::size(gpui::px(720.), gpui::px(height)));
+    window.resize(gpui::size(gpui::px(LAUNCHER_WIDTH), gpui::px(height)));
 }
 
 #[cfg(test)]
@@ -229,11 +231,11 @@ mod tests {
             x: 0.,
             y: -10.,
             width: 960.,
-            height: 540.,
+            height: 680.,
         };
-        for height in [148., 240., 480.] {
-            let frame = centered(work, 720., height, 1.);
-            assert_eq!(frame.x, 120.);
+        for height in [148., 332., 618., 620.] {
+            let frame = centered(work, height, 1.);
+            assert_eq!(frame.x, 80.);
             assert_eq!(frame.y, 50.);
         }
     }
@@ -248,12 +250,12 @@ mod tests {
         };
         // Move from 100% scaling to 150%; taskbar already excluded by rcWork.
         assert_eq!(
-            windows_frame(display, 720., 480., 96, 144),
+            windows_frame(display, 520., 96, 144),
             Rect {
-                x: -1820.,
+                x: -1880.,
                 y: -40.,
-                width: 1080.,
-                height: 720.
+                width: 1200.,
+                height: 780.
             }
         );
         let primary = Rect {
@@ -263,12 +265,12 @@ mod tests {
             height: 1040.,
         };
         assert_eq!(
-            windows_frame(primary, 1080., 720., 144, 96),
+            windows_frame(primary, 780., 144, 96),
             Rect {
-                x: 600.,
+                x: 560.,
                 y: 208.,
-                width: 720.,
-                height: 480.
+                width: 800.,
+                height: 520.
             }
         );
     }
@@ -282,12 +284,12 @@ mod tests {
             height: 800.,
         };
         assert_eq!(
-            appkit_frame(visible, 720., 480.),
+            appkit_frame(visible, 520.),
             Rect {
-                x: 1720.,
-                y: 240.,
-                width: 720.,
-                height: 480.
+                x: 1680.,
+                y: 200.,
+                width: 800.,
+                height: 520.
             }
         );
         let tiny = Rect {
@@ -295,7 +297,7 @@ mod tests {
             height: 375.,
             ..visible
         };
-        assert_eq!(appkit_frame(tiny, 720., 480.), tiny);
+        assert_eq!(appkit_frame(tiny, 520.), tiny);
     }
 
     #[test]
@@ -306,21 +308,21 @@ mod tests {
             width: 1440.,
             height: 1000.,
         };
-        let mut frame = appkit_frame(work, 720., 148.);
-        for height in [148., 480., 212., 480., 148.] {
+        let mut frame = appkit_frame(work, 148.);
+        for height in [148., 618., 205., 620., 148.] {
             frame = appkit_resize(frame, height, work.y);
-            assert_eq!(frame, appkit_frame(work, 720., height));
+            assert_eq!(frame, appkit_frame(work, height));
             assert_eq!(frame.y + frame.height, -240.);
-            assert_eq!(frame.x, -1080.);
+            assert_eq!(frame.x, -1120.);
         }
         let small = Rect {
             height: 360.,
             ..work
         };
-        let short = appkit_frame(small, 720., 148.);
+        let short = appkit_frame(small, 148.);
         assert_eq!(
-            appkit_resize(short, 480., small.y),
-            appkit_frame(small, 720., 480.)
+            appkit_resize(short, 618., small.y),
+            appkit_frame(small, 618.)
         );
     }
 }

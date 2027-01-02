@@ -12,8 +12,7 @@ use dotools_plugin::{PlatformActionSink, PluginManager, TriggerBindings, Workflo
 use dotools_protocol::{
     ActionExecutionResult, ActionSpec, ClientPrivacyGrants, DiagnosticReport, DomainError,
     DomainResult, ErrorCode, ExecutionOutcome, HistoryEntry, ItemKind, ItemTarget, OperationRecord,
-    OperationStatus, PinnedItem, PlatformTarget, PluginManifest, PluginRecord, PluginStatus,
-    SearchItem,
+    OperationStatus, PlatformTarget, PluginManifest, PluginRecord, PluginStatus, SearchItem,
 };
 use dotools_search::{IndexConfig, SearchIndex};
 use dotools_storage::{PluginStore, Storage};
@@ -50,7 +49,7 @@ pub struct McpWriteGuardStatus {
 /// Individual privacy grant fields toggleable atomically from the native host UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ClientGrantField {
-    /// Access to launch history, pinned results and usage-based ranking.
+    /// Access to launch history and usage-based ranking.
     HistoryRead,
     /// Read access to stored clipboard entries.
     ClipboardRead,
@@ -309,8 +308,8 @@ impl AppService {
         Ok(manifests)
     }
 
-    /// Rebuilds in-memory Tier-1 index from history, pins, and active plugins (skipped in safe mode).
-    /// Also filters out history/pins referencing deleted or disabled plugins.
+    /// Rebuilds in-memory Tier-1 index from history and active plugins (skipped in safe mode).
+    /// Also filters out history referencing deleted or disabled plugins.
     pub(crate) fn refresh_index_from_storage(&self) -> DomainResult<()> {
         // Serialize snapshot construction through publication so a slower
         // refresh cannot overwrite a newer revision. Searches may still read
@@ -319,7 +318,6 @@ impl AppService {
             DomainError::new(ErrorCode::Internal, "search index refresh lock poisoned")
         })?;
         let mut history = self.storage.list_recent_history(200)?;
-        let mut pins = self.storage.list_pinned_items()?;
 
         let mut disabled = Vec::new();
         let manifests = self.eligible_active_plugin_manifests(Some(&mut disabled))?;
@@ -340,8 +338,6 @@ impl AppService {
             true
         };
         history.retain(|h| keep_target(h.kind, &h.target));
-        // Older versions let users pin transient outputs that cannot be executed again.
-        pins.retain(|p| Self::can_pin_item(p.kind) && keep_target(p.kind, &p.target));
 
         let mut idx = self
             .search_index
@@ -349,7 +345,7 @@ impl AppService {
             .map_err(|_| DomainError::new(ErrorCode::Internal, "search index lock poisoned"))?;
         idx.clear_plugins();
         idx.register_disabled_keywords(disabled);
-        idx.set_recent(&history, &pins);
+        idx.set_recent(&history);
 
         for (manifest, origin) in manifests {
             idx.index_plugin_with_origin(&manifest, origin);
@@ -441,7 +437,7 @@ impl AppService {
     }
 
     /// Tier-1 search with explicit history isolation (`include_history = false` prevents
-    /// usage weighting, pin boosts and results sourced only from history).
+    /// usage weighting and results sourced only from history).
     pub fn search_local_with_history(
         &self,
         query: &str,
@@ -1148,11 +1144,6 @@ impl AppService {
     /// Loads up to `limit` recent successful launches for the local user.
     pub fn list_recent_history_ui(&self, limit: usize) -> DomainResult<Vec<HistoryEntry>> {
         self.storage.list_recent_history(limit)
-    }
-
-    /// Lists the user's pinned targets in display order.
-    pub fn list_pinned_ui(&self) -> DomainResult<Vec<PinnedItem>> {
-        self.storage.list_pinned_items()
     }
 
     /// Looks up the plugin and loads its active revision's manifest.

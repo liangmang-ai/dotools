@@ -43,17 +43,6 @@ impl LauncherThemeMode {
             Self::Dark => crate::messages::dark(),
         }
     }
-
-    pub fn is_light(self, appearance: WindowAppearance) -> bool {
-        match self {
-            Self::Light => true,
-            Self::Dark => false,
-            Self::System => matches!(
-                appearance,
-                WindowAppearance::Light | WindowAppearance::VibrantLight
-            ),
-        }
-    }
 }
 
 pub(crate) const BLUE: u32 = 0x2563eb;
@@ -103,42 +92,42 @@ impl Palette {
     pub(crate) fn for_appearance(appearance: WindowAppearance) -> Self {
         match appearance {
             WindowAppearance::Dark | WindowAppearance::VibrantDark => Self {
-                canvas: 0x16181d,
-                card: 0x1c2028,
-                panel: 0x1e222a,
-                field: 0x252c39,
+                canvas: 0x202227,
+                card: 0x30333a,
+                panel: 0x262930,
+                field: 0x292c34,
                 footer: 0x121419,
                 tab: 0x2d3748,
-                selected: 0x263145,
+                selected: 0x303f55,
                 highlight: 0x294a74,
                 chip: 0x272d38,
-                border: 0x262b36,
-                primary: 0xf9fafb,
-                secondary: 0xbfc9d8,
+                border: 0x383b43,
+                primary: 0xf5f6fa,
+                secondary: 0xb8bfcd,
                 accent: 0x93c5fd,
                 warning: 0xfbbf24,
                 success: 0x4ade80,
                 selection: 0x254a86,
-                caret: 0x4f8cff,
+                caret: 0x86b6ff,
             },
             WindowAppearance::Light | WindowAppearance::VibrantLight => Self {
                 canvas: 0xffffff,
-                card: 0xf5f7fb,
-                panel: 0xf1f5f9,
-                field: 0xeaf0f6,
+                card: 0xf2f4f7,
+                panel: 0xf8f9fb,
+                field: 0xf8f9fb,
                 footer: 0xf8fafc,
                 tab: 0xdbeafe,
-                selected: 0xe0efff,
+                selected: 0xe6f1ff,
                 highlight: 0xcfe5ff,
                 chip: 0xe2e8f0,
-                border: 0xcbd5e1,
-                primary: 0x111827,
-                secondary: 0x374151,
+                border: 0xe3e6ec,
+                primary: 0x20232b,
+                secondary: 0x535d6c,
                 accent: 0x17478c,
                 warning: 0x854310,
                 success: 0x166534,
                 selection: 0xbfdbfe,
-                caret: 0x1d4ed8,
+                caret: 0x2372dd,
             },
         }
     }
@@ -169,6 +158,8 @@ fn text_meets_normal_size_contrast_on_selected_rows_and_buttons() {
         for (text, background) in [
             (theme.primary, theme.canvas),
             (theme.secondary, theme.canvas),
+            (theme.secondary, theme.panel),
+            (theme.secondary, theme.field),
             (theme.secondary, theme.selected),
             (theme.secondary, theme.highlight),
             (theme.secondary, theme.card),

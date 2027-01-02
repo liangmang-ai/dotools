@@ -62,7 +62,6 @@ export interface SearchItem {
   source_hint?: string;
   icon?: string;
   badge?: string;
-  pinned?: boolean;
   stale?: boolean;
   primary_action: ActionSpec;
   secondary_actions?: SecondaryAction[];

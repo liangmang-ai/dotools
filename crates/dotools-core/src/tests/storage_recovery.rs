@@ -24,8 +24,6 @@ async fn corrupt_display_rows_are_isolated_without_granting_access() {
         INSERT INTO history_entries (item_id, kind, title, target_json, last_used_at)
         VALUES ('ok', '"application"', 'Notes', '{"target_kind":"application","app_id":"notes","path":"Notes"}', '2026-01-01T00:00:00Z'),
                ('bad', '"future"', 'private-marker', 'invalid', '2026-01-02T00:00:00Z');
-        INSERT INTO pinned_items (item_id, kind, title, target_json, sort_order, pinned_at)
-        SELECT item_id, kind, title, target_json, 0, last_used_at FROM history_entries;
         INSERT INTO plugins (id, name, kind, runtime, origin, status, active_revision, latest_revision,
                              content_hash, approved_permissions_json, created_at, updated_at)
         VALUES ('ok', 'valid', '"shortcut"', '"declarative"', '"user_manual"', '"disabled"', 1, 1, 'h', '[]', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
@@ -38,9 +36,6 @@ async fn corrupt_display_rows_are_isolated_without_granting_access() {
     let history = service.list_recent_history_ui(1).unwrap();
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].title, "Notes");
-    let pins = service.list_pinned_ui().unwrap();
-    assert_eq!(pins.len(), 1);
-    assert_eq!(pins[0].title, "Notes");
     let plugins = service.list_shortcuts_ui(false).unwrap();
     assert_eq!(plugins.len(), 1);
     assert_eq!(plugins[0].id, "ok");
@@ -133,6 +128,36 @@ fn unreadable_plugins_reserve_one_slot_but_do_not_block_creation() {
     let reopened = start(Storage::open(dir.path()).unwrap());
     assert!(reopened.unreadable_shortcuts_ui().unwrap().is_empty());
     assert!(reopened.plugin_record_ui("other").is_ok());
+}
+
+#[test]
+fn recent_results_preserve_launch_order_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::open(dir.path()).unwrap();
+    let db = rusqlite::Connection::open(&storage.paths().db_path).unwrap();
+    db.execute_batch(r#"
+        INSERT INTO history_entries (item_id, kind, title, target_json, use_count, last_used_at)
+        VALUES ('recent', '"file"', 'Report', '{"target_kind":"file","path":"/new/Report"}', 1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+               ('older', '"file"', 'Report', '{"target_kind":"file","path":"/old/Report"}', 1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 year'));
+    "#).unwrap();
+    drop(storage);
+    let service = start(Storage::open(dir.path()).unwrap());
+    for query in ["", "Report"] {
+        let items = service.search_local(query, 10).unwrap();
+        assert_eq!(
+            items.iter().map(|v| v.id.0.as_str()).collect::<Vec<_>>(),
+            ["recent", "older"]
+        );
+    }
+    assert_eq!(
+        service
+            .home_grid_snapshot_ui(10)
+            .unwrap()
+            .iter()
+            .map(|item| item.id.0.as_str())
+            .collect::<Vec<_>>(),
+        ["recent", "older"]
+    );
 }
 
 #[test]

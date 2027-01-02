@@ -423,7 +423,7 @@ impl SearchIndex {
         snapshot
     }
 
-    /// Publish file updates without reverting newer pins, history, apps or plugins.
+    /// Publish file updates without reverting newer history, apps or plugins.
     pub fn swap_files(&mut self, snapshot: &mut Self) {
         std::mem::swap(&mut self.files, &mut snapshot.files);
     }

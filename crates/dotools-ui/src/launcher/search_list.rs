@@ -3,7 +3,8 @@ use super::layout::{RESULT_GAP, RESULT_HEIGHT, RESULT_PADDING};
 use super::search::{kind_badge, search_subtitle, search_title};
 use super::{LauncherView, LauncherWindow, MAX_VISIBLE_SEARCH_ITEMS, single_line};
 use dotools_core::builtins::CalculationError;
-use dotools_protocol::SearchItem;
+use dotools_protocol::{ItemKind, SearchItem};
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, div, px, rgb,
@@ -22,7 +23,6 @@ impl LauncherWindow {
             .flex_1()
             .min_h_0()
             .child(scroll_content)
-            .children(self.action_panel(cx))
             .children(self.state.status_message.as_ref().map(|message| {
                 let success = self.feedback_is_success();
                 div()
@@ -69,7 +69,6 @@ impl LauncherWindow {
                             }))
                     }))
             }))
-            .children(self.context_menu(cx))
     }
 
     fn render_result_list(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -84,7 +83,7 @@ impl LauncherWindow {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .px(px(10.0))
+            .px(px(12.0))
             .py(px(RESULT_PADDING))
             .gap(px(RESULT_GAP));
 
@@ -132,8 +131,11 @@ impl LauncherWindow {
             .child(
                 div()
                     .truncate()
-                    .text_sm()
-                    .line_height(px(18.0))
+                    .when(item.kind == ItemKind::File, |title| {
+                        title.text_ellipsis_middle()
+                    })
+                    .text_size(px(16.))
+                    .line_height(px(21.))
                     .text_color(rgb(if item.stale {
                         self.theme.secondary
                     } else {
@@ -145,8 +147,8 @@ impl LauncherWindow {
             text_col = text_col.child(
                 div()
                     .truncate()
-                    .text_xs()
-                    .line_height(px(16.0))
+                    .text_size(px(13.))
+                    .line_height(px(18.))
                     .text_color(rgb(self.theme.secondary))
                     .child(subtitle.to_owned()),
             );
@@ -176,36 +178,24 @@ impl LauncherWindow {
 
         let right_col = div()
             .flex_shrink_0()
-            .px(px(6.0))
-            .py(px(2.0))
-            .rounded(px(4.0))
-            .bg(rgb(self.theme.chip))
-            .text_xs()
-            .text_color(rgb(if item.stale {
-                self.theme.secondary
-            } else {
-                self.theme.accent
-            }))
+            .text_size(px(13.))
+            .text_color(rgb(self.theme.secondary))
             .child(badge);
 
         let row_selector = format!("search-row-{idx}");
         let epoch = self.queries.ready_epoch();
-        let hover_bg = rgb(self.theme.card);
+        let hover_bg = rgb(if selected {
+            self.theme.selected
+        } else {
+            self.theme.card
+        });
         div()
             .id(gpui::SharedString::from(format!(
                 "search-row:{}",
                 item.id.0
             )))
             .role(gpui::Role::ListBoxOption)
-            .aria_label(format!(
-                "{}{} · {badge}",
-                if item.pinned {
-                    crate::messages::pinned_prefix()
-                } else {
-                    ""
-                },
-                single_line(&search_title(item))
-            ))
+            .aria_label(format!("{} · {badge}", single_line(&search_title(item))))
             .aria_description(subtitle.clone())
             .aria_selected(selected)
             .aria_position_in_set(idx + 1)
@@ -216,9 +206,10 @@ impl LauncherWindow {
             .items_center()
             .justify_between()
             .gap(px(10.0))
-            .px(px(10.0))
+            .pl(px(10.0))
+            .pr(px(14.0))
             .h(px(RESULT_HEIGHT))
-            .rounded(px(8.0))
+            .rounded(px(11.0))
             .cursor_pointer()
             .bg(rgb(if selected {
                 self.theme.selected
@@ -226,14 +217,6 @@ impl LauncherWindow {
                 self.theme.canvas
             }))
             .hover(move |s| s.bg(hover_bg))
-            .on_mouse_down(
-                gpui::MouseButton::Right,
-                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
-                    if this.queries.accepts_click(epoch) {
-                        this.open_item_menu(idx, event.position, cx);
-                    }
-                }),
-            )
             .on_click(
                 cx.listener(move |this, event: &gpui::ClickEvent, _window, cx| {
                     if event.click_count() == 1 && this.queries.accepts_click(epoch) {
@@ -247,8 +230,8 @@ impl LauncherWindow {
                     .items_center()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(10.0))
-                    .child(self.render_item_icon(item, 28.0, 7.0))
+                    .gap(px(13.0))
+                    .child(self.render_item_icon(item, 38.0, 9.0))
                     .child(self.result_text(item, &subtitle)),
             )
             .child(right_col)

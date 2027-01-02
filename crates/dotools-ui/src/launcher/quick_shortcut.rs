@@ -183,8 +183,8 @@ impl LauncherWindow {
             .flex()
             .flex_col()
             .flex_1()
-            .p(px(14.0))
-            .gap(px(8.0))
+            .p(px(22.0))
+            .gap(px(14.0))
             .child(
                 div()
                     .flex()
@@ -192,18 +192,25 @@ impl LauncherWindow {
                     .justify_between()
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(rgb(self.theme.accent))
+                            .text_size(px(18.))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(self.theme.primary))
                             .child(crate::messages::new_https()),
                     )
-                    .child(controls::button(
-                        "manage-shortcuts",
-                        crate::messages::manage(),
-                        cx,
-                        |this, cx| {
-                            this.switch_view(LauncherView::Shortcuts, cx);
-                        },
-                    )),
+                    .child(
+                        controls::button(
+                            "manage-shortcuts",
+                            crate::messages::manage(),
+                            cx,
+                            |this, cx| {
+                                this.switch_view(LauncherView::Shortcuts, cx);
+                            },
+                        )
+                        .rounded(px(8.))
+                        .text_sm()
+                        .bg(rgb(self.theme.card))
+                        .text_color(rgb(self.theme.accent)),
+                    ),
             )
             .child(self.render_field("sc-name", 0, cx))
             .child(self.render_field("sc-kw", 1, cx))
@@ -252,9 +259,12 @@ impl LauncherWindow {
                     Self::submit_quick_shortcut,
                 )
                 .mt(px(6.0))
-                .px(px(12.0))
-                .py(px(7.0))
-                .rounded(px(6.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(14.0))
+                .py(px(10.0))
+                .rounded(px(10.0))
                 .bg(rgb(crate::theme::BLUE))
                 .text_sm(),
             )
