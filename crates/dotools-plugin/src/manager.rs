@@ -395,7 +395,28 @@ impl PluginManager {
                         operation_id: None,
                     });
                 }
-                return serde_json::from_str(&json).map_err(|_| corrupt());
+                let cached = serde_json::from_str(&json).map_err(|_| corrupt())?;
+                if let IpcPayload::ApprovalPending { approval, .. } = &cached {
+                    let id = &approval.operation_id;
+                    let mut operation = self.store.get_operation(id)?.ok_or_else(corrupt)?;
+                    if operation.operation_id != *id
+                        || operation.client_id != ctx.client_id
+                        || operation.kind != action_key(approval.action)?
+                    {
+                        return Err(corrupt());
+                    }
+                    if operation.status == OperationStatus::PendingApproval
+                        && Utc::now() >= approval.expires_at
+                    {
+                        // The writer lock is already held. Reconcile overdue approvals
+                        // even if the periodic expiry sweep has not run yet.
+                        operation = self.decide(id, false)?;
+                    }
+                    if operation.status.is_terminal() {
+                        return Ok(IpcPayload::Operation { operation });
+                    }
+                }
+                return Ok(cached);
             }
             Some(hash)
         } else {

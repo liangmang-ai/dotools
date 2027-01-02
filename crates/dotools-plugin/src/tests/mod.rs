@@ -435,6 +435,30 @@ fn a05_lock_applies_during_approval_and_builtins_are_protected() {
 }
 
 #[test]
+fn idempotent_approval_replays_return_current_terminal_operation() {
+    for accept in [false, true] {
+        let h = host();
+        let m = &h.manager;
+        let ctx = MutationContext {
+            idempotency_key: Some("approval"),
+            ..A
+        };
+        let request = || m.create_plugin(ctx, &high(), false).unwrap();
+        let approval = pending(request());
+        assert_eq!(pending(request()).operation_id, approval.operation_id);
+        let decided = m
+            .decide_approval_internal(&approval.operation_id, accept)
+            .unwrap();
+        let IpcPayload::Operation { operation } = request() else {
+            panic!("stale approval")
+        };
+        assert_eq!(operation.status, decided.status);
+        assert_eq!(operation.operation_id, decided.operation_id);
+        assert!(h.store.list_pending_approvals().unwrap().is_empty());
+    }
+}
+
+#[test]
 fn default_restore_skips_status_only_revisions() {
     let h = host();
     let m = &h.manager;
