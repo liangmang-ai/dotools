@@ -27,6 +27,7 @@ cp "$REPO_ROOT/NOTICE" "$APP_DIR/Contents/Resources/NOTICE"
 cp "$REPO_ROOT/docs/THIRD_PARTY_LICENSES.md" "$APP_DIR/Contents/Resources/THIRD_PARTY_LICENSES.md"
 python3 "$REPO_ROOT/scripts/generate-third-party-notices.py" \
   --manifest-path "$REPO_ROOT/Cargo.toml" \
+  --strict-host \
   --out "$APP_DIR/Contents/Resources/THIRD_PARTY_NOTICES.txt"
 
 cat > "$APP_DIR/Contents/Info.plist" <<EOF

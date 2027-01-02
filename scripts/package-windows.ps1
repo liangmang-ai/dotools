@@ -30,6 +30,7 @@ Copy-Item (Join-Path $RepoRoot "docs\THIRD_PARTY_LICENSES.md") (Join-Path $Stage
 $Python = if (Get-Command python -ErrorAction SilentlyContinue) { "python" } else { "python3" }
 & $Python (Join-Path $RepoRoot "scripts\generate-third-party-notices.py") `
     --manifest-path (Join-Path $RepoRoot "Cargo.toml") `
+    --strict-host `
     --out (Join-Path $StageDir "THIRD_PARTY_NOTICES.txt")
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to generate THIRD_PARTY_NOTICES.txt"

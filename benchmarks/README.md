@@ -15,7 +15,8 @@ DoTools 的核心差异化之一是 **纯 Rust 原生（GPUI 0.3 + 无 Electron 
 
 | 实测维度（同机 macOS `x86_64`） | **DoTools GUI** (Rust + GPUI 0.3) | **DoTools Headless** | **ZTools v3.3.0** (Electron 冷启动) | **uTools** (Electron 本机常驻) |
 |---|---:|---:|---:|---:|
-| 发行压缩包体积 | **7.9 MiB** (`.tar.gz`) | 同左 | **97.35 MiB** (`.zip`) | 官方安装包 |
+| 发行压缩包体积（macOS x64） | **7.9 MiB** (`.tar.gz`) | 同左 | **97.35 MiB** (`.zip`) | 官方安装包 |
+| 发行压缩包体积（Windows x64，CI 产物） | **8.59 MiB** (`.zip`) | 同左 | **104.78 MiB** (`.zip`) | 官方安装包 |
 | 本地应用体积 (`.app` / 二进制) | **21 MiB** (`DoTools.app`) | 19.41 MiB 双二进制 | **228 MiB** (`ZTools.app`) | **279.09 MiB** (`uTools.app`) |
 | 活跃进程数（完整进程树） | **1** | **1** | **4** | **7** |
 | 进程树总 RSS | **40.69 MiB** | **8.19 MiB** | **336.35 MiB** | **274.37 MiB** |

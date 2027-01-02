@@ -1,0 +1,514 @@
+{
+  "accesskit@0.24.1": {
+    "files": [
+      {
+        "file": "accesskit-a55d3e1a18-LICENSE-MIT.txt",
+        "label": "LICENSE-MIT",
+        "source_url": "https://raw.githubusercontent.com/AccessKit/accesskit/a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969/LICENSE-MIT"
+      },
+      {
+        "file": "accesskit-a55d3e1a18-LICENSE-APACHE.txt",
+        "label": "LICENSE-APACHE",
+        "source_url": "https://raw.githubusercontent.com/AccessKit/accesskit/a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969/LICENSE-APACHE"
+      }
+    ],
+    "repository": "https://github.com/AccessKit/accesskit",
+    "vcs_sha1": "a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969"
+  },
+  "accesskit_consumer@0.38.0": {
+    "files": [
+      {
+        "file": "accesskit-c88605b96d-LICENSE-MIT.txt",
+        "label": "LICENSE-MIT",
+        "source_url": "https://raw.githubusercontent.com/AccessKit/accesskit/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE-MIT"
+      },
+      {
+        "file": "accesskit-c88605b96d-LICENSE-APACHE.txt",
+        "label": "LICENSE-APACHE",
+        "source_url": "https://raw.githubusercontent.com/AccessKit/accesskit/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE-APACHE"
+      }
+    ],
+    "repository": "https://github.com/AccessKit/accesskit",
+    "vcs_sha1": "c88605b96d04431f9c3c792464a0f2f253480e94"
+  },
+  "accesskit_macos@0.26.3": {
+    "files": [
+      {
+        "file": "accesskit-c88605b96d-LICENSE-MIT.txt",
+        "label": "LICENSE-MIT",
+        "source_url": "https://raw.githubusercontent.com/AccessKit/accesskit/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE-MIT"
+      },
+      {
+        "file": "accesskit-c88605b96d-LICENSE-APACHE.txt",
+        "label": "LICENSE-APACHE",
+        "source_url": "https://raw.githubusercontent.com/AccessKit/accesskit/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE-APACHE"
+      }
+    ],
+    "repository": "https://github.com/AccessKit/accesskit",
+    "vcs_sha1": "c88605b96d04431f9c3c792464a0f2f253480e94"
+  },
+  "accesskit_windows@0.34.0": {
+    "files": [
+      {
+        "file": "accesskit-c88605b96d-LICENSE-MIT.txt",
+        "label": "LICENSE-MIT",
+        "source_url": "https://raw.githubusercontent.com/AccessKit/accesskit/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE-MIT"
+      },
+      {
+        "file": "accesskit-c88605b96d-LICENSE-APACHE.txt",
+        "label": "LICENSE-APACHE",
+        "source_url": "https://raw.githubusercontent.com/AccessKit/accesskit/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE-APACHE"
+      }
+    ],
+    "repository": "https://github.com/AccessKit/accesskit",
+    "vcs_sha1": "c88605b96d04431f9c3c792464a0f2f253480e94"
+  },
+  "block2@0.6.2": {
+    "files": [
+      {
+        "file": "objc2-b4167b582b-LICENSE.md.txt",
+        "label": "LICENSE.md",
+        "source_url": "https://raw.githubusercontent.com/madsmtm/objc2/b4167b582b2f75f9a1be75495c41b765344fd03c/LICENSE.md"
+      }
+    ],
+    "repository": "https://github.com/madsmtm/objc2",
+    "vcs_sha1": "b4167b582b2f75f9a1be75495c41b765344fd03c"
+  },
+  "clipboard-win@5.5.1": {
+    "files": [
+      {
+        "file": "clipboard-win-f5c82a7986-LICENSE.txt",
+        "label": "LICENSE",
+        "source_url": "https://raw.githubusercontent.com/DoumanAsh/clipboard-win/f5c82a7986ab40b61fc11969cdc10a243e73c175/LICENSE"
+      }
+    ],
+    "repository": "https://github.com/DoumanAsh/clipboard-win",
+    "vcs_sha1": "f5c82a7986ab40b61fc11969cdc10a243e73c175"
+  },
+  "dispatch2@0.3.1": {
+    "files": [
+      {
+        "file": "objc2-8852b42419-LICENSE.md.txt",
+        "label": "LICENSE.md",
+        "source_url": "https://raw.githubusercontent.com/madsmtm/objc2/8852b424193ca41602281b3d7540d7c8ed51e49a/LICENSE.md"
+      }
+    ],
+    "repository": "https://github.com/madsmtm/objc2",
+    "vcs_sha1": "8852b424193ca41602281b3d7540d7c8ed51e49a"
+  },
+  "jsonschema-graph@0.68.0": {
+    "files": [
+      {
+        "file": "jsonschema-32e898ffe0-LICENSE.txt",
+        "label": "LICENSE",
+        "source_url": "https://raw.githubusercontent.com/Stranger6667/jsonschema/32e898ffe0aaede9665fcc51f64b24627fc09f12/LICENSE"
+      }
+    ],
+    "repository": "https://github.com/Stranger6667/jsonschema",
+    "vcs_sha1": "32e898ffe0aaede9665fcc51f64b24627fc09f12"
+  },
+  "jsonschema-regex@0.68.0": {
+    "files": [
+      {
+        "file": "jsonschema-32e898ffe0-LICENSE.txt",
+        "label": "LICENSE",
+        "source_url": "https://raw.githubusercontent.com/Stranger6667/jsonschema/32e898ffe0aaede9665fcc51f64b24627fc09f12/LICENSE"
+      }
+    ],
+    "repository": "https://github.com/Stranger6667/jsonschema",
+    "vcs_sha1": "32e898ffe0aaede9665fcc51f64b24627fc09f12"
+  },
+  "jsonschema-value@0.68.0": {
+    "files": [
+      {
+        "file": "jsonschema-32e898ffe0-LICENSE.txt",
+        "label": "LICENSE",
+        "source_url": "https://raw.githubusercontent.com/Stranger6667/jsonschema/32e898ffe0aaede9665fcc51f64b24627fc09f12/LICENSE"
+      }
+    ],
+    "repository": "https://github.com/Stranger6667/jsonschema",
+    "vcs_sha1": "32e898ffe0aaede9665fcc51f64b24627fc09f12"
+  },
+  "lyon_geom@1.0.20": {
+    "files": [
+      {
+        "file": "lyon-db98d26a1a-LICENSE-MIT.txt",
+        "label": "LICENSE-MIT",
+        "source_url": "https://raw.githubusercontent.com/nical/lyon/db98d26a1a90076a7a894262dcb51117eef643c8/LICENSE-MIT"
+      },
+      {
+        "file": "lyon-db98d26a1a-LICENSE-APACHE.txt",
+        "label": "LICENSE-APACHE",
+        "source_url": "https://raw.githubusercontent.com/nical/lyon/db98d26a1a90076a7a894262dcb51117eef643c8/LICENSE-APACHE"
+      }
+    ],
+    "repository": "https://github.com/nical/lyon",
+    "vcs_sha1": "db98d26a1a90076a7a894262dcb51117eef643c8"
+  },
+  "lyon_path@1.0.19": {
+    "files": [
+      {
+        "file": "lyon-56219c95c6-LICENSE-MIT.txt",
+        "label": "LICENSE-MIT",
+        "source_url": "https://raw.githubusercontent.com/nical/lyon/56219c95c658d4f39de7b190d98e57d5773ba241/LICENSE-MIT"
+      },
+      {
+        "file": "lyon-56219c95c6-LICENSE-APACHE.txt",
+        "label": "LICENSE-APACHE",
+        "source_url": "https://raw.githubusercontent.com/nical/lyon/56219c95c658d4f39de7b190d98e57d5773ba241/LICENSE-APACHE"
+      }
+    ],
+    "repository": "https://github.com/nical/lyon",
+    "vcs_sha1": "56219c95c658d4f39de7b190d98e57d5773ba241"
+  },
+  "mac-notification-sys@0.6.16": {
+    "files": [
+      {
+        "file": "mac-notification-sys-84e2028314-LICENSE-MIT.txt",
+        "label": "LICENSE-MIT",
+        "source_url": "https://raw.githubusercontent.com/h4llow3En/mac-notification-sys/84e2028314b03e481a7f6890973a992b0c733301/LICENSE-MIT"
+      }
+    ],
+    "repository": "https://github.com/h4llow3En/mac-notification-sys",
+    "vcs_sha1": "84e2028314b03e481a7f6890973a992b0c733301"
+  },
+  "objc-sys@0.3.5": {
+    "files": [
+      {
+        "file": "objc2-4fc083f1c6-LICENSE.txt.txt",
+        "label": "LICENSE.txt",
+        "source_url": "https://raw.githubusercontent.com/madsmtm/objc2/4fc083f1c6d6784577e38b0ee8dbd344481e2fd2/LICENSE.txt"
+      }
+    ],
+    "repository": "https://github.com/madsmtm/objc2",
+    "vcs_sha1": "4fc083f1c6d6784577e38b0ee8dbd344481e2fd2"
+  },
+  "objc2-app-kit@0.2.2": {
+    "files": [
+      {
+        "file": "objc2-e282618be4-LICENSE.txt.txt",
+        "label": "LICENSE.txt",
+        "source_url": "https://raw.githubusercontent.com/madsmtm/objc2/e282618be4c3a3b9542957e0c8540e9588472ce8/LICENSE.txt"
+      }
+    ],
+    "repository": "https://github.com/madsmtm/objc2",
+    "vcs_sha1": "e282618be4c3a3b9542957e0c8540e9588472ce8"
+  },
+  "objc2-app-kit@0.3.2": {
+    "files": [
+      {
+        "file": "objc2-7b1abfd750-LICENSE.md.txt",
+        "label": "LICENSE.md",
+        "source_url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+      }
+    ],
+    "repository": "https://github.com/madsmtm/objc2",
+    "vcs_sha1": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b"
+  },
+  "objc2-core-foundation@0.3.2": {
+    "files": [
+      {
+        "file": "objc2-7b1abfd750-LICENSE.md.txt",
+        "label": "LICENSE.md",
+        "source_url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+      }
+    ],
+    "repository": "https://github.com/madsmtm/objc2",
+    "vcs_sha1": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b"
+  },
+  "objc2-core-graphics@0.3.2": {
+    "files": [
+      {
+        "file": "objc2-7b1abfd750-LICENSE.md.txt",
+        "label": "LICENSE.md",
+        "source_url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+      }
+    ],
+    "repository": "https://github.com/madsmtm/objc2",
+    "vcs_sha1": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b"
+  },
+  "objc2-core-services@0.3.2": {
+    "files": [
+      {
+        "file": "objc2-7b1abfd750-LICENSE.md.txt",
+        "label": "LICENSE.md",
+        "source_url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+      }
+    ],
+    "repository": "https://github.com/madsmtm/objc2",
+    "vcs_sha1": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b"
+  },
+  "objc2-core-text@0.3.2": {
+    "files": [
+      {
+        "file": "objc2-7b1abfd750-LICENSE.md.txt",
+        "label": "LICENSE.md",
+        "source_url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+      }
+    ],
+    "repository": "https://github.com/madsmtm/objc2",
+    "vcs_sha1": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b"
+  },
+  "objc2-core-video@0.3.2": {
+    "files": [
+      {
+        "file": "objc2-7b1abfd750-LICENSE.md.txt",
+        "label": "LICENSE.md",
+        "source_url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+      }
+    ],
+    "repository": "https://github.com/madsmtm/objc2",
+    "vcs_sha1": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b"
+  },
+  "objc2-encode@4.1.0": {
+    "files": [
+      {
+        "file": "objc2-8d214f5477-LICENSE.md.txt",
+        "label": "LICENSE.md",
+        "source_url": "https://raw.githubusercontent.com/madsmtm/objc2/8d214f5477365ffcbcbb7de058c86ed9a518efb7/LICENSE.md"
+      }
+    ],
+    "repository": "https://github.com/madsmtm/objc2",
+    "vcs_sha1": "8d214f5477365ffcbcbb7de058c86ed9a518efb7"
+  },
+  "objc2-foundation@0.2.2": {
+    "files": [
+      {
+        "file": "objc2-e282618be4-LICENSE.txt.txt",
+        "label": "LICENSE.txt",
+        "source_url": "https://raw.githubusercontent.com/madsmtm/objc2/e282618be4c3a3b9542957e0c8540e9588472ce8/LICENSE.txt"
+      }
+    ],
+    "repository": "https://github.com/madsmtm/objc2",
+    "vcs_sha1": "e282618be4c3a3b9542957e0c8540e9588472ce8"
+  },
+  "objc2-foundation@0.3.2": {
+    "files": [
+      {
+        "file": "objc2-7b1abfd750-LICENSE.md.txt",
+        "label": "LICENSE.md",
+        "source_url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+      }
+    ],
+    "repository": "https://github.com/madsmtm/objc2",
+    "vcs_sha1": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b"
+  },
+  "objc2-metal@0.3.2": {
+    "files": [
+      {
+        "file": "objc2-7b1abfd750-LICENSE.md.txt",
+        "label": "LICENSE.md",
+        "source_url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+      }
+    ],
+    "repository": "https://github.com/madsmtm/objc2",
+    "vcs_sha1": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b"
+  },
+  "objc2-quartz-core@0.3.2": {
+    "files": [
+      {
+        "file": "objc2-7b1abfd750-LICENSE.md.txt",
+        "label": "LICENSE.md",
+        "source_url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+      }
+    ],
+    "repository": "https://github.com/madsmtm/objc2",
+    "vcs_sha1": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b"
+  },
+  "objc2-security@0.3.2": {
+    "files": [
+      {
+        "file": "objc2-7b1abfd750-LICENSE.md.txt",
+        "label": "LICENSE.md",
+        "source_url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+      }
+    ],
+    "repository": "https://github.com/madsmtm/objc2",
+    "vcs_sha1": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b"
+  },
+  "objc2-uniform-type-identifiers@0.3.2": {
+    "files": [
+      {
+        "file": "objc2-7b1abfd750-LICENSE.md.txt",
+        "label": "LICENSE.md",
+        "source_url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+      }
+    ],
+    "repository": "https://github.com/madsmtm/objc2",
+    "vcs_sha1": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b"
+  },
+  "objc2-user-notifications@0.3.2": {
+    "files": [
+      {
+        "file": "objc2-7b1abfd750-LICENSE.md.txt",
+        "label": "LICENSE.md",
+        "source_url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+      }
+    ],
+    "repository": "https://github.com/madsmtm/objc2",
+    "vcs_sha1": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b"
+  },
+  "objc2@0.5.3": {
+    "files": [
+      {
+        "file": "objc2-5237cbf081-LICENSE.txt.txt",
+        "label": "LICENSE.txt",
+        "source_url": "https://raw.githubusercontent.com/madsmtm/objc2/5237cbf081d04ef75a1f6a207b4018e7c1ae7438/LICENSE.txt"
+      }
+    ],
+    "repository": "https://github.com/madsmtm/objc2",
+    "vcs_sha1": "5237cbf081d04ef75a1f6a207b4018e7c1ae7438"
+  },
+  "objc2@0.6.5": {
+    "files": [
+      {
+        "file": "objc2-d7d2fa23ce-LICENSE.md.txt",
+        "label": "LICENSE.md",
+        "source_url": "https://raw.githubusercontent.com/madsmtm/objc2/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md"
+      }
+    ],
+    "repository": "https://github.com/madsmtm/objc2",
+    "vcs_sha1": "d7d2fa23ceaa5e6096c923b081040e5d81b3b9df"
+  },
+  "pathfinder_geometry@0.5.1": {
+    "files": [
+      {
+        "file": "pathfinder_geometry-a5e98fac00-LICENSE-MIT.txt",
+        "label": "LICENSE-MIT",
+        "source_url": "https://github.com/servo/pathfinder (src/lib.rs header @ a5e98fac00f433fe2ff4b2135383d82491b8bfc5)"
+      },
+      {
+        "file": "pathfinder-c1baff34ca-LICENSE-APACHE.txt",
+        "label": "LICENSE-APACHE",
+        "source_url": "https://raw.githubusercontent.com/servo/pathfinder/c1baff34ca/LICENSE-APACHE"
+      }
+    ],
+    "repository": "https://github.com/servo/pathfinder",
+    "vcs_sha1": "a5e98fac00f433fe2ff4b2135383d82491b8bfc5"
+  },
+  "pathfinder_simd@0.5.7": {
+    "files": [
+      {
+        "file": "pathfinder-c1baff34ca-LICENSE-MIT.txt",
+        "label": "LICENSE-MIT",
+        "source_url": "https://raw.githubusercontent.com/servo/pathfinder/c1baff34ca00e0fa77d9f5ca015dbbdc0b5268c0/LICENSE-MIT"
+      },
+      {
+        "file": "pathfinder-c1baff34ca-LICENSE-APACHE.txt",
+        "label": "LICENSE-APACHE",
+        "source_url": "https://raw.githubusercontent.com/servo/pathfinder/c1baff34ca00e0fa77d9f5ca015dbbdc0b5268c0/LICENSE-APACHE"
+      }
+    ],
+    "repository": "https://github.com/servo/pathfinder",
+    "vcs_sha1": "c1baff34ca00e0fa77d9f5ca015dbbdc0b5268c0"
+  },
+  "profiling-procmacros@1.0.18": {
+    "files": [
+      {
+        "file": "profiling-8271551172-LICENSE-MIT.txt",
+        "label": "LICENSE-MIT",
+        "source_url": "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT"
+      },
+      {
+        "file": "profiling-8271551172-LICENSE-APACHE.txt",
+        "label": "LICENSE-APACHE",
+        "source_url": "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-APACHE"
+      }
+    ],
+    "repository": "https://github.com/aclysma/profiling",
+    "vcs_sha1": "8271551172eb6fa4cba47369aedd93790c623df9"
+  },
+  "profiling@1.0.18": {
+    "files": [
+      {
+        "file": "profiling-8271551172-LICENSE-MIT.txt",
+        "label": "LICENSE-MIT",
+        "source_url": "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT"
+      },
+      {
+        "file": "profiling-8271551172-LICENSE-APACHE.txt",
+        "label": "LICENSE-APACHE",
+        "source_url": "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-APACHE"
+      }
+    ],
+    "repository": "https://github.com/aclysma/profiling",
+    "vcs_sha1": "8271551172eb6fa4cba47369aedd93790c623df9"
+  },
+  "rquickjs-core@0.15.0": {
+    "files": [
+      {
+        "file": "rquickjs-65683b3eb7-LICENSE.txt",
+        "label": "LICENSE",
+        "source_url": "https://raw.githubusercontent.com/DelSkayn/rquickjs/65683b3eb73a1818287357ddf2c3fddd23d281d4/LICENSE"
+      }
+    ],
+    "repository": "https://github.com/DelSkayn/rquickjs.git",
+    "vcs_sha1": "65683b3eb73a1818287357ddf2c3fddd23d281d4"
+  },
+  "rquickjs-macro@0.15.0": {
+    "files": [
+      {
+        "file": "rquickjs-65683b3eb7-LICENSE.txt",
+        "label": "LICENSE",
+        "source_url": "https://raw.githubusercontent.com/DelSkayn/rquickjs/65683b3eb73a1818287357ddf2c3fddd23d281d4/LICENSE"
+      }
+    ],
+    "repository": "https://github.com/DelSkayn/rquickjs.git",
+    "vcs_sha1": "65683b3eb73a1818287357ddf2c3fddd23d281d4"
+  },
+  "seahash@4.1.0": {
+    "files": [
+      {
+        "file": "seahash-94b632aeac-MIT.txt",
+        "label": "LICENSE-MIT",
+        "source_url": "https://gitlab.redox-os.org/redox-os/seahash (Cargo.toml metadata @ 94b632aeac099031c373599313d5b5f0acbbaec0)"
+      }
+    ],
+    "repository": "https://gitlab.redox-os.org/redox-os/seahash",
+    "vcs_sha1": "94b632aeac099031c373599313d5b5f0acbbaec0"
+  },
+  "svg_fmt@0.4.5": {
+    "files": [
+      {
+        "file": "rust_debug-93f414cd57-LICENSE.txt",
+        "label": "LICENSE",
+        "source_url": "https://raw.githubusercontent.com/nical/rust_debug/93f414cd572b5c2781df93dbdc068ed13443d05a/LICENSE"
+      }
+    ],
+    "repository": "https://github.com/nical/rust_debug",
+    "vcs_sha1": "93f414cd572b5c2781df93dbdc068ed13443d05a"
+  },
+  "taffy@0.16.1": {
+    "files": [
+      {
+        "file": "taffy-d0ab9cf734-LICENSE.txt",
+        "label": "LICENSE",
+        "source_url": "https://raw.githubusercontent.com/DioxusLabs/taffy/d0ab9cf7344d702d2d24774d31e5237bde989c14/LICENSE"
+      }
+    ],
+    "repository": "https://github.com/DioxusLabs/taffy",
+    "vcs_sha1": "d0ab9cf7344d702d2d24774d31e5237bde989c14"
+  },
+  "uuid-simd@0.8.0": {
+    "files": [
+      {
+        "file": "simd-d74c030d9d-LICENSE.txt",
+        "label": "LICENSE",
+        "source_url": "https://raw.githubusercontent.com/Nugine/simd/d74c030d9dc4f3cae02146d1f497ff62726ef09a/LICENSE"
+      }
+    ],
+    "repository": "https://github.com/Nugine/simd",
+    "vcs_sha1": "d74c030d9dc4f3cae02146d1f497ff62726ef09a"
+  },
+  "vsimd@0.8.0": {
+    "files": [
+      {
+        "file": "simd-d74c030d9d-LICENSE.txt",
+        "label": "LICENSE",
+        "source_url": "https://raw.githubusercontent.com/Nugine/simd/d74c030d9dc4f3cae02146d1f497ff62726ef09a/LICENSE"
+      }
+    ],
+    "repository": "https://github.com/Nugine/simd",
+    "vcs_sha1": "d74c030d9dc4f3cae02146d1f497ff62726ef09a"
+  }
+}

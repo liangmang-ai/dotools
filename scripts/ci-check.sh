@@ -106,17 +106,20 @@ PY
 
 notices_tmp="$(mktemp)"
 trap 'rm -f "$notices_tmp"' EXIT
-"$python" scripts/generate-third-party-notices.py --manifest-path Cargo.toml --out "$notices_tmp"
-for crate in "tokio" "rquickjs" "rquickjs-sys" "nucleo-matcher" "gpui"; do
+"$python" scripts/generate-third-party-notices.py \
+    --manifest-path Cargo.toml \
+    --strict-host \
+    --out "$notices_tmp"
+for crate in "tokio" "rquickjs" "rquickjs-sys" "nucleo-matcher" "gpui" "taffy" "uuid-simd" "vsimd"; do
     grep -q "^- ${crate} " "$notices_tmp" || {
         echo "Missing ${crate} in generated THIRD_PARTY_NOTICES.txt" >&2
         exit 1
     }
 done
-for marker in "Fabrice Bellard" "Tokio Contributors" "Mozilla Public License" "quickjs/LICENSE"; do
+for marker in "Fabrice Bellard" "Tokio Contributors" "Mozilla Public License" "quickjs/LICENSE" "2018 Visly Inc." "2026 Taffy Authors" "2021 Nugine"; do
     grep -q "$marker" "$notices_tmp" || {
         echo "Missing required notice text marker '${marker}' in generated THIRD_PARTY_NOTICES.txt" >&2
         exit 1
     }
 done
-echo "Third-party notice generation OK"
+echo "Third-party notice generation OK (strict 3-target 100% coverage)"

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Generate THIRD_PARTY_NOTICES.txt from locked Cargo metadata and unpacked crate license files.
+"""Generate THIRD_PARTY_NOTICES.txt from locked Cargo metadata, unpacked crate license files,
+and version-pinned supplemental license texts (`scripts/third_party_licenses/overrides.json`).
 
 Zero external Python dependencies; runs identically on macOS and Windows after `cargo build --locked`.
 Walks top-level and nested vendored subdirectories (e.g. `rquickjs-sys/quickjs/LICENSE`) so
@@ -17,15 +18,21 @@ from pathlib import Path
 
 SKIP_DIRS = {"target", ".git", "tests", "test", "benches", "examples", "fixtures", "testdata"}
 MAX_DEPTH = 3
+OVERRIDES_DIR = Path(__file__).resolve().parent / "third_party_licenses"
 
 
 def is_notice_filename(name: str) -> bool:
     upper = name.upper()
-    if upper.endswith((".RS", ".C", ".H", ".CPP", ".CC", ".JS", ".TS", ".PY", ".SH", ".TOML", ".JSON", ".YML", ".YAML")):
+    if upper.endswith(
+        (".RS", ".C", ".H", ".CPP", ".CC", ".JS", ".TS", ".PY", ".SH", ".TOML", ".JSON", ".YML", ".YAML")
+    ):
         return False
-    return (
-        upper.startswith(("LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE"))
-        or upper in ("COPYRIGHT", "COPYRIGHT.TXT", "COPYRIGHT.MD", "AUTHORS", "AUTHORS.TXT")
+    return upper.startswith(("LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE")) or upper in (
+        "COPYRIGHT",
+        "COPYRIGHT.TXT",
+        "COPYRIGHT.MD",
+        "AUTHORS",
+        "AUTHORS.TXT",
     )
 
 
@@ -67,6 +74,54 @@ def find_notice_files(crate_dir: Path, declared_license_file: str | None) -> lis
     return found
 
 
+def load_overrides() -> dict[str, dict]:
+    path = OVERRIDES_DIR / "overrides.json"
+    if not path.is_file():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def target_normal_deps(manifest_path: str, targets: list[str]) -> set[tuple[str, str]]:
+    needed: set[tuple[str, str]] = set()
+    for target in targets:
+        proc = subprocess.run(
+            [
+                "cargo",
+                "tree",
+                "--locked",
+                "--manifest-path",
+                manifest_path,
+                "--target",
+                target,
+                "-p",
+                "dotools",
+                "--edges",
+                "normal",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+                "--no-dedupe",
+            ],
+            capture_output=True,
+            encoding="utf-8",
+            check=True,
+        )
+        for line in proc.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].startswith("v"):
+                needed.add((parts[0], parts[1][1:]))
+    return needed
+
+
+def detect_host_target() -> str:
+    proc = subprocess.run(["rustc", "-vV"], capture_output=True, encoding="utf-8", check=True)
+    for line in proc.stdout.splitlines():
+        if line.startswith("host: "):
+            return line.split(": ", 1)[1].strip()
+    raise SystemExit("Unable to detect rustc host target")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate THIRD_PARTY_NOTICES.txt")
     parser.add_argument("--out", required=True, help="Output file path")
@@ -74,6 +129,16 @@ def main() -> int:
         "--manifest-path",
         default=str(Path(__file__).resolve().parent.parent / "Cargo.toml"),
         help="Path to workspace Cargo.toml",
+    )
+    parser.add_argument(
+        "--strict-targets",
+        default="",
+        help="Comma-separated target triples whose normal dependencies must all have full license texts",
+    )
+    parser.add_argument(
+        "--strict-host",
+        action="store_true",
+        help="Enforce 100%% full license text coverage for all normal dependencies of the current rustc host target",
     )
     args = parser.parse_args()
 
@@ -91,10 +156,18 @@ def main() -> int:
         check=True,
     )
     metadata = json.loads(proc.stdout)
+    overrides = load_overrides()
 
-    external = [
-        pkg for pkg in metadata["packages"] if pkg.get("source") is not None
-    ]
+    strict_targets = [t.strip() for t in args.strict_targets.split(",") if t.strip()]
+    if args.strict_host:
+        host = detect_host_target()
+        if host not in strict_targets:
+            strict_targets.append(host)
+    strict_deps = (
+        target_normal_deps(args.manifest_path, strict_targets) if strict_targets else set()
+    )
+
+    external = [pkg for pkg in metadata["packages"] if pkg.get("source") is not None]
     external.sort(key=lambda p: (p["name"].lower(), p["version"]))
 
     text_pool: dict[str, tuple[str, str]] = {}  # sha256 -> (ref_id, text)
@@ -111,10 +184,26 @@ def main() -> int:
     ]
 
     metadata_only_count = 0
+    strict_missing: list[str] = []
+
     for pkg in external:
+        name = pkg["name"]
+        version = pkg["version"]
         manifest_path = Path(pkg["manifest_path"])
         crate_dir = manifest_path.parent
         notice_files = find_notice_files(crate_dir, pkg.get("license_file"))
+
+        if not notice_files:
+            override = overrides.get(f"{name}@{version}")
+            if override:
+                for entry in override.get("files", []):
+                    candidate = (OVERRIDES_DIR / entry["file"]).resolve()
+                    if not candidate.is_file():
+                        raise SystemExit(
+                            f"Missing supplemental license file `{candidate}` for {name}@{version}"
+                        )
+                    notice_files.append((f"supplemental:{entry['label']}", candidate))
+
         refs: list[tuple[str, str]] = []
         for rel_name, nf in notice_files:
             try:
@@ -135,16 +224,24 @@ def main() -> int:
         repo = pkg.get("repository") or pkg.get("homepage") or ""
         authors = ", ".join(pkg.get("authors") or [])
         if refs:
-            ref_summary = ", ".join(f"{name}=[{rid}]" for name, rid in refs)
+            ref_summary = ", ".join(f"{rname}=[{rid}]" for rname, rid in refs)
         else:
             metadata_only_count += 1
+            if (name, version) in strict_deps:
+                strict_missing.append(f"{name}@{version} ({lic})")
             ref_summary = f"spdx-only ({authors})" if authors else "spdx-only"
 
-        entry = f"- {pkg['name']} {pkg['version']} | {lic}"
+        entry = f"- {name} {version} | {lic}"
         if repo:
             entry += f" | {repo}"
         entry += f" | {ref_summary}"
         lines.append(entry)
+
+    if strict_missing:
+        raise SystemExit(
+            "Strict third-party notice coverage FAILED; missing full license texts for release-target crates:\n  - "
+            + "\n  - ".join(strict_missing)
+        )
 
     lines.extend(
         [
@@ -164,7 +261,7 @@ def main() -> int:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(lines), encoding="utf-8")
     print(
-        f"Generated {out_path} ({len(external)} crates, {len(text_pool)} unique texts, {metadata_only_count} spdx-only)"
+        f"Generated {out_path} ({len(external)} crates, {len(text_pool)} unique texts, {metadata_only_count} non-release spdx-only)"
     )
     return 0
 
