@@ -156,7 +156,24 @@ pub fn ipc_socket_path(data_root: &Path) -> PathBuf {
             Some(std::env::temp_dir()),
             dirs::home_dir(),
         ];
-        if let Some(path) = short_socket_path(&data_root, candidates.into_iter().flatten()) {
+        // A GUI host and the MCP client can inherit different XDG_RUNTIME_DIR
+        // and TMPDIR values. Only consult the host's link inside a trusted run
+        // directory, and validate its destination again before using it.
+        let published = preferred
+            .parent()
+            .filter(|dir| usable_ipc_base(dir))
+            .and_then(|_| fs::read_link(&preferred).ok())
+            .filter(|path| {
+                use std::os::unix::fs::FileTypeExt;
+                path.is_absolute()
+                    && fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
+            });
+        if let Some(path) = short_socket_path(
+            &data_root,
+            published.as_deref(),
+            candidates.into_iter().flatten(),
+            usable_ipc_base,
+        ) {
             return path;
         }
         // Fail closed on systems without a suitable directory. Never create or
@@ -166,23 +183,59 @@ pub fn ipc_socket_path(data_root: &Path) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn short_socket_path(data_root: &Path, bases: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
+fn usable_ipc_base(base: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: geteuid takes no arguments and always returns the process effective UID.
     let uid = unsafe { transport::libc_geteuid() };
+    base.is_absolute()
+        && fs::symlink_metadata(base)
+            .is_ok_and(|meta| meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0)
+}
+
+#[cfg(any(unix, test))]
+fn short_socket_path(
+    data_root: &Path,
+    published: Option<&Path>,
+    bases: impl Iterator<Item = PathBuf>,
+    usable: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
     let hash = dotools_protocol::sha256_hex(data_root.as_os_str().as_encoded_bytes());
+    let name = format!("{}.sock", &hash[..16]);
+    if let Some(path) = published
+        && path.as_os_str().len() <= 96
+        && let Some(dir) = path.parent()
+        && let Some(base) = dir.parent()
+        && path == base.join(".dotools-ipc").join(&name)
+        && usable(base)
+        && usable(dir)
+    {
+        return Some(path.to_owned());
+    }
     bases
-        .filter(|base| {
-            base.is_absolute()
-                && fs::symlink_metadata(base).is_ok_and(|meta| {
-                    meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0
-                })
-        })
-        .map(|base| {
-            base.join(".dotools-ipc")
-                .join(format!("{}.sock", &hash[..16]))
-        })
+        .filter(|base| usable(base))
+        .map(|base| base.join(".dotools-ipc").join(&name))
         .find(|path| path.as_os_str().len() <= 96)
+}
+
+#[test]
+fn long_profile_finds_host_even_when_client_runtime_dir_differs() {
+    let profile = PathBuf::from("long-profile".repeat(10));
+    let host_base = PathBuf::from("gui-runtime");
+    let client_base = PathBuf::from("cli-runtime");
+    let host =
+        short_socket_path(&profile, None, [host_base.clone()].into_iter(), |_| true).unwrap();
+    let client = |hint: &Path, allow_host: bool| {
+        short_socket_path(
+            &profile,
+            Some(hint),
+            [client_base.clone()].into_iter(),
+            |base| allow_host || !base.starts_with(&host_base),
+        )
+        .unwrap()
+    };
+    assert_eq!(client(&host, true), host);
+    assert!(client(&host, false).starts_with(&client_base));
+    assert!(client(&host.with_file_name("other.sock"), true).starts_with(&client_base));
 }
 
 #[cfg(unix)]
@@ -207,7 +260,9 @@ fn long_socket_path_skips_shared_writable_and_symlinked_bases() {
     symlink(&root, &link).unwrap();
     let path = short_socket_path(
         &root.join("x".repeat(100)),
+        None,
         [shared, link, root.clone()].into_iter(),
+        usable_ipc_base,
     )
     .unwrap();
     assert!(path.starts_with(root.join(".dotools-ipc")));
@@ -523,6 +578,7 @@ pub mod transport {
 
     pub struct LocalIpcListener {
         socket_path: PathBuf,
+        profile_link: Option<PathBuf>,
         bound_ino: u64,
         listener: UnixListener,
     }
@@ -569,11 +625,32 @@ pub mod transport {
             let bound_ino = fs::symlink_metadata(&socket_path)
                 .map(|m| m.ino())
                 .unwrap_or(0);
-            Ok(Self {
+            let mut bound = Self {
                 socket_path,
+                profile_link: None,
                 bound_ino,
                 listener,
-            })
+            };
+            let run = crate::normalize_path_absolute(data_root).join("run");
+            let link = run.join("host.sock");
+            if link != bound.socket_path {
+                ensure_verified_private_dir(&run, current_uid)?;
+                // The single-instance lock serializes publishers. Replace only
+                // a stale link from a prior host, never a regular file.
+                if fs::read_link(&link).is_ok() {
+                    fs::remove_file(&link).map_err(|e| {
+                        DomainError::new(
+                            ErrorCode::StorageError,
+                            format!("remove stale IPC link: {e}"),
+                        )
+                    })?;
+                }
+                std::os::unix::fs::symlink(&bound.socket_path, &link).map_err(|e| {
+                    DomainError::new(ErrorCode::StorageError, format!("publish IPC socket: {e}"))
+                })?;
+                bound.profile_link = Some(link);
+            }
+            Ok(bound)
         }
 
         pub fn socket_path(&self) -> &Path {
@@ -617,6 +694,11 @@ pub mod transport {
             if let Ok(meta) = fs::symlink_metadata(&self.socket_path)
                 && meta.ino() == self.bound_ino
             {
+                if let Some(link) = &self.profile_link
+                    && fs::read_link(link).is_ok_and(|target| target == self.socket_path)
+                {
+                    let _ = fs::remove_file(link);
+                }
                 let _ = fs::remove_file(&self.socket_path);
             }
         }
