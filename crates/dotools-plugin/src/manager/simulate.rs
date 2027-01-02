@@ -21,15 +21,23 @@ impl PluginManager {
             preview_view: None,
             warnings: Vec::new(),
         };
+        let mut needs_slot = false;
         let m = match target {
             TestPluginTarget::ActivePlugin { plugin_id } => {
                 self.current_manifest(&self.get_plugin(&plugin_id)?)?
             }
-            TestPluginTarget::Draft { draft_id } => self.draft(&draft_id, client_id, None)?.1,
+            TestPluginTarget::Draft { draft_id } => {
+                needs_slot = true;
+                self.draft(&draft_id, client_id, None)?.1
+            }
             TestPluginTarget::CandidateJson { manifest_json } => {
                 match parse_strict_plugin_str(&manifest_json) {
                     Ok(m) => {
-                        if let Some(record) = self.store.get_plugin(&m.id)?
+                        let existing = self.store.get_plugin(&m.id)?;
+                        needs_slot = existing
+                            .as_ref()
+                            .is_none_or(|r| r.status == PluginStatus::Deleted);
+                        if let Some(record) = existing
                             && let Err(err) = protect(&record)
                         {
                             issue(&mut result, err);
@@ -58,6 +66,9 @@ impl PluginManager {
                 }
             }
         };
+        if needs_slot && let Err(error) = self.check_ai_capacity() {
+            issue(&mut result, error);
+        }
         detect(&mut result, &m);
         if let Err(error) = self.apps.validate(&m) {
             issue(&mut result, error);

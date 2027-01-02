@@ -655,6 +655,26 @@ impl PluginManager {
         })
     }
 
+    /// All proxies share one profile quota. Disabled items still reserve a slot.
+    fn check_ai_capacity(&self) -> DomainResult<()> {
+        const LIMIT: usize = 32;
+        let at_capacity = self
+            .list_plugins(None, None, None)?
+            .into_iter()
+            .filter(|r| r.origin == PluginOrigin::AiCreated && r.status != PluginStatus::Deleted)
+            .nth(LIMIT - 1)
+            .is_some();
+        if at_capacity {
+            return Err(DomainError::new(
+                ErrorCode::QuotaExceeded,
+                format!(
+                    "This profile has reached its limit of {LIMIT} AI-created items. Delete an unused AI item before creating or restoring one."
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     fn activate(
         &self,
         intent: &Intent<'_>,
@@ -684,35 +704,13 @@ impl PluginManager {
         if let Some(d) = draft {
             check_draft(d, client, d.draft_revision)?;
         }
-        // Restoring a tombstone counts against its original creator. Otherwise
-        // a client could bypass the limit by deleting and restoring records.
-        let quota_owner = if creating {
-            Some(client)
-        } else {
-            base.filter(|r| {
+        // Check again under the writer guard, including on draft commit and undelete.
+        if creating
+            || base.is_some_and(|r| {
                 r.origin == PluginOrigin::AiCreated && r.status == PluginStatus::Deleted
             })
-            .and_then(|r| r.created_by_client.as_deref())
-        };
-        if let Some(owner) = quota_owner {
-            // This check shares the writer guard with activation, including
-            // draft commits. Disabled items continue to reserve their names.
-            let owned = self.list_plugins(None, None, None)?;
-            if owned
-                .iter()
-                .filter(|record| {
-                    record.origin == PluginOrigin::AiCreated
-                        && record.status != PluginStatus::Deleted
-                        && record.created_by_client.as_deref() == Some(owner)
-                })
-                .count()
-                >= 32
-            {
-                return Err(DomainError::new(
-                    ErrorCode::QuotaExceeded,
-                    "automatic activation requires fewer than 32 non-deleted plugins for this client",
-                ));
-            }
+        {
+            self.check_ai_capacity()?;
         }
         let (record, _) = self.store.activate_plugin(&ActivationPlan {
             approved_permissions: m.permissions.clone(),
