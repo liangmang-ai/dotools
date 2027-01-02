@@ -684,10 +684,12 @@ pub(crate) fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) ->
             record,
             manifest,
             raw_manifest_json,
+            compatibility_error,
         } => {
             project_record(record, grants);
             if !may_read_plugin_source(record, &grants.client_id, grants) {
                 *manifest = None;
+                *compatibility_error = None;
             }
             *raw_manifest_json = if let Some(m) = manifest {
                 project_manifest(m, grants);

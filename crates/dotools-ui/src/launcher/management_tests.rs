@@ -457,3 +457,50 @@ fn damaged_shortcut_requires_explicit_local_confirmation(cx: &mut TestAppContext
     assert!(service.unreadable_shortcuts_ui().unwrap().is_empty());
     assert!(cx.debug_bounds("discard-0").is_none());
 }
+
+#[gpui::test]
+async fn legacy_author_can_read_metadata_without_exposing_source(cx: &mut TestAppContext) {
+    use dotools_protocol::{IpcCommand, RequestMeta};
+    let (view, cx) = legacy(cx);
+    let service = view.read_with(cx, |v, _| v.service.clone());
+    let storage = super::window_tests::fixture_storage(cx);
+    let db = rusqlite::Connection::open(&storage.paths().db_path).unwrap();
+    db.execute(
+        "UPDATE plugin_revisions SET source_client_id='legacy-client'",
+        [],
+    )
+    .unwrap();
+    let request = IpcCommand::GetPlugin {
+        plugin_id: "legacy-link".into(),
+    };
+    let meta = RequestMeta {
+        request_id: uuid::Uuid::new_v4().to_string(),
+        idempotency_key: None,
+        timeout_ms: None,
+    };
+    for client in ["legacy-client", "other"] {
+        let detail = service
+            .dispatch_ipc_command(client, &meta, request.clone())
+            .await
+            .unwrap();
+        let data = serde_json::to_value(detail).unwrap();
+        assert_eq!(data["record"]["active_revision"], 1);
+        assert!(data.get("manifest").is_none() && data.get("raw_manifest_json").is_none());
+        if client == "legacy-client" {
+            assert_eq!(data["compatibility_error"], "validation_failed");
+        } else {
+            assert!(data.get("compatibility_error").is_none());
+        }
+    }
+    db.execute(
+        "UPDATE plugin_revisions SET manifest_json=replace(manifest_json,'Legacy link','Changed')",
+        [],
+    )
+    .unwrap();
+    assert!(
+        service
+            .dispatch_ipc_command("legacy-client", &meta, request)
+            .await
+            .is_err()
+    );
+}

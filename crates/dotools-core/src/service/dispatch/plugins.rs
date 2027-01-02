@@ -33,17 +33,28 @@ impl Request<'_> {
                         .service
                         .storage
                         .authored_plugin_source(self.client, &record)?);
-        let (manifest, raw) = if can_read_source {
-            let m = self.service.plugins.current_manifest(&record)?;
-            let r = serde_json::to_string_pretty(&m).ok();
-            (Some(m), r)
+        let (manifest, compatibility_error) = if can_read_source {
+            match self.service.plugins.current_manifest(&record) {
+                Ok(m) => (Some(m), None),
+                Err(err) if err.code == dotools_protocol::ErrorCode::ValidationFailed => {
+                    // An invalid legacy version may also have a broken binding.
+                    // Never downgrade an integrity failure into a compatibility hint.
+                    self.service.plugins.inspect_manifest_internal(&record)?;
+                    (None, Some(err.code))
+                }
+                Err(err) => return Err(err),
+            }
         } else {
             (None, None)
         };
+        let raw = manifest
+            .as_ref()
+            .and_then(|m| serde_json::to_string_pretty(m).ok());
         Ok(IpcPayload::PluginDetail {
             record,
             manifest,
             raw_manifest_json: raw,
+            compatibility_error,
         })
     }
 
