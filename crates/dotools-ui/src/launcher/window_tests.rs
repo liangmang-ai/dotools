@@ -1191,6 +1191,66 @@ pub(super) fn settle_query(cx: &mut VisualTestContext) {
 }
 
 #[gpui::test]
+fn invalid_explicit_calculator_shows_a_soft_hint_without_a_copy_action(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    cx.simulate_accessibility_activation();
+    for (query, expected) in [
+        ("=1/0", "除数不能为零"),
+        ("=3/(1-1)", "除数不能为零"),
+        ("=1+", "请继续输入算式"),
+        ("=(1+2", "括号不匹配"),
+        ("=1^3", "不支持的运算"),
+        ("=1+2)", "括号不匹配"),
+        ("=3..2", "不支持的运算"),
+        ("ordinary-unmatched-name-274", "暂无匹配结果"),
+    ] {
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input(query);
+        settle_query(cx);
+        assert!(
+            accessibility_nodes(cx)
+                .iter()
+                .any(|n| n["label"].as_str().is_some_and(|s| s.contains(expected))),
+            "{query}"
+        );
+        cx.simulate_keystrokes("enter");
+        view.read_with(cx, |v, _| {
+            assert!(v.state.items.is_empty() && v.activating.is_empty());
+            assert!(v.state.status_message.is_none());
+        });
+    }
+}
+
+#[gpui::test]
+fn full_width_calculator_shows_normalized_input_and_copies_the_result(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    cx.simulate_accessibility_activation();
+    cx.simulate_input("=（1＋2）×３");
+    settle_query(cx);
+    view.read_with(cx, |v, app| {
+        assert_eq!(v.search_input.read(app).committed_text(), "=（1＋2）×３");
+        assert_eq!(v.state.items[0].title, "9");
+    });
+    assert!(accessibility_nodes(cx).iter().any(|n| {
+        n["description"]
+            .as_str()
+            .is_some_and(|s| s.contains("(1+2)*3"))
+    }));
+    cx.simulate_keystrokes("enter");
+    wait_for(&view, cx, |v| v.activating.is_empty());
+    cx.read(|app| {
+        assert_eq!(
+            app.global::<Fixture>()
+                .clipboard
+                .read_text()
+                .unwrap()
+                .as_deref(),
+            Some("9")
+        )
+    });
+}
+
+#[gpui::test]
 fn changing_tabs_cancels_enter_queued_during_search(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx);
     cx.simulate_input("=1+2");

@@ -2,6 +2,7 @@
 use super::layout::{RESULT_GAP, RESULT_HEIGHT, RESULT_PADDING};
 use super::search::{kind_badge, search_subtitle, search_title};
 use super::{LauncherView, LauncherWindow, MAX_VISIBLE_SEARCH_ITEMS, single_line};
+use dotools_core::builtins::CalculationError;
 use dotools_protocol::SearchItem;
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
@@ -88,16 +89,28 @@ impl LauncherWindow {
             .gap(px(RESULT_GAP));
 
         if self.state.items.is_empty() {
+            let hint = if self.queries.pending {
+                crate::messages::searching()
+            } else if let Some(Err(issue)) = &self.queries.calculation {
+                match issue {
+                    CalculationError::Incomplete => crate::messages::calc_incomplete(),
+                    CalculationError::Parentheses => crate::messages::calc_parentheses(),
+                    CalculationError::DivisionByZero => crate::messages::calc_zero(),
+                    CalculationError::Unsupported => crate::messages::calc_unsupported(),
+                    CalculationError::Limit => crate::messages::calc_limit(),
+                }
+            } else {
+                crate::messages::no_matches()
+            };
             scroll = scroll.child(
                 div()
+                    .id("search-hint")
+                    .role(gpui::Role::Status)
+                    .aria_label(hint)
                     .p(px(20.0))
                     .text_sm()
                     .text_color(rgb(self.theme.secondary))
-                    .child(if self.queries.pending {
-                        crate::messages::searching()
-                    } else {
-                        crate::messages::no_matches()
-                    }),
+                    .child(hint),
             );
         } else {
             let visible = &self.state.items[..self.state.items.len().min(MAX_VISIBLE_SEARCH_ITEMS)];
@@ -153,6 +166,13 @@ impl LauncherWindow {
         let badge = kind_badge(item.kind);
         let item_clone = item.clone();
         let subtitle = single_line(&search_subtitle(item));
+        let subtitle = if item.kind == dotools_protocol::ItemKind::Calculator
+            && let Some(Ok(expr)) = &self.queries.calculation
+        {
+            format!("{} · {subtitle}", single_line(expr))
+        } else {
+            subtitle
+        };
 
         let right_col = div()
             .flex_shrink_0()

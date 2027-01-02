@@ -2,6 +2,7 @@
 //! Only typed clipboard filters pause before querying SQLite.
 use super::{CLIPBOARD_PAGE_SIZE, LauncherView, LauncherWindow, MAX_VISIBLE_SEARCH_ITEMS, labels};
 use dotools_core::ClipboardWindow;
+use dotools_core::builtins::{CalculationError, LauncherSearch};
 use dotools_protocol::{DomainResult, ItemId, SearchItem};
 use gpui::{Context, Task};
 use std::sync::Arc;
@@ -28,6 +29,7 @@ pub(super) struct Queries {
     // even if a newer edit drops the task that was awaiting its result.
     search_slot: Arc<Mutex<()>>,
     pub(super) displayed_query: String,
+    pub(super) calculation: Option<Result<String, CalculationError>>,
     copy: Option<Task<()>>,
     pub(super) pending: bool,
     activation: Option<PendingActivation>,
@@ -69,7 +71,7 @@ enum Results {
         recent: Vec<SearchItem>,
         pinned: Vec<SearchItem>,
     },
-    Search((Vec<SearchItem>, bool)),
+    Search((LauncherSearch, bool)),
     Clipboard {
         page: ClipboardWindow,
         enabled: bool,
@@ -222,6 +224,7 @@ impl LauncherWindow {
                     return;
                 }
                 view.queries.pending = false;
+                view.queries.calculation = None;
                 if !clipboard {
                     view.queries.displayed_query =
                         view.search_input.read(cx).committed_text().to_owned();
@@ -241,10 +244,17 @@ impl LauncherWindow {
                             view.reveal_selected_item(cx);
                         }
                     }
-                    Ok(Results::Search((mut items, guard))) => {
+                    Ok(Results::Search((
+                        LauncherSearch {
+                            mut items,
+                            calculation,
+                        },
+                        guard,
+                    ))) => {
                         if view.is_home_grid_active(cx) {
                             view.sync_home_grid_items();
                         } else {
+                            view.queries.calculation = calculation;
                             if guard {
                                 items.insert(0, super::search::disabled_notice());
                                 items.truncate(MAX_VISIBLE_SEARCH_ITEMS);
