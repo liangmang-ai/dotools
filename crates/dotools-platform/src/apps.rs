@@ -390,7 +390,11 @@ pub fn is_window_or_app_running(app_or_title: &str) -> DomainResult<bool> {
     }
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
         let output = std::process::Command::new("tasklist")
+            .creation_flags(CREATE_NO_WINDOW)
             .arg("/FO")
             .arg("CSV")
             .arg("/NH")
