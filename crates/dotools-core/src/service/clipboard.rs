@@ -3,7 +3,10 @@ use dotools_platform::ClipboardBackend;
 use dotools_protocol::{
     ClipboardEntry, ClipboardPolicy, DomainError, DomainResult, ErrorCode, sha256_hex,
 };
+use dotools_storage::Storage;
 use std::sync::MutexGuard;
+
+const POLICY_KEY: &str = "clipboard_policy";
 
 #[derive(Default)]
 pub(super) struct Capture {
@@ -35,6 +38,29 @@ impl Stamp {
 }
 
 impl Capture {
+    pub(super) fn restore(
+        storage: &Storage,
+        clipboard: &dyn ClipboardBackend,
+    ) -> DomainResult<Self> {
+        let policy = match storage.get_host_setting(POLICY_KEY)? {
+            None => ClipboardPolicy::default(),
+            Some(raw) => serde_json::from_str(&raw).unwrap_or_else(|_| {
+                // A damaged preference must neither opt the user in nor erase their history.
+                tracing::warn!("invalid clipboard policy, suspending capture and retention");
+                ClipboardPolicy {
+                    retention_days: None,
+                    ..ClipboardPolicy::default()
+                }
+            }),
+        };
+        if let Err(err) = storage.prune_expired_clipboard(&policy) {
+            tracing::warn!("startup clipboard retention sweep failed: {err}");
+        }
+        let mut capture = Self::default();
+        capture.update(policy, clipboard);
+        Ok(capture)
+    }
+
     fn active(&self) -> bool {
         self.policy.enabled && !self.policy.paused
     }
@@ -68,6 +94,20 @@ impl AppService {
 
     pub fn set_clipboard_policy(&self, policy: ClipboardPolicy) -> DomainResult<()> {
         let mut state = self.capture()?;
+        let value = serde_json::to_string(&policy).map_err(|err| {
+            DomainError::new(
+                ErrorCode::Internal,
+                format!("cannot encode clipboard policy: {err}"),
+            )
+        })?;
+        // Publish only after the durable setting and its content-free audit record commit.
+        self.storage.set_host_setting_with_audit(
+            POLICY_KEY,
+            &value,
+            "host_ui",
+            "set_clipboard_policy",
+            &serde_json::json!({ "enabled": policy.enabled, "paused": policy.paused }),
+        )?;
         state.update(policy, self.clipboard.as_ref());
         if let Err(err) = self.storage.prune_expired_clipboard(&state.policy) {
             tracing::warn!("clipboard retention sweep on policy change failed: {err}");

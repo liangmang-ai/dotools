@@ -14,8 +14,8 @@ use dotools_plugin::{
 };
 use dotools_protocol::{
     ActionExecutionResult, ActionSpec, ApprovalRecord, ClientPrivacyGrants, ClipboardEntry,
-    ClipboardPolicy, DiagnosticReport, DomainError, DomainResult, ErrorCode, ExecutionOutcome,
-    HistoryEntry, IpcCommand, IpcPayload, ItemKind, ItemTarget, OperationRecord, OperationStatus,
+    DiagnosticReport, DomainError, DomainResult, ErrorCode, ExecutionOutcome, HistoryEntry,
+    IpcCommand, IpcPayload, ItemKind, ItemTarget, OperationRecord, OperationStatus,
     PLUGIN_JSON_SCHEMA_2020_12, PinnedItem, PlatformTarget, PluginManifest, PluginRecord,
     PluginStatus, RequestMeta, SearchItem, sha256_hex,
 };
@@ -178,9 +178,7 @@ impl AppService {
         if let Err(err) = storage.recover_interrupted_operations() {
             tracing::warn!("startup interrupted-operation recovery failed: {err}");
         }
-        if let Err(err) = storage.prune_expired_clipboard(&ClipboardPolicy::default()) {
-            tracing::warn!("startup clipboard retention sweep failed: {err}");
-        }
+        let capture = clipboard::Capture::restore(&storage, clipboard.as_ref())?;
 
         let sink = Arc::new(PlatformActionSink::new(
             platform_actions.clone(),
@@ -217,7 +215,7 @@ impl AppService {
             platform_search,
             notifier,
             clipboard,
-            clipboard_capture: Mutex::default(),
+            clipboard_capture: Mutex::new(capture),
             mcp_read_only: AtomicBool::new(persisted_read_only),
             active_cancellations: Mutex::new(HashMap::new()),
             plugin_logs: Mutex::new(HashMap::new()),
