@@ -734,6 +734,74 @@ fn file_settings_show_complete_index_locations_and_only_remove_still_missing_pat
 }
 
 #[gpui::test]
+fn explorer_paste_only_replaces_the_file_alias_path_and_waits_for_save(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("财务 & 预算 2027.txt");
+    std::fs::write(&path, []).unwrap();
+    let service = view.read_with(cx, |v, _| v.service.clone());
+    let paste = |cx: &mut gpui::VisualTestContext, paths: Vec<std::path::PathBuf>| {
+        cx.update(|_, app| {
+            app.write_to_clipboard(gpui::ClipboardItem {
+                entries: vec![gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                    paths.into(),
+                ))],
+            })
+        });
+        cx.simulate_keystrokes("ctrl-v");
+        cx.run_until_parked();
+    };
+    view.update(cx, |v, cx| {
+        v.switch_view(super::LauncherView::Settings, cx);
+        v.open_file_settings(cx);
+    });
+    settle_query(cx);
+    click(cx, "add-file-alias");
+    cx.simulate_input("finance-draft");
+    paste(cx, vec![path.clone()]);
+    click(cx, "file-alias-path");
+    cx.simulate_input("old-path");
+    paste(cx, vec![path.clone(), path.clone()]);
+    paste(cx, vec![folder.path().join("invalid\nname.txt")]);
+    view.read_with(cx, |v, app| {
+        assert_eq!(v.active_input().unwrap().read(app).text(), "old-path");
+        assert_eq!(
+            v.settings_ui.files.draft.as_ref().unwrap().name,
+            "finance-draft"
+        );
+    });
+    paste(cx, vec![path.clone()]);
+    view.read_with(cx, |v, app| {
+        assert_eq!(
+            v.active_input().unwrap().read(app).text(),
+            path.to_str().unwrap()
+        );
+        assert_eq!(
+            v.settings_ui.files.draft.as_ref().unwrap().path,
+            path.to_str().unwrap()
+        );
+        assert!(v.search_input.read(app).text().is_empty());
+    });
+    assert!(service.file_aliases_ui().unwrap().is_empty());
+    click(cx, "save-file-alias");
+    settle_query(cx);
+    let saved = service.file_aliases_ui().unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].name, "finance-draft");
+    assert_eq!(saved[0].path, path.to_str().unwrap());
+    view.update(cx, |v, cx| {
+        v.switch_view(super::LauncherView::QuickShortcutForm, cx)
+    });
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("keyword");
+    paste(cx, vec![path]);
+    view.read_with(cx, |v, app| {
+        assert_eq!(v.active_input().unwrap().read(app).text(), "keyword");
+        assert_eq!(v.state.shortcut_form.keyword, "keyword");
+    });
+}
+
+#[gpui::test]
 fn file_aliases_are_independent_of_home_and_never_published_to_client_search(
     cx: &mut TestAppContext,
 ) {

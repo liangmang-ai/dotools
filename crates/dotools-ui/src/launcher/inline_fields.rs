@@ -8,6 +8,34 @@ pub(super) struct Field {
 }
 
 impl Field {
+    // Explorer supplies a whole path, not text to insert at the caret. Only
+    // this field consumes it, for the lifetime of the current alias editor.
+    fn alias_path(value: &str, cx: &mut Context<LauncherWindow>) -> Self {
+        const INDEX: usize = 1;
+        let mut field = Self::new(INDEX, crate::messages::alias_path(), "", value, cx);
+        let paste = cx.subscribe(
+            &field.input,
+            |view, source, path: &crate::input::PastedPath, cx| {
+                if view
+                    .inline_fields
+                    .get(INDEX)
+                    .is_none_or(|f| f.input != source)
+                {
+                    return;
+                }
+                if path.0.chars().any(dotools_protocol::is_unsafe_display_char) {
+                    view.state.status_message = Some(crate::messages::alias_invalid().into());
+                    cx.notify();
+                    return;
+                }
+                source.update(cx, |input, cx| input.restore_draft(path.0.clone(), cx));
+                view.on_field_changed(INDEX, &path.0, cx);
+            },
+        );
+        field._subscription = Subscription::join(field._subscription, paste);
+        field
+    }
+
     fn new(
         idx: usize,
         label: &'static str,
@@ -251,7 +279,7 @@ impl LauncherWindow {
                 match &self.settings_ui.files.draft {
                     Some(draft) => vec![
                         Field::new(0, crate::messages::file_alias(), "", &draft.name, cx),
-                        Field::new(1, crate::messages::alias_path(), "", &draft.path, cx),
+                        Field::alias_path(&draft.path, cx),
                     ],
                     None => vec![],
                 }
