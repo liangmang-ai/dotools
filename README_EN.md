@@ -30,22 +30,22 @@ Connect any MCP-compatible assistant (Codex, Claude Desktop, Cursor) to create l
 - **Zero-Server Local First**: All shortcuts, indexes, reminders, and audit logs live strictly on your machine.
 - **Local execution and privacy**. Clipboard history is off by default. Connected agents can immediately create, edit and run permitted actions. Enable MCP read-only mode in Settings to pause writes and execution.
 
-> **Version guide**　The demo, instructions and feature matrix describe the current source. The [v0.1.0 Developer Preview](https://github.com/liangmang-ai/dotools/releases/tag/v0.1.0) still uses top tabs for Shortcuts (快捷指令), MCP, Approvals (审批) and Diagnostics (诊断). Some AI actions require approval in that build. Build from source below to try the DT menu. See the [changelog](./CHANGELOG.md).
+> **Version guide**　The demo, instructions and feature matrix describe the current source. The [v0.1.0 Developer Preview](https://github.com/liangmang-ai/dotools/releases/tag/v0.1.0) still uses top tabs for Shortcuts (快捷指令), MCP, Approvals (审批) and Diagnostics (诊断). Some AI actions require approval in that build. Build from source below to try the grid menu. See the [changelog](./CHANGELOG.md).
 
 ---
 
 ## Open a website with a keyword
 
-Choose **DT → 快捷指令** (Shortcuts) in the top right. Enter a name such as “DoTools releases”, the keyword `rel` and the URL `https://github.com/liangmang-ai/dotools/releases`. Press Enter to create the shortcut. Search for `rel`, select the result and press Enter to open the releases page.
+Choose **Grid menu → Shortcuts** (快捷指令) in the top right. Enter a name such as “DoTools 发布记录” (DoTools releases), the keyword `rel` and the URL `https://github.com/liangmang-ai/dotools/releases`. Press Enter to create the shortcut. Search for `rel`, select the result and press Enter to open the releases page.
 
-![Create an HTTPS shortcut from the DT menu and search for rel](./docs/assets/dotools-demo.gif)
+![Create an HTTPS shortcut from the grid menu and search for rel](./docs/assets/dotools-demo.gif)
 
-This 14-second demo uses frames rendered offscreen by the Windows GPUI launcher (`775915a`). A test harness with a temporary profile and sample apps filled the form, created the local shortcut and searched for it. The demo stops before opening the browser.
+This 14-second demo uses the GPUI launcher on macOS with a temporary profile and sample apps. It shows how to create a shortcut and find it in search. It stops before opening the browser.
 
 <details>
 <summary>View the home menu and shortcut form</summary>
 
-![The DT menu with recent and pinned items](./docs/assets/dotools-search.png)
+![The grid menu above recent launches](./docs/assets/dotools-search.png)
 
 ![The name, keyword and URL fields and the shortcut manager button](./docs/assets/dotools-shortcut.png)
 
@@ -94,18 +94,20 @@ cargo build --release --locked
 
 ### 2. First Action Without AI
 
-Choose **DT → Settings → Language** (DT → 设置 → 语言) to switch between System, 简体中文 and English. The change takes effect immediately.
+The launcher opens ready to type at a standard width of 800 points. It adjusts its height to fit the contents and stays in place. Use `Ctrl+Tab` to switch pages.
+
+Choose **Grid menu → Settings → Language** (四格菜单 → 设置 → 语言) to switch between System, 简体中文 and English. The change takes effect immediately.
 
 1. Press **`Alt + Space`**. If another app uses the shortcut, open Settings from the tray menu, enter a new combination such as `Ctrl+Shift+K` in the launcher hotkey field and press Enter.
 2. Type `=12*34` to see `408`, then press `Enter` to copy.
-3. Search apps and Desktop files with keywords or Chinese/pinyin initials. Use the arrow keys to select a result and Enter to open it. Clear the query to see recent and pinned items.
-4. Choose **DT → Shortcuts** (快捷指令). Fill in the name, keyword and HTTPS URL, then press Enter. Choose **Manage** (管理指令) to inspect, disable or restore existing items.
+3. Search apps and Desktop files with keywords or Chinese/pinyin initials. Use the arrow keys and Enter or left-click a result to open it. Clear the query to see up to 16 recent successful launches in two rows of eight, newest first. Right-clicking opens no menu.
+4. Choose **Grid menu → Shortcuts** (快捷指令). Fill in the name, keyword and HTTPS URL, then press Enter. Choose **Manage** (管理指令) to inspect, disable or restore existing items.
 
 ### 3. One-Click AI Assistant Setup via Local MCP (Optional)
 
 **Option A — Connect through Settings or the CLI**
 
-- Open **DT → Settings** and find Codex, Claude Desktop, Cursor or Claude Code in the AI client section. Choose **Connect** (一键接入), **Update** (更新配置) to repair a configuration or **Copy snippet** (复制片段) to configure it manually.
+- Open **Grid menu → Settings** and find Codex, Claude Desktop, Cursor or Claude Code in the AI client section. Choose **Connect** (一键接入), **Update** (更新配置) to repair a configuration or **Copy snippet** (复制片段) to configure it manually.
 - When the configuration changes, DoTools keeps the original `.dotools.bak` and the three most recent UUID-suffixed copies. A `.dotools-state.json` file alongside the config records backup IDs and content fingerprints. Backups can include keys for other services. Choose to delete verified backups on removal, or use `--uninstall --delete-backups`. Review older, modified or untracked copies manually. If another program edits the configuration during installation, review the changes and retry.
 - The following commands also work from a terminal.
 

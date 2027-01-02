@@ -215,7 +215,6 @@ fn reopen_resumes_a_shortcut_draft_but_resets_search_and_stale_status(cx: &mut T
         assert_eq!(view.state.shortcut_form.name, "Draft");
         assert_eq!(view.state.shortcut_form.keyword, "key");
         assert!(!view.nav_menu_open);
-        assert!(!view.state.actions_panel_open);
         assert_ne!(view.activation_epoch, prev_epoch);
         assert_ne!(view.view_generation, prev_gen);
     });
@@ -232,9 +231,19 @@ fn reopen_resumes_a_shortcut_draft_but_resets_search_and_stale_status(cx: &mut T
 }
 
 #[gpui::test]
-fn home_grid_navigation_and_context_actions_never_launch(cx: &mut TestAppContext) {
+fn home_grid_navigation_wraps_and_clamps_to_the_last_partial_row(cx: &mut TestAppContext) {
     let (launcher, cx) = setup(cx);
     seed_recent_apps(&launcher, cx, 10);
+    apply_requested_size(cx);
+    for (top, bottom) in [
+        ("home-recent-card-0", "home-recent-card-8"),
+        ("home-recent-card-1", "home-recent-card-9"),
+    ] {
+        let first = cx.debug_bounds(top).unwrap();
+        let last = cx.debug_bounds(bottom).unwrap();
+        assert_eq!(first.left(), last.left());
+        assert_eq!(first.size, last.size);
+    }
 
     launcher.read_with(cx, |view, _| {
         assert_eq!(view.home_recent.len(), 10);
@@ -249,80 +258,14 @@ fn home_grid_navigation_and_context_actions_never_launch(cx: &mut TestAppContext
     cx.simulate_keystrokes("up");
     launcher.read_with(cx, |view, _| assert_eq!(view.state.selected_index, 0));
 
-    assert!(cx.debug_bounds("home-pin-0").is_none());
-    let epoch_before = launcher.read_with(cx, |view, _| view.activation_epoch);
-    let first_id = launcher.read_with(cx, |view, _| view.home_recent[0].id.clone());
-    // Right-click on a different card. Escape or a left-click outside must
-    // dismiss the menu without accidentally launching the underlying app.
-    right_click(cx, "home-recent-card-7");
-    let menu = cx.debug_bounds("item-context-menu").unwrap();
-    assert!(menu.right() <= px(720.) && menu.bottom() <= px(480.));
-    cx.simulate_keystrokes("escape");
-    assert!(cx.debug_bounds("item-context-menu").is_none());
-    right_click(cx, "home-recent-card-7");
-    click(cx, "home-recent-card-0");
-    assert!(cx.debug_bounds("item-context-menu").is_none());
-    assert_no_launches(cx);
-
-    right_click(cx, "home-recent-card-0");
-    click(cx, "act-pin");
-    cx.run_until_parked();
-    assert_no_launches(cx);
-    assert_eq!(
-        launcher.read_with(cx, |view, _| view.activation_epoch),
-        epoch_before
-    );
-    launcher.read_with(cx, |view, _| {
-        assert!(view.is_visible());
-        assert_eq!(view.home_pinned.len(), 1);
-        assert_eq!(view.home_pinned[0].id, first_id);
-        assert!(view.home_recent[0].pinned);
-    });
-
-    // Selection on the Pinned duplicate must stay in Pinned across sync.
-    cx.simulate_keystrokes("down down");
-    launcher.read_with(cx, |view, _| {
-        assert_eq!(view.state.selected_index, 10);
-        assert_eq!(view.state.locked_home_pinned, Some(true));
-    });
-    launcher.update(cx, |view, _| view.sync_home_grid_items());
-    launcher.read_with(cx, |view, _| {
-        assert_eq!(view.state.selected_index, 10);
-    });
-
-    right_click(cx, "home-pinned-card-10");
-    click(cx, "act-pin");
-    cx.run_until_parked();
-    assert_no_launches(cx);
-    launcher.read_with(cx, |view, _| {
-        assert!(view.home_pinned.is_empty());
-        assert!(!view.home_recent[0].pinned);
-    });
-
-    // The actions target the clicked result, not the first keyboard selection.
-    cx.simulate_input("App0");
-    settle_query(cx);
-    assert!(cx.debug_bounds("search-pin-0").is_none());
-    let second = launcher.read_with(cx, |view, _| view.state.items[1].clone());
-    right_click(cx, "search-row-1");
-    click(cx, "act-pin");
-    cx.run_until_parked();
-    let storage = fixture_storage(cx);
-    assert_eq!(storage.list_pinned_items().unwrap()[0].item_id, second.id);
-    cx.simulate_keystrokes("escape");
-    cx.simulate_input(&second.title);
-    settle_query(cx);
-    right_click(cx, "search-row-0");
-    click(cx, "act-rm-hist");
-    cx.run_until_parked();
-    assert!(
-        !storage
-            .list_recent_history(16)
-            .unwrap()
-            .iter()
-            .any(|row| row.item_id == second.id)
-    );
-    assert_eq!(storage.list_pinned_items().unwrap()[0].item_id, second.id);
+    cx.simulate_keystrokes("left");
+    launcher.read_with(cx, |view, _| assert_eq!(view.state.selected_index, 9));
+    cx.simulate_keystrokes("right");
+    launcher.read_with(cx, |view, _| assert_eq!(view.state.selected_index, 0));
+    cx.simulate_keystrokes("right right right down");
+    launcher.read_with(cx, |view, _| assert_eq!(view.state.selected_index, 9));
+    cx.simulate_keystrokes("down");
+    launcher.read_with(cx, |view, _| assert_eq!(view.state.selected_index, 1));
     assert_no_launches(cx);
 }
 
@@ -333,16 +276,20 @@ fn home_feedback_is_temporary_and_is_cleared_on_new_query(cx: &mut TestAppContex
     assert!(cx.debug_bounds("status-bar").is_none());
     assert!(cx.debug_bounds("footer-keys").is_none());
     assert!(cx.debug_bounds("search-feedback").is_none());
-    right_click(cx, "home-recent-card-0");
-    click(cx, "act-pin");
+    launcher.update(cx, |view, cx| {
+        view.show_success("Done".into(), cx);
+        cx.notify();
+    });
     cx.run_until_parked();
     assert!(cx.debug_bounds("search-feedback").is_some());
     cx.executor()
         .advance_clock(std::time::Duration::from_secs(5));
     cx.run_until_parked();
     assert!(cx.debug_bounds("search-feedback").is_none());
-    right_click(cx, "home-recent-card-0");
-    click(cx, "act-pin");
+    launcher.update(cx, |view, cx| {
+        view.show_success("Done".into(), cx);
+        cx.notify();
+    });
     cx.run_until_parked();
     assert!(cx.debug_bounds("search-feedback").is_some());
     cx.simulate_input("App");
@@ -471,7 +418,7 @@ fn home_recent_is_capped_at_two_rows_and_theme_persists(cx: &mut TestAppContext)
     );
 
     launcher.read_with(cx, |view, _| {
-        assert_eq!(view.visible_recent_count(), 16);
+        assert_eq!(view.home_recent.len(), 16);
         assert_eq!(view.state.items.len(), 16);
     });
     assert!(cx.debug_bounds("home-recent-card-15").is_some());
@@ -479,27 +426,16 @@ fn home_recent_is_capped_at_two_rows_and_theme_persists(cx: &mut TestAppContext)
         "home-recent-card-16",
         "home-recent-expand",
         "home-recent-hide",
-        "pin-window",
         "status-bar",
     ] {
         assert!(cx.debug_bounds(selector).is_none(), "unexpected {selector}");
     }
 
-    // Actions Panel remains reachable above the window bottom.
-    cx.simulate_keystrokes("tab");
-    cx.run_until_parked();
-    let panel = cx.debug_bounds("search-actions").unwrap();
-    assert!(
-        panel.bottom() <= px(480.),
-        "actions panel clipped: {panel:?}"
-    );
-    cx.simulate_keystrokes("escape");
-
     // Open menu drawer, switch to Light mode, and exercise all management views cleanly.
     click(cx, "nav-menu-toggle");
     assert!(cx.debug_bounds("toggle-home-recent").is_none());
     click(cx, "tab-settings");
-    click(cx, "theme-toggle");
+    click(cx, "theme-light");
     cx.run_until_parked();
     launcher.read_with(cx, |view, _| {
         assert_eq!(view.theme_mode, LauncherThemeMode::Light);
@@ -550,9 +486,7 @@ async fn management_reminders_scrolls_to_reach_eighth_cancel_button(cx: &mut Tes
 }
 
 #[gpui::test]
-fn ime_unmark_synchronizes_search_results_and_legacy_dynamic_pin_can_be_unpinned(
-    cx: &mut TestAppContext,
-) {
+fn ime_unmark_synchronizes_search_results_and_returns_to_recents(cx: &mut TestAppContext) {
     let (launcher, cx) = setup(cx);
     seed_recent_apps(&launcher, cx, 3);
 
@@ -585,39 +519,7 @@ fn ime_unmark_synchronizes_search_results_and_legacy_dynamic_pin_can_be_unpinned
         assert_eq!(view.state.items.len(), 3);
     });
 
-    // Dynamic calculator result cannot be newly pinned.
-    cx.simulate_input("=1+2*3");
-    settle_query(cx);
-    assert!(cx.debug_bounds("search-pin-0").is_none());
-    right_click(cx, "search-row-0");
-    assert!(cx.debug_bounds("item-context-menu").is_none());
-    launcher.update(cx, |view, cx| view.toggle_pin_selected(cx));
-    cx.run_until_parked();
-    assert!(fixture_storage(cx).list_pinned_items().unwrap().is_empty());
-
-    // Pre-existing legacy dynamic pin MUST still expose an unpin button so users can remove it.
-    fixture_storage(cx)
-        .pin_item(
-            &ItemId::new("calc:legacy"),
-            ItemKind::Calculator,
-            "42",
-            None,
-            &ItemTarget::Builtin {
-                command_id: "calculator".into(),
-            },
-        )
-        .unwrap();
-    launcher.update(cx, |view, cx| {
-        view.on_window_hidden(cx);
-    });
-    cx.update(|window, cx| {
-        launcher.update(cx, |view, cx| view.on_window_shown(window, cx));
-    });
-    cx.run_until_parked();
-    right_click(cx, "home-pinned-card-3");
-    click(cx, "act-pin");
-    cx.run_until_parked();
-    assert!(fixture_storage(cx).list_pinned_items().unwrap().is_empty());
+    assert!(cx.debug_bounds("home-recent-card-2").is_some());
 }
 
 #[gpui::test]
@@ -755,7 +657,16 @@ async fn home_exposes_ai_launch_targets_before_click_or_enter(cx: &mut TestAppCo
         .await
         .unwrap();
     let item = service.search_local("read-docs", 1).unwrap().remove(0);
-    service.set_item_pinned_ui(&item, true).unwrap();
+    // Entries with an older ID must show the same verified target.
+    storage
+        .record_history_launch(
+            &ItemId::new("legacy-docs"),
+            item.kind,
+            &item.title,
+            None,
+            &item.target,
+        )
+        .unwrap();
     storage
         .record_history_launch(&item.id, item.kind, &item.title, None, &item.target)
         .unwrap();
@@ -778,6 +689,7 @@ async fn home_exposes_ai_launch_targets_before_click_or_enter(cx: &mut TestAppCo
     launcher.update(cx, |v, cx| v.refresh_search(cx));
     settle_query(cx);
 
+    let one_target = apply_requested_size(cx);
     let preview = format!("AI · Editor ({path})");
     launcher.read_with(cx, |v, _| {
         assert_eq!(v.state.items.len(), 2);
@@ -803,7 +715,7 @@ async fn home_exposes_ai_launch_targets_before_click_or_enter(cx: &mut TestAppCo
     assert!(cx.debug_bounds("home-launch-summary-1").is_some());
     // The default Enter target has a full-width preview before any navigation.
     let details = cx.debug_bounds("home-launch-target-0").unwrap();
-    assert!(details.size.width > px(500.) && details.bottom() <= px(480.));
+    assert!(details.size.width > px(500.) && details.bottom() <= one_target.height);
     assert!(nodes.iter().any(|n| {
         n["role"] == "Status"
             && n["label"]
@@ -816,25 +728,32 @@ async fn home_exposes_ai_launch_targets_before_click_or_enter(cx: &mut TestAppCo
     launcher.read_with(cx, |v, _| {
         assert_eq!(v.home_target_scroll.offset().y, px(0.))
     });
-    cx.simulate_keystrokes("down");
+    cx.simulate_keystrokes("right");
     assert!(cx.debug_bounds("home-launch-target-1").is_some());
-    cx.simulate_keystrokes("up");
+    cx.simulate_keystrokes("left");
     assert!(cx.debug_bounds("home-launch-target-0").is_some());
-    let pinned = cx.debug_bounds("home-pinned-card-1").unwrap();
-    cx.simulate_mouse_move(pinned.center(), None, Modifiers::none());
+    let other = cx.debug_bounds("home-recent-card-1").unwrap();
+    cx.simulate_mouse_move(other.center(), None, Modifiers::none());
     assert!(cx.debug_bounds("home-launch-target-1").is_some());
     // A different hovered target cannot obscure the keyboard activation.
     launcher.update(cx, |v, cx| {
-        let mut different = v.home_pinned[0].clone();
+        let mut different = v.home_recent[1].clone();
         different.id = ItemId::new("plugin:other");
         different.launch_preview = Some("AI · /private/other.pdf\u{202e}doc".into());
-        v.home_pinned[0] = different;
+        v.home_recent[1] = different;
         v.sync_home_grid_items();
         cx.notify();
     });
     cx.run_until_parked();
-    assert!(cx.debug_bounds("home-launch-target-0").is_some());
-    assert!(cx.debug_bounds("home-launch-target-1").is_some());
+    let two_targets = apply_requested_size(cx);
+    assert!(two_targets.height > one_target.height);
+    // The second card now has a new element id. Re-establish the pointer
+    // over that card in the resized test window before checking its preview.
+    let other = cx.debug_bounds("home-recent-card-1").unwrap();
+    cx.simulate_mouse_move(other.center(), None, Modifiers::none());
+    let selected = cx.debug_bounds("home-launch-target-0").unwrap();
+    let hovered = cx.debug_bounds("home-launch-target-1").unwrap();
+    assert!(selected.bottom() <= hovered.top() && hovered.bottom() <= two_targets.height);
     let nodes = super::window_tests::accessibility_nodes(cx);
     assert!(nodes.iter().any(|n| {
         n["role"] == "Status"
@@ -847,16 +766,12 @@ async fn home_exposes_ai_launch_targets_before_click_or_enter(cx: &mut TestAppCo
     settle_query(cx);
     assert!(cx.debug_bounds("home-launch-target-0").is_none());
     assert!(cx.debug_bounds("home-launch-target-1").is_none());
-    for data in [
-        serde_json::to_string(&storage.list_pinned_items().unwrap()).unwrap(),
-        serde_json::to_string(&storage.list_recent_history(8).unwrap()).unwrap(),
-    ] {
-        assert!(!data.contains("/private/"));
-    }
+    let data = serde_json::to_string(&storage.list_recent_history(8).unwrap()).unwrap();
+    assert!(!data.contains("/private/"));
 }
 
 #[gpui::test]
-async fn home_grid_keeps_pinned_ai_shortcut_but_search_prioritizes_the_discovered_app(
+async fn home_grid_keeps_recent_ai_shortcut_but_search_prioritizes_the_discovered_app(
     cx: &mut TestAppContext,
 ) {
     let (launcher, cx) = setup(cx);
@@ -894,20 +809,11 @@ async fn home_grid_keeps_pinned_ai_shortcut_but_search_prioritizes_the_discovere
         .unwrap();
     let plugin_id = service.list_shortcuts_ui(false).unwrap().remove(0).id;
 
-    // Pin and record history for the AI shortcut before the conflicting app is discovered.
+    // Record history for the AI shortcut before the conflicting app is discovered.
     let item_id = ItemId::new(format!("plugin:{plugin_id}"));
     let target = ItemTarget::Plugin {
         plugin_id: plugin_id.clone(),
     };
-    storage
-        .pin_item(
-            &item_id,
-            ItemKind::Shortcut,
-            "AI Safari Link",
-            None,
-            &target,
-        )
-        .unwrap();
     storage
         .record_history_launch(
             &item_id,
@@ -922,7 +828,7 @@ async fn home_grid_keeps_pinned_ai_shortcut_but_search_prioritizes_the_discovere
     launcher.update(cx, |v, cx| v.refresh_search(cx));
     cx.run_until_parked();
     let shortcut_item = launcher.read_with(cx, |v, _| {
-        v.home_pinned
+        v.home_recent
             .iter()
             .find(|i| i.id == item_id)
             .cloned()
@@ -942,12 +848,12 @@ async fn home_grid_keeps_pinned_ai_shortcut_but_search_prioritizes_the_discovere
 
     cx.run_until_parked();
     launcher.read_with(cx, |v, _| {
-        assert!(v.home_pinned.iter().any(|i| i.id == item_id))
+        assert!(v.home_recent.iter().any(|i| i.id == item_id))
     });
-    let (_, pinned) = service.home_grid_snapshot_ui(48).unwrap();
-    let pinned = pinned.iter().find(|item| item.id == item_id).unwrap();
+    let recent = service.home_grid_snapshot_ui(48).unwrap();
+    let shortcut = recent.iter().find(|item| item.id == item_id).unwrap();
     assert!(
-        pinned
+        shortcut
             .subtitle
             .as_deref()
             .is_some_and(|s| s.starts_with("AI"))
@@ -1199,131 +1105,6 @@ async fn mouse_down_across_index_refresh_never_launches_replacement_card(cx: &mu
     assert!(launcher.read_with(cx, |v, _| v.is_visible()));
 }
 
-#[gpui::test]
-async fn actions_panel_press_across_index_refresh_never_mutates_replacement_item(
-    cx: &mut TestAppContext,
-) {
-    let (launcher, cx) = setup(cx);
-    let service = launcher.read_with(cx, |v, _| v.service.clone());
-    let storage = fixture_storage(cx);
-
-    seed_recent_apps(&launcher, cx, 2);
-    let manifest = serde_json::json!({
-        "schema_version": dotools_protocol::CURRENT_SCHEMA_VERSION,
-        "api_version": dotools_protocol::CURRENT_API_VERSION,
-        "id": "shortcut-ai-actions-shift",
-        "name": "AI Safari Actions",
-        "version": "1.0.0",
-        "kind": "shortcut",
-        "runtime": "declarative",
-        "triggers": [{ "type": "keyword", "keywords": ["safari"] }],
-        "permissions": [{ "kind": "open_url", "schemes": ["https"] }],
-        "action": { "type": "open_url", "url": "https://example.org" }
-    })
-    .to_string();
-    service
-        .dispatch_ipc_command(
-            "test-ai-actions-client",
-            &dotools_protocol::RequestMeta {
-                request_id: uuid::Uuid::new_v4().to_string(),
-                timeout_ms: None,
-                idempotency_key: None,
-            },
-            dotools_protocol::IpcCommand::CreatePlugin {
-                manifest_json: manifest,
-                as_draft: false,
-            },
-        )
-        .await
-        .unwrap();
-    let plugin_id = service.list_shortcuts_ui(false).unwrap().remove(0).id;
-    let shortcut_id = ItemId::new(format!("plugin:{plugin_id}"));
-    storage
-        .record_history_launch(
-            &shortcut_id,
-            ItemKind::Shortcut,
-            "AI Safari Actions",
-            None,
-            &ItemTarget::Plugin {
-                plugin_id: plugin_id.clone(),
-            },
-        )
-        .unwrap();
-    launcher.update(cx, |v, cx| v.refresh_search(cx));
-    cx.run_until_parked();
-
-    // Open Actions panel while slot 0 is the AI shortcut, then press "移出最近使用".
-    cx.simulate_keystrokes("tab");
-    cx.run_until_parked();
-    let rm_pos = cx.debug_bounds("act-rm-hist").unwrap().center();
-    cx.simulate_event(MouseDownEvent {
-        position: rm_pos,
-        button: MouseButton::Left,
-        click_count: 1,
-        ..Default::default()
-    });
-
-    // Disable the shortcut and refresh the index while mouse is held: AI shortcut vanishes and slot 0 shifts to App02.
-    service
-        .manage_shortcut_ui(
-            &service.plugin_record_ui(&plugin_id).unwrap(),
-            dotools_core::ShortcutChange::Toggle(false),
-        )
-        .unwrap();
-    service
-        .index_discovered_apps(&[
-            DiscoveredApp {
-                app_id: format!("app:{}", sha256_hex(b"/Applications/App01.app")),
-                name: "App01".into(),
-                localized_name: None,
-                path: "/Applications/App01.app".into(),
-                icon: None,
-            },
-            DiscoveredApp {
-                app_id: format!("app:{}", sha256_hex(b"/Applications/App02.app")),
-                name: "App02".into(),
-                localized_name: None,
-                path: "/Applications/App02.app".into(),
-                icon: None,
-            },
-            DiscoveredApp {
-                app_id: format!("app:{}", sha256_hex(b"/Applications/Safari.app")),
-                name: "Safari".into(),
-                localized_name: None,
-                path: "/Applications/Safari.app".into(),
-                icon: None,
-            },
-        ])
-        .unwrap();
-    wait_for(&launcher, cx, |v| {
-        v.home_recent.len() == 2 && !v.home_recent.iter().any(|i| i.id == shortcut_id)
-    });
-
-    // Release mouse at the same coordinates — MUST NOT remove App02 from history or alter pins.
-    cx.simulate_event(MouseUpEvent {
-        position: rm_pos,
-        button: MouseButton::Left,
-        click_count: 1,
-        ..Default::default()
-    });
-    cx.run_until_parked();
-
-    launcher.read_with(cx, |v, _| {
-        assert_eq!(v.home_recent.len(), 2);
-        assert!(v.home_pinned.is_empty());
-    });
-    assert!(storage.list_pinned_items().unwrap().is_empty());
-    assert_eq!(
-        storage
-            .list_recent_history(10)
-            .unwrap()
-            .into_iter()
-            .filter(|h| h.kind == ItemKind::Application)
-            .count(),
-        2
-    );
-}
-
 // GPUI TestWindow::resize updates the native bounds without firing the
 // platform resize callback. Feed those exact bounds back to the layout.
 fn apply_requested_size(cx: &mut VisualTestContext) -> gpui::Size<gpui::Pixels> {
@@ -1377,7 +1158,7 @@ fn adaptive_search_fits_two_subtitled_results_below_the_height_cap(cx: &mut Test
     cx.simulate_input("App0");
     settle_query(cx);
     let size = apply_requested_size(cx);
-    assert!(size.height < px(200.));
+    assert_eq!(size.height, px(205.));
     let scroll = cx.debug_bounds("search-scroll").unwrap();
     let last = cx.debug_bounds("search-row-1").unwrap();
     assert!(last.is_contained_within(&scroll), "{last:?} vs {scroll:?}");
@@ -1626,162 +1407,6 @@ fn duplicate_home_files_show_folders_and_paths_on_hover_and_keyboard(cx: &mut Te
 }
 
 #[gpui::test]
-fn action_panel_keyboard_controls_never_launch_the_app(cx: &mut TestAppContext) {
-    let (launcher, cx) = setup(cx);
-    seed_recent_apps(&launcher, cx, 5);
-    let storage = fixture_storage(cx);
-    let first = launcher.read_with(cx, |view, _| view.state.items[0].clone());
-    cx.simulate_keystrokes("tab enter");
-    assert_no_launches(cx);
-    assert_eq!(storage.list_pinned_items().unwrap()[0].item_id, first.id);
-    assert!(cx.debug_bounds("search-actions").is_none());
-    cx.simulate_keystrokes("tab tab escape");
-    assert_no_launches(cx);
-    assert_eq!(storage.list_recent_history(10).unwrap().len(), 5);
-    cx.simulate_keystrokes("tab down enter");
-    assert_no_launches(cx);
-    assert!(
-        !storage
-            .list_recent_history(10)
-            .unwrap()
-            .iter()
-            .any(|item| item.item_id == first.id)
-    );
-    assert_eq!(storage.list_pinned_items().unwrap()[0].item_id, first.id);
-    cx.simulate_input(&first.title);
-    settle_query(cx);
-    cx.simulate_keystrokes("tab right shift-tab enter");
-    assert_no_launches(cx);
-    assert!(storage.list_pinned_items().unwrap().is_empty());
-    cx.simulate_keystrokes("escape");
-    settle_query(cx);
-    cx.simulate_keystrokes("tab tab enter");
-    assert_no_launches(cx);
-    assert_eq!(storage.list_recent_history(10).unwrap().len(), 3);
-
-    let next = storage.list_recent_history(10).unwrap().remove(0);
-    cx.simulate_input(&next.title);
-    settle_query(cx);
-    right_click(cx, "search-row-0");
-    assert!(cx.debug_bounds("item-context-menu").is_some());
-    cx.simulate_keystrokes("tab enter");
-    assert_no_launches(cx);
-    assert!(cx.debug_bounds("item-context-menu").is_none());
-    assert_eq!(storage.list_recent_history(10).unwrap().len(), 2);
-}
-
-#[gpui::test]
-fn menu_refresh_preserves_the_target_and_uses_the_new_pin_state(cx: &mut TestAppContext) {
-    let (launcher, cx) = setup(cx);
-    seed_recent_apps(&launcher, cx, 3);
-    let storage = fixture_storage(cx);
-    right_click(cx, "home-recent-card-1");
-    assert!(cx.debug_bounds("item-context-menu").is_some());
-    let target = launcher.update(cx, |view, cx| {
-        let item = view.state.selected_item().unwrap().clone();
-        // A concurrent change shifts the selected card and changes its action.
-        view.service
-            .remove_history_ui(&view.state.items[0].id.0)
-            .unwrap();
-        view.service.set_item_pinned_ui(&item, true).unwrap();
-        view.refresh_search(cx);
-        item.id
-    });
-    settle_query(cx);
-    launcher.read_with(cx, |view, _| {
-        assert_eq!(view.state.selected_item().unwrap().id, target);
-        assert_eq!(view.state.selected_index, 0);
-    });
-    cx.simulate_keystrokes("enter");
-    assert_no_launches(cx);
-    assert!(storage.list_pinned_items().unwrap().is_empty());
-    assert!(cx.debug_bounds("item-context-menu").is_none());
-}
-
-#[gpui::test]
-fn menu_refresh_ignores_pending_clicks_and_rebinds_search_actions(cx: &mut TestAppContext) {
-    let (launcher, cx) = setup(cx);
-    seed_recent_apps(&launcher, cx, 3);
-    let storage = fixture_storage(cx);
-    cx.simulate_input("App");
-    settle_query(cx);
-    right_click(cx, "search-row-1");
-    let pending = launcher.read_with(cx, |view, _| view.queries.hold_search());
-    let target = launcher.update(cx, |view, cx| {
-        let item = view.state.selected_item().unwrap().clone();
-        view.service.set_item_pinned_ui(&item, true).unwrap();
-        view.refresh_search(cx);
-        item.id
-    });
-    cx.run_until_parked();
-    click(cx, "act-pin");
-    cx.simulate_keystrokes("enter");
-    assert_no_launches(cx);
-    assert_eq!(storage.list_pinned_items().unwrap()[0].item_id, target);
-    drop(pending);
-    settle_query(cx);
-    click(cx, "act-pin");
-    assert_no_launches(cx);
-    assert!(storage.list_pinned_items().unwrap().is_empty());
-}
-
-#[gpui::test]
-fn menu_refresh_never_confirms_a_replacement_row(cx: &mut TestAppContext) {
-    let (launcher, cx) = setup(cx);
-    seed_recent_apps(&launcher, cx, 4);
-    let storage = fixture_storage(cx);
-    for pointer in [false, true] {
-        if pointer {
-            right_click(cx, "home-recent-card-0");
-        } else {
-            cx.simulate_keystrokes("tab");
-        }
-        assert!(cx.debug_bounds("act-pin").is_some());
-        launcher.update(cx, |view, cx| {
-            let item = view.state.selected_item().unwrap();
-            view.service.remove_history_ui(&item.id.0).unwrap();
-            view.refresh_search(cx);
-        });
-        settle_query(cx);
-        assert!(cx.debug_bounds("act-pin").is_none());
-        assert!(cx.debug_bounds("act-rm-hist").is_none());
-        assert!(cx.debug_bounds("dismiss-unavailable-action").is_some());
-        cx.simulate_keystrokes("enter");
-        assert_no_launches(cx);
-        assert!(storage.list_pinned_items().unwrap().is_empty());
-        assert!(cx.debug_bounds("item-context-menu").is_none());
-        assert!(cx.debug_bounds("search-actions").is_none());
-    }
-    assert_eq!(storage.list_recent_history(10).unwrap().len(), 2);
-}
-
-#[gpui::test]
-fn search_actions_remain_outside_scroll_after_switching_from_home(cx: &mut TestAppContext) {
-    let (launcher, cx) = setup(cx);
-    seed_recent_apps(&launcher, cx, 12);
-    assert!(cx.debug_bounds("home-recent-card-0").is_some());
-    cx.simulate_input("App");
-    settle_query(cx);
-    cx.simulate_keystrokes("tab");
-    apply_requested_size(cx);
-    assert!(cx.debug_bounds("home-recent-card-0").is_none());
-    let scroll = cx.debug_bounds("search-scroll").unwrap();
-    let panel = cx.debug_bounds("search-actions").unwrap();
-    assert!(scroll.bottom() <= panel.top(), "{scroll:?} vs {panel:?}");
-    for action in ["act-pin", "act-rm-hist"] {
-        let button = cx.debug_bounds(action).unwrap();
-        assert!(
-            button.is_contained_within(&panel),
-            "{action} {button:?} vs {panel:?}"
-        );
-    }
-    cx.simulate_keystrokes("escape");
-    assert!(cx.debug_bounds("search-actions").is_none());
-    assert!(cx.debug_bounds("search-row-0").is_some());
-    assert_no_launches(cx);
-}
-
-#[gpui::test]
 fn input_to_first_search_row_latency_sample(cx: &mut TestAppContext) {
     // Time GPUI input through layout, excluding OS key delivery and display scanout.
     // No timing threshold: shared CI hosts have variable scheduling and load.
@@ -1888,5 +1513,121 @@ fn typing_ahead_keeps_old_rows_inert_and_enter_targets_only_the_latest_query(
         let launches = &app.global::<Fixture>().launches;
         assert_eq!(launches.try_recv().unwrap(), "/Applications/App02.app");
         assert!(launches.try_recv().is_err());
+    });
+}
+
+#[gpui::test]
+fn recents_only_rejects_pointer_and_keyboard_actions_without_changing_selection(
+    cx: &mut TestAppContext,
+) {
+    let (launcher, cx) = setup(cx);
+    seed_recent_apps(&launcher, cx, 10);
+    let storage = fixture_storage(cx);
+    let before = storage.list_recent_history(16).unwrap();
+    for (query, selector) in [("", "home-recent-card-7"), ("App", "search-row-1")] {
+        if !query.is_empty() {
+            cx.simulate_input(query);
+            settle_query(cx);
+        }
+        right_click(cx, selector);
+        assert!(cx.debug_bounds("item-context-menu").is_none());
+        for key in ["tab", "ctrl-k", "cmd-k"] {
+            cx.simulate_keystrokes(key);
+            for id in ["search-actions", "item-context-menu"] {
+                assert!(cx.debug_bounds(id).is_none(), "{query} {key} {id}");
+            }
+        }
+        launcher.read_with(cx, |view, app| {
+            assert_eq!(view.state.selected_index, 0);
+            assert_eq!(view.search_input.read(app).text(), query);
+            assert!(view.state.status_message.is_none());
+        });
+        assert_no_launches(cx);
+    }
+    assert_eq!(storage.list_recent_history(16).unwrap(), before);
+    cx.simulate_input("02");
+    settle_query(cx);
+    launcher.read_with(cx, |view, _| assert_eq!(view.state.items[0].title, "App02"));
+}
+
+#[gpui::test]
+fn recents_only_sizes_the_input_grid_and_results_to_the_launcher(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    seed_recent_apps(&launcher, cx, 16);
+    let home = apply_requested_size(cx);
+    assert_eq!(home.width, px(800.));
+    let input = cx.debug_bounds("launcher-input").unwrap();
+    assert!(
+        input.left() <= px(22.) && input.size.height >= px(40.),
+        "{input:?}"
+    );
+    let grid = cx.debug_bounds("home-scroll").unwrap();
+    for id in [
+        "home-recent-card-0",
+        "home-recent-card-7",
+        "home-recent-card-15",
+    ] {
+        let card = cx.debug_bounds(id).unwrap();
+        assert!(card.is_contained_within(&grid), "{card:?} vs {grid:?}");
+        assert!(card.size.width >= px(89.) && card.size.height >= px(96.));
+    }
+    cx.simulate_input("App0");
+    settle_query(cx);
+    let search = apply_requested_size(cx);
+    assert_eq!(search.width, home.width);
+    assert_eq!(cx.debug_bounds("launcher-input").unwrap(), input);
+    assert!(cx.debug_bounds("search-row-0").unwrap().size.height >= px(54.));
+    assert!(
+        cx.debug_bounds("search-row-8")
+            .unwrap()
+            .is_contained_within(&cx.debug_bounds("search-scroll").unwrap())
+    );
+}
+
+#[gpui::test]
+fn expanding_examples_fits_the_empty_home_and_collapses_back(cx: &mut TestAppContext) {
+    let (_launcher, cx) = setup(cx);
+    settle_query(cx);
+    let compact = apply_requested_size(cx);
+    assert_eq!(compact.width, px(800.));
+    assert!(cx.debug_bounds("home-examples").is_none());
+    click(cx, "toggle-examples");
+    let expanded = apply_requested_size(cx);
+    assert!(expanded.height > compact.height);
+    assert!(
+        cx.debug_bounds("home-examples")
+            .unwrap()
+            .is_contained_within(&cx.debug_bounds("home-scroll").unwrap())
+    );
+    click(cx, "toggle-examples");
+    assert_eq!(apply_requested_size(cx), compact);
+    assert!(cx.debug_bounds("home-examples").is_none());
+}
+
+#[gpui::test]
+fn shortcut_target_and_submit_fit_above_the_footer(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    view.update(cx, |v, cx| {
+        v.switch_view(LauncherView::QuickShortcutForm, cx)
+    });
+    let form = apply_requested_size(cx);
+    cx.simulate_keystrokes("tab tab");
+    cx.simulate_input("example.org/docs");
+    for needs_scheme in [true, false] {
+        assert_eq!(apply_requested_size(cx), form);
+        let submit = cx.debug_bounds("sc-submit").unwrap();
+        let footer = cx.debug_bounds("status-bar").unwrap();
+        let keys = cx.debug_bounds("footer-keys").unwrap();
+        assert!(submit.bottom() <= footer.top() && footer.bottom() <= form.height);
+        assert!(keys.is_contained_within(&footer));
+        let completion = cx.debug_bounds("sc-complete-https");
+        assert_eq!(completion.is_some(), needs_scheme);
+        if let Some(button) = completion {
+            assert!(button.bottom() <= submit.top());
+            click(cx, "sc-complete-https");
+        }
+    }
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.shortcut_form.url, "https://example.org/docs")
     });
 }

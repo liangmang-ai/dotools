@@ -99,6 +99,11 @@ fn daily_tools_advertise_and_honor_named_timezone_by_default() {
         let choices = tool.input_schema["properties"]["schedule"]["oneOf"]
             .as_array()
             .unwrap();
+        assert!(
+            choices
+                .iter()
+                .any(|s| s["properties"]["kind"]["const"] == "weekdays")
+        );
         let daily = choices
             .iter()
             .find(|s| s["properties"]["kind"]["const"] == "daily")
@@ -108,7 +113,20 @@ fn daily_tools_advertise_and_honor_named_timezone_by_default() {
             false
         );
     }
-    let args = json!({"title":"report","schedule":{"kind":"daily","hour":18,"minute":0,"timezone":"Asia/Shanghai"}});
+    let mut args = json!({"title":"report","schedule":{"kind":"weekdays","hour":18,"minute":0,"timezone":"Asia/Shanghai"}});
+    let (_, command) =
+        crate::tools::route("create_reminder", args.as_object().unwrap().clone()).unwrap();
+    assert!(matches!(
+        command,
+        IpcCommand::CreateReminder {
+            schedule: ScheduleSpec::Weekdays {
+                follow_current_timezone: false,
+                ..
+            },
+            ..
+        }
+    ));
+    args["schedule"]["kind"] = json!("daily");
     let (_, command) =
         crate::tools::route("create_reminder", args.as_object().unwrap().clone()).unwrap();
     assert!(matches!(
@@ -756,6 +774,57 @@ async fn schema_guidance_works_for_clients_with_tools_only() {
 }
 
 #[tokio::test]
+async fn plugin_preflight_and_activation_guidance_reach_structured_mcp_clients() {
+    let root = Root::new();
+    let listener = root.listen();
+    let mut io = start_server(root.client()).await;
+    let raw = include_str!("../../../examples/plugins/temperature-converter/plugin.json");
+    let mut preflight = parse_strict_plugin_str(raw).unwrap().preflight();
+    preflight.host_checked = true;
+    let payload=IpcPayload::TestResult{result:serde_json::from_value(json!({
+        "dry_run":true,"valid":true,"detected_permissions":[],"requires_approval":false,"warnings":["JS disabled"],"preflight":preflight
+    })).unwrap()};
+    let serve = async {
+        let (mut stream, meta, request) = receive(&listener).await;
+        assert!(matches!(request, IpcCommand::TestPlugin { .. }));
+        reply(&mut stream, meta, payload).await;
+        let (mut stream, meta, request) = receive(&listener).await;
+        assert!(matches!(request, IpcCommand::CreatePlugin { .. }));
+        write_jsonrpc_response(
+            &mut stream,
+            &JsonRpcResponse::err(
+                meta.request_id,
+                DomainError::new(ErrorCode::PlatformUnsupported, "Host operation failed."),
+            ),
+        )
+        .await
+        .unwrap();
+    };
+    let client = async {
+        let frame=rpc(&mut io,2,"tools/call",json!({"name":"test_plugin","arguments":{"target":{"target":"candidate_json","manifest_json":raw}}})).await;
+        let report = &frame["result"]["structuredContent"]["result"];
+        assert_eq!(report["valid"], true);
+        assert_eq!(report["preflight"], json!(preflight));
+        let frame = rpc(
+            &mut io,
+            3,
+            "tools/call",
+            json!({"name":"create_plugin","arguments":{"manifest_json":raw,"as_draft":false}}),
+        )
+        .await;
+        let error = &frame["result"]["structuredContent"];
+        assert_eq!(error["code"], "platform_unsupported");
+        let hint = error["suggestion"].as_str().unwrap();
+        assert!(hint.contains("open_url") && hint.contains("dotools-plugin-worker"));
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(serve, client)
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn every_tool_routes_over_rmcp_and_local_ipc_with_lossless_errors() {
     let root = Root::new();
     let listener = root.listen();
@@ -1217,4 +1286,57 @@ async fn silent_read_only_command_still_reports_timeout() {
     );
     let ((), result) = tokio::join!(serve, ping);
     assert_eq!(result.unwrap_err().code, ErrorCode::Timeout);
+}
+
+#[test]
+fn guidance_schedule_errors_include_the_field_limits_and_safe_examples() {
+    let args = json!({"title":"private-value","schedule":{"kind":"weekdays","hour":26,"minute":0,"timezone":"UTC"}});
+    let error =
+        crate::tools::route("create_reminder", args.as_object().unwrap().clone()).unwrap_err();
+    assert!(
+        error.message.contains("schedule.hour") && error.message.contains("23"),
+        "{error:?}"
+    );
+    for (schedule, path, example) in [
+        (
+            ScheduleSpec::Absolute {
+                fire_at: chrono::Utc::now() - chrono::Duration::days(1),
+                timezone: "UTC".into(),
+            },
+            "schedule.fire_at",
+            "future",
+        ),
+        (
+            ScheduleSpec::Daily {
+                hour: 8,
+                minute: 0,
+                timezone: "private-value".into(),
+                follow_current_timezone: false,
+            },
+            "schedule.timezone",
+            "Asia/Shanghai",
+        ),
+    ] {
+        let error = schedule.validate(chrono::Utc::now()).unwrap_err();
+        assert!(
+            error.message.contains(path) && error.message.contains(example),
+            "{error:?}"
+        );
+        assert!(!json!(error).to_string().contains("private-value"));
+    }
+}
+
+#[test]
+fn guidance_uses_configured_identity_mode_not_the_self_reported_name() {
+    use rmcp::ServerHandler;
+    let root = Root::new();
+    let mut host = root.client();
+    let info = McpServer::new(host.clone())
+        .get_info()
+        .instructions
+        .unwrap();
+    assert!(info.contains("temporary identity") && info.contains("--identity-slot"));
+    host.use_identity_slot(&Uuid::new_v4().to_string()).unwrap();
+    let info = McpServer::new(host).get_info().instructions.unwrap();
+    assert!(info.contains("persistent identity") && !info.contains("temporary identity"));
 }

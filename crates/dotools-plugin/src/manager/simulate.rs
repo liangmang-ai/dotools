@@ -13,6 +13,10 @@ impl PluginManager {
         let mut result = TestPluginResult {
             valid: true,
             dry_run: true,
+            preflight: PluginPreflight {
+                host_checked: true,
+                ..PluginPreflight::default()
+            },
             issues: Vec::new(),
             detected_permissions: Vec::new(),
             requires_approval: false,
@@ -80,6 +84,11 @@ impl PluginManager {
             }
         };
         let inventory = self.store.plugin_inventory()?;
+        result.preflight = m.preflight();
+        result.preflight.host_checked = true;
+        if !result.valid {
+            result.preflight.block(PreflightReason::ActivationBlocked);
+        }
         if needs_slot && let Err(error) = Self::check_ai_capacity(&inventory) {
             issue(&mut result, error);
         }
@@ -100,9 +109,6 @@ impl PluginManager {
             issue(&mut result, error);
         }
         if m.runtime != PluginRuntime::Declarative {
-            result.warnings.push(
-                "Only the manifest was checked. L2 JS activation and execution are disabled in v0.1.0.".into(),
-            );
             return Ok(result);
         }
         if result.detected_permissions.contains(&Permission::Notify) {
@@ -132,6 +138,19 @@ impl PluginManager {
         {
             Err(e) => issue(&mut result, e),
             Ok(report) => {
+                result.preflight.simulated = true;
+                if report.outcome == ExecutionOutcome::HandoverRequired {
+                    let n = report.steps.len();
+                    let total = m.workflow.as_ref().map_or(1, |flow| flow.steps.len());
+                    result.warnings.push(
+                        dotools_protocol::HandoverProgress {
+                            step: (n > 0).then_some(n),
+                            remaining_steps: total.saturating_sub(n),
+                            can_resume: false,
+                        }
+                        .guidance(),
+                    );
+                }
                 for (idx, (step, action)) in report.steps.into_iter().zip(actions(&m)).enumerate() {
                     let required_permissions = derive_action_permissions(action);
                     let mut warnings = Vec::new();
@@ -206,6 +225,12 @@ fn detect(result: &mut TestPluginResult, m: &PluginManifest) {
 
 fn issue(result: &mut TestPluginResult, e: DomainError) {
     result.valid = false;
+    result.preflight.block(match e.code {
+        ErrorCode::KeywordConflict => PreflightReason::KeywordConflict,
+        ErrorCode::PlatformUnsupported => PreflightReason::PlatformUnsupported,
+        _ if result.preflight.triggers.is_empty() => PreflightReason::ManifestInvalid,
+        _ => PreflightReason::ActivationBlocked,
+    });
     if e.issues.is_empty() {
         result.issues.push(ValidationIssue::new(
             "$",

@@ -1,5 +1,5 @@
 //! Keep native Tab focus on buttons across redraws without taking Tab away
-//! from the search action panel or the dedicated inline editor field cycle.
+//! from the dedicated inline editor field cycle.
 use super::{LauncherView, LauncherWindow};
 use gpui::{App, Context, FocusHandle, Focusable, KeyDownEvent, Modifiers, ScrollHandle, Window};
 use std::cell::RefCell;
@@ -89,7 +89,7 @@ impl LauncherWindow {
         if self.pending_removal.is_none()
             && !matches!(
                 view,
-                LauncherView::QuickShortcutForm | LauncherView::Settings
+                LauncherView::QuickShortcutForm | LauncherView::Settings | LauncherView::Reminders
             )
             && !(view == LauncherView::Shortcuts && !self.shortcuts.editing())
         {
@@ -112,6 +112,8 @@ impl LauncherWindow {
             self.button_focus = window.focused(cx).map(|handle| handle.downgrade());
             if view == LauncherView::Shortcuts {
                 self.shortcut_focus.reveal(window, cx);
+            } else if view == LauncherView::Reminders {
+                self.reminder_page.focus.reveal(window, cx);
             }
         }
         cx.notify();

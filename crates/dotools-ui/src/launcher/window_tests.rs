@@ -47,11 +47,20 @@ impl NotificationBackend for TestNotifications {
 
     async fn send_now(
         &self,
-        _: &str,
-        _: &str,
-        _: Option<&str>,
+        title: &str,
+        body: &str,
+        link: Option<&str>,
     ) -> DomainResult<NotificationReceipt> {
-        panic!("unexpected system notification")
+        assert_eq!(
+            (title, body, link),
+            ("DoTools", crate::messages::rem_test_body(), None)
+        );
+        Ok(NotificationReceipt {
+            status: dotools_protocol::OccurrenceStatus::Submitted,
+            permission_status: NotificationPermissionStatus::NotDetermined,
+            os_notification_id: None,
+            detail: None,
+        })
     }
 }
 
@@ -72,8 +81,9 @@ impl PlatformActions for LaunchRecorder {
         }
         Ok(())
     }
-    fn open_url(&self, _: &str) -> DomainResult<()> {
-        panic!("unexpected URL activation")
+    fn open_url(&self, url: &str) -> DomainResult<()> {
+        self.0.send(format!("url:{url}")).unwrap();
+        Ok(())
     }
     fn is_window_running(&self, _: &str) -> DomainResult<bool> {
         Ok(false)
@@ -265,8 +275,8 @@ fn keyboard_navigation_activates_the_selected_result_and_hides(cx: &mut TestAppC
     cx.simulate_keystrokes("up");
     launcher.read_with(cx, |view, _| assert_eq!(view.state.selected_index, 0));
     cx.simulate_keystrokes("down tab");
-    launcher.read_with(cx, |view, _| assert!(view.state.actions_panel_open));
-    cx.simulate_keystrokes("escape enter");
+    assert!(cx.debug_bounds("search-actions").is_none());
+    cx.simulate_keystrokes("enter");
     wait_for(&launcher, cx, |view| !view.is_visible());
     launcher.read_with(cx, |view, cx| {
         assert_eq!(view.search_input.read(cx).text(), "note");
@@ -508,7 +518,6 @@ fn failed_activation_keeps_the_window_open(cx: &mut TestAppContext) {
     });
     cx.simulate_input("edit");
     settle_query(cx);
-    assert!(cx.debug_bounds("pin-window").is_none());
     launcher.update(cx, |view, _| {
         view.state.items[0].primary_action = dotools_protocol::ActionSpec::RunPlugin {
             plugin_id: "missing".into(),
@@ -764,6 +773,15 @@ fn hotkey_conflict_offers_a_replacement_in_diagnostics(cx: &mut TestAppContext) 
     );
     assert!(cx.debug_bounds("launcher-input").is_none());
     assert!(cx.debug_bounds("hotkey-input").is_some());
+    cx.simulate_keystrokes("ctrl-shift-k");
+    view.read_with(cx, |v, app| {
+        assert_eq!(v.active_input().unwrap().read(app).text(), "Ctrl+Shift+K");
+    });
+    cx.simulate_keystrokes("escape");
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.view),
+        LauncherView::Settings
+    );
     cx.simulate_input("K");
     cx.simulate_keystrokes("enter");
     view.read_with(cx, |v, app| {
@@ -778,6 +796,22 @@ fn hotkey_conflict_offers_a_replacement_in_diagnostics(cx: &mut TestAppContext) 
         v.diagnostics.as_ref().is_some_and(|d| d.hotkey_registered)
     });
     let saved = view.read_with(cx, |v, _| v.service.launcher_hotkey_ui().unwrap().unwrap());
+    assert!(view.read_with(cx, |v, app| {
+        v.active_input().unwrap().read(app).text().is_empty()
+    }));
+    let button = cx.debug_bounds("record-hotkey").unwrap().center();
+    cx.simulate_click(button, Default::default());
+    cx.simulate_keystrokes("ctrl-shift-k enter");
+    assert_eq!(
+        view.read_with(cx, |v, _| v.service.launcher_hotkey_ui().unwrap().unwrap()),
+        saved
+    );
+    let button = cx.debug_bounds("test-hotkey").unwrap().center();
+    cx.simulate_click(button, Default::default());
+    view.update(cx, |v, cx| {
+        assert!(v.handle_hotkey_test(cx));
+        assert!(!v.handle_hotkey_test(cx));
+    });
     let mut restarted = HostShellHandles::with_registrar(Some(Box::new(Conflict)), &saved);
     assert_eq!(restarted.open_label(), "打开 DoTools (Ctrl+Shift+K)");
     assert!(restarted.change_hotkey("K", |_| true).is_err());
@@ -885,6 +919,7 @@ fn first_reminder_offers_login_startup_without_enabling_it(cx: &mut TestAppConte
     let (view, cx) = setup(cx);
     view.update(cx, |v, cx| v.switch_view(LauncherView::Reminders, cx));
     cx.run_until_parked();
+    cx.simulate_input("Tea");
     let create = cx.debug_bounds("rem-quick-add").unwrap().center();
     cx.simulate_click(create, Default::default());
     wait_for(&view, cx, |v| !v.reminder_page.items.is_empty());
@@ -906,7 +941,7 @@ fn first_reminder_offers_login_startup_without_enabling_it(cx: &mut TestAppConte
 }
 
 #[gpui::test]
-async fn service_updates_pins_and_history_without_a_manual_refresh(cx: &mut TestAppContext) {
+async fn service_updates_recents_only_after_successful_activation(cx: &mut TestAppContext) {
     let (launcher, cx) = setup(cx);
     let service = launcher.read_with(cx, |v, _| v.service.clone());
     service
@@ -919,16 +954,7 @@ async fn service_updates_pins_and_history_without_a_manual_refresh(cx: &mut Test
         }])
         .unwrap();
     let item = service.search_local("notes", 9).unwrap().remove(0);
-    service.set_item_pinned_ui(&item, true).unwrap();
-    assert!(
-        service
-            .search_local("", 9)
-            .unwrap()
-            .iter()
-            .any(|i| i.id == item.id && i.pinned)
-    );
-    service.set_item_pinned_ui(&item, false).unwrap();
-    assert!(!service.search_local("notes", 9).unwrap()[0].pinned);
+    assert!(service.search_local("", 9).unwrap().is_empty());
     service.activate_ui_item(&item, "", false).await.unwrap();
     assert!(
         service
@@ -937,14 +963,7 @@ async fn service_updates_pins_and_history_without_a_manual_refresh(cx: &mut Test
             .iter()
             .any(|i| i.id == item.id)
     );
-    service.remove_history_ui(&item.id.0).unwrap();
-    assert!(
-        !service
-            .search_local("", 9)
-            .unwrap()
-            .iter()
-            .any(|i| i.id == item.id)
-    );
+    assert_eq!(service.home_grid_snapshot_ui(16).unwrap()[0].id, item.id);
 }
 
 #[gpui::test]
@@ -996,47 +1015,16 @@ fn held_enter_repeated_submits_and_double_clicks_do_not_relaunch(cx: &mut TestAp
 }
 
 #[gpui::test]
-fn transient_results_never_offer_or_accept_pinning(cx: &mut TestAppContext) {
+fn transient_results_have_no_secondary_actions(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx);
     for query in ["=12*34", "uuid"] {
         cx.simulate_input(query);
         settle_query(cx);
         cx.simulate_keystrokes("tab");
-        assert!(cx.debug_bounds("act-pin").is_none());
-        view.read_with(cx, |v, _| {
-            let item = v.state.selected_item().unwrap();
-            assert!(v.service.set_item_pinned_ui(item, true).is_err());
-            assert!(!v.state.actions_panel_open);
-        });
+        assert!(cx.debug_bounds("search-actions").is_none());
+        view.read_with(cx, |v, _| assert!(v.state.selected_item().is_some()));
         cx.simulate_keystrokes("escape");
     }
-    assert!(fixture_storage(cx).list_pinned_items().unwrap().is_empty());
-}
-
-#[gpui::test]
-fn old_calculator_pins_are_excluded_when_reloading_the_index(cx: &mut TestAppContext) {
-    let (view, cx) = setup(cx);
-    let storage = fixture_storage(cx);
-    let service = view.read_with(cx, |v, _| v.service.clone());
-    let item = service.search_local("=12*34", 9).unwrap().remove(0);
-    storage
-        .pin_item(
-            &item.id,
-            item.kind,
-            &item.title,
-            item.subtitle.as_deref(),
-            &item.target,
-        )
-        .unwrap();
-    assert_eq!(storage.list_pinned_items().unwrap().len(), 1);
-    service.remove_history_ui(&item.id.0).unwrap();
-    assert!(
-        !service
-            .search_local("", 9)
-            .unwrap()
-            .iter()
-            .any(|row| row.id == item.id)
-    );
 }
 
 #[gpui::test]
@@ -1125,7 +1113,11 @@ fn keyboard_copy_and_reminder_confirmation_do_not_launch_search_results(cx: &mut
     cx.simulate_input("Dinner");
     cx.simulate_keystrokes("enter");
     wait_for(&view, cx, |v| v.reminder_page.items.len() == 1);
-    cx.simulate_keystrokes("down enter enter");
+    cx.simulate_keystrokes("down enter");
+    assert!(cx.debug_bounds("rem-save").is_some());
+    cx.simulate_keystrokes("escape");
+    super::home_tests::click(cx, "reminder-delete-0");
+    cx.simulate_keystrokes("enter");
     view.read_with(cx, |v, _| {
         assert!(v.pending_removal.is_some());
         assert_eq!(v.reminder_page.items.len(), 1);
@@ -1149,6 +1141,66 @@ pub(super) fn accessibility_nodes(cx: &mut gpui::VisualTestContext) -> Vec<serde
 pub(super) fn settle_query(cx: &mut VisualTestContext) {
     cx.executor().advance_clock(Duration::from_millis(50));
     cx.run_until_parked();
+}
+
+#[gpui::test]
+fn invalid_explicit_calculator_shows_a_soft_hint_without_a_copy_action(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    cx.simulate_accessibility_activation();
+    for (query, expected) in [
+        ("=1/0", "除数不能为零"),
+        ("=3/(1-1)", "除数不能为零"),
+        ("=1+", "请继续输入算式"),
+        ("=(1+2", "括号不匹配"),
+        ("=1^3", "不支持的运算"),
+        ("=1+2)", "括号不匹配"),
+        ("=3..2", "不支持的运算"),
+        ("ordinary-unmatched-name-274", "暂无匹配结果"),
+    ] {
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input(query);
+        settle_query(cx);
+        assert!(
+            accessibility_nodes(cx)
+                .iter()
+                .any(|n| n["label"].as_str().is_some_and(|s| s.contains(expected))),
+            "{query}"
+        );
+        cx.simulate_keystrokes("enter");
+        view.read_with(cx, |v, _| {
+            assert!(v.state.items.is_empty() && v.activating.is_empty());
+            assert!(v.state.status_message.is_none());
+        });
+    }
+}
+
+#[gpui::test]
+fn full_width_calculator_shows_normalized_input_and_copies_the_result(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    cx.simulate_accessibility_activation();
+    cx.simulate_input("=（1＋2）×３");
+    settle_query(cx);
+    view.read_with(cx, |v, app| {
+        assert_eq!(v.search_input.read(app).committed_text(), "=（1＋2）×３");
+        assert_eq!(v.state.items[0].title, "9");
+    });
+    assert!(accessibility_nodes(cx).iter().any(|n| {
+        n["description"]
+            .as_str()
+            .is_some_and(|s| s.contains("(1+2)*3"))
+    }));
+    cx.simulate_keystrokes("enter");
+    wait_for(&view, cx, |v| v.activating.is_empty());
+    cx.read(|app| {
+        assert_eq!(
+            app.global::<Fixture>()
+                .clipboard
+                .read_text()
+                .unwrap()
+                .as_deref(),
+            Some("9")
+        )
+    });
 }
 
 #[gpui::test]
@@ -1200,7 +1252,7 @@ fn clipboard_filters_the_full_body_but_only_copies_by_current_id(cx: &mut TestAp
     cx.executor().advance_clock(Duration::from_millis(39));
     view.read_with(cx, |v, _| {
         assert!(v.queries.pending);
-        assert!(v.clipboard_page.items.is_empty());
+        assert_eq!(v.clipboard_page.items.len(), 2);
     });
     cx.executor().advance_clock(Duration::from_millis(1));
     cx.run_until_parked();
@@ -1208,7 +1260,10 @@ fn clipboard_filters_the_full_body_but_only_copies_by_current_id(cx: &mut TestAp
         assert_eq!(v.clipboard_page.total, 1);
         let item = &v.clipboard_page.items[0];
         assert_eq!(item.id, id);
-        assert_eq!(item.preview.as_ref().unwrap().chars().count(), 128);
+        let snippet = item.preview.as_ref().unwrap();
+        assert!(snippet.ends_with("tail-token"));
+        assert!(snippet.chars().count() <= 128);
+        assert_eq!(item.hit, Some(12..22));
     });
     let row = cx.debug_bounds("cb-copy-0").unwrap().center();
     cx.simulate_click(row, Default::default());
@@ -1504,6 +1559,123 @@ fn delayed_activation_after_completion_and_queued_space_switch_stay_hidden(
 }
 
 #[gpui::test]
+fn a_single_settled_clipboard_hit_copies_on_first_enter_and_filters_lock_old_rows(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = setup(cx);
+    let storage = fixture_storage(cx);
+    let policy = dotools_protocol::ClipboardPolicy {
+        enabled: true,
+        min_free_disk_bytes: 0,
+        ..Default::default()
+    };
+    for i in 0..34 {
+        storage
+            .record_text_clipboard(&policy, &format!("Entry {i:02}"), None)
+            .unwrap();
+    }
+    let text = format!("{}ZX9", "测试🙂".repeat(4000));
+    storage.record_text_clipboard(&policy, &text, None).unwrap();
+    cx.simulate_keystrokes("ctrl-tab");
+    settle_query(cx);
+    cx.simulate_input("zx9");
+    settle_query(cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let clipboard = cx.read(|app| app.global::<Fixture>().clipboard.clone());
+    assert!(clipboard.read_text().unwrap().as_deref() == Some(&text));
+    view.read_with(cx, |v, _| {
+        assert!(
+            v.clipboard_page.items[0]
+                .preview
+                .as_ref()
+                .unwrap()
+                .contains("ZX9")
+        );
+        assert_eq!(
+            v.state.status_message.as_deref(),
+            Some(crate::messages::paste_hint())
+        );
+    });
+    clipboard.write_text("untouched").unwrap();
+    cx.simulate_input("x");
+    assert!(cx.debug_bounds("cb-copy-0").is_some());
+    cx.simulate_keystrokes("enter");
+    for selector in ["cb-copy-0", "cb-pin-0", "cb-delete-0"] {
+        let center = cx.debug_bounds(selector).unwrap().center();
+        cx.simulate_click(center, Default::default());
+    }
+    view.read_with(cx, |v, _| {
+        assert!(v.queries.pending && v.pending_removal.is_none());
+        assert!(!v.clipboard_page.items[0].pinned);
+    });
+    settle_query(cx);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(clipboard.read_text().unwrap().as_deref(), Some("untouched"));
+    assert!(cx.debug_bounds("cb-clear").is_none());
+    assert_eq!(storage.list_clipboard(None, 40).unwrap().len(), 35);
+    assert!(
+        storage
+            .list_clipboard(None, 40)
+            .unwrap()
+            .iter()
+            .all(|row| !row.pinned)
+    );
+}
+
+#[gpui::test]
+fn clipboard_pin_on_second_page_can_be_found_and_undone_by_id(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let storage = fixture_storage(cx);
+    let policy = dotools_protocol::ClipboardPolicy {
+        enabled: true,
+        min_free_disk_bytes: 0,
+        ..Default::default()
+    };
+    cx.simulate_keystrokes("ctrl-tab");
+    settle_query(cx);
+    assert!(cx.debug_bounds("cb-clear").is_none());
+    for i in 0..35 {
+        storage
+            .record_text_clipboard(&policy, &format!("Entry {i:02}"), None)
+            .unwrap();
+    }
+    cx.simulate_input("Entry");
+    settle_query(cx);
+    cx.simulate_keystrokes("pagedown");
+    settle_query(cx);
+    let id = view.read_with(cx, |v, _| v.clipboard_page.items[1].id.clone());
+    let click = |cx: &mut VisualTestContext, selector: &'static str| {
+        let center = cx.debug_bounds(selector).unwrap().center();
+        cx.simulate_click(center, Default::default());
+        settle_query(cx);
+    };
+    click(cx, "cb-pin-1");
+    assert!(storage.clipboard_entry(&id).unwrap().unwrap().pinned);
+    click(cx, "cb-view-pin");
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.clipboard_page.offset, 0);
+        assert!(v.navigation.is_selected(&id));
+    });
+    click(cx, "cb-undo-pin");
+    view.read_with(cx, |v, app| {
+        assert_eq!(v.clipboard_page.offset, 30);
+        assert!(v.navigation.is_selected(&id));
+        assert_eq!(v.search_input.read(app).text(), "Entry");
+    });
+    assert!(!storage.clipboard_entry(&id).unwrap().unwrap().pinned);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let expected = storage.clipboard_entry(&id).unwrap().unwrap().text_content;
+    cx.read(|app| {
+        assert_eq!(
+            app.global::<Fixture>().clipboard.read_text().unwrap(),
+            expected
+        )
+    });
+}
+
+#[gpui::test]
 fn file_refresh_updates_visible_rows_and_never_retargets_an_old_key(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx);
     let service = view.read_with(cx, |v, _| v.service.clone());
@@ -1607,4 +1779,63 @@ fn file_refresh_f5_repairs_a_missed_event_and_waits_for_fresh_results(cx: &mut T
         assert_eq!(v.queries.displayed_query, "xcxmcw");
         assert_eq!(v.state.items.len(), 1);
     });
+}
+
+#[gpui::test]
+fn direct_input_requires_enter_on_the_visible_https_destination(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    cx.simulate_input("example.org");
+    settle_query(cx);
+    view.read_with(cx, |v, _| {
+        assert!(v.state.items.is_empty());
+        assert_eq!(
+            v.queries.direct_hint,
+            Some(dotools_core::builtins::DirectHint::Https)
+        );
+    });
+    cx.simulate_keystrokes("escape");
+    settle_query(cx);
+    let pending = view.read_with(cx, |v, _| v.queries.hold_search());
+    cx.simulate_input("https://example.org/private?secret=1");
+    cx.simulate_keystrokes("enter");
+    drop(pending);
+    settle_query(cx);
+    view.read_with(cx, |v, _| {
+        let item = v.state.selected_item().unwrap();
+        assert_eq!(
+            super::search::search_title(item),
+            crate::messages::open_website()
+        );
+        assert_eq!(super::search::search_subtitle(item), "example.org/private");
+        assert_eq!(
+            v.state.status_message.as_deref(),
+            Some(crate::messages::check_destination())
+        );
+    });
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-1"
+    } else {
+        "ctrl-1"
+    });
+    let pos = cx.debug_bounds("search-row-0").unwrap().center();
+    cx.simulate_click(pos, Default::default());
+    settle_query(cx);
+    view.read_with(cx, |v, _| assert!(v.activating.is_empty()));
+    cx.read(|app| assert!(app.global::<Fixture>().launches.try_recv().is_err()));
+    cx.simulate_keystrokes("enter");
+    wait_for(&view, cx, |v| !v.is_visible());
+    cx.read(|app| {
+        let launches = &app.global::<Fixture>().launches;
+        assert_eq!(
+            launches.try_recv().unwrap(),
+            "url:https://example.org/private?secret=1"
+        );
+        assert!(launches.try_recv().is_err());
+    });
+    assert!(
+        fixture_storage(cx)
+            .list_recent_history(10)
+            .unwrap()
+            .is_empty()
+    );
 }

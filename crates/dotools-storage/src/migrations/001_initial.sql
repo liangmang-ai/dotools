@@ -107,16 +107,6 @@ CREATE TABLE IF NOT EXISTS history_entries (
     stale INTEGER NOT NULL DEFAULT 0
 );
 
-CREATE TABLE IF NOT EXISTS pinned_items (
-    item_id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    title TEXT NOT NULL,
-    subtitle TEXT,
-    target_json TEXT NOT NULL,
-    sort_order INTEGER NOT NULL,
-    pinned_at TEXT NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS clipboard_items (
     id TEXT PRIMARY KEY,
     kind TEXT NOT NULL,

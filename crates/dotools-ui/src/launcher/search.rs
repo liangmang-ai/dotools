@@ -1,5 +1,55 @@
 use super::*;
 
+const DISABLED_NOTICE: &str = "builtin:disabled-shortcut";
+
+pub(super) fn disabled_notice() -> SearchItem {
+    use dotools_protocol::{ActionSpec, ItemId, ItemTarget};
+    SearchItem {
+        id: ItemId::new(DISABLED_NOTICE),
+        kind: ItemKind::BuiltinCommand,
+        target: ItemTarget::Builtin {
+            command_id: DISABLED_NOTICE.into(),
+        },
+        title: crate::messages::disabled_trigger().into(),
+        subtitle: Some(crate::messages::manage_trigger().into()),
+        launch_preview: None,
+        launch_manifest_digest: None,
+        shortcut_label: None,
+        icon: None,
+        badge: None,
+        source_hint: None,
+        stale: false,
+        primary_action: ActionSpec::PromptHandover {
+            message: crate::messages::manage().into(),
+        },
+        secondary_actions: Vec::new(),
+    }
+}
+
+pub(super) fn requires_enter(item: &SearchItem) -> bool {
+    item.id.0.starts_with("builtin:direct:") || item.badge.as_deref() == Some("direct-directory")
+}
+
+pub(super) fn search_title(item: &SearchItem) -> String {
+    use crate::messages as m;
+    match item.id.0.as_str() {
+        "builtin:direct:https" => return m::open_website().into(),
+        "builtin:direct:bluetooth" => return m::bluetooth_settings().into(),
+        "builtin:direct:nightlight" => return m::night_settings().into(),
+        "builtin:direct:sound" => return m::sound_settings().into(),
+        _ if item.badge.as_deref() == Some("direct-directory") => {
+            return m::open_directory().into();
+        }
+        _ => {}
+    }
+    if let Some(label) = &item.shortcut_label
+        && !label.keywords.is_empty()
+    {
+        return format!("{} · {}", item.title, label.keywords);
+    }
+    item.title.clone()
+}
+
 pub(super) fn search_subtitle(item: &SearchItem) -> String {
     if item.kind == ItemKind::Calculator {
         return if item.badge.as_deref() == Some("≈") {
@@ -25,6 +75,7 @@ pub(super) fn search_subtitle(item: &SearchItem) -> String {
     let subtitle = item
         .launch_preview
         .as_deref()
+        .or_else(|| item.shortcut_label.as_ref()?.destination.as_deref())
         .or(item.subtitle.as_deref())
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned)
@@ -77,11 +128,23 @@ impl LauncherWindow {
     /// Non-blocking item activation off GPUI UI thread.
     pub(super) fn activate_item(&mut self, item: SearchItem, cx: &mut Context<Self>) {
         let id = item.id.clone();
-        if !self.is_visible()
-            || self.state.view != LauncherView::Search
-            || self.queries.pending
-            || !self.activating.insert(id.clone())
-        {
+        if !self.is_visible() || self.state.view != LauncherView::Search || self.queries.pending {
+            return;
+        }
+        if id.0 == DISABLED_NOTICE && item.kind == ItemKind::BuiltinCommand {
+            self.shortcuts.open_list();
+            self.tab_inputs.insert(
+                LauncherView::Shortcuts,
+                self.search_input
+                    .read(cx)
+                    .committed_text()
+                    .trim()
+                    .to_owned(),
+            );
+            self.switch_view(LauncherView::Shortcuts, cx);
+            return;
+        }
+        if !self.activating.insert(id.clone()) {
             return;
         }
         // A late completion must not dismiss a new query or a reopened window.
@@ -89,7 +152,12 @@ impl LauncherWindow {
         let epoch = self.activation_epoch;
         let input = self.search_input.read(cx).text().to_string();
         let svc = self.service.clone();
-        let title = item.title.clone();
+        let direct = requires_enter(&item);
+        let setting = matches!(
+            item.id.0.as_str(),
+            "builtin:direct:bluetooth" | "builtin:direct:nightlight" | "builtin:direct:sound"
+        );
+        let title = search_title(&item);
         let kind = item.kind;
         let file_path = match &item.primary_action {
             dotools_protocol::ActionSpec::OpenPath { path }
@@ -117,7 +185,13 @@ impl LauncherWindow {
                 }
                 match result {
                     Ok(Ok(res)) => {
-                        let message = labels::activation(kind, &title, res.outcome, &res.message);
+                        let message = if direct
+                            && res.outcome == dotools_protocol::ExecutionOutcome::Succeeded
+                        {
+                            crate::messages::file_action_requested().into()
+                        } else {
+                            labels::activation(kind, &title, res.outcome, &res.message)
+                        };
                         if res.outcome == dotools_protocol::ExecutionOutcome::Succeeded {
                             this.show_success(message, cx);
                         } else {
@@ -134,6 +208,10 @@ impl LauncherWindow {
                     }
                     Err(_) => {
                         this.state.status_message = Some(crate::messages::run_interrupted().into())
+                    }
+                    Ok(Err(_)) if setting => {
+                        this.state.status_message =
+                            Some(crate::messages::settings_unavailable().into());
                     }
                     Ok(Err(e))
                         if e.code == dotools_protocol::ErrorCode::NotFound
@@ -157,51 +235,9 @@ impl LauncherWindow {
         .detach();
     }
 
-    #[cfg(test)]
-    pub(super) fn toggle_pin_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(item) = self.state.selected_item().cloned() else {
-            return;
-        };
-        self.toggle_pin_item(item, cx);
-    }
-
-    pub(super) fn remove_history_item(&mut self, item: SearchItem, cx: &mut Context<Self>) {
-        if !self.pin_busy_ids.insert(item.id.clone()) {
-            return;
-        }
-        let item_id = item.id.clone();
-        let title = single_line(&item.title);
-        let req_gen = self.view_generation;
-        let svc = self.service.clone();
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { svc.remove_history_ui(&item_id.0) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.pin_busy_ids.remove(&item.id);
-                if this.view_generation != req_gen || this.state.view != LauncherView::Search {
-                    return;
-                }
-                match res {
-                    Ok(_) => {
-                        this.refresh_search(cx);
-                        this.show_success(crate::messages::removed_recent(title), cx);
-                    }
-                    Err(e) => {
-                        this.state.status_message =
-                            Some(crate::messages::history_remove_error(labels::error(&e)));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     fn row_is_visible(&self, index: usize, cx: &Context<Self>) -> bool {
         let (scroll_handle, child_ix) = if self.is_home_grid_active(cx) {
-            (&self.home_scroll, self.home_scroll_row_for_index(index))
+            (&self.home_scroll, Self::home_scroll_row_for_index(index))
         } else {
             (&self.search_scroll, index)
         };

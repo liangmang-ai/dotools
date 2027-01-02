@@ -5,14 +5,74 @@ use num_rational::BigRational;
 use num_traits::{Signed, ToPrimitive, Zero};
 use uuid::Uuid;
 
+/// Local search feedback is independent of the actionable result list.
+#[derive(Default)]
+pub struct LauncherSearch {
+    /// Ranked results eligible for activation.
+    pub items: Vec<SearchItem>,
+    /// The expression used for a calculation or a hint for an explicit '=' query.
+    pub calculation: Option<Result<String, CalculationError>>,
+    /// Non-actionable explanation for a direct desktop input.
+    pub direct_hint: Option<DirectHint>,
+}
+
+/// Direct-input explanations are local to the launcher, never IPC results.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectHint {
+    /// A complete HTTPS address is required.
+    Https,
+    /// Only ordinary absolute local paths can be opened.
+    LocalDirectory,
+    /// The folder has disappeared or is not a directory.
+    Missing,
+    /// The system declined access to a path component.
+    Denied,
+    /// No matching system settings page is available.
+    Unsupported,
+}
+
+/// Typed diagnostics for explicit calculator input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalculationError {
+    /// Missing an operand.
+    Incomplete,
+    /// A parenthesis was unmatched.
+    Parentheses,
+    /// The divisor evaluated to zero.
+    DivisionByZero,
+    /// The operation or number format is not supported.
+    Unsupported,
+    /// Exceeded the length or nesting limit.
+    Limit,
+}
+
+fn normalize_expression(input: &str) -> Result<String, CalculationError> {
+    if input.len() > 256 {
+        return Err(CalculationError::Limit);
+    }
+    Ok(input
+        .chars()
+        .map(|ch| match ch {
+            '×' => '*',
+            '÷' => '/',
+            '−' => '-',
+            '　' => ' ',
+            '０'..='９' | '（' | '）' | '＋' | '－' | '．' | '＊' | '／' => {
+                char::from((ch as u32 - 0xfee0) as u8)
+            }
+            _ => ch,
+        })
+        .collect())
+}
+
 /// Evaluates lightweight built-in instant utilities directly in the search bar (zero latency).
 pub fn evaluate_instant_builtins(query: &str) -> Vec<SearchItem> {
-    evaluate_builtins(query, false)
+    evaluate_builtins(query, false).items
 }
 
 // A compact phone number or year-month can also be two operands. Only
 // surface these in ranked search where file matches can take precedence.
-pub(crate) fn evaluate_search_builtins(query: &str) -> (Vec<SearchItem>, bool) {
+pub(crate) fn evaluate_search_builtins(query: &str) -> (LauncherSearch, bool) {
     let query = query.trim();
     let ambiguous_pair = query.split_once('-').is_some_and(|(a, b)| {
         digits(a)
@@ -24,21 +84,37 @@ pub(crate) fn evaluate_search_builtins(query: &str) -> (Vec<SearchItem>, bool) {
     (evaluate_builtins(query, ambiguous_pair), files_first)
 }
 
-fn evaluate_builtins(query: &str, ambiguous_pair: bool) -> Vec<SearchItem> {
+fn evaluate_builtins(query: &str, ambiguous_pair: bool) -> LauncherSearch {
     let trimmed = query.trim();
     if trimmed.is_empty() {
-        return Vec::new();
+        return LauncherSearch::default();
     }
     let mut items = Vec::new();
+    let mut calculation = None;
 
     // 1. Instant calculator (`= 1 + 2 * 3` or pure arithmetic expression)
-    if let Some(expr) = trimmed
-        .strip_prefix('=')
-        .map(str::trim)
-        .or_else(|| (ambiguous_pair || looks_like_math(trimmed)).then_some(trimmed))
-        && let Some(val) = eval_exact(expr)
-        && let Some((formatted, approximate)) = format_number(&val)
-    {
+    let explicit = trimmed.strip_prefix('=');
+    if explicit.is_some() || ambiguous_pair || looks_like_math(trimmed) {
+        let result = explicit
+            .map_or_else(
+                || Ok(trimmed.to_owned()),
+                |s| normalize_expression(s.trim()),
+            )
+            .and_then(|expr| {
+                let (formatted, approximate) =
+                    format_number(&eval_exact(&expr)?).ok_or(CalculationError::Limit)?;
+                Ok((expr, formatted, approximate))
+            });
+        let (expr, formatted, approximate) = match result {
+            Ok(values) => values,
+            Err(error) => {
+                return LauncherSearch {
+                    items,
+                    calculation: explicit.map(|_| Err(error)),
+                    direct_hint: None,
+                };
+            }
+        };
         items.push(SearchItem {
             id: ItemId::new(format!("calc:{formatted}")),
             kind: ItemKind::Calculator,
@@ -53,14 +129,15 @@ fn evaluate_builtins(query: &str, ambiguous_pair: bool) -> Vec<SearchItem> {
             }),
             launch_preview: None,
             launch_manifest_digest: None,
+            shortcut_label: None,
             source_hint: Some("Calculator".into()),
             icon: Some("🧮".into()),
             badge: Some(if approximate { "≈" } else { "Calc" }.into()),
-            pinned: false,
             stale: false,
             primary_action: ActionSpec::ClipboardSet { text: formatted },
             secondary_actions: Vec::new(),
         });
+        calculation = Some(Ok(expr));
     }
 
     // 2. Instant UUID generator (`uuid`)
@@ -76,10 +153,10 @@ fn evaluate_builtins(query: &str, ambiguous_pair: bool) -> Vec<SearchItem> {
             subtitle: Some("Generate UUID v4 (Enter to copy)".into()),
             launch_preview: None,
             launch_manifest_digest: None,
+            shortcut_label: None,
             source_hint: Some("DevTools".into()),
             icon: Some("🔑".into()),
             badge: Some("UUID".into()),
-            pinned: false,
             stale: false,
             primary_action: ActionSpec::ClipboardSet { text: id_str },
             secondary_actions: Vec::new(),
@@ -104,10 +181,10 @@ fn evaluate_builtins(query: &str, ambiguous_pair: bool) -> Vec<SearchItem> {
             )),
             launch_preview: None,
             launch_manifest_digest: None,
+            shortcut_label: None,
             source_hint: Some("Timestamp".into()),
             icon: Some("🕒".into()),
             badge: Some("Time".into()),
-            pinned: false,
             stale: false,
             primary_action: ActionSpec::ClipboardSet { text: secs },
             secondary_actions: Vec::new(),
@@ -136,17 +213,21 @@ fn evaluate_builtins(query: &str, ambiguous_pair: bool) -> Vec<SearchItem> {
             subtitle: Some(format!("Unix {raw} → UTC {}", dt.to_rfc3339())),
             launch_preview: None,
             launch_manifest_digest: None,
+            shortcut_label: None,
             source_hint: Some("Timestamp".into()),
             icon: Some("🕒".into()),
             badge: Some("Time".into()),
-            pinned: false,
             stale: false,
             primary_action: ActionSpec::ClipboardSet { text: local_str },
             secondary_actions: Vec::new(),
         });
     }
 
-    items
+    LauncherSearch {
+        items,
+        calculation,
+        direct_hint: None,
+    }
 }
 
 fn digits(word: &str) -> bool {
@@ -256,7 +337,7 @@ const MAX_EXPR_DEPTH: usize = 64;
 /// The f64 API rejects integers it cannot represent. The launcher formats the
 /// exact result directly and is not subject to this conversion limit.
 pub fn eval_arithmetic(input: &str) -> Option<f64> {
-    let exact = eval_exact(input)?;
+    let exact = eval_exact(input).ok()?;
     let value = exact.to_f64()?;
     if !value.is_finite() || (exact.is_integer() && BigRational::from_float(value)? != exact) {
         return None;
@@ -264,15 +345,19 @@ pub fn eval_arithmetic(input: &str) -> Option<f64> {
     Some(value)
 }
 
-fn eval_exact(input: &str) -> Option<BigRational> {
+fn eval_exact(input: &str) -> Result<BigRational, CalculationError> {
     if input.len() > 256 {
-        return None;
+        return Err(CalculationError::Limit);
     }
     let bytes = input.as_bytes();
     let mut pos = 0usize;
     let val = parse_expr(bytes, &mut pos, 0)?;
     skip_ws(bytes, &mut pos);
-    (pos == bytes.len()).then_some(val)
+    match bytes.get(pos) {
+        None => Ok(val),
+        Some(b')') => Err(CalculationError::Parentheses),
+        _ => Err(CalculationError::Unsupported),
+    }
 }
 
 fn skip_ws(b: &[u8], pos: &mut usize) {
@@ -281,9 +366,9 @@ fn skip_ws(b: &[u8], pos: &mut usize) {
     }
 }
 
-fn parse_expr(b: &[u8], pos: &mut usize, depth: usize) -> Option<BigRational> {
+fn parse_expr(b: &[u8], pos: &mut usize, depth: usize) -> Result<BigRational, CalculationError> {
     if depth > MAX_EXPR_DEPTH {
-        return None;
+        return Err(CalculationError::Limit);
     }
     let mut acc = parse_term(b, pos, depth)?;
     loop {
@@ -303,10 +388,10 @@ fn parse_expr(b: &[u8], pos: &mut usize, depth: usize) -> Option<BigRational> {
             _ => break,
         }
     }
-    Some(acc)
+    Ok(acc)
 }
 
-fn parse_term(b: &[u8], pos: &mut usize, depth: usize) -> Option<BigRational> {
+fn parse_term(b: &[u8], pos: &mut usize, depth: usize) -> Result<BigRational, CalculationError> {
     let mut acc = parse_factor(b, pos, depth)?;
     loop {
         skip_ws(b, pos);
@@ -322,17 +407,17 @@ fn parse_term(b: &[u8], pos: &mut usize, depth: usize) -> Option<BigRational> {
                 *pos += 1;
                 let rhs = parse_factor(b, pos, depth)?;
                 if rhs.is_zero() {
-                    return None;
+                    return Err(CalculationError::DivisionByZero);
                 }
                 acc /= rhs;
             }
             _ => break,
         }
     }
-    Some(acc)
+    Ok(acc)
 }
 
-fn parse_factor(b: &[u8], pos: &mut usize, depth: usize) -> Option<BigRational> {
+fn parse_factor(b: &[u8], pos: &mut usize, depth: usize) -> Result<BigRational, CalculationError> {
     skip_ws(b, pos);
     let mut negative = false;
     while b.get(*pos) == Some(&b'-') {
@@ -341,12 +426,12 @@ fn parse_factor(b: &[u8], pos: &mut usize, depth: usize) -> Option<BigRational> 
         skip_ws(b, pos);
     }
     let value = parse_atom(b, pos, depth)?;
-    Some(if negative { -value } else { value })
+    Ok(if negative { -value } else { value })
 }
 
-fn parse_atom(b: &[u8], pos: &mut usize, depth: usize) -> Option<BigRational> {
+fn parse_atom(b: &[u8], pos: &mut usize, depth: usize) -> Result<BigRational, CalculationError> {
     if *pos >= b.len() {
-        return None;
+        return Err(CalculationError::Incomplete);
     }
     if b[*pos] == b'(' {
         *pos += 1;
@@ -354,9 +439,13 @@ fn parse_atom(b: &[u8], pos: &mut usize, depth: usize) -> Option<BigRational> {
         skip_ws(b, pos);
         if *pos < b.len() && b[*pos] == b')' {
             *pos += 1;
-            return Some(v);
+            return Ok(v);
         }
-        return None;
+        return Err(if *pos == b.len() {
+            CalculationError::Parentheses
+        } else {
+            CalculationError::Unsupported
+        });
     }
     let start = *pos;
     let mut seen_dot = false;
@@ -371,14 +460,21 @@ fn parse_atom(b: &[u8], pos: &mut usize, depth: usize) -> Option<BigRational> {
         }
     }
     if *pos == start {
-        return None;
+        return Err(if b[*pos] == b')' {
+            CalculationError::Parentheses
+        } else {
+            CalculationError::Unsupported
+        });
     }
-    let token = std::str::from_utf8(&b[start..*pos]).ok()?;
+    let token = std::str::from_utf8(&b[start..*pos]).map_err(|_| CalculationError::Unsupported)?;
     let places = token
         .split_once('.')
         .map_or(0, |(_, decimals)| decimals.len());
-    let digits = token.replace('.', "").parse::<BigInt>().ok()?;
-    Some(BigRational::new(
+    let digits = token
+        .replace('.', "")
+        .parse::<BigInt>()
+        .map_err(|_| CalculationError::Incomplete)?;
+    Ok(BigRational::new(
         digits,
         BigInt::from(10).pow(places as u32),
     ))
@@ -387,6 +483,57 @@ fn parse_atom(b: &[u8], pos: &mut usize, depth: usize) -> Option<BigRational> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calculator_limits_and_hints_only_apply_to_explicit_arithmetic() {
+        for expr in [
+            format!("={}1{}", "(".repeat(65), ")".repeat(65)),
+            format!("={}", "0".repeat(257)),
+            format!("={}", "０".repeat(86)),
+        ] {
+            let result = evaluate_search_builtins(&expr).0;
+            assert_eq!(result.calculation, Some(Err(CalculationError::Limit)));
+            assert!(result.items.is_empty());
+        }
+        for input in [
+            "1/0",
+            "2026-12-31",
+            "010-12345678",
+            "工作/（1＋2）",
+            "目标×３",
+        ] {
+            assert!(evaluate_search_builtins(input).0.calculation.is_none());
+        }
+    }
+
+    #[test]
+    fn explicit_calculator_accepts_wide_punctuation_without_rewriting_other_queries() {
+        for (expr, result) in [
+            ("=12*34", "408"),
+            ("=（1＋2）×３", "9"),
+            ("=(1+2)*3", "9"),
+            ("=１２．５÷５－１", "1.5"),
+            ("=２＊３／２", "3"),
+            ("=９００７１９９２５４７４０９９３＋０", "9007199254740993"),
+        ] {
+            let items = evaluate_instant_builtins(expr);
+            assert!(
+                matches!(&items[..],[item] if item.title==result && matches!(&item.primary_action,ActionSpec::ClipboardSet{text} if text==result)),
+                "{expr}"
+            );
+        }
+        for q in [
+            "（1＋2）×３",
+            "docs/１＋２",
+            "cmd×３",
+            "=1/0",
+            "2026-12-31",
+            "138-1234-5678",
+        ] {
+            assert!(evaluate_instant_builtins(q).is_empty(), "{q}");
+        }
+        assert_eq!(evaluate_instant_builtins("8-5")[0].title, "3");
+    }
 
     #[test]
     fn dates_phones_milliseconds_and_parenthesis_depth_are_not_misread() {

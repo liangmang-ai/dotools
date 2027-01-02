@@ -294,6 +294,10 @@ impl HostClient {
         }
     }
 
+    pub(crate) fn persistent_identity(&self) -> bool {
+        self.configured_identity.is_some()
+    }
+
     pub async fn connect(&self) -> DomainResult<HostSession> {
         // A configured proxy never falls back to an ephemeral capability.
         // Resolve before opening IPC or starting a host.
@@ -438,7 +442,6 @@ fn accepts(command: &IpcCommand, payload: &IpcPayload, meta: &RequestMeta, clien
         C::SendNotification { .. } => matches!(payload, P::NotificationSent { .. }),
         C::SearchItems { .. } => matches!(payload, P::SearchResults { .. }),
         C::ListRecentHistory { .. } => matches!(payload, P::History { .. }),
-        C::ListPinnedItems => matches!(payload, P::Pinned { .. }),
         C::ClipboardRead { .. } => matches!(payload, P::ClipboardEntries { .. }),
         C::ClipboardWrite { .. } => matches!(payload, P::ClipboardWritten),
         C::GetDiagnostics => matches!(payload, P::Diagnostics { .. }),

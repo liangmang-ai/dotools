@@ -26,7 +26,7 @@ fn open(cx: &mut TestAppContext) -> (Entity<LauncherWindow>, &mut VisualTestCont
     (view, cx)
 }
 
-fn tab_to(cx: &mut VisualTestContext, label: &str) {
+pub(super) fn tab_to(cx: &mut VisualTestContext, label: &str) {
     let mut seen = Vec::new();
     for _ in 0..24 {
         cx.simulate_keystrokes("tab");

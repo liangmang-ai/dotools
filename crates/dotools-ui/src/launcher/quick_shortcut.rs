@@ -60,6 +60,21 @@ impl Failure {
     }
 }
 
+fn complete_https(text: &str) -> Option<String> {
+    let text = text.trim();
+    let authority = text.split(['/', '?', '#']).next()?;
+    if !authority.contains('.')
+        || authority.contains('@')
+        || text.contains("://")
+        || authority.starts_with('.')
+        || authority.ends_with('.')
+    {
+        return None;
+    }
+    let url = format!("https://{text}");
+    dotools_protocol::https_destination(&url).map(|_| url)
+}
+
 impl LauncherWindow {
     pub(super) fn shortcut_draft_changed(&mut self) {
         self.shortcut_edit_epoch = self.shortcut_edit_epoch.wrapping_add(1);
@@ -84,6 +99,7 @@ impl LauncherWindow {
             return;
         }
         let submitted = self.shortcut_edit_epoch;
+        let generation = self.view_generation;
         self.shortcut_failure = None;
         self.state.status_message = None;
         let manifest_json = match self.state.shortcut_form.build_manifest_json() {
@@ -119,12 +135,14 @@ impl LauncherWindow {
                         {
                             this.state.shortcut_form = Default::default();
                             this.shortcut_draft_changed();
-                            if this.state.view == LauncherView::QuickShortcutForm {
+                            if this.state.view == LauncherView::QuickShortcutForm
+                                && generation == this.view_generation
+                            {
                                 this.tab_inputs.remove(&LauncherView::Search);
                                 this.switch_view(LauncherView::Search, cx);
+                                this.show_success(crate::messages::shortcut_created().into(), cx);
                             }
                         }
-                        this.show_success(crate::messages::shortcut_created().into(), cx);
                     }
                     _ if this.shortcut_edit_epoch != submitted => {
                         // A failed save cannot apply to a draft edited or discarded in the meantime.
@@ -158,12 +176,15 @@ impl LauncherWindow {
     }
 
     pub(super) fn render_quick_shortcut_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let url = self.state.shortcut_form.url.trim();
+        let candidate = complete_https(url);
+        let destination = dotools_protocol::https_destination(candidate.as_deref().unwrap_or(url));
         div()
             .flex()
             .flex_col()
             .flex_1()
-            .p(px(14.0))
-            .gap(px(8.0))
+            .p(px(22.0))
+            .gap(px(14.0))
             .child(
                 div()
                     .flex()
@@ -171,22 +192,61 @@ impl LauncherWindow {
                     .justify_between()
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(rgb(self.theme.accent))
+                            .text_size(px(18.))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(self.theme.primary))
                             .child(crate::messages::new_https()),
                     )
-                    .child(controls::button(
-                        "manage-shortcuts",
-                        crate::messages::manage(),
-                        cx,
-                        |this, cx| {
-                            this.switch_view(LauncherView::Shortcuts, cx);
-                        },
-                    )),
+                    .child(
+                        controls::button(
+                            "manage-shortcuts",
+                            crate::messages::manage(),
+                            cx,
+                            |this, cx| {
+                                this.switch_view(LauncherView::Shortcuts, cx);
+                            },
+                        )
+                        .rounded(px(8.))
+                        .text_sm()
+                        .bg(rgb(self.theme.card))
+                        .text_color(rgb(self.theme.accent)),
+                    ),
             )
             .child(self.render_field("sc-name", 0, cx))
             .child(self.render_field("sc-kw", 1, cx))
             .child(self.render_field("sc-url", 2, cx))
+            .children(destination.map(|target| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .children(candidate.map(|_| {
+                        controls::button(
+                            "sc-complete-https",
+                            crate::messages::complete_https(),
+                            cx,
+                            |this, cx| {
+                                if !this.shortcut_busy
+                                    && !this.is_composing(cx)
+                                    && let Some(url) = complete_https(&this.state.shortcut_form.url)
+                                {
+                                    this.state.shortcut_form.url = url;
+                                    this.shortcut_draft_changed();
+                                    this.state.status_message = None;
+                                    this.restore_tab_input(cx);
+                                    this.focus_field(2, cx);
+                                }
+                            },
+                        )
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .truncate()
+                            .text_color(rgb(self.theme.secondary))
+                            .child(target),
+                    )
+            }))
             .child(
                 controls::button(
                     "sc-submit",
@@ -199,11 +259,41 @@ impl LauncherWindow {
                     Self::submit_quick_shortcut,
                 )
                 .mt(px(6.0))
-                .px(px(12.0))
-                .py(px(7.0))
-                .rounded(px(6.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(14.0))
+                .py(px(10.0))
+                .rounded(px(10.0))
                 .bg(rgb(crate::theme::BLUE))
                 .text_sm(),
             )
     }
+}
+
+#[test]
+fn completion_never_replaces_explicit_schemes_or_displays_url_secrets() {
+    for text in [
+        "http://example.org",
+        "file:///example.org",
+        "//example.org",
+        "user@example.org",
+        "javascript:example.org",
+        "localhost",
+        "a b.org",
+    ] {
+        assert!(complete_https(text).is_none(), "{text}");
+    }
+    let input = format!(
+        "github.com/liangmang-ai/{}/releases?key=private#token",
+        "project".repeat(20)
+    );
+    let url = complete_https(&input).unwrap();
+    let target = dotools_protocol::https_destination(&url).unwrap();
+    assert!(
+        target.starts_with("github.com/liangmang-ai/")
+            && target.ends_with("/releases")
+            && target.contains('…')
+    );
+    assert!(!target.contains("private") && !target.contains("token"));
 }

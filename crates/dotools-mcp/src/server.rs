@@ -70,6 +70,14 @@ impl McpServer {
         Self { host }
     }
 
+    fn identity_guidance(&self) -> &'static str {
+        if self.host.persistent_identity() {
+            "This proxy uses a persistent identity backed by the system credential store. Keep a separate configuration for each client."
+        } else {
+            "This proxy uses a temporary identity. Restarting the proxy will not inherit reminders or access, even with the same client name. For a separate persistent configuration, use DoTools → Settings → MCP and install or copy a client configuration with its own --identity-slot."
+        }
+    }
+
     pub(crate) async fn read(&self, uri: &str) -> Result<ReadResourceResult, ErrorData> {
         let (_, _, command) = RESOURCES
             .into_iter()
@@ -112,6 +120,12 @@ impl McpServer {
         Ok(match result {
             Ok(payload) => {
                 let mut data = json!(payload);
+                if matches!(payload, IpcPayload::Diagnostics { .. }) {
+                    data["identity"] = json!({
+                        "mode": if self.host.persistent_identity() {"persistent"} else {"temporary"},
+                        "guidance": self.identity_guidance(),
+                    });
+                }
                 if let IpcPayload::PluginMutated {
                     record,
                     previous,
@@ -149,7 +163,26 @@ impl McpServer {
             }
             Err(error) => {
                 let mut data = json!(error);
-                data["suggestion"] = json!(error.recovery_hint());
+                let hint = if error.code == ErrorCode::PlatformUnsupported
+                    && matches!(
+                        request.name.as_ref(),
+                        "create_plugin"
+                            | "update_plugin"
+                            | "restore_plugin"
+                            | "commit_draft"
+                            | "toggle_plugin"
+                            | "run_plugin"
+                    ) {
+                    "Check the target platform with test_plugin. Use a declarative action such as open_url, or test JavaScript offline with the render method of dotools-plugin-worker."
+                } else {
+                    error.recovery_hint()
+                };
+                let schedule_hint = error
+                    .issues
+                    .first()
+                    .filter(|issue| issue.path.starts_with("/schedule/"))
+                    .and_then(|issue| issue.suggestion.as_deref());
+                data["suggestion"] = json!(schedule_hint.unwrap_or(hint));
                 CallToolResult::structured_error(data)
             }
         })
@@ -160,7 +193,7 @@ impl ServerHandler for McpServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_resources().enable_tools().build())
             .with_server_info(Implementation::new("dotools", env!("CARGO_PKG_VERSION")))
-            .with_instructions("Local DoTools host. Call get_plugin_schema or read dotools://schema/plugin before writing a manifest. Test raw manifests with test_plugin before saving. Changes take effect immediately unless the host is read-only. Check get_activity before restoring a revision. Use operation_id to check status. Data read here may be forwarded to a remote AI provider.")
+            .with_instructions(format!("{} Local DoTools host. Call get_plugin_schema or read dotools://schema/plugin before writing a manifest. Test raw manifests with test_plugin before saving. Changes take effect immediately unless the host is read-only. Check get_activity before restoring a revision. Use operation_id to check status. Data read here may be forwarded to a remote AI provider.", self.identity_guidance()))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {

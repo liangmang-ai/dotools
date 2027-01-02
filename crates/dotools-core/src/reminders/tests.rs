@@ -545,6 +545,75 @@ fn daily_defaults_to_the_named_timezone() {
     );
 }
 
+#[test]
+fn weekdays_follow_local_calendar_and_keep_wall_time_across_dst() {
+    for (zone, now, next) in [
+        (
+            "Asia/Shanghai",
+            "2027-01-01T01:00:00Z",
+            "2027-01-04T01:00:00Z",
+        ),
+        (
+            "Asia/Shanghai",
+            "2027-01-03T23:00:00Z",
+            "2027-01-04T01:00:00Z",
+        ),
+        (
+            "America/New_York",
+            "2026-03-06T14:00:00Z",
+            "2026-03-09T13:00:00Z",
+        ),
+    ] {
+        let schedule = ScheduleSpec::Weekdays {
+            hour: 9,
+            minute: 0,
+            timezone: zone.into(),
+            follow_current_timezone: false,
+        };
+        assert_eq!(
+            compute_next_fire_time(&schedule, now.parse().unwrap()).unwrap(),
+            next.parse::<DateTime<Utc>>().unwrap()
+        );
+    }
+}
+
+#[tokio::test]
+async fn weekdays_schedule_successors_and_skip_late_weekend_delivery() {
+    use chrono::Datelike;
+    let storage = database();
+    let notifier = Arc::new(Notifier::default());
+    let service = ReminderService::new(storage.clone(), notifier.clone());
+    let schedule = ScheduleSpec::Weekdays {
+        hour: 9,
+        minute: 0,
+        timezone: "Asia/Shanghai".into(),
+        follow_current_timezone: false,
+    };
+    let (def, occ, _) = service
+        .create_reminder(None, "weekday".into(), None, schedule.clone(), None)
+        .await
+        .unwrap();
+    service.reconcile_due(occ.scheduled_for).await.unwrap();
+    let next = compute_next_fire_time(&schedule, occ.scheduled_for).unwrap();
+    assert!(
+        storage
+            .list_occurrences(Some(&def.id))
+            .unwrap()
+            .iter()
+            .any(|o| o.scheduled_for == next)
+    );
+    let saturday = next + Duration::days((6 - next.weekday().number_from_monday()) as i64);
+    service.reconcile_due(saturday).await.unwrap();
+    assert_eq!(notifier.sent.lock().unwrap().len(), 1);
+    assert!(
+        storage
+            .list_occurrences(Some(&def.id))
+            .unwrap()
+            .iter()
+            .any(|o| o.scheduled_for == saturday + Duration::days(2))
+    );
+}
+
 async fn daily(service: &ReminderService) -> (String, DateTime<Utc>) {
     let (def, occ, _) = service
         .create_reminder(
@@ -594,7 +663,7 @@ async fn timezone_changes_retime_followers_only_and_preserve_overdue_on_restart(
         .refresh_local_schedules(first - Duration::hours(1), TimeZone::UTC)
         .unwrap();
     let ny = TimeZone::get("America/New_York").unwrap();
-    let expected = next_daily_fire_time(8, 15, &ny, first).unwrap();
+    let expected = next_recurring_fire_time(8, 15, &ny, first, false).unwrap();
     // The move happens while these occurrences are still in the future.
     service
         .refresh_local_schedules(first - Duration::minutes(1), ny.clone())
@@ -970,4 +1039,12 @@ async fn delayed_receipt_cannot_resurrect_a_cancelled_reminder() {
         service.storage.get_reminder(&id).unwrap().unwrap().status,
         ReminderDefinitionStatus::Cancelled
     );
+}
+
+#[test]
+fn unknown_iana_timezone_never_echoes_user_input() {
+    let error = super::resolve_jiff_timezone("Example/Private", false).unwrap_err();
+    assert_eq!(error.issues[0].path, "/schedule/timezone");
+    assert!(error.message.contains("Asia/Shanghai"));
+    assert!(!serde_json::to_string(&error).unwrap().contains("Private"));
 }

@@ -615,7 +615,7 @@ fn project_reminder(reminder: &mut ReminderDefinition, grants: &ClientPrivacyGra
         .filter(|id| id == &grants.client_id);
 }
 
-// History, pins and search use the same targets. A history grant alone does
+// History and search use the same targets. A history grant alone does
 // not authorize file paths, which may also occur in the item ID and subtitle.
 fn project_target(
     grants: &ClientPrivacyGrants,
@@ -644,7 +644,7 @@ fn project_target(
             }
             grants.allow_search_apps
         }
-        // URL targets in this index are reconstructed from stored history/pins.
+        // URL targets in this index are reconstructed from stored history.
         ItemTarget::Url { url } => {
             grants.allow_history_read
                 && (grants.allow_search_files
@@ -658,7 +658,7 @@ fn project_target(
 pub(crate) fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) -> DomainResult<()> {
     // Permission may have been revoked while an asynchronous command ran.
     let authorized = match payload {
-        IpcPayload::History { .. } | IpcPayload::Pinned { .. } => grants.allow_history_read,
+        IpcPayload::History { .. } => grants.allow_history_read,
         IpcPayload::ClipboardEntries { .. } => grants.allow_clipboard_read,
         IpcPayload::Reminders { .. } => grants.allow_reminders_summary_read,
         _ => true,
@@ -717,8 +717,17 @@ pub(crate) fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) ->
             }
         }
         IpcPayload::RunResult {
-            message, outcome, ..
-        } => *message = format!("Workflow outcome: {outcome:?}"),
+            message,
+            outcome,
+            handover,
+            ..
+        } => {
+            // Always replace the private local message, including on a retry.
+            *message = handover.map_or_else(
+                || format!("Workflow outcome: {outcome:?}"),
+                |progress| progress.guidance(),
+            );
+        }
         IpcPayload::Logs { lines } => {
             for line in lines {
                 if let Some(end) = [" msg=", " error="]
@@ -774,17 +783,6 @@ pub(crate) fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) ->
                 )
             });
         }
-        IpcPayload::Pinned { items } => {
-            items.retain_mut(|item| {
-                project_target(
-                    grants,
-                    item.kind,
-                    &mut item.target,
-                    &mut item.item_id,
-                    &mut item.subtitle,
-                )
-            });
-        }
         IpcPayload::ClipboardEntries { entries } if !grants.allow_search_files => {
             for entry in entries {
                 entry.image_rel_path = None;
@@ -792,9 +790,13 @@ pub(crate) fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) ->
             }
         }
         IpcPayload::SearchResults { items } => {
+            let timing = tracing::enabled!(target: "dotools_mcp_search", tracing::Level::DEBUG)
+                .then(std::time::Instant::now);
+            let before = items.len();
             items.retain_mut(|item| {
                 item.launch_preview = None;
                 item.launch_manifest_digest = None;
+                item.shortcut_label = None;
                 if !project_target(
                     grants,
                     item.kind,
@@ -810,7 +812,6 @@ pub(crate) fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) ->
                     {
                         return false;
                     }
-                    item.pinned = false;
                     item.stale = false;
                 }
                 if !grants.allow_search_files {
@@ -830,6 +831,11 @@ pub(crate) fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) ->
                 }
                 true
             });
+            if let Some(start) = timing {
+                tracing::debug!(target: "dotools_mcp_search",
+                    project_ns = start.elapsed().as_nanos() as u64,
+                    revoked = before - items.len(), returned = items.len());
+            }
         }
         IpcPayload::Diagnostics { report } => {
             report
@@ -1256,6 +1262,40 @@ mod tests {
             panic!()
         };
         drop(before);
+        // A fresh temporary proxy with the same label must not inherit data.
+        let mut separate = f.connect_as(25);
+        let greeting = JsonRpcRequest::hello(
+            "other",
+            HelloRequest {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                supported_versions: None,
+                client_name: "codex".into(),
+                credential: Some(dotools_protocol::SessionCredential([2; 32])),
+                client_version: "test".into(),
+                pid: 25,
+            },
+        );
+        let IpcResult::Hello(second) = exchange(&mut separate, greeting).await.unwrap() else {
+            panic!()
+        };
+        assert_ne!(second.assigned_client_id, owner.assigned_client_id);
+        let IpcResult::Payload(page) = exchange(
+            &mut separate,
+            JsonRpcRequest::command(
+                meta(),
+                IpcCommand::ListReminders {
+                    limit: None,
+                    offset: 0,
+                    include_inactive: false,
+                },
+            ),
+        )
+        .await
+        .unwrap() else {
+            panic!()
+        };
+        assert!(matches!(*page,IpcPayload::Reminders{ref reminders,..} if reminders.is_empty()));
+        drop(separate);
         let mut after = f.connect_as(24);
         let IpcResult::Hello(reconnected) =
             exchange(&mut after, hello("codex", 24, IPC_PROTOCOL_VERSION))
@@ -1899,6 +1939,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn guidance_handover_returns_only_public_progress_and_warns_about_unrun_steps() {
+        let f = Fixture::new();
+        let workflow = json!({
+            "schema_version":1,"api_version":1,"id":"handover-demo","name":"demo","version":"1","kind":"workflow","runtime":"declarative",
+            "triggers":[{"type":"keyword","keywords":["handover-demo"]}],
+            "workflow":{"steps":[
+                {"id":"first","action":{"type":"prompt_handover","message":"private message 1"}},
+                {"id":"second","action":{"type":"prompt_handover","message":"private message 2"}}
+            ]}
+        });
+        let test = f
+            .command(
+                "owner",
+                IpcCommand::TestPlugin {
+                    target: dotools_protocol::TestPluginTarget::CandidateJson {
+                        manifest_json: workflow.to_string(),
+                    },
+                    mock_input: None,
+                },
+            )
+            .await
+            .unwrap();
+        f.command(
+            "owner",
+            IpcCommand::CreatePlugin {
+                manifest_json: workflow.to_string(),
+                as_draft: false,
+            },
+        )
+        .await
+        .unwrap();
+        let result = f
+            .command(
+                "owner",
+                IpcCommand::RunPlugin {
+                    plugin_id: "handover-demo".into(),
+                    input: None,
+                },
+            )
+            .await
+            .unwrap();
+        let data = json!(result);
+        assert!(!data.to_string().contains("private message"));
+        assert_eq!(data["handover"]["step"], 1);
+        assert_eq!(data["handover"]["remaining_steps"], 1);
+        assert_eq!(data["handover"]["can_resume"], false);
+        assert!(data["message"].as_str().unwrap().contains("DoTools"));
+        assert!(json!(test).to_string().contains("cannot resume"));
+        assert!(!json!(test).to_string().contains("private message"));
+    }
+
+    #[tokio::test]
     async fn handover_stays_visible_in_operation_status_without_private_details() {
         let f = Fixture::new();
         let mut candidate: serde_json::Value = serde_json::from_str(&manifest()).unwrap();
@@ -2091,7 +2183,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn history_and_pins_require_separate_path_access() {
+    async fn history_requires_separate_path_access() {
         let f = Fixture::new();
         let service = &f.0.service;
         for (kind, target, title) in [
@@ -2116,31 +2208,23 @@ mod tests {
                 .storage
                 .record_history_launch(&id, kind, title, Some("/private"), &target)
                 .unwrap();
-            service
-                .storage
-                .pin_item(&id, kind, title, Some("/private"), &target)
-                .unwrap();
         }
-        for command in [
-            IpcCommand::ListRecentHistory { limit: None },
-            IpcCommand::ListPinnedItems,
-        ] {
-            let mut grants = ClientPrivacyGrants::conservative_default("reader");
-            grants.allow_history_read = true;
-            service.set_client_grants_ui(&grants).unwrap();
-            let restricted = json!(f.command("reader", command.clone()).await.unwrap()).to_string();
-            assert!(restricted.contains("Demo"));
-            assert!(!restricted.contains("private") && !restricted.contains("notes"));
-            grants.allow_search_files = true;
-            service.set_client_grants_ui(&grants).unwrap();
-            let mut payload = f.command("reader", command).await.unwrap();
-            assert!(json!(payload).to_string().contains("/private/notes"));
-            grants.allow_history_read = false;
-            assert_eq!(
-                project(&mut payload, &grants).unwrap_err().code,
-                ErrorCode::PermissionDenied
-            );
-        }
+        let command = IpcCommand::ListRecentHistory { limit: None };
+        let mut grants = ClientPrivacyGrants::conservative_default("reader");
+        grants.allow_history_read = true;
+        service.set_client_grants_ui(&grants).unwrap();
+        let restricted = json!(f.command("reader", command.clone()).await.unwrap()).to_string();
+        assert!(restricted.contains("Demo"));
+        assert!(!restricted.contains("private") && !restricted.contains("notes"));
+        grants.allow_search_files = true;
+        service.set_client_grants_ui(&grants).unwrap();
+        let mut payload = f.command("reader", command).await.unwrap();
+        assert!(json!(payload).to_string().contains("/private/notes"));
+        grants.allow_history_read = false;
+        assert_eq!(
+            project(&mut payload, &grants).unwrap_err().code,
+            ErrorCode::PermissionDenied
+        );
     }
 
     #[tokio::test]

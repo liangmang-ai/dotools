@@ -240,10 +240,45 @@ pub(super) fn field(
     format!("{label}  {current}")
 }
 
+pub(super) fn preflight_summary(m: &PluginManifest) -> String {
+    use crate::messages as msg;
+    use dotools_protocol::PreflightReason;
+    let check = m.preflight();
+    let activation = if check.activatable {
+        msg::preflight_supported()
+    } else {
+        msg::preflight_blocked()
+    };
+    let mut summary = vec![activation.to_owned(), msg::preflight_static().to_owned()];
+    let mut unsupported = false;
+    for trigger in check.triggers {
+        let status = if trigger.available {
+            msg::trigger_available()
+        } else {
+            msg::unavailable()
+        };
+        summary.push(format!("{} {}", trigger.kind, status));
+        unsupported |= !trigger.supported;
+    }
+    if !check.activatable {
+        let hint = if check.reason_codes.contains(&PreflightReason::JsDisabled) {
+            msg::preflight_js()
+        } else {
+            msg::preflight_action()
+        };
+        summary.push(hint.to_owned());
+    }
+    if unsupported {
+        summary.push(msg::preflight_trigger().into());
+    }
+    summary.join(" · ")
+}
+
 pub(super) fn describe(before: Option<&PluginManifest>, after: &PluginManifest) -> String {
     let mut details = vec![
         field(crate::messages::action(), before, after, actions),
         field(crate::messages::triggers(), before, after, triggers),
+        preflight_summary(after),
         field(crate::messages::name(), before, after, |m| quote(&m.name)),
         field(crate::messages::version(), before, after, |m| {
             quote(&m.version)

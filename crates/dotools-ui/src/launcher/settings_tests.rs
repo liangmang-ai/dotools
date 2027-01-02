@@ -63,7 +63,7 @@ fn english_shortcut_status_actions_and_review_are_distinct(cx: &mut TestAppConte
     click(cx, "history-0");
     click(cx, "restore-1");
     let restore = labels(cx);
-    assert!(restore.contains("as a new version · Enabled"), "{restore}");
+    assert!(restore.contains("as a new revision · Enabled"), "{restore}");
 }
 
 #[gpui::test]
@@ -162,6 +162,34 @@ async fn authorized_ai_changes_have_a_visible_revision_bound_undo(cx: &mut TestA
 }
 
 #[test]
+fn plugin_preflight_explains_unavailable_triggers_and_offline_js_before_saving() {
+    let mut m = dotools_protocol::parse_strict_plugin_str(include_str!(
+        "../../../../examples/plugins/temperature-converter/plugin.json"
+    ))
+    .unwrap();
+    let summary = super::plugin_details::describe(None, &m);
+    assert!(
+        summary.contains("本机无法激活")
+            && summary.contains("dotools-plugin-worker")
+            && summary.contains("未试跑")
+    );
+    m = dotools_protocol::parse_strict_plugin_str(include_str!(
+        "../../../../examples/plugins/dotools-repo/plugin.json"
+    ))
+    .unwrap();
+    m.triggers.push(dotools_protocol::TriggerSpec::Regex {
+        pattern: "^abc$".into(),
+    });
+    let summary = super::plugin_details::preflight_summary(&m);
+    assert!(
+        summary.contains("keyword 可用")
+            && summary.contains("regex 不可用")
+            && summary.contains("关键词或前缀"),
+        "{summary}"
+    );
+}
+
+#[test]
 fn workflow_preview_explains_rules_and_escapes_untrusted_text() {
     let manifest_json = serde_json::json!({
         "schema_version": CURRENT_SCHEMA_VERSION, "api_version": CURRENT_API_VERSION,
@@ -220,7 +248,7 @@ fn screen_reader_sees_the_selected_result_and_settings_tab(cx: &mut TestAppConte
     assert!(nodes.iter().any(|n| n["role"] == "ListBoxOption"
         && n["selected"] == true
         && n["label"].as_str().unwrap().contains('3')));
-    // Opening the DT navigation menu exposes the TabList and active Search tab to screen readers.
+    // Opening the grid menu exposes the TabList and active Search tab to screen readers.
     let menu = cx.debug_bounds("nav-menu-toggle").unwrap().center();
     cx.simulate_click(menu, Default::default());
     let menu_nodes = accessibility_nodes(cx);
@@ -259,7 +287,7 @@ fn settings_replaces_approval_mcp_and_diagnostics_tabs(cx: &mut TestAppContext) 
     click(cx, "tab-settings");
     for selector in [
         "hotkey-input",
-        "theme-toggle",
+        "theme-light",
         "mcp-ro-toggle",
         "mcp-refresh",
         "toggle-status",
@@ -281,6 +309,22 @@ fn settings_replaces_approval_mcp_and_diagnostics_tabs(cx: &mut TestAppContext) 
     click(cx, "toggle-status");
     wait_for(&launcher, cx, |v| v.diagnostics.is_some());
     assert!(cx.debug_bounds("settings-status").is_some());
+    assert!(
+        cx.debug_bounds("copy-build")
+            .unwrap()
+            .is_contained_within(&viewport)
+    );
+    click(cx, "copy-build");
+    let copied = cx.read(|app| app.read_from_clipboard().unwrap().text().unwrap());
+    assert!(copied.contains(crate::BUILD_VERSION));
+    assert!(!copied.contains(['/', '\\']));
+    click(cx, "toggle-status");
+    assert!(cx.debug_bounds("settings-status").is_none());
+    assert!(
+        cx.debug_bounds("toggle-status")
+            .unwrap()
+            .is_contained_within(&viewport)
+    );
     cx.simulate_keystrokes("escape ctrl-shift-tab");
     assert!(cx.debug_bounds("settings-status").is_none());
     assert!(cx.debug_bounds("hotkey-input").is_some());
@@ -330,7 +374,7 @@ fn language_changes_live_across_views_and_survives_reload(cx: &mut TestAppContex
     assert!(i18n::english());
     let viewport = cx.debug_bounds("settings-scroll").unwrap();
     for selector in [
-        "theme-toggle",
+        "theme-light",
         "language-system",
         "language-zh",
         "language-en",
@@ -343,7 +387,7 @@ fn language_changes_live_across_views_and_survives_reload(cx: &mut TestAppContex
         );
     }
     let nodes = accessibility_nodes(cx);
-    for label in ["Launcher hotkey", "English", "Navigation and settings"] {
+    for label in ["Launcher hotkey", "English", "Sections"] {
         assert!(nodes.iter().any(|n| n["label"] == label), "{label}");
     }
     for tab in [
@@ -363,6 +407,13 @@ fn language_changes_live_across_views_and_survives_reload(cx: &mut TestAppContex
                     "untranslated accessibility label on {tab}: {label}"
                 );
             }
+        }
+        if tab == "tab-search" {
+            assert!(
+                nodes
+                    .iter()
+                    .any(|n| n["label"] == "Navigation and settings")
+            );
         }
         if tab == "tab-shortcut" {
             launcher.read_with(cx, |view, _| {
@@ -581,4 +632,19 @@ fn failed_search_feedback_stays_until_a_new_query(cx: &mut TestAppContext) {
     cx.simulate_input("next");
     settle_query(cx);
     assert!(cx.debug_bounds("search-feedback").is_none());
+}
+
+#[gpui::test]
+fn explicit_theme_choices_do_not_move_language_or_cycle(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    click(cx, "tab-settings");
+    let first = cx.debug_bounds("language-system").unwrap();
+    for id in ["theme-dark", "theme-light", "theme-system", "theme-system"] {
+        click(cx, id);
+        assert_eq!(first, cx.debug_bounds("language-system").unwrap());
+        assert_eq!(
+            view.read_with(cx, |v, _| v.theme_mode.as_str()),
+            id.strip_prefix("theme-").unwrap()
+        );
+    }
 }

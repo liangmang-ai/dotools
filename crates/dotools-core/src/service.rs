@@ -1,4 +1,4 @@
-use crate::builtins::evaluate_search_builtins;
+use crate::builtins::{LauncherSearch, evaluate_search_builtins};
 use crate::reminders::ReminderService;
 use chrono::Utc;
 use dotools_platform::{
@@ -12,8 +12,7 @@ use dotools_plugin::{PlatformActionSink, PluginManager, TriggerBindings, Workflo
 use dotools_protocol::{
     ActionExecutionResult, ActionSpec, ClientPrivacyGrants, DiagnosticReport, DomainError,
     DomainResult, ErrorCode, ExecutionOutcome, HistoryEntry, ItemKind, ItemTarget, OperationRecord,
-    OperationStatus, PinnedItem, PlatformTarget, PluginManifest, PluginRecord, PluginStatus,
-    SearchItem,
+    OperationStatus, PlatformTarget, PluginManifest, PluginRecord, PluginStatus, SearchItem,
 };
 use dotools_search::{IndexConfig, SearchIndex};
 use dotools_storage::{PluginStore, Storage};
@@ -25,6 +24,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 mod clipboard;
+mod direct_input;
 mod dispatch;
 mod indexing;
 mod launcher;
@@ -50,7 +50,7 @@ pub struct McpWriteGuardStatus {
 /// Individual privacy grant fields toggleable atomically from the native host UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ClientGrantField {
-    /// Access to launch history, pinned results and usage-based ranking.
+    /// Access to launch history and usage-based ranking.
     HistoryRead,
     /// Read access to stored clipboard entries.
     ClipboardRead,
@@ -274,6 +274,7 @@ impl AppService {
     /// Returns active plugin manifests passing Safe Mode and platform checks. Shared by Tier-1 search indexing and Home Grid snapshot construction.
     pub(crate) fn eligible_active_plugin_manifests(
         &self,
+        mut disabled: Option<&mut Vec<String>>,
     ) -> DomainResult<Vec<(PluginManifest, dotools_protocol::PluginOrigin)>> {
         if self.safe_mode {
             return Ok(Vec::new());
@@ -281,10 +282,17 @@ impl AppService {
         let inventory = self.storage.plugin_inventory()?;
         let mut manifests = Vec::new();
         for (rec, json) in inventory.bound_manifests() {
-            if rec.status == PluginStatus::Active
+            if (rec.status == PluginStatus::Active
+                || (rec.status == PluginStatus::Disabled && disabled.is_some()))
                 && let Ok(manifest) = dotools_protocol::parse_strict_plugin_str(json)
             {
                 if manifest.require_current_platform().is_err() {
+                    continue;
+                }
+                if rec.status == PluginStatus::Disabled {
+                    if let Some(words) = &mut disabled {
+                        words.extend(manifest.keyword_triggers().map(str::to_owned));
+                    }
                     continue;
                 }
                 // Display and rank the last writer without transferring ownership.
@@ -301,8 +309,8 @@ impl AppService {
         Ok(manifests)
     }
 
-    /// Rebuilds in-memory Tier-1 index from history, pins, and active plugins (skipped in safe mode).
-    /// Also filters out history/pins referencing deleted or disabled plugins.
+    /// Rebuilds in-memory Tier-1 index from history and active plugins (skipped in safe mode).
+    /// Also filters out history referencing deleted or disabled plugins.
     pub(crate) fn refresh_index_from_storage(&self) -> DomainResult<()> {
         // Serialize snapshot construction through publication so a slower
         // refresh cannot overwrite a newer revision. Searches may still read
@@ -311,9 +319,9 @@ impl AppService {
             DomainError::new(ErrorCode::Internal, "search index refresh lock poisoned")
         })?;
         let mut history = self.storage.list_recent_history(200)?;
-        let mut pins = self.storage.list_pinned_items()?;
 
-        let manifests = self.eligible_active_plugin_manifests()?;
+        let mut disabled = Vec::new();
+        let manifests = self.eligible_active_plugin_manifests(Some(&mut disabled))?;
         let active_ids: std::collections::HashSet<_> =
             manifests.iter().map(|(p, _)| p.id.as_str()).collect();
 
@@ -331,15 +339,14 @@ impl AppService {
             true
         };
         history.retain(|h| keep_target(h.kind, &h.target));
-        // Older versions let users pin transient outputs that cannot be executed again.
-        pins.retain(|p| Self::can_pin_item(p.kind) && keep_target(p.kind, &p.target));
 
         let mut idx = self
             .search_index
             .write()
             .map_err(|_| DomainError::new(ErrorCode::Internal, "search index lock poisoned"))?;
         idx.clear_plugins();
-        idx.set_recent(&history, &pins);
+        idx.register_disabled_keywords(disabled);
+        idx.set_recent(&history);
 
         for (manifest, origin) in manifests {
             idx.index_plugin_with_origin(&manifest, origin);
@@ -431,7 +438,7 @@ impl AppService {
     }
 
     /// Tier-1 search with explicit history isolation (`include_history = false` prevents
-    /// usage weighting, pin boosts and results sourced only from history).
+    /// usage weighting and results sourced only from history).
     pub fn search_local_with_history(
         &self,
         query: &str,
@@ -448,10 +455,52 @@ impl AppService {
         include_history: bool,
         allow: impl Fn(ItemKind) -> bool,
     ) -> DomainResult<Vec<SearchItem>> {
-        if limit == 0 {
-            return Ok(Vec::new());
+        self.search_with_context(query, limit, include_history, allow, false)
+            .map(|(search, _)| search.items)
+    }
+
+    /// Only native launcher queries get the disabled-keyword signal. IPC
+    /// never gains a way to probe for private keywords via result order.
+    pub fn search_launcher_ui(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> DomainResult<(LauncherSearch, bool)> {
+        let (mut result, guard) = self.search_with_context(query, limit, true, |_| true, true)?;
+        if !guard && limit > 0 && result.calculation.is_none() {
+            match direct_input::candidate(query) {
+                Ok(Some(item)) if !result.items.iter().any(|other| other.target == item.target) => {
+                    // Keep the existing ranking while reserving the last slot
+                    // for an exact destination, even with many fuzzy matches.
+                    result.items.truncate(limit - 1);
+                    result.items.push(item);
+                }
+                Err(hint) if result.items.is_empty() => result.direct_hint = Some(hint),
+                _ => {}
+            }
         }
-        let (mut results, files_first) = evaluate_search_builtins(query);
+        Ok((result, guard))
+    }
+
+    fn search_with_context(
+        &self,
+        query: &str,
+        limit: usize,
+        include_history: bool,
+        allow: impl Fn(ItemKind) -> bool,
+        launcher: bool,
+    ) -> DomainResult<(LauncherSearch, bool)> {
+        if limit == 0 {
+            return Ok((LauncherSearch::default(), false));
+        }
+        let (
+            LauncherSearch {
+                items: mut results,
+                calculation,
+                ..
+            },
+            files_first,
+        ) = evaluate_search_builtins(query);
         results.retain(|item| allow(item.kind));
         results.truncate(limit);
         let idx = self
@@ -465,13 +514,29 @@ impl AppService {
                     .into_iter()
                     .take(limit.saturating_sub(indexed.len())),
             );
-            return Ok(indexed);
+            return Ok((
+                LauncherSearch {
+                    items: indexed,
+                    calculation,
+                    direct_hint: None,
+                },
+                false,
+            ));
         }
         let remaining = limit.saturating_sub(results.len());
         if remaining > 0 {
             results.extend(idx.search_filtered(query, remaining, include_history, allow));
         }
-        Ok(results)
+        let guard =
+            launcher && remaining == limit && idx.guard_disabled_keyword(query, &mut results);
+        Ok((
+            LauncherSearch {
+                items: results,
+                calculation,
+                direct_hint: None,
+            },
+            guard,
+        ))
     }
 
     /// Activates a selected launcher item from the native UI and records history ONLY on success (PRD §7.2).
@@ -481,6 +546,9 @@ impl AppService {
         input: &str,
         privacy_mode: bool,
     ) -> DomainResult<ActionExecutionResult> {
+        if direct_input::is_direct(item) {
+            return self.activate_direct(item, input);
+        }
         let result = match &item.primary_action {
             ActionSpec::OpenUrl { url } => {
                 self.platform_actions.open_url(url)?;
@@ -533,7 +601,7 @@ impl AppService {
                 input: preset,
             } => {
                 let effective_input = preset.as_deref().unwrap_or(input);
-                let (op_id, outcome, message) = self
+                let (op_id, outcome, message, _) = self
                     .run_plugin("host_ui", plugin_id, effective_input, Some(item))
                     .await?;
                 ActionExecutionResult {
@@ -597,6 +665,18 @@ impl AppService {
         limit: usize,
     ) -> DomainResult<(Vec<crate::ClipboardPreview>, usize)> {
         self.storage.clipboard_page(query, offset, limit)
+    }
+
+    /// Read a page with current pin rank and cleanup availability for the launcher.
+    pub fn clipboard_window_ui(
+        &self,
+        query: &str,
+        offset: usize,
+        limit: usize,
+        pin: Option<&str>,
+    ) -> DomainResult<crate::ClipboardWindow> {
+        self.storage
+            .clipboard_window(Some(query), offset, limit, pin)
     }
 
     /// Loads full text on demand. Non-text entries yield `None` and missing IDs yield `NotFound`.
@@ -710,7 +790,24 @@ impl AppService {
     pub fn detect_mcp_clients_ui(&self) -> DomainResult<Vec<McpClientStatus>> {
         let bin = resolve_dotools_binary()?;
         let custom = self.custom_profile_data_dir();
-        Ok(detect_all_clients(&bin, custom.as_deref()))
+        let mut clients = detect_all_clients(&bin, custom.as_deref());
+        for client in &mut clients {
+            if !client.client_found && client.target != McpClientTarget::ClaudeCode {
+                let name = if client.target == McpClientTarget::ClaudeDesktop {
+                    "Claude"
+                } else {
+                    client.target.display_name()
+                };
+                client.client_found = self
+                    .search_filtered(name, 20, false, |kind| kind == ItemKind::Application)?
+                    .iter()
+                    .any(|app| {
+                        app.title.eq_ignore_ascii_case(name)
+                            || app.title.eq_ignore_ascii_case(client.target.display_name())
+                    });
+            }
+        }
+        Ok(clients)
     }
 
     /// Writes this host's configuration to the selected client, then audits the change.
@@ -816,6 +913,7 @@ impl AppService {
     ) -> DomainResult<(String, ExecutionOutcome, String)> {
         self.run_plugin(actor_client_id, plugin_id, input, None)
             .await
+            .map(|(id, outcome, message, _)| (id, outcome, message))
     }
 
     async fn run_plugin(
@@ -824,7 +922,12 @@ impl AppService {
         plugin_id: &str,
         input: &str,
         selected: Option<&SearchItem>,
-    ) -> DomainResult<(String, ExecutionOutcome, String)> {
+    ) -> DomainResult<(
+        String,
+        ExecutionOutcome,
+        String,
+        Option<dotools_protocol::HandoverProgress>,
+    )> {
         if self.safe_mode {
             return Err(DomainError::new(
                 ErrorCode::PermissionDenied,
@@ -937,6 +1040,17 @@ impl AppService {
                 {
                     details["handover_message"] = serde_json::Value::String(message.clone());
                 }
+                let handover = (report.outcome == ExecutionOutcome::HandoverRequired).then(|| {
+                    let total = manifest
+                        .workflow
+                        .as_ref()
+                        .map_or(1, |workflow| workflow.steps.len());
+                    dotools_protocol::HandoverProgress {
+                        step: (!steps.is_empty()).then_some(steps.len()),
+                        remaining_steps: total.saturating_sub(steps.len()),
+                        can_resume: false,
+                    }
+                });
                 let summary_msg = report.handover_message.unwrap_or_else(|| summary.clone());
                 self.append_plugin_log(
                     plugin_id,
@@ -974,9 +1088,10 @@ impl AppService {
                         format!(
                             "{summary_msg} (warning: failed to persist terminal operation status)"
                         ),
+                        None,
                     ));
                 }
-                Ok((op_id, report.outcome, summary_msg))
+                Ok((op_id, report.outcome, summary_msg, handover))
             }
             Err(err) => {
                 self.append_plugin_log(
@@ -1084,11 +1199,6 @@ impl AppService {
     /// Loads up to `limit` recent successful launches for the local user.
     pub fn list_recent_history_ui(&self, limit: usize) -> DomainResult<Vec<HistoryEntry>> {
         self.storage.list_recent_history(limit)
-    }
-
-    /// Lists the user's pinned targets in display order.
-    pub fn list_pinned_ui(&self) -> DomainResult<Vec<PinnedItem>> {
-        self.storage.list_pinned_items()
     }
 
     /// Looks up the plugin and loads its active revision's manifest.

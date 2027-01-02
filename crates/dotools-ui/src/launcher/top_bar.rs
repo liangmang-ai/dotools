@@ -1,12 +1,15 @@
 //! Search field, navigation drawer and launcher preferences.
+use super::layout::{NAV_HEIGHT, TOP_BAR_HEIGHT};
 use super::{LauncherView, LauncherWindow};
 use crate::labels;
+use gpui::prelude::FluentBuilder;
 use gpui::{
     Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
     div, px, rgb,
 };
 
 impl LauncherWindow {
+    #[cfg(test)]
     pub(super) fn cycle_theme_mode(&mut self, cx: &mut Context<Self>) {
         self.theme_mode = self.theme_mode.next();
         self.flush_theme_pref(cx);
@@ -15,7 +18,7 @@ impl LauncherWindow {
 
     /// Serializes and coalesces `theme_mode` SQLite writes so rapid cycling can never commit out
     /// of order; at most one write is in flight and always converges to latest state.
-    fn flush_theme_pref(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn flush_theme_pref(&mut self, cx: &mut Context<Self>) {
         if self.theme_pref_writing {
             return;
         }
@@ -45,10 +48,10 @@ impl LauncherWindow {
         .detach();
     }
 
-    pub(super) fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let is_light = self.theme_mode.is_light(self.window_appearance);
-        let safe_badge = self.service.safe_mode().then(|| {
+    fn safe_badge(&self) -> Option<gpui::Div> {
+        self.service.safe_mode().then(|| {
             div()
+                .flex_shrink_0()
                 .px(px(7.0))
                 .py(px(2.0))
                 .rounded(px(4.0))
@@ -56,70 +59,65 @@ impl LauncherWindow {
                 .text_xs()
                 .text_color(rgb(crate::theme::ON_WARNING))
                 .child(crate::messages::safe_mode())
-        });
+        })
+    }
 
-        let drag_grip = div()
-            .px(px(4.0))
-            .py(px(4.0))
-            .flex_shrink_0()
-            .rounded(px(4.0))
-            .text_xs()
-            .text_color(rgb(self.theme.secondary))
-            .window_control_area(gpui::WindowControlArea::Drag)
-            .cursor(gpui::CursorStyle::OpenHand)
-            .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
-                window.start_window_move()
-            })
-            .child("⋮⋮");
-
-        let menu_btn = div()
+    fn menu_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tile = || div().size(px(8.)).rounded(px(2.5));
+        let outline = || tile().border_1().border_color(rgb(self.theme.secondary));
+        let row = || div().flex().gap(px(3.));
+        let hover = rgb(self.theme.tab);
+        div()
             .id("nav-menu-toggle")
             .role(gpui::Role::Button)
             .aria_label(crate::messages::nav_menu())
+            .aria_description(format!("{} · Ctrl+Tab", crate::messages::functions()))
+            .aria_expanded(self.nav_menu_open)
             .debug_selector(|| "nav-menu-toggle".into())
             .flex_shrink_0()
             .flex()
+            .flex_col()
             .items_center()
-            .gap(px(5.0))
-            .px(px(8.0))
-            .py(px(5.0))
-            .rounded(px(16.0))
+            .justify_center()
+            .gap(px(3.))
+            .size(px(36.))
+            .rounded(px(10.))
             .cursor_pointer()
             .bg(rgb(if self.nav_menu_open {
-                crate::theme::BLUE
-            } else if is_light {
-                0x111827
+                self.theme.selected
             } else {
-                crate::theme::BLUE
+                self.theme.card
             }))
-            .text_xs()
-            .text_color(rgb(crate::theme::ON_BUTTON))
+            .hover(move |s| s.bg(hover))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.nav_menu_open = !this.nav_menu_open;
                 cx.notify();
             }))
-            .child("DT");
-
-        div()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .px(px(12.0))
-            .py(px(9.0))
-            .border_b_1()
-            .border_color(rgb(self.theme.border))
-            .child(drag_grip)
-            .child(if self.shows_search_input() {
-                self.search_input.clone().into_any_element()
-            } else {
-                div().flex_1().h(px(34.)).into_any_element()
-            })
-            .children(safe_badge)
-            .child(menu_btn)
+            .child(
+                row()
+                    .child(outline())
+                    .child(tile().bg(rgb(self.theme.caret))),
+            )
+            .child(row().child(outline()).child(outline()))
     }
 
-    /// Compact collapsible navigation & preference strip (hidden on default clean Search home,
-    /// opened via top-right `DT` menu button or automatically shown inside sub-views).
+    pub(super) fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(10.0))
+            .pl(px(14.0))
+            .pr(px(16.0))
+            .h(px(TOP_BAR_HEIGHT))
+            .border_b_1()
+            .border_color(rgb(self.theme.border))
+            .child(self.search_input.clone())
+            .children(self.safe_badge())
+            .children((self.state.view == LauncherView::Search).then(|| self.menu_button(cx)))
+    }
+
+    /// The grid button expands this strip on Search. Other pages always show it.
     pub(super) fn render_nav_drawer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = |id: &'static str, label: String, view: LauncherView, active: bool| {
             div()
@@ -130,14 +128,10 @@ impl LauncherWindow {
                 .debug_selector(|| id.into())
                 .px(px(9.0))
                 .py(px(4.0))
-                .rounded(px(6.0))
-                .text_xs()
+                .rounded(px(8.0))
+                .text_sm()
                 .cursor_pointer()
-                .bg(rgb(if active {
-                    self.theme.tab
-                } else {
-                    self.theme.canvas
-                }))
+                .when(active, |tab| tab.bg(rgb(self.theme.tab)))
                 .text_color(rgb(if active {
                     self.theme.accent
                 } else {
@@ -160,10 +154,11 @@ impl LauncherWindow {
             .justify_between()
             .gap(px(6.0))
             .px(px(12.0))
-            .py(px(6.0))
+            .min_h(px(NAV_HEIGHT))
             .border_b_1()
             .border_color(rgb(self.theme.border))
             .bg(rgb(self.theme.panel))
+            .when(!self.shows_search_input(), |row| row.rounded_t(px(15.)))
             .child(
                 div()
                     .flex()
@@ -191,7 +186,7 @@ impl LauncherWindow {
                     .child(tab(
                         "tab-shortcut",
                         crate::messages::shortcuts().into(),
-                        LauncherView::QuickShortcutForm,
+                        self.shortcuts.last_tab(),
                         matches!(
                             self.state.view,
                             LauncherView::QuickShortcutForm | LauncherView::Shortcuts
@@ -204,5 +199,10 @@ impl LauncherWindow {
                         self.state.view == LauncherView::Settings,
                     )),
             )
+            .children(if self.shows_search_input() {
+                None
+            } else {
+                self.safe_badge()
+            })
     }
 }

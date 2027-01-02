@@ -11,11 +11,12 @@ pub mod service;
 
 pub use builtins::{eval_arithmetic, evaluate_instant_builtins};
 pub use dotools_platform::{
-    McpClientInstallState, McpClientStatus, McpClientTarget, McpInstallOutcome, McpRemovalOptions,
+    McpClientInstallState, McpClientStatus, McpClientTarget, McpConfigPreflight, McpInstallOutcome,
+    McpRemovalOptions,
     mcp_setup::{MCP_MOVE_TO_APPLICATIONS, identity::check as check_mcp_identity_ui},
 };
 pub use dotools_plugin::ShortcutChange;
-pub use dotools_storage::{ClipboardPreview, McpClientAccess};
+pub use dotools_storage::{ClipboardPreview, ClipboardWindow, McpClientAccess};
 pub use reminders::{ReminderService, compute_next_fire_time};
 pub use service::{AppService, ClientGrantField, HOST_VERSION, McpWriteGuardStatus};
 
@@ -26,6 +27,7 @@ pub const CRATE_NAME: &str = "dotools-core";
 mod tests {
     mod app_launch;
     mod clipboard;
+    mod direct_input;
     mod plugin_notifications;
     mod storage_recovery;
     mod url_safety;
@@ -865,10 +867,10 @@ mod tests {
                 .any(|i| i.title == "临时小游戏")
         );
 
-        // Deleting a pinned plugin must also remove it from search results.
+        // Deleting a recently launched plugin must also remove it from search results.
         let plugin_item = svc.search_local("lsyx", 5).unwrap().remove(0);
         svc.storage
-            .pin_item(
+            .record_history_launch(
                 &plugin_item.id,
                 plugin_item.kind,
                 &plugin_item.title,
@@ -878,12 +880,12 @@ mod tests {
             .unwrap();
         svc.refresh_index_from_storage().unwrap();
 
-        // Unauthorized client (`allow_history_read=false`) never sees pinned=true or history weights
+        // Without history access only registered catalog entries are visible.
         let unauth_items = svc.search_local_with_history("lsyx", 5, false).unwrap();
         assert_eq!(unauth_items.len(), 1);
-        assert!(!unauth_items[0].pinned);
+        assert_eq!(unauth_items[0].id, plugin_item.id);
 
-        // A direct status change must invalidate stale search and pin targets.
+        // A direct status change must invalidate stale catalog and recent targets.
         let deleted = svc
             .dispatch_ipc_command(
                 "client-a",

@@ -258,7 +258,7 @@ pub fn fallback_icon_tile(item: &SearchItem) -> (String, u32) {
                 .map(|c| c.to_uppercase().to_string())
                 .unwrap_or_else(|| "A".into());
             const PALETTE: [u32; 8] = [
-                0x3b82f6, 0x10b981, 0x6366f1, 0xf59e0b, 0xec4899, 0x0ea5e9, 0x8b5cf6, 0x14b8a6,
+                0x2865c6, 0x157558, 0x5556ba, 0xa4511a, 0xb33569, 0x176ca9, 0x7450b9, 0x14746c,
             ];
             let bucket = item
                 .title

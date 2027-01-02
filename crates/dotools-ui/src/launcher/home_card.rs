@@ -1,4 +1,5 @@
 //! Home cards keep the visible source folder separate from the full accessible path.
+use super::layout::HOME_CARD_HEIGHT;
 use super::{LauncherWindow, single_line};
 use dotools_protocol::{ItemTarget, SearchItem};
 use gpui::prelude::FluentBuilder;
@@ -13,7 +14,6 @@ pub(super) fn duplicate_titles(items: &[SearchItem]) -> HashSet<&str> {
     let mut duplicates = HashSet::new();
     for item in items {
         let title = item.title.as_str();
-        // A pin can also occur in Recent. Only distinct items need disambiguation.
         if seen
             .insert(title, &item.id)
             .is_some_and(|id| id != &item.id)
@@ -83,7 +83,7 @@ impl LauncherWindow {
             ))
         };
         let hovered = self.hovered_home.and_then(target);
-        // A pin can be a second copy of a recent item.
+        // Several shortcuts can share a launch target.
         let selected = target(self.state.selected_index)
             .filter(|&(_, preview)| hovered.is_none_or(|(_, other)| preview != other));
         [selected, hovered].into_iter().flatten()
@@ -133,7 +133,6 @@ impl LauncherWindow {
         item: &SearchItem,
         global_idx: usize,
         duplicate: bool,
-        card_prefix: &'static str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let selected = global_idx == self.state.selected_index;
@@ -143,20 +142,22 @@ impl LauncherWindow {
         let description = card_description(preview.as_deref().unwrap_or(path), item.stale);
         let folder = duplicate.then(|| parent_folder(path)).flatten();
         let show_path = !path.is_empty()
-            && self.item_menu.is_none()
-            && !self.state.actions_panel_open
             && self.hovered_home.map_or(
                 selected && self.state.locked_item_id.as_ref() == Some(&item.id),
                 |hovered| hovered == global_idx,
             );
         let has_caption = preview.is_some() || folder.is_some() || item.stale;
-        let card_selector = format!("{card_prefix}-{global_idx}");
+        let card_selector = format!("home-recent-card-{global_idx}");
 
         let epoch = self.queries.ready_epoch();
-        let hover_bg = rgb(self.theme.card);
+        let hover_bg = rgb(if selected {
+            self.theme.selected
+        } else {
+            self.theme.card
+        });
         div()
             .id(gpui::SharedString::from(format!(
-                "{card_prefix}:{}",
+                "home-recent-card:{}",
                 item.id.0
             )))
             .role(gpui::Role::ListBoxOption)
@@ -164,16 +165,16 @@ impl LauncherWindow {
             .aria_selected(selected)
             .aria_description(description.clone())
             .debug_selector(move || card_selector.clone())
-            .w(px(80.0))
-            .h(px(86.0))
-            .flex_shrink_0()
+            .flex_1()
+            .min_w_0()
+            .h(px(HOME_CARD_HEIGHT))
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
             .gap(px(if has_caption { 2.0 } else { 6.0 }))
             .p(px(5.0))
-            .rounded(px(10.0))
+            .rounded(px(13.0))
             .cursor_pointer()
             .bg(rgb(if selected {
                 self.theme.selected
@@ -189,14 +190,6 @@ impl LauncherWindow {
                 }
                 cx.notify();
             }))
-            .on_mouse_down(
-                gpui::MouseButton::Right,
-                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
-                    if this.queries.accepts_click(epoch) {
-                        this.open_item_menu(global_idx, event.position, cx);
-                    }
-                }),
-            )
             .on_click(
                 cx.listener(move |this, event: &gpui::ClickEvent, _window, cx| {
                     if event.click_count() == 1 && this.queries.accepts_click(epoch) {
@@ -204,13 +197,17 @@ impl LauncherWindow {
                     }
                 }),
             )
-            .child(self.render_item_icon(item, if has_caption { 36.0 } else { 40.0 }, 10.0))
+            .child(self.render_item_icon(item, if has_caption { 44.0 } else { 52.0 }, 12.0))
             .child(
                 div()
-                    .max_w(px(72.0))
+                    .max_w_full()
                     .truncate()
-                    .text_size(px(11.0))
-                    .line_height(px(15.0))
+                    // Similar file names often differ only at the end, before the extension.
+                    .when(matches!(item.target, ItemTarget::File { .. }), |title| {
+                        title.text_ellipsis_start()
+                    })
+                    .text_size(px(14.0))
+                    .line_height(px(20.0))
                     .text_color(rgb(if item.stale {
                         self.theme.secondary
                     } else {
@@ -230,10 +227,10 @@ impl LauncherWindow {
                 card.child(
                     div()
                         .debug_selector(move || format!("{selector}-{global_idx}"))
-                        .max_w(px(72.))
+                        .max_w_full()
                         .truncate()
-                        .text_size(px(10.))
-                        .line_height(px(14.))
+                        .text_size(px(12.))
+                        .line_height(px(16.))
                         .text_color(rgb(self.theme.secondary))
                         .child(caption),
                 )
@@ -242,13 +239,14 @@ impl LauncherWindow {
                 card.child(deferred(
                     anchored()
                         .position_mode(AnchoredPositionMode::Local)
-                        .position(point(px(0.), px(88.)))
+                        .position(point(px(0.), px(HOME_CARD_HEIGHT + 2.)))
                         .snap_to_window_with_margin(px(4.))
                         .child(
                             div()
                                 .debug_selector(move || format!("home-path-{global_idx}"))
                                 .max_w(px(660.))
                                 .truncate()
+                                .text_ellipsis_middle()
                                 .px(px(8.))
                                 .py(px(4.))
                                 .rounded(px(5.))

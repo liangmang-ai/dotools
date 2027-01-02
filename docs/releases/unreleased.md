@@ -1,5 +1,13 @@
 # 下个预览版 · Next preview
 
+## 启动器
+
+启动器标准宽度为 800 点，唤出即可输入。清空搜索后，首页按时间从新到旧展示最近成功打开的项目，最多 16 个。按方向键和回车或用鼠标左键打开项目。右击不弹出菜单，窗口不能拖动。
+
+## Launcher
+
+The 800-point launcher accepts input immediately. Clear the query to see up to 16 recent successful launches, newest first. Use the arrow keys and Enter or left-click to open an item. Right-clicking opens no menu. The window cannot be dragged.
+
 ## macOS 升级与 MCP 身份
 
 DoTools 目前使用临时签名，升级后 macOS 可能再次要求授权访问钥匙串。请先核实安装包来源和应用路径。只在确认请求来自可信的 DoTools 时允许访问。正式签名与公证由 [#51](https://github.com/liangmang-ai/dotools/issues/51) 跟进。

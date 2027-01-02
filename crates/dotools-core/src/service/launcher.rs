@@ -17,7 +17,6 @@ fn synthesize_home_item(
     title: String,
     subtitle: Option<String>,
     target: ItemTarget,
-    pinned: bool,
     stale: bool,
 ) -> SearchItem {
     let primary_action = match &target {
@@ -53,9 +52,9 @@ fn synthesize_home_item(
         secondary_actions: Vec::new(),
         launch_preview: None,
         launch_manifest_digest: None,
+        shortcut_label: None,
         source_hint: None,
         badge: None,
-        pinned,
         stale,
     }
 }
@@ -97,28 +96,18 @@ impl AppService {
         self.storage.set_host_setting(THEME_MODE_SETTING, mode)
     }
 
-    /// Returns a complete, policy-filtered `(recent, pinned)` snapshot for the empty-state
-    /// launcher Home Grid without truncation by a fixed search cap, excluding private
-    /// Clipboard/Reminder data and sharing Safe Mode / platform / AI-conflict eligibility.
-    pub fn home_grid_snapshot_ui(
-        &self,
-        recent_limit: usize,
-    ) -> DomainResult<(Vec<SearchItem>, Vec<SearchItem>)> {
-        let pinned_rows = self.storage.list_pinned_items()?;
+    /// Return successful launches in recency order. Resolve current titles and actions
+    /// from the catalog while retaining the stored target for unavailable entries.
+    pub fn home_grid_snapshot_ui(&self, recent_limit: usize) -> DomainResult<Vec<SearchItem>> {
         let recent_rows = self.storage.list_recent_history(recent_limit)?;
-
-        let catalog_limit = pinned_rows
-            .len()
-            .saturating_add(recent_rows.len())
-            .saturating_add(32);
-        let catalog = self.search_local("", catalog_limit).unwrap_or_default();
+        let catalog = self.search_local("", recent_rows.len())?;
         let by_id: std::collections::HashMap<String, SearchItem> = catalog
             .into_iter()
             .map(|item| (item.id.0.clone(), item))
             .collect();
 
         let active_plugin_ids: std::collections::HashSet<String> = self
-            .eligible_active_plugin_manifests()?
+            .eligible_active_plugin_manifests(None)?
             .into_iter()
             .map(|(manifest, _)| manifest.id)
             .collect();
@@ -140,101 +129,36 @@ impl AppService {
             true
         };
 
-        let pinned_ids: std::collections::HashSet<String> = pinned_rows
-            .iter()
-            .map(|row| row.item_id.0.clone())
-            .collect();
-
-        let mut pinned_items = Vec::with_capacity(pinned_rows.len());
-        for row in pinned_rows {
-            if !keep_policy(row.kind, &row.target) {
-                continue;
-            }
-            let item = if let Some(mut existing) = by_id.get(&row.item_id.0).cloned() {
-                existing.pinned = true;
-                existing
-            } else {
-                synthesize_home_item(
-                    row.item_id,
-                    row.kind,
-                    row.title,
-                    row.subtitle,
-                    row.target,
-                    true,
-                    false,
-                )
-            };
-            pinned_items.push(item);
-        }
-
         let mut recent_items = Vec::with_capacity(recent_rows.len());
         for row in recent_rows {
             if row.use_count == 0 || !keep_policy(row.kind, &row.target) {
                 continue;
             }
-            let is_pinned = pinned_ids.contains(&row.item_id.0);
-            let item = if let Some(mut existing) = by_id.get(&row.item_id.0).cloned() {
-                existing.pinned = is_pinned;
-                existing
-            } else {
+            let item = by_id.get(&row.item_id.0).cloned().unwrap_or_else(|| {
                 synthesize_home_item(
                     row.item_id,
                     row.kind,
                     row.title,
                     row.subtitle,
                     row.target,
-                    is_pinned,
                     row.stale,
                 )
-            };
+            });
             recent_items.push(item);
         }
 
-        // A directly loaded pin/history row may have missed the ranked
+        // A directly loaded history row may have missed the ranked
         // catalog (including an older, noncanonical item ID).
         let index = self
             .search_index
             .read()
             .map_err(|_| DomainError::new(ErrorCode::Internal, "search index lock poisoned"))?;
-        for item in recent_items.iter_mut().chain(&mut pinned_items) {
+        for item in &mut recent_items {
             if item.launch_manifest_digest.is_none() {
                 index.bind_plugin_launch(item);
             }
         }
-        Ok((recent_items, pinned_items))
-    }
-
-    /// Instant results carry a one-off copy action which a stored target cannot recreate.
-    pub fn can_pin_item(kind: ItemKind) -> bool {
-        !matches!(kind, ItemKind::Calculator | ItemKind::BuiltinCommand)
-    }
-
-    /// Updates a pin and refreshes the index. Transient results cannot be pinned.
-    pub fn set_item_pinned_ui(&self, item: &SearchItem, pinned: bool) -> DomainResult<()> {
-        if pinned {
-            if !Self::can_pin_item(item.kind) {
-                return Err(DomainError::new(
-                    ErrorCode::ValidationFailed,
-                    "即时计算和内置命令不能置顶",
-                ));
-            }
-            self.storage.pin_item(
-                &item.id,
-                item.kind,
-                &item.title,
-                item.subtitle.as_deref(),
-                &item.target,
-            )?;
-        } else {
-            self.storage.unpin_item(&item.id.0)?;
-        }
-        self.refresh_index_from_storage()
-    }
-
-    /// Removes a launch from history and rebuilds the corresponding search data.
-    pub fn remove_history_ui(&self, id: &str) -> DomainResult<()> {
-        self.storage.remove_history_entry(id)?;
-        self.refresh_index_from_storage()
+        Ok(recent_items)
     }
 
     /// Changes whether a clipboard entry is retained during ordinary clearing.
@@ -339,6 +263,16 @@ impl AppService {
     /// Indicates whether reminder data was skipped in the current session.
     pub fn skipped_reminders_ui(&self) -> bool {
         self.storage.skipped_reminders()
+    }
+
+    /// User-requested diagnostic. Never infer display from OS submission.
+    pub async fn test_notification_ui(
+        &self,
+        body: &str,
+    ) -> DomainResult<dotools_platform::NotificationReceipt> {
+        super::notifications::CallerNotifier::new(self, "host_ui")
+            .send_now("DoTools", body, None)
+            .await
     }
 
     /// Lists active and inactive reminders, delivery attempts and notification permission.

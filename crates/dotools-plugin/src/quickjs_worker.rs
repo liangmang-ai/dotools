@@ -128,6 +128,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn temperature_preflight_worker_render_only_accepts_physical_decimal_celsius() {
+        let source = include_str!("../../../examples/plugins/temperature-converter/main.js");
+        let render = |input: &str| {
+            let frame = serde_json::json!({"jsonrpc":"2.0","id":"temperature","method":"render","params":{"source":source,"input":input}});
+            let mut out = Vec::new();
+            run_once(format!("{frame}\n").as_bytes(), &mut out).unwrap();
+            let reply: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            reply["result"]["body"].as_str().unwrap().to_owned()
+        };
+        for (input, expected) in [
+            ("25", "77.00 °F = 298.15 K"),
+            ("-40", "-40.00 °F = 233.15 K"),
+            ("-273.15", "0.00 K"),
+            ("+0.5", "273.65 K"),
+        ] {
+            assert!(render(input).contains(expected), "{input}");
+        }
+        for input in ["-300", "-273.151", "0x10", "1e3", "bad", "Infinity", "0b10"] {
+            let text = render(input);
+            assert!(
+                text.contains("-273.15") && text.contains("十进制"),
+                "{input}: {text}"
+            );
+        }
+    }
+
+    #[test]
     fn returns_typed_view_and_never_interpolates_input() {
         let js = "function main(input){return {view:'detail',title:typeof require,body:input}}";
         let input = "'; throw new Error(); //";

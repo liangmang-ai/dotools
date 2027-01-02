@@ -1,6 +1,6 @@
 use crate::clipboard::{ClipboardEntry, ClipboardStats};
 use crate::error::{DomainError, DomainResult, ErrorCode, ValidationIssue};
-use crate::history::{HistoryEntry, PinnedItem};
+use crate::history::HistoryEntry;
 use crate::plugin::{
     ApprovalRecord, DraftRecord, Permission, PluginManifest, PluginRecord, PluginRuntime,
     PluginStatus,
@@ -489,6 +489,8 @@ pub struct MockStepTrace {
 pub struct TestPluginResult {
     pub valid: bool,
     pub dry_run: bool,
+    #[serde(default)]
+    pub preflight: crate::PluginPreflight,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub issues: Vec<ValidationIssue>,
     pub detected_permissions: Vec<Permission>,
@@ -501,6 +503,29 @@ pub struct TestPluginResult {
     pub preview_view: Option<ViewSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+}
+
+/// Count-only information about a terminal workflow handover. No step IDs,
+/// prompts, arguments or other author-supplied text are included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoverProgress {
+    /// One-based position. None if no step was started (e.g. queue timeout).
+    pub step: Option<usize>,
+    pub remaining_steps: usize,
+    pub can_resume: bool,
+}
+
+impl HandoverProgress {
+    pub fn guidance(self) -> String {
+        let place = self.step.map_or_else(
+            || "before the first step".to_string(),
+            |step| format!("at step {step}"),
+        );
+        format!(
+            "Manual handover {place}. {} later steps did not run. This run cannot resume. Review the workflow in DoTools → Shortcuts → History and complete the task manually. Starting again repeats earlier steps.",
+            self.remaining_steps
+        )
+    }
 }
 
 /// Host task health, independent of whether the feature is enabled by policy.
@@ -711,7 +736,6 @@ pub enum IpcCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<usize>,
     },
-    ListPinnedItems,
     ClipboardRead {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<usize>,
@@ -743,7 +767,6 @@ impl IpcCommand {
             | Self::ListReminders { .. }
             | Self::SearchItems { .. }
             | Self::ListRecentHistory { .. }
-            | Self::ListPinnedItems
             | Self::ClipboardRead { .. }
             | Self::GetDiagnostics
             | Self::GetActivity { .. } => true,
@@ -787,7 +810,6 @@ impl IpcCommand {
             Self::SendNotification { .. } => "send_notification",
             Self::SearchItems { .. } => "search_items",
             Self::ListRecentHistory { .. } => "list_recent_history",
-            Self::ListPinnedItems => "list_pinned_items",
             Self::ClipboardRead { .. } => "clipboard_read",
             Self::ClipboardWrite { .. } => "clipboard_write",
             Self::GetDiagnostics => "get_diagnostics",
@@ -846,6 +868,8 @@ pub enum IpcPayload {
         result: TestPluginResult,
     },
     RunResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handover: Option<HandoverProgress>,
         operation_id: String,
         outcome: ExecutionOutcome,
         message: String,
@@ -884,9 +908,6 @@ pub enum IpcPayload {
     },
     History {
         entries: Vec<HistoryEntry>,
-    },
-    Pinned {
-        items: Vec<PinnedItem>,
     },
     ClipboardEntries {
         entries: Vec<ClipboardEntry>,

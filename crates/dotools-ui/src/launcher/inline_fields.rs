@@ -103,10 +103,10 @@ impl LauncherWindow {
         }
     }
 
-    fn on_field_changed(&mut self, idx: usize, value: &str, cx: &mut Context<Self>) {
+    pub(super) fn on_field_changed(&mut self, idx: usize, value: &str, cx: &mut Context<Self>) {
         self.navigation.clear();
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
-        self.state.status_message = None;
+        let previous_status = self.state.status_message.take();
         match self.state.view {
             LauncherView::QuickShortcutForm => {
                 self.shortcut_draft_changed();
@@ -120,7 +120,14 @@ impl LauncherWindow {
             }
             LauncherView::Reminders => {
                 if let Some(editor) = self.reminder_page.editor.as_mut() {
-                    value.clone_into(&mut editor.fields[idx]);
+                    editor.update(idx, value);
+                    if let Some(field) = editor.error_field {
+                        self.state.status_message = if field == idx {
+                            editor.check_error()
+                        } else {
+                            previous_status
+                        };
+                    }
                 } else {
                     self.tab_inputs.insert(self.state.view, value.to_owned());
                 }
@@ -212,7 +219,7 @@ impl LauncherWindow {
             LauncherView::Settings => vec![Field::new(
                 0,
                 crate::messages::key_input(),
-                "Ctrl+Shift+K",
+                crate::messages::capture_hint(),
                 draft,
                 cx,
             )],
@@ -234,9 +241,13 @@ impl LauncherWindow {
             .flex()
             .flex_shrink_0()
             .items_center()
-            .px(px(10.))
-            .py(px(2.))
-            .rounded(px(6.))
+            .px(px(12.))
+            .py(px(if self.state.view == LauncherView::QuickShortcutForm {
+                6.
+            } else {
+                2.
+            }))
+            .rounded(px(9.))
             .border_1()
             .border_color(rgb(
                 if self.button_focus.is_none() && self.field_index() == idx {
@@ -257,8 +268,12 @@ impl LauncherWindow {
             )
             .child(
                 div()
-                    .text_xs()
-                    .text_color(rgb(self.theme.accent))
+                    .text_size(px(13.))
+                    .when(
+                        self.state.view == LauncherView::QuickShortcutForm,
+                        |label| label.w(px(110.)).flex_shrink_0(),
+                    )
+                    .text_color(rgb(self.theme.secondary))
                     .child(input.read(cx).accessible_label),
             )
             .child(input.clone())

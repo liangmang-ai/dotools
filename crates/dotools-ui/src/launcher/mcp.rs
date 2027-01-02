@@ -21,6 +21,7 @@ impl VaultState {
 
 pub(super) struct McpPage {
     vault_checks: HashMap<McpClientTarget, VaultState>,
+    manual: bool,
     pub(super) clients: Vec<McpClientStatus>,
     pub(super) grants: Vec<McpClientAccess>,
     pub(super) pairing: Option<String>,
@@ -41,6 +42,7 @@ impl McpPage {
         Self {
             clients: Vec::new(),
             vault_checks: HashMap::new(),
+            manual: false,
             grants: Vec::new(),
             pairing: None,
             pairing_busy: false,
@@ -82,6 +84,38 @@ pub(super) fn mcp_client_heading(client: &McpClientAccess) -> (String, String) {
         label,
         crate::messages::last_seen(last_seen, &client.grants.client_id),
     )
+}
+
+fn preflight_label(client: &McpClientStatus) -> String {
+    use dotools_core::McpConfigPreflight::*;
+    let directory = if client.directory_present {
+        crate::messages::mcp_folder_found()
+    } else {
+        crate::messages::mcp_folder_absent()
+    };
+    let app = if client.client_found {
+        crate::messages::mcp_app_found()
+    } else {
+        crate::messages::mcp_app_uncertain()
+    };
+    let config = match client.preflight {
+        Ready => crate::messages::mcp_ready(),
+        UnsafePath => crate::messages::mcp_unsafe(),
+        MoveApplication => crate::messages::mcp_move_application(),
+        ReadOnly => crate::messages::mcp_readonly(),
+        InvalidConfig => crate::messages::mcp_invalid(),
+        Unavailable => crate::messages::mcp_unavailable(),
+    };
+    format!("{directory} · {app} · {config}")
+}
+
+fn can_install(client: &McpClientStatus) -> bool {
+    client.preflight == dotools_core::McpConfigPreflight::Ready
+        && (client.client_found
+            || matches!(
+                client.state,
+                McpClientInstallState::Configured | McpClientInstallState::NeedsUpdate
+            ))
 }
 
 impl LauncherWindow {
@@ -243,7 +277,13 @@ impl LauncherWindow {
     }
 
     pub(super) fn install_mcp_client(&mut self, target: McpClientTarget, cx: &mut Context<Self>) {
-        if !self.mcp.busy_targets.insert(target) {
+        if !self
+            .mcp
+            .clients
+            .iter()
+            .any(|c| c.target == target && can_install(c))
+            || !self.mcp.busy_targets.insert(target)
+        {
             return;
         }
         self.mcp.vault_checks.remove(&target);
@@ -557,8 +597,28 @@ impl LauncherWindow {
             div()
                 .text_xs()
                 .text_color(rgb(self.theme.accent))
-                .child(crate::messages::connect_hint()),
+                .flex()
+                .gap(px(6.))
+                .items_center()
+                .child(div().flex_1().child(crate::messages::connect_hint()))
+                .child(controls::button(
+                    "mcp-manual",
+                    crate::messages::mcp_manual(),
+                    cx,
+                    |this, cx| {
+                        this.mcp.manual = !this.mcp.manual;
+                        cx.notify();
+                    },
+                )),
         );
+        if self.mcp.manual {
+            container = container.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(self.theme.secondary))
+                    .child(crate::messages::mcp_manual_hint()),
+            );
+        }
 
         if self.mcp.clients.is_empty() {
             container = container.child(
@@ -579,12 +639,11 @@ impl LauncherWindow {
                     McpClientInstallState::NeedsUpdate => {
                         (crate::messages::needs_update(), rgb(self.theme.warning))
                     }
-                    McpClientInstallState::InstalledNotConfigured => {
-                        (crate::messages::detected(), rgb(self.theme.warning))
-                    }
-                    McpClientInstallState::NotDetected => {
-                        (crate::messages::not_detected(), rgb(self.theme.secondary))
-                    }
+                    McpClientInstallState::InstalledNotConfigured
+                    | McpClientInstallState::NotDetected => (
+                        crate::messages::mcp_not_configured(),
+                        rgb(self.theme.secondary),
+                    ),
                 };
                 let install_label = match client.state {
                     McpClientInstallState::Configured | McpClientInstallState::NeedsUpdate => {
@@ -625,7 +684,7 @@ impl LauncherWindow {
                     .flex_shrink_0()
                     .items_center()
                     .gap(px(5.0))
-                    .child(
+                    .children(can_install(client).then(|| {
                         div()
                             .id(("mcp-install", idx))
                             .role(gpui::Role::Button)
@@ -649,8 +708,8 @@ impl LauncherWindow {
                             .on_click(cx.listener(move |this, _, _window, cx| {
                                 this.install_mcp_client(target, cx);
                             }))
-                            .child(install_label),
-                    )
+                            .child(install_label)
+                    }))
                     .child(
                         div()
                             .id(("mcp-copy", idx))
@@ -755,6 +814,21 @@ impl LauncherWindow {
                                         .text_ellipsis_middle()
                                         .text_color(rgb(self.theme.secondary))
                                         .child(client.config_path.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .debug_selector(|| format!("mcp-preflight-{idx}"))
+                                        .text_color(rgb(
+                                            if client.preflight
+                                                == dotools_core::McpConfigPreflight::Ready
+                                            {
+                                                self.theme.secondary
+                                            } else {
+                                                self.theme.warning
+                                            },
+                                        ))
+                                        .child(preflight_label(client)),
                                 ),
                         )
                         .child(actions_row),
@@ -798,12 +872,13 @@ impl LauncherWindow {
                 ),
         );
 
-        container = container.child(
-            div()
-                .text_xs()
-                .text_color(rgb(self.theme.secondary))
-                .child(crate::messages::verify_client()),
-        );
+        container = container.child(div().text_xs().text_color(rgb(self.theme.secondary)).child(
+            format!(
+                "{} {}",
+                crate::messages::mcp_temporary(),
+                crate::messages::verify_client()
+            ),
+        ));
         if self.mcp.grants.is_empty() {
             container = container.child(
                 div()

@@ -157,7 +157,6 @@ impl AppService {
             } => request.send_notification(title, body, on_click_url).await,
             IpcCommand::SearchItems { query, limit } => request.search_items(query, limit),
             IpcCommand::ListRecentHistory { limit } => request.list_recent_history(limit),
-            IpcCommand::ListPinnedItems => request.list_pinned_items(),
             IpcCommand::ClipboardRead { limit } => request.clipboard_read(limit),
             IpcCommand::ClipboardWrite { text } => request.clipboard_write(text),
             IpcCommand::GetDiagnostics => {

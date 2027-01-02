@@ -33,6 +33,18 @@ dotools plugin dev ./my-plugin
 
 检查 `validate` 返回的 `valid` 和 `warnings`。`dev` 监听清单修改并向宿主发起试运行。也可通过 MCP `test_plugin` 传入 `candidate_json` 检查冲突、所需权限和模拟步骤，确认后用 `create_plugin` 提交。试运行不派发系统动作，不保证目标存在、通知可送达或失败分支可达。打包只生成文件，不会安装或授权。
 
+### 判断插件能否使用
+
+即使 `valid=true`，保存前也要检查 `preflight`。离线 `plugin validate` 在顶层返回该对象，MCP `test_plugin` 在 `result.preflight` 返回。重复执行 `plugin init` 会报告冲突文件，保留现有项目。请换用空目录，或用 `dotools plugin validate DIR` 校验原项目。
+
+| 字段 | 含义 |
+| --- | --- |
+| `activatable` | 当前检查是否允许激活。离线只检查本机能力，宿主保存时还会重新检查当前清单、权限、只读模式和冲突。 |
+| `host_checked` | 宿主收到并检查了候选项。离线校验为 `false`。 |
+| `simulated` | 模拟执行器是否完成试跑。JS 只检查清单，该值为 `false`。 |
+| `triggers[]` | `index` 对应从零开始的清单顺序，`kind` 为触发类型。`supported` 表示宿主实现此类型，`available` 还要求当前激活检查通过。不可用时附 `reason_code` 与 `next_step`。 |
+| `reason_codes`、`next_steps` | 机器可读原因和修复建议。混合触发器可能只有部分可用。遇到 `hotkey_unsupported`、`regex_unsupported`、`clipboard_unsupported` 可改用关键词或前缀。`js_disabled` 表示需改用声明式动作，或通过独立 worker 的 `render` 方法离线调试。 |
+
 ## 字段与兼容性
 
 | 字段 | 写法和限制 |
@@ -118,6 +130,8 @@ SDK 中的 `{"type":"run_plugin","plugin_id":"example.docs"}` 仅供宿主界面
 存储错误的 `storage_kind` 区分 `busy`、`disk_full`、`corrupt`、`read_only`、`io` 和 `other`。仅 `busy` 返回 `retryable=true`，请退避后重试可安全重放的操作。磁盘满时先释放空间，数据损坏时保留原件和备份，再检查本地诊断。
 
 ## 离线 JavaScript 开发
+
+列表视图中的 `SearchItem` 用 `primary_action` 声明默认动作，可用 `stale` 标识失效项目。最近使用顺序由宿主根据成功启动记录计算。
 
 仓库提供 [API v1 类型声明](../sdk/dotools.d.ts)，没有单独发布的 npm 包或安装命令。把同版本的文件复制到项目 `types/dotools.d.ts`，用 `import type { ViewSpec } from "./types/dotools"` 引用。编译后提供同步 `function main(input)`，返回可序列化的 `ViewSpec`，不要依赖模块加载器或系统 API。参见[温度转换器](../examples/plugins/temperature-converter/)。
 

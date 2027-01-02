@@ -58,6 +58,9 @@ pub mod startup {
     }
 }
 pub mod input;
+
+/// Sanitized version for the command line, settings and support reports.
+pub const BUILD_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " · ", env!("DOTOOLS_BUILD"));
 mod labels;
 pub mod launcher;
 mod login;
@@ -66,6 +69,9 @@ mod position;
 pub mod state;
 mod theme;
 pub mod tray;
+
+use position::LAUNCHER_WIDTH;
+const PANEL_HEIGHT: f32 = 520.;
 
 use dotools_core::AppService;
 use dotools_protocol::{DomainError, DomainResult, ErrorCode};
@@ -258,7 +264,7 @@ pub fn run_gui(
             profile: service.custom_profile_data_dir(),
         })));
 
-        let bounds = Bounds::centered(None, size(px(720.0), px(position::MAX_HEIGHT)), cx);
+        let bounds = Bounds::centered(None, size(px(LAUNCHER_WIDTH), px(PANEL_HEIGHT)), cx);
         // AppKit must configure and place the nonactivating panel before
         // its first order-in, including interactive startup.
         let show_immediately = !start_hidden && !cfg!(target_os = "macos");
@@ -268,7 +274,8 @@ pub fn run_gui(
             focus: show_immediately,
             show: show_immediately,
             kind: WindowKind::PopUp,
-            is_movable: true,
+            is_movable: false,
+            is_resizable: false,
             ..Default::default()
         };
         let svc = service.clone();
@@ -336,6 +343,15 @@ fn handle_launcher_event(
     win: &mut gpui::Window,
     cx: &mut gpui::Context<LauncherWindow>,
 ) {
+    if event == ShellEvent::Toggle
+        && view.is_visible()
+        && view
+            .live_native_active(win)
+            .unwrap_or_else(|| win.is_window_active())
+        && view.handle_hotkey_test(cx)
+    {
+        return;
+    }
     // A native hide can precede the activation callback. Raise an inactive window.
     if event == ShellEvent::Toggle
         && view.is_visible()
@@ -803,9 +819,9 @@ mod tests {
             secondary_actions: Vec::new(),
             launch_preview: None,
             launch_manifest_digest: None,
+            shortcut_label: None,
             source_hint: None,
             badge: None,
-            pinned: false,
             stale: false,
         }
     }
@@ -831,27 +847,23 @@ mod tests {
     }
 
     #[test]
-    fn esc_follows_five_layer_dismiss_order() {
+    fn esc_dismisses_the_view_then_query_then_launcher() {
         let mut st = LauncherState::default();
         st.set_results(vec![sample_item("1", "Safari")]);
         st.ime.set_text("saf");
         st.view = LauncherView::Settings;
-        st.actions_panel_open = true;
         st.ime.replace_and_mark_text_in_utf16_range(None, "a", None);
 
         // Layer 1: cancel IME composition
         assert_eq!(st.handle_esc(), EscOutcome::Consumed);
         assert!(!st.ime.is_composing());
-        // Layer 2: close actions panel
-        assert_eq!(st.handle_esc(), EscOutcome::Consumed);
-        assert!(!st.actions_panel_open);
-        // Layer 3: return to Search root view
+        // Layer 2: return to Search root view
         assert_eq!(st.handle_esc(), EscOutcome::Consumed);
         assert_eq!(st.view, LauncherView::Search);
-        // Layer 4: clear query text
+        // Layer 3: clear query text
         assert_eq!(st.handle_esc(), EscOutcome::Consumed);
         assert!(st.ime.text().is_empty());
-        // Layer 5: hide launcher window
+        // Layer 4: hide launcher window
         assert_eq!(st.handle_esc(), EscOutcome::HideWindow);
     }
 

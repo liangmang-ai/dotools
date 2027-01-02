@@ -20,9 +20,9 @@ pub use ipc::{
     read_jsonrpc_response, transport, write_jsonrpc_request, write_jsonrpc_response,
 };
 pub use mcp_setup::{
-    McpClientInstallState, McpClientStatus, McpClientTarget, McpInstallOutcome, McpRemovalOptions,
-    detect_all_clients, install_client_config, render_snippet, resolve_dotools_binary,
-    uninstall_client_config, uninstall_client_config_with_options,
+    McpClientInstallState, McpClientStatus, McpClientTarget, McpConfigPreflight, McpInstallOutcome,
+    McpRemovalOptions, detect_all_clients, install_client_config, render_snippet,
+    resolve_dotools_binary, uninstall_client_config, uninstall_client_config_with_options,
 };
 pub use notifications::{NotificationBackend, NotificationReceipt, OsNotificationBackend};
 
@@ -153,6 +153,16 @@ pub trait PlatformActions: Send + Sync {
     fn open_url(&self, url: &str) -> DomainResult<()>;
     fn open_path(&self, path: &str) -> DomainResult<()>;
     fn launch_app(&self, app_id: &str, args: &[String]) -> DomainResult<()>;
+
+    /// Navigate to a validated launcher destination after explicit local activation.
+    fn navigate_local(&self, destination: &str, directory: bool) -> DomainResult<()> {
+        if directory {
+            self.open_path(destination)
+        } else {
+            self.open_url(destination)
+        }
+    }
+
     fn is_window_running(&self, app_or_title: &str) -> DomainResult<bool>;
 
     fn is_app_running(&self, app: &DiscoveredApp) -> DomainResult<bool> {
@@ -176,6 +186,11 @@ impl PlatformActions for OsPlatformActions {
 
     fn open_path(&self, path: &str) -> DomainResult<()> {
         open_path_native(path)
+    }
+
+    #[cfg(windows)]
+    fn navigate_local(&self, destination: &str, _: bool) -> DomainResult<()> {
+        apps::navigate_local(destination)
     }
 
     fn launch_app(&self, app_id: &str, args: &[String]) -> DomainResult<()> {

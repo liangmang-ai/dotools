@@ -16,7 +16,7 @@ fn scroll_to_end(cx: &mut VisualTestContext, panel: &'static str) {
 }
 
 #[gpui::test]
-fn keyboard_selection_and_actions_stay_visible_without_footer(cx: &mut TestAppContext) {
+fn keyboard_selection_stays_visible_without_actions_or_footer(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx);
     let apps: Vec<_> = (1..=9)
         .map(|i| DiscoveredApp {
@@ -32,17 +32,22 @@ fn keyboard_selection_and_actions_stay_visible_without_footer(cx: &mut TestAppCo
     });
     cx.simulate_input("notes");
     super::window_tests::settle_query(cx);
-    cx.simulate_keystrokes("up tab");
+    cx.simulate_keystrokes("up");
+    let viewport = cx.debug_bounds("search-scroll").unwrap();
+    let row = cx.debug_bounds("search-row-8").unwrap();
+    // Minimal scrolling aligns the bottom edges exactly. GPUI's point
+    // containment excludes that edge, even when the whole row is visible.
+    assert!(
+        row.top() >= viewport.top() && row.bottom() <= viewport.bottom(),
+        "{row:?} outside {viewport:?}"
+    );
+    cx.simulate_keystrokes("tab");
     view.read_with(cx, |view, _| assert_eq!(view.state.selected_index, 8));
     let last = cx.debug_bounds("search-row-8").unwrap();
-    let actions = cx.debug_bounds("search-actions").unwrap();
+    assert!(cx.debug_bounds("search-actions").is_none());
     assert!(cx.debug_bounds("status-bar").is_none());
-    assert!(
-        last.bottom() <= actions.top(),
-        "last {last:?} actions {actions:?}"
-    );
-    assert!(actions.bottom() <= px(480.));
-    cx.simulate_keystrokes("escape down");
+    assert_eq!(last, row);
+    cx.simulate_keystrokes("down");
     let first = cx.debug_bounds("search-row-0").unwrap();
     assert!(first.top() >= cx.debug_bounds("search-scroll").unwrap().top());
     // All nine results fit the normal search window. Restrict its viewport
@@ -430,7 +435,7 @@ async fn interrupted_reminder_shows_terminal_uncertainty_and_user_check(cx: &mut
         .unwrap();
     event.status = dotools_protocol::OccurrenceStatus::OutcomeUnknown;
     def.status = dotools_protocol::ReminderDefinitionStatus::Completed;
-    let info = super::reminder_details::descriptions(std::slice::from_ref(&def), &[event]);
+    let (info, _) = super::reminder_details::descriptions(std::slice::from_ref(&def), &[event]);
     let line = &info[&def.id];
     assert!(
         line.contains("结果未知") && line.contains("已结束") && line.contains("请确认"),
@@ -490,7 +495,7 @@ async fn reminder_list_uses_current_schedule_and_last_delivery_result(cx: &mut T
     exhausted.daily_retry = 2;
     exhausted.scheduled_for = chrono::Utc::now();
     let describe = |events: &[dotools_protocol::ReminderOccurrence]| {
-        super::reminder_details::descriptions(std::slice::from_ref(&def), events)[&def.id].clone()
+        super::reminder_details::descriptions(std::slice::from_ref(&def), events).0[&def.id].clone()
     };
     assert!(describe(&[exhausted]).contains("今天未送达"));
     let mut retry = later.clone();

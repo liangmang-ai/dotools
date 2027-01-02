@@ -501,7 +501,7 @@ mod tests {
     use std::{fs, thread};
 
     #[test]
-    fn unchanged_app_refresh_ignores_order_and_preserves_live_pins_and_aliases() {
+    fn unchanged_app_refresh_ignores_order_and_preserves_history_and_aliases() {
         let dir = tempfile::tempdir().unwrap();
         let service = AppService::open_default(dir.path(), true).unwrap();
         let app = |name: &str| DiscoveredApp {
@@ -522,7 +522,11 @@ mod tests {
         );
         let first = *changes.borrow_and_update();
         let item = service.search_local("mail", 1).unwrap().remove(0);
-        service.set_item_pinned_ui(&item, true).unwrap();
+        service
+            .storage
+            .record_history_launch(&item.id, item.kind, &item.title, None, &item.target)
+            .unwrap();
+        service.refresh_index_from_storage().unwrap();
         assert_eq!(
             service
                 .publish_apps(&[mail.clone(), notes.clone()])
@@ -530,7 +534,7 @@ mod tests {
             0
         );
         assert_eq!(*changes.borrow_and_update(), first);
-        assert!(service.search_local("mail", 1).unwrap()[0].pinned);
+        assert_eq!(service.search_local("", 1).unwrap()[0].id, item.id);
         notes.localized_name = Some("Journal".into());
         assert_eq!(
             service
@@ -558,7 +562,7 @@ mod tests {
                 .unwrap(),
             1
         );
-        assert!(service.search_local("mail", 1).unwrap()[0].pinned);
+        assert_eq!(service.search_local("", 1).unwrap()[0].id, item.id);
         notes.name = "Notebook".into();
         assert_eq!(service.publish_apps(&[notes.clone()]).unwrap(), 2);
         assert_eq!(service.publish_apps(&[]).unwrap(), 1);

@@ -15,6 +15,17 @@ fn object(properties: Value, required: &[&str]) -> Value {
 
 fn schedule() -> Value {
     let timezone = json!({"type":"string","description":"IANA timezone, UTC or Local"});
+    let recurring = |kind: &str, description: &str| {
+        object(
+            json!({
+                "kind":{"const":kind, "description":description}, "hour":{"type":"integer","minimum":0,"maximum":23},
+                "minute":{"type":"integer","minimum":0,"maximum":59}, "timezone":timezone,
+                "follow_current_timezone":{"type":"boolean","default":false,
+                    "description":"Set true to follow the system time zone. Otherwise timezone is honored. Local always follows the system."}
+            }),
+            &["kind", "hour", "minute", "timezone"],
+        )
+    };
     json!({"oneOf":[
         object(json!({
             "kind":{"const":"relative_seconds"},
@@ -24,12 +35,8 @@ fn schedule() -> Value {
             "kind":{"const":"absolute"}, "fire_at":{"type":"string","format":"date-time"},
             "timezone":timezone
         }), &["kind","fire_at","timezone"]),
-        object(json!({
-            "kind":{"const":"daily"}, "hour":{"type":"integer","minimum":0,"maximum":23},
-            "minute":{"type":"integer","minimum":0,"maximum":59}, "timezone":timezone,
-            "follow_current_timezone":{"type":"boolean","default":false,
-                "description":"Set true to follow the system time zone. Otherwise timezone is honored. Local always follows the system."}
-        }), &["kind","hour","minute","timezone"])
+        recurring("daily", "Every day, including weekends."),
+        recurring("weekdays", "Monday through Friday in the selected time zone. No holiday adjustments.")
     ]})
 }
 
@@ -126,7 +133,7 @@ pub(crate) static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     add(
         "test_plugin",
         &format!(
-            "Simulate an active plugin, draft or unsaved candidate without external effects. For raw JSON use target.target=candidate_json and pass target.manifest_json as a string. Call get_plugin_schema for all fields. Example manifest_json: {EXAMPLE_MANIFEST}"
+            "Simulate an active plugin, draft or unsaved candidate without external effects. Check result.preflight.activatable, triggers[].available, simulated, reason_codes and next_steps even when valid=true. For raw JSON use target.target=candidate_json and pass target.manifest_json as a string. Call get_plugin_schema for all fields. Example manifest_json: {EXAMPLE_MANIFEST}"
         ),
         json!({
             "target":{"oneOf":[
@@ -247,13 +254,28 @@ pub(crate) static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
 });
 
 fn invalid(path: &str, reason: &str, hint: impl Into<String>) -> DomainError {
+    let hint = hint.into();
+    // Include actionable details only for known public schema keys. Unknown
+    // field names can themselves contain user data.
+    let summary = match path {
+        "/schedule/hour"
+        | "/schedule/minute"
+        | "/schedule/fire_at"
+        | "/schedule/timezone"
+        | "/schedule/delay_seconds"
+        | "/schedule/kind" => format!(
+            "{} · {reason}. {hint}",
+            path.trim_start_matches('/').replace('/', ".")
+        ),
+        _ => "Invalid tool arguments".into(),
+    };
     DomainError::validation(
-        "Invalid tool arguments",
+        summary,
         vec![ValidationIssue::new(
             path,
             "invalid_argument",
             reason,
-            Some(hint.into()),
+            Some(hint),
         )],
     )
 }
@@ -325,7 +347,13 @@ fn validate_object(schema: &JsonObject, args: &JsonObject, prefix: &str) -> Doma
                     return Err(invalid(
                         &path,
                         "Invalid integer",
-                        format!("Use an integer between {min} and {max}."),
+                        match path.as_str() {
+                            "/schedule/hour" => "Use an integer between 0 and 23, e.g. 9.".into(),
+                            "/schedule/minute" => {
+                                "Use an integer between 0 and 59, e.g. 30.".into()
+                            }
+                            _ => format!("Use an integer between {min} and {max}."),
+                        },
                     ));
                 }
             }
