@@ -49,6 +49,9 @@ mod home_card;
 mod home_grid;
 mod icons;
 mod inline_fields;
+mod item_actions;
+mod item_icons;
+mod layout;
 mod management;
 mod mcp;
 mod navigation;
@@ -60,7 +63,9 @@ mod reminder_details;
 mod reminders;
 mod removals;
 mod search;
+mod search_list;
 mod settings;
+mod top_bar;
 use removals::Removal;
 
 pub struct LauncherWindow {
@@ -88,7 +93,7 @@ pub struct LauncherWindow {
     home_scroll: gpui::ScrollHandle,
     hovered_home: Option<usize>,
     nav_menu_open: bool,
-    item_action: home_grid::ItemAction,
+    item_action: item_actions::ItemAction,
     item_menu: Option<(gpui::Point<gpui::Pixels>, SearchItem)>,
     search_feedback: Option<(String, gpui::Task<()>)>,
     icon_cache: icons::IconMemoryCache,
@@ -780,9 +785,7 @@ impl Render for LauncherWindow {
                 self.render_removal(target, cx).into_any_element()
             } else {
                 match self.state.view {
-                    LauncherView::Search => {
-                        self.render_search_body_redesigned(cx).into_any_element()
-                    }
+                    LauncherView::Search => self.render_search_body(cx).into_any_element(),
                     LauncherView::QuickShortcutForm => {
                         self.render_quick_shortcut_body(cx).into_any_element()
                     }

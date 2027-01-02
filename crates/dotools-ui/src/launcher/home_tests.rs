@@ -1427,3 +1427,29 @@ fn action_panel_keyboard_controls_never_launch_the_app(cx: &mut TestAppContext) 
     assert!(cx.debug_bounds("item-context-menu").is_none());
     assert_eq!(storage.list_recent_history(10).unwrap().len(), 2);
 }
+
+#[gpui::test]
+fn search_actions_remain_outside_scroll_after_switching_from_home(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    seed_recent_apps(&launcher, cx, 12);
+    assert!(cx.debug_bounds("home-recent-card-0").is_some());
+    cx.simulate_input("App");
+    settle_query(cx);
+    cx.simulate_keystrokes("tab");
+    apply_requested_size(cx);
+    assert!(cx.debug_bounds("home-recent-card-0").is_none());
+    let scroll = cx.debug_bounds("search-scroll").unwrap();
+    let panel = cx.debug_bounds("search-actions").unwrap();
+    assert!(scroll.bottom() <= panel.top(), "{scroll:?} vs {panel:?}");
+    for action in ["act-pin", "act-rm-hist"] {
+        let button = cx.debug_bounds(action).unwrap();
+        assert!(
+            button.is_contained_within(&panel),
+            "{action} {button:?} vs {panel:?}"
+        );
+    }
+    cx.simulate_keystrokes("escape");
+    assert!(cx.debug_bounds("search-actions").is_none());
+    assert!(cx.debug_bounds("search-row-0").is_some());
+    assert_no_launches(cx);
+}
