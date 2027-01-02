@@ -1,4 +1,4 @@
-use super::{AppService, LauncherWindow};
+use super::{AppService, LauncherView, LauncherWindow, LifecycleTier};
 use dotools_platform::{
     DiscoveredApp, NoopPlatformSearch, OsClipboardBackend, OsNotificationBackend, PlatformActions,
 };
@@ -213,4 +213,74 @@ fn pinned_success_and_failed_activation_keep_the_window_open(cx: &mut TestAppCon
             .is_some_and(|s| s.starts_with("执行失败"))
     });
     assert!(launcher.read_with(cx, |view, _| view.is_visible()));
+}
+
+fn reopen_after_long_hide(view: &Entity<LauncherWindow>, cx: &mut VisualTestContext) {
+    view.update(cx, |v, cx| {
+        v.on_window_hidden(cx);
+        // The lifecycle uses std::time::Instant, independent of GPUI's test clock.
+        v.state
+            .on_hide(std::time::Instant::now() - Duration::from_secs(31));
+        v.tick_lifecycle(cx);
+        assert_eq!(v.state.lifecycle, LifecycleTier::LongHidden);
+        assert!(v.clipboard_items.is_empty() && v.reminders.is_empty() && v.diagnostics.is_none());
+    });
+    cx.update(|window, app| view.update(app, |v, cx| v.on_window_shown(window, cx)));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn long_hide_restores_filtered_clipboard(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    view.update(cx, |v, cx| {
+        let policy = dotools_protocol::ClipboardPolicy {
+            enabled: true,
+            min_free_disk_bytes: 0,
+            ..Default::default()
+        };
+        for text in ["alpha", "beta"] {
+            v.service
+                .storage
+                .record_text_clipboard(&policy, text, None)
+                .unwrap();
+        }
+        v.switch_view(LauncherView::Clipboard, cx);
+    });
+    cx.simulate_input("beta");
+    assert_eq!(view.read_with(cx, |v, _| v.clipboard_items.len()), 1);
+    reopen_after_long_hide(&view, cx);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.clipboard_items.len(), 1);
+        assert_eq!(v.clipboard_items[0].text_content.as_deref(), Some("beta"));
+    });
+}
+
+#[gpui::test]
+async fn long_hide_reloads_reminders(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let service = view.read_with(cx, |v, _| v.service.clone());
+    service
+        .reminders
+        .create_reminder(
+            None,
+            "Resume".into(),
+            None,
+            dotools_protocol::ScheduleSpec::RelativeSeconds { delay_seconds: 600 },
+            None,
+        )
+        .await
+        .unwrap();
+    view.update(cx, |v, cx| v.switch_view(LauncherView::Reminders, cx));
+    wait_for(&view, cx, |v| v.reminders.len() == 1);
+    reopen_after_long_hide(&view, cx);
+    wait_for(&view, cx, |v| v.reminders.len() == 1);
+}
+
+#[gpui::test]
+fn long_hide_reloads_diagnostics(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    view.update(cx, |v, cx| v.switch_view(LauncherView::Diagnostics, cx));
+    wait_for(&view, cx, |v| v.diagnostics.is_some());
+    reopen_after_long_hide(&view, cx);
+    wait_for(&view, cx, |v| v.diagnostics.is_some());
 }

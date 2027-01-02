@@ -168,14 +168,12 @@ impl LauncherWindow {
         self.state.on_show();
         let input_focus = self.search_input.read(cx).focus_handle(cx);
         window.focus(&input_focus, cx);
-        let q = self.search_input.read(cx).text().to_string();
-        self.refresh_search(&q);
         self.refresh_approvals();
         self.update_approval_badge(cx);
         self.mcp_guard = self.service.mcp_write_guard();
-        if self.state.view == LauncherView::Mcp {
-            self.refresh_mcp_state_async(cx);
-        }
+        // Long-hidden windows retain the active tab but release cached lists.
+        // Keep any draft or clipboard filter while fetching fresh data.
+        self.reload_tab_data(cx);
         cx.notify();
     }
 
@@ -679,24 +677,34 @@ impl LauncherWindow {
         self.state.view = view;
         self.state.actions_panel_open = false;
         match view {
-            LauncherView::Search => {
-                let q = self.search_input.read(cx).text().to_string();
-                self.refresh_search(&q);
-            }
-            LauncherView::Clipboard => self.refresh_clipboard(None),
-            LauncherView::Reminders => self.refresh_reminders_async(cx),
             LauncherView::Approvals => {
                 self.refresh_approvals();
                 self.update_approval_badge(cx);
             }
-            LauncherView::Mcp => self.refresh_mcp_state_async(cx),
-            LauncherView::Diagnostics => self.refresh_diagnostics_async(cx),
             LauncherView::QuickShortcutForm => {
                 self.state.status_message =
                     Some("点击下方字段并在顶部输入框填写名称、关键词与 https:// 网址".into());
             }
+            _ => self.reload_tab_data(cx),
         }
         cx.notify();
+    }
+
+    fn reload_tab_data(&mut self, cx: &mut Context<Self>) {
+        match self.state.view {
+            LauncherView::Search => {
+                let q = self.search_input.read(cx).text().to_string();
+                self.refresh_search(&q);
+            }
+            LauncherView::Clipboard => {
+                let q = self.search_input.read(cx).text().to_string();
+                self.load_clipboard_page(Some(&q), self.clipboard_offset);
+            }
+            LauncherView::Reminders => self.refresh_reminders_async(cx),
+            LauncherView::Mcp => self.refresh_mcp_state_async(cx),
+            LauncherView::Diagnostics => self.refresh_diagnostics_async(cx),
+            LauncherView::QuickShortcutForm | LauncherView::Approvals => {}
+        }
     }
 
     /// Non-blocking item activation off GPUI UI thread (fixes P1-04).
