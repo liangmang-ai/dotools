@@ -796,6 +796,7 @@ impl PluginManager {
         }
 
         let m = self.candidate(&a)?;
+        runnable_runtime(&m)?;
         let change: Change = serde_json::from_str(&a.diff_summary).map_err(|_| corrupt())?;
         let draft = if let Some((draft_id, revision)) = &change.draft {
             let (draft, previous) = self.draft(draft_id, &a.client_id, Some(*revision))?;

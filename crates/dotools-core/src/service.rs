@@ -1073,11 +1073,9 @@ impl AppService {
                         text.truncate(cut);
                         text.push('…');
                     }
-                    let entry_bytes = entry
-                        .text_content
-                        .as_ref()
-                        .map_or(0, String::len)
-                        .saturating_add(128);
+                    let entry_bytes = serde_json::to_vec(&entry)
+                        .map_or(MAX_ENTRY_PREVIEW_BYTES, |v| v.len())
+                        .saturating_add(1);
                     if !entries.is_empty()
                         && total_bytes.saturating_add(entry_bytes) > MAX_IPC_CLIPBOARD_BYTES
                     {

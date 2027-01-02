@@ -1,6 +1,11 @@
 [advisories]
 version = 2
 yanked = "warn"
+ignore = [
+    # Unmaintained (non-CVE) transitive dependency pulled by rmcp 3.17.1 and gpui 0.3.0 (via schemars).
+    # DoTools already uses jiff for IANA TZDB/DST reminders; full chrono migration is tracked for M2.
+    "RUSTSEC-2026-0543",
+]
 
 [licenses]
 version = 2
@@ -16,7 +21,6 @@ allow = [
     "Zlib",
     "NCSA",
     "Unicode-3.0",
-    "Unicode-DFS-2016",
     "MPL-2.0",
     "CC0-1.0",
     "BSL-1.0",
