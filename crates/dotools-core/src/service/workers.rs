@@ -96,17 +96,42 @@ impl AppService {
             // outcome as a host exit. Never replay that claim.
             self.reminders.recover_schedules();
         }
-        let mut tick = tokio::time::interval(Duration::from_secs(5));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Subscribe before the first query. Changes during reconciliation or
+        // between the deadline lookup and sleep remain visible to changed().
+        let mut changes = self.reminders.subscribe_changes();
         while !*shutdown.borrow() {
+            let now = chrono::Utc::now();
+            let delay = match self
+                .reconcile_reminders(now)
+                .await
+                .and_then(|_| self.storage.reminder_deadline(now))
+            {
+                Ok((overdue, next)) => {
+                    // While waiting for permission, retry overdue notifications
+                    // without spinning or delaying an earlier new deadline.
+                    let fallback = match (overdue, next) {
+                        (true, _) => Duration::from_secs(5),
+                        (false, Some(_)) => Duration::from_secs(60),
+                        (false, None) => Duration::from_secs(300),
+                    };
+                    next.map_or(fallback, |time| {
+                        (time - chrono::Utc::now())
+                            .to_std()
+                            .unwrap_or_default()
+                            .min(fallback)
+                    })
+                }
+                Err(e) => {
+                    tracing::warn!("reminder reconcile error: {e}");
+                    Duration::from_secs(5)
+                }
+            };
             tokio::select! {
                 biased;
                 _ = shutdown.changed() => break,
-                _ = tick.tick() => {
-                    if let Err(e) = self.reconcile_reminders(chrono::Utc::now()).await {
-                        tracing::warn!("reminder reconcile error: {e}");
-                    }
-                }
+                _ = changes.changed() => {}
+                // Periodic wall-clock reconciliation covers sleep and time-zone changes.
+                _ = tokio::time::sleep(delay) => {}
             }
         }
     }
@@ -117,6 +142,76 @@ mod tests {
     use super::*;
     use crate::tests::make_service;
     use dotools_protocol::{OccurrenceStatus, ScheduleSpec};
+
+    async fn count_polls(task: impl Future<Output = ()>) -> usize {
+        let mut task = std::pin::pin!(task);
+        let mut polls = 0;
+        std::future::poll_fn(|cx| {
+            polls += 1;
+            task.as_mut().poll(cx)
+        })
+        .await;
+        polls
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_tasks_only_poll_at_start_and_shutdown_for_59_seconds() {
+        let (svc, _, _) = make_service(false);
+        let (stop, rx) = watch::channel(false);
+        let clip = tokio::spawn(count_polls(svc.clone().run_clipboard(rx.clone())));
+        let reminders = tokio::spawn(count_polls(svc.run_reminders(rx)));
+        tokio::time::sleep(Duration::from_secs(59)).await;
+        let now = Instant::now();
+        stop.send(true).unwrap();
+        let polls = (clip.await.unwrap(), reminders.await.unwrap());
+        assert_eq!(polls, (2, 2), "clipboard, reminders");
+        assert_eq!(Instant::now(), now);
+    }
+
+    #[tokio::test]
+    async fn rescheduling_earlier_interrupts_the_idle_wait_and_delivers_on_time() {
+        let (svc, _, _) = make_service(false);
+        let (stop, rx) = watch::channel(false);
+        let worker = tokio::spawn(svc.clone().run_reminders(rx));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let def = svc
+            .create_reminder_ui(
+                "demo".into(),
+                ScheduleSpec::RelativeSeconds { delay_seconds: 180 },
+            )
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        let fire_at = chrono::Utc::now() + chrono::Duration::milliseconds(350);
+        svc.update_reminder_ui(
+            &def.id,
+            def.revision,
+            "demo".into(),
+            Some(ScheduleSpec::Absolute {
+                fire_at,
+                timezone: "UTC".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let events = svc.storage.list_occurrences(Some(&def.id)).unwrap();
+                if events
+                    .iter()
+                    .any(|event| event.status == OccurrenceStatus::Submitted)
+                {
+                    assert!(chrono::Utc::now() >= fire_at);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("earlier deadline ignored");
+        stop.send(true).unwrap();
+        worker.await.unwrap();
+    }
 
     #[tokio::test(start_paused = true)]
     async fn permission_backend_panic_does_not_stop_reminders() {

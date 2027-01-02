@@ -36,6 +36,7 @@ pub struct ReminderService {
     storage: Storage,
     notifier: Arc<dyn NotificationBackend>,
     last_zone: Mutex<Option<TimeZone>>,
+    changes: tokio::sync::watch::Sender<()>,
 }
 
 impl ReminderService {
@@ -46,6 +47,7 @@ impl ReminderService {
             storage,
             notifier,
             last_zone: Mutex::new(None),
+            changes: tokio::sync::watch::channel(()).0,
         };
         service.recover_schedules();
         if let Err(error) = service.retime_daily_schedules(Utc::now(), None) {
@@ -60,6 +62,10 @@ impl ReminderService {
         }) {
             tracing::warn!("reminder recovery failed: {error}");
         }
+    }
+
+    pub(crate) fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.changes.subscribe()
     }
 
     /// Reads the operating system's current notification permission.
@@ -190,6 +196,7 @@ impl ReminderService {
 
         // Only prompt after a validated, new reminder is durably stored.
         // The permission dialog must not keep a creation request open.
+        self.changes.send_replace(());
         self.notifier.prepare_reminder(perm);
         Ok((def, Some(occ), perm))
     }
@@ -298,6 +305,7 @@ impl ReminderService {
                 }))
             },
         )?;
+        self.changes.send_replace(());
         self.notifier.prepare_reminder(perm);
         Ok((updated, occ, perm))
     }
@@ -305,7 +313,18 @@ impl ReminderService {
     /// Cancels the displayed revision and its pending deliveries. A stale edit fails.
     pub fn delete_reminder(&self, reminder_id: &str, expected_revision: u64) -> DomainResult<()> {
         self.storage
-            .cancel_reminder_cas(reminder_id, expected_revision)
+            .cancel_reminder_cas(reminder_id, expected_revision)?;
+        self.changes.send_replace(());
+        Ok(())
+    }
+
+    pub(crate) fn delete_reminder_as(
+        &self,
+        change: dotools_storage::reminders::ReminderMutation<'_>,
+    ) -> DomainResult<()> {
+        self.storage.cancel_reminder_as(change)?;
+        self.changes.send_replace(());
+        Ok(())
     }
 
     /// Returns definitions, all recorded attempts and the current notification permission.

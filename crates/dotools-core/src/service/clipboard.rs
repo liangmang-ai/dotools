@@ -146,7 +146,11 @@ impl AppService {
             "set_clipboard_policy",
             &serde_json::json!({ "enabled": policy.enabled, "paused": policy.paused }),
         )?;
+        let was_active = state.active();
         state.update(policy, self.clipboard.as_ref());
+        if state.active() != was_active {
+            self.clipboard_changes.send_replace(());
+        }
         if let Err(err) = self.storage.prune_expired_clipboard(&state.policy) {
             tracing::warn!("clipboard retention sweep on policy change failed: {err}");
         }
@@ -165,29 +169,30 @@ impl AppService {
         self: Arc<Self>,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) {
-        use tokio::time::{Duration, Instant, MissedTickBehavior, interval, interval_at};
+        use tokio::time::{Duration, Instant, MissedTickBehavior, interval_at, sleep_until};
 
         let period = Duration::from_secs(300);
         let mut prune = interval_at(Instant::now() + period, period);
         // AppKit checks changeCount without reading pasteboard contents.
-        let mut poll = interval(Duration::from_millis(if cfg!(target_os = "macos") {
-            300
-        } else {
-            1500
-        }));
+        let poll_period = Duration::from_millis(if cfg!(target_os = "macos") { 300 } else { 1500 });
+        let mut changes = self.clipboard_changes.subscribe();
+        let mut next_poll = Instant::now();
         prune.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
         while !*shutdown.borrow() {
+            let active = self.capture().is_ok_and(|state| state.active());
             let sweep = tokio::select! {
                 biased;
                 _ = shutdown.changed() => break,
+                _ = changes.changed() => {
+                    // Enabling capture already established a consent baseline.
+                    // Check for a new copy immediately when capture resumes.
+                    next_poll = Instant::now();
+                    continue;
+                }
                 _ = prune.tick() => true,
-                _ = poll.tick() => false,
+                _ = sleep_until(next_poll), if active => false,
             };
             let svc = self.clone();
-            if !sweep && svc.capture().is_ok_and(|state| !state.active()) {
-                continue;
-            }
             let result = tokio::task::spawn_blocking(move || {
                 if sweep {
                     svc.prune_expired_clipboard_now().map(|_| ())
@@ -201,6 +206,9 @@ impl AppService {
                 Ok(Err(err)) => tracing::warn!("clipboard monitor failed: {err}"),
                 // Let the supervisor report the interruption and apply backoff.
                 Err(_) => return,
+            }
+            if !sweep {
+                next_poll = Instant::now() + poll_period;
             }
         }
     }
