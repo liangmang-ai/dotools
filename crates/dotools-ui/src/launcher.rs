@@ -1317,25 +1317,35 @@ impl LauncherWindow {
                                 .flex()
                                 .flex_col()
                                 .flex_1()
-                                .min_w_0()
+                                .min_w(px(0.))
+                                .overflow_hidden()
                                 .gap(px(2.0))
                                 .child(
-                                    div().truncate().text_sm().text_color(rgb(0xf9fafb)).child(
-                                        format!("{title_prefix}{}", single_line(&item.title)),
-                                    ),
+                                    div()
+                                        .text_sm()
+                                        .truncate()
+                                        .text_color(rgb(if item.stale {
+                                            0x9ca3af
+                                        } else {
+                                            0xf9fafb
+                                        }))
+                                        .child(format!(
+                                            "{title_prefix}{}",
+                                            single_line(&item.title)
+                                        )),
                                 )
                                 .child(
-                                    div().truncate().text_xs().text_color(rgb(0x9ca3af)).child(
-                                        item.subtitle
-                                            .as_deref()
-                                            .map(single_line)
-                                            .unwrap_or_default(),
-                                    ),
+                                    div()
+                                        .text_xs()
+                                        .truncate()
+                                        .text_color(rgb(0x9ca3af))
+                                        .child(single_line(&search_subtitle(item))),
                                 ),
                         )
                         .child(
                             div()
                                 .flex()
+                                .flex_shrink_0()
                                 .items_center()
                                 .flex_shrink_0()
                                 .gap(px(6.0))
@@ -1346,7 +1356,11 @@ impl LauncherWindow {
                                         .rounded(px(4.0))
                                         .bg(rgb(0x1f2937))
                                         .text_xs()
-                                        .text_color(rgb(0x93c5fd))
+                                        .text_color(rgb(if item.stale {
+                                            0x9ca3af
+                                        } else {
+                                            0x93c5fd
+                                        }))
                                         .child(badge),
                                 )
                                 .child(
@@ -2620,6 +2634,42 @@ impl Render for LauncherWindow {
 
 fn single_line(text: &str) -> String {
     text.replace(['\r', '\n'], " ")
+}
+
+fn search_subtitle(item: &SearchItem) -> String {
+    let subtitle = item
+        .subtitle
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            let path = item.source_hint.as_deref().unwrap_or_default();
+            if path.chars().count() <= 44 {
+                return path.to_owned();
+            }
+            // A long file name is already shown on the first line. Preserve
+            // space for the parent folder that distinguishes identical names.
+            let path = path
+                .strip_suffix(&item.title)
+                .filter(|p| p.ends_with(['/', '\\']))
+                .unwrap_or(path);
+            let len = path.chars().count();
+            if len <= 44 {
+                return path.to_owned();
+            }
+            let head = path.chars().take(12).collect::<String>();
+            let tail = path.chars().skip(len - 31).collect::<String>();
+            format!("{head}…{tail}")
+        });
+    if item.stale {
+        if subtitle.is_empty() {
+            "已失效".into()
+        } else {
+            format!("已失效 · {subtitle}")
+        }
+    } else {
+        subtitle
+    }
 }
 
 fn kind_badge(kind: ItemKind) -> &'static str {
