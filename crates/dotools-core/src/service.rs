@@ -5,8 +5,8 @@ use dotools_platform::{
     ClipboardBackend, DiscoveredApp, ForegroundWindowIdentity, McpClientStatus, McpClientTarget,
     McpInstallOutcome, NoopPlatformSearch, NotificationBackend, OsClipboardBackend,
     OsNotificationBackend, OsPlatformActions, PasteOutcome, PlatformActions, PlatformSearch,
-    detect_all_clients, discover_installed_apps, install_client_config, resolve_dotools_binary,
-    uninstall_client_config,
+    default_data_dir, detect_all_clients, discover_installed_apps, install_client_config,
+    resolve_dotools_binary, uninstall_client_config,
 };
 use dotools_plugin::{
     ApprovalPreview, MutationContext, PlatformActionSink, PluginManager, TriggerBindings,
@@ -40,6 +40,41 @@ pub struct McpWriteGuardStatus {
     pub enforced_by_env: bool,
 }
 
+/// Individual privacy grant fields toggleable atomically from the native host UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientGrantField {
+    HistoryRead,
+    ClipboardRead,
+    ClipboardWrite,
+    RemindersBodyRead,
+    RemindersWrite,
+    SearchFiles,
+}
+
+impl ClientGrantField {
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::HistoryRead => "最近历史/置顶读取",
+            Self::ClipboardRead => "剪贴板读取",
+            Self::ClipboardWrite => "剪贴板写入",
+            Self::RemindersBodyRead => "全部提醒正文读取",
+            Self::RemindersWrite => "提醒写入/通知",
+            Self::SearchFiles => "文件搜索",
+        }
+    }
+
+    pub fn set(self, grants: &mut ClientPrivacyGrants, enabled: bool) {
+        match self {
+            Self::HistoryRead => grants.allow_history_read = enabled,
+            Self::ClipboardRead => grants.allow_clipboard_read = enabled,
+            Self::ClipboardWrite => grants.allow_clipboard_write = enabled,
+            Self::RemindersBodyRead => grants.allow_reminders_body_read = enabled,
+            Self::RemindersWrite => grants.allow_reminders_write = enabled,
+            Self::SearchFiles => grants.allow_search_files = enabled,
+        }
+    }
+}
+
 fn mcp_read_only_enforced_by_env() -> bool {
     let ro = std::env::var("DOTOOLS_MCP_READ_ONLY")
         .ok()
@@ -50,22 +85,39 @@ fn mcp_read_only_enforced_by_env() -> bool {
     ro || deny_writes
 }
 
-fn is_mutating_ipc_command(cmd: &IpcCommand) -> bool {
-    matches!(
-        cmd,
+/// Exhaustive IPC command read-only classification shared between the IPC server (`ipc.rs`)
+/// and the authoritative command dispatcher (`service.rs`). No wildcard arm is permitted so
+/// any new `IpcCommand` variant must explicitly be classified at compile time.
+pub(crate) fn is_read_only_ipc_command(cmd: &IpcCommand) -> bool {
+    match cmd {
+        IpcCommand::Ping
+        | IpcCommand::GetPluginSchema
+        | IpcCommand::GetPlugin { .. }
+        | IpcCommand::ListPlugins { .. }
+        | IpcCommand::TestPlugin { .. }
+        | IpcCommand::GetPluginLogs { .. }
+        | IpcCommand::GetOperation { .. }
+        | IpcCommand::ListPendingOperations
+        | IpcCommand::ListReminders { .. }
+        | IpcCommand::SearchItems { .. }
+        | IpcCommand::ListRecentHistory { .. }
+        | IpcCommand::ListPinnedItems
+        | IpcCommand::ClipboardRead { .. }
+        | IpcCommand::GetDiagnostics => true,
         IpcCommand::CreatePlugin { .. }
-            | IpcCommand::UpdatePlugin { .. }
-            | IpcCommand::CommitDraft { .. }
-            | IpcCommand::TogglePlugin { .. }
-            | IpcCommand::DeletePlugin { .. }
-            | IpcCommand::RestorePlugin { .. }
-            | IpcCommand::RunPlugin { .. }
-            | IpcCommand::CreateReminder { .. }
-            | IpcCommand::UpdateReminder { .. }
-            | IpcCommand::DeleteReminder { .. }
-            | IpcCommand::SendNotification { .. }
-            | IpcCommand::ClipboardWrite { .. }
-    )
+        | IpcCommand::UpdatePlugin { .. }
+        | IpcCommand::CommitDraft { .. }
+        | IpcCommand::TogglePlugin { .. }
+        | IpcCommand::DeletePlugin { .. }
+        | IpcCommand::RestorePlugin { .. }
+        | IpcCommand::RunPlugin { .. }
+        | IpcCommand::CancelOperation { .. }
+        | IpcCommand::CreateReminder { .. }
+        | IpcCommand::UpdateReminder { .. }
+        | IpcCommand::DeleteReminder { .. }
+        | IpcCommand::SendNotification { .. }
+        | IpcCommand::ClipboardWrite { .. } => false,
+    }
 }
 
 /// Single authoritative DoTools host service (PRD §11.1 & §13.1).
@@ -140,11 +192,18 @@ impl AppService {
 
         let search_index = Arc::new(RwLock::new(SearchIndex::new(IndexConfig::default())));
 
-        let persisted_read_only = storage
-            .get_host_setting(HOST_SETTING_MCP_READ_ONLY)
-            .ok()
-            .flatten()
-            .is_some_and(|v| v == "true");
+        // Fail closed on storage errors or malformed persisted read-only setting values.
+        let persisted_read_only = match storage.get_host_setting(HOST_SETTING_MCP_READ_ONLY)? {
+            None => false,
+            Some(ref v) if v == "false" => false,
+            Some(ref v) if v == "true" => true,
+            Some(other) => {
+                return Err(DomainError::new(
+                    ErrorCode::StorageError,
+                    format!("corrupt host setting `{HOST_SETTING_MCP_READ_ONLY}`: {other:?}"),
+                ));
+            }
+        };
 
         let svc = Arc::new(Self {
             storage,
@@ -502,22 +561,43 @@ impl AppService {
 
     pub fn set_client_grants_ui(&self, grants: &ClientPrivacyGrants) -> DomainResult<()> {
         self.storage.save_client_grants(grants)?;
-        let _ = self.storage.append_audit_log(
+        self.storage.append_audit_log(
             "host_ui",
             "set_client_grants",
             Some(&grants.client_id),
             &serde_json::to_value(grants).unwrap_or_default(),
-        );
+        )?;
         Ok(())
+    }
+
+    /// Atomically updates a single privacy grant field for a registered MCP client and records
+    /// the audit entry in the same SQLite transaction (immune to stale full-record overwrites).
+    pub fn update_client_grant_field_ui(
+        &self,
+        client_id: &str,
+        field: ClientGrantField,
+        enabled: bool,
+    ) -> DomainResult<ClientPrivacyGrants> {
+        self.storage.mutate_client_grants_with_audit(
+            client_id,
+            "host_ui",
+            "update_client_grant_field",
+            |grants| field.set(grants, enabled),
+        )
     }
 
     pub fn list_mcp_client_grants_ui(&self) -> DomainResult<Vec<ClientPrivacyGrants>> {
         self.storage.list_all_client_grants()
     }
 
+    fn custom_profile_data_dir(&self) -> Option<&Path> {
+        let root = self.storage.paths().root.as_path();
+        (root != default_data_dir().as_path()).then_some(root)
+    }
+
     pub fn detect_mcp_clients_ui(&self) -> DomainResult<Vec<McpClientStatus>> {
         let bin = resolve_dotools_binary()?;
-        Ok(detect_all_clients(&bin))
+        Ok(detect_all_clients(&bin, self.custom_profile_data_dir()))
     }
 
     pub fn install_mcp_client_ui(
@@ -525,8 +605,8 @@ impl AppService {
         target: McpClientTarget,
     ) -> DomainResult<McpInstallOutcome> {
         let bin = resolve_dotools_binary()?;
-        let outcome = install_client_config(target, &bin, false)?;
-        let _ = self.storage.append_audit_log(
+        let outcome = install_client_config(target, &bin, self.custom_profile_data_dir(), false)?;
+        self.storage.append_audit_log(
             "host_ui",
             "mcp_client_install",
             Some(target.id()),
@@ -534,7 +614,7 @@ impl AppService {
                 "config_path": outcome.config_path,
                 "changed": outcome.changed,
             }),
-        );
+        )?;
         Ok(outcome)
     }
 
@@ -543,8 +623,8 @@ impl AppService {
         target: McpClientTarget,
     ) -> DomainResult<McpInstallOutcome> {
         let bin = resolve_dotools_binary()?;
-        let outcome = uninstall_client_config(target, &bin, false)?;
-        let _ = self.storage.append_audit_log(
+        let outcome = uninstall_client_config(target, &bin, self.custom_profile_data_dir(), false)?;
+        self.storage.append_audit_log(
             "host_ui",
             "mcp_client_uninstall",
             Some(target.id()),
@@ -552,7 +632,7 @@ impl AppService {
                 "config_path": outcome.config_path,
                 "changed": outcome.changed,
             }),
-        );
+        )?;
         Ok(outcome)
     }
 
@@ -569,18 +649,19 @@ impl AppService {
         }
     }
 
+    pub fn persisted_mcp_read_only(&self) -> bool {
+        self.mcp_read_only.load(Ordering::Relaxed)
+    }
+
     pub fn set_mcp_read_only_ui(&self, read_only: bool) -> DomainResult<McpWriteGuardStatus> {
-        self.storage.set_host_setting(
+        self.storage.set_host_setting_with_audit(
             HOST_SETTING_MCP_READ_ONLY,
             if read_only { "true" } else { "false" },
-        )?;
-        self.mcp_read_only.store(read_only, Ordering::Relaxed);
-        let _ = self.storage.append_audit_log(
             "host_ui",
             "set_mcp_read_only",
-            None,
             &serde_json::json!({ "read_only": read_only }),
-        );
+        )?;
+        self.mcp_read_only.store(read_only, Ordering::Relaxed);
         Ok(self.mcp_write_guard())
     }
 
@@ -777,7 +858,7 @@ impl AppService {
         let grants = self
             .storage
             .get_or_create_client_grants(authenticated_client_id)?;
-        if is_mutating_ipc_command(&command) && self.mcp_write_guard().read_only {
+        if !is_read_only_ipc_command(&command) && self.mcp_write_guard().read_only {
             return Err(DomainError::new(
                 ErrorCode::PermissionDenied,
                 "MCP writes are paused by host global read-only mode",

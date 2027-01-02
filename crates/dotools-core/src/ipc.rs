@@ -1,6 +1,6 @@
 //! JSON-RPC over a platform-verified local stream. A connection owns its
 //! authenticated identity. Never accept a client ID or grants from a command.
-use crate::service::{AppService, HOST_VERSION};
+use crate::service::{AppService, HOST_VERSION, is_read_only_ipc_command};
 use dotools_platform::{
     VerifiedPeerIdentity, read_jsonrpc_request, transport::LocalIpcListener, write_jsonrpc_response,
 };
@@ -208,23 +208,7 @@ impl Host {
             ));
         }
         let deadline = Instant::now() + Duration::from_millis(ms);
-        let read_only = matches!(
-            command,
-            IpcCommand::Ping
-                | IpcCommand::GetPluginSchema
-                | IpcCommand::GetPlugin { .. }
-                | IpcCommand::ListPlugins { .. }
-                | IpcCommand::TestPlugin { .. }
-                | IpcCommand::GetPluginLogs { .. }
-                | IpcCommand::GetOperation { .. }
-                | IpcCommand::ListPendingOperations
-                | IpcCommand::ListReminders { .. }
-                | IpcCommand::SearchItems { .. }
-                | IpcCommand::ListRecentHistory { .. }
-                | IpcCommand::ListPinnedItems
-                | IpcCommand::ClipboardRead { .. }
-                | IpcCommand::GetDiagnostics
-        );
+        let read_only = is_read_only_ipc_command(&command);
         // Dropping dispatch mid-mutation could strand a Running operation or a
         // half-rescheduled reminder. Keep its slot until it finalizes, even if
         // the client times out or disconnects. Never replay a timed-out write.

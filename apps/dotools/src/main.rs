@@ -174,6 +174,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            let custom_data_dir = (data_dir != default_data_dir()).then_some(data_dir.as_path());
             match mcp_action {
                 McpAction::Install {
                     target,
@@ -181,9 +182,9 @@ fn main() -> ExitCode {
                     uninstall,
                 } => {
                     let res = if uninstall {
-                        uninstall_client_config(target.into(), &binary, dry_run)
+                        uninstall_client_config(target.into(), &binary, custom_data_dir, dry_run)
                     } else {
-                        install_client_config(target.into(), &binary, dry_run)
+                        install_client_config(target.into(), &binary, custom_data_dir, dry_run)
                     };
                     match res {
                         Ok(outcome) => {
@@ -200,7 +201,7 @@ fn main() -> ExitCode {
                     }
                 }
                 McpAction::Status => {
-                    let statuses = detect_all_clients(&binary);
+                    let statuses = detect_all_clients(&binary, custom_data_dir);
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&statuses).unwrap_or_default()
@@ -208,7 +209,10 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 McpAction::Snippet { target } => {
-                    println!("{}", render_snippet(target.into(), &binary));
+                    println!(
+                        "{}",
+                        render_snippet(target.into(), &binary, custom_data_dir)
+                    );
                     ExitCode::SUCCESS
                 }
             }

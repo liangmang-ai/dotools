@@ -1,7 +1,8 @@
 use crate::input::{InputChanged, SearchInputView};
 use crate::state::{EscOutcome, LauncherState, LauncherView, LifecycleTier};
 use dotools_core::{
-    AppService, McpClientInstallState, McpClientStatus, McpClientTarget, McpWriteGuardStatus,
+    AppService, ClientGrantField, McpClientInstallState, McpClientStatus, McpClientTarget,
+    McpWriteGuardStatus,
 };
 use dotools_protocol::{
     ApprovalRecord, ClientPrivacyGrants, ClipboardEntry, DiagnosticReport, ItemKind,
@@ -12,6 +13,7 @@ use gpui::{
     KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window,
     div, px, rgb,
 };
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::runtime::Handle as TokioHandle;
@@ -39,6 +41,8 @@ pub struct LauncherWindow {
     mcp_clients: Vec<McpClientStatus>,
     mcp_grants: Vec<ClientPrivacyGrants>,
     mcp_guard: McpWriteGuardStatus,
+    mcp_state_epoch: u64,
+    mcp_busy_targets: HashSet<McpClientTarget>,
     diagnostics: Option<DiagnosticReport>,
 }
 
@@ -79,6 +83,8 @@ impl LauncherWindow {
             mcp_clients: Vec::new(),
             mcp_grants: Vec::new(),
             mcp_guard,
+            mcp_state_epoch: 0,
+            mcp_busy_targets: HashSet::new(),
             diagnostics: None,
         };
         this.refresh_search("");
@@ -270,7 +276,10 @@ impl LauncherWindow {
     }
 
     /// Non-blocking MCP client detection + per-client privacy grants refresh.
+    /// Uses a monotonic epoch so stale refreshes can never overwrite newer UI mutations.
     fn refresh_mcp_state_async(&mut self, cx: &mut Context<Self>) {
+        self.mcp_state_epoch = self.mcp_state_epoch.wrapping_add(1);
+        let req_epoch = self.mcp_state_epoch;
         self.mcp_guard = self.service.mcp_write_guard();
         let svc = self.service.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -283,6 +292,9 @@ impl LauncherWindow {
         cx.spawn(async move |this, cx| {
             if let Ok((clients, grants, guard)) = rx.await {
                 let _ = this.update(cx, |this, cx| {
+                    if this.mcp_state_epoch != req_epoch {
+                        return;
+                    }
                     this.mcp_guard = guard;
                     match clients {
                         Ok(list) => this.mcp_clients = list,
@@ -316,24 +328,46 @@ impl LauncherWindow {
             return;
         }
         let next = !current.read_only;
-        match self.service.set_mcp_read_only_ui(next) {
-            Ok(guard) => {
-                self.mcp_guard = guard;
-                self.state.status_message = Some(if guard.read_only {
-                    "已开启 MCP 全局只读保护：暂停所有 AI 写入/执行工具，仅允许只读查询与试运行"
-                        .into()
-                } else {
-                    "已恢复 MCP 写入通道（高危操作仍需在原生审批中心逐一确认）".into()
+        self.mcp_state_epoch = self.mcp_state_epoch.wrapping_add(1);
+        let req_epoch = self.mcp_state_epoch;
+        let svc = self.service.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.tokio.spawn_blocking(move || {
+            let res = svc.set_mcp_read_only_ui(next);
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    if this.mcp_state_epoch != req_epoch {
+                        return;
+                    }
+                    match result {
+                        Ok(guard) => {
+                            this.mcp_guard = guard;
+                            this.state.status_message = Some(if guard.read_only {
+                                "已开启 MCP 全局只读保护：暂停所有 AI 写入/执行工具，仅允许只读查询与试运行"
+                                    .into()
+                            } else {
+                                "已恢复 MCP 写入通道（高危操作仍需在原生审批中心逐一确认）".into()
+                            });
+                        }
+                        Err(e) => {
+                            this.state.status_message =
+                                Some(format!("切换 MCP 只读保护失败: {}", e.message));
+                        }
+                    }
+                    cx.notify();
                 });
             }
-            Err(e) => {
-                self.state.status_message = Some(format!("切换 MCP 只读保护失败: {}", e.message));
-            }
-        }
-        cx.notify();
+        })
+        .detach();
     }
 
     fn install_mcp_client(&mut self, target: McpClientTarget, cx: &mut Context<Self>) {
+        if !self.mcp_busy_targets.insert(target) {
+            return;
+        }
         let svc = self.service.clone();
         self.state.status_message =
             Some(format!("正在为 {} 写入 MCP 配置…", target.display_name()));
@@ -347,6 +381,7 @@ impl LauncherWindow {
         cx.spawn(async move |this, cx| {
             if let Ok(result) = rx.await {
                 let _ = this.update(cx, |this, cx| {
+                    this.mcp_busy_targets.remove(&target);
                     match result {
                         Ok(out) => {
                             let backup_note = out
@@ -377,6 +412,9 @@ impl LauncherWindow {
     }
 
     fn uninstall_mcp_client(&mut self, target: McpClientTarget, cx: &mut Context<Self>) {
+        if !self.mcp_busy_targets.insert(target) {
+            return;
+        }
         let svc = self.service.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio.spawn_blocking(move || {
@@ -386,6 +424,7 @@ impl LauncherWindow {
         cx.spawn(async move |this, cx| {
             if let Ok(result) = rx.await {
                 let _ = this.update(cx, |this, cx| {
+                    this.mcp_busy_targets.remove(&target);
                     match result {
                         Ok(out) => {
                             this.state.status_message = Some(if out.changed {
@@ -411,77 +450,75 @@ impl LauncherWindow {
     }
 
     fn copy_mcp_snippet(&mut self, display_name: String, snippet: String, cx: &mut Context<Self>) {
-        match self.service.copy_text_to_clipboard_ui(&snippet) {
-            Ok(()) => {
-                self.state.status_message = Some(format!("已复制 {display_name} 的 MCP 配置片段"));
+        let svc = self.service.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.tokio.spawn_blocking(move || {
+            let res = svc.copy_text_to_clipboard_ui(&snippet);
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(()) => {
+                            this.state.status_message =
+                                Some(format!("已复制 {display_name} 的 MCP 配置片段"));
+                        }
+                        Err(e) => {
+                            this.state.status_message =
+                                Some(format!("复制配置失败: {}", e.message));
+                        }
+                    }
+                    cx.notify();
+                });
             }
-            Err(e) => {
-                self.state.status_message = Some(format!("复制配置失败: {}", e.message));
-            }
-        }
-        cx.notify();
+        })
+        .detach();
     }
 
     fn update_client_grant(
         &mut self,
         client_id: String,
-        field: &'static str,
+        field: ClientGrantField,
+        next_enabled: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(mut grants) = self
-            .mcp_grants
-            .iter()
-            .find(|g| g.client_id == client_id)
-            .cloned()
-        else {
-            return;
-        };
-        let (label, enabled) = match field {
-            "history" => {
-                grants.allow_history_read = !grants.allow_history_read;
-                ("最近历史/置顶读取", grants.allow_history_read)
+        self.mcp_state_epoch = self.mcp_state_epoch.wrapping_add(1);
+        let svc = self.service.clone();
+        let cid_for_worker = client_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.tokio.spawn_blocking(move || {
+            let res = svc.update_client_grant_field_ui(&cid_for_worker, field, next_enabled);
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(updated) => {
+                            if let Some(slot) = this
+                                .mcp_grants
+                                .iter_mut()
+                                .find(|g| g.client_id == client_id)
+                            {
+                                *slot = updated;
+                            }
+                            this.state.status_message = Some(format!(
+                                "已{} `{client_id}` 的{}权限",
+                                if next_enabled { "开启" } else { "关闭" },
+                                field.display_label()
+                            ));
+                        }
+                        Err(e) => {
+                            this.state.status_message =
+                                Some(format!("保存客户端权限失败: {}", e.message));
+                        }
+                    }
+                    cx.notify();
+                });
             }
-            "clipboard_read" => {
-                grants.allow_clipboard_read = !grants.allow_clipboard_read;
-                ("剪贴板读取", grants.allow_clipboard_read)
-            }
-            "clipboard_write" => {
-                grants.allow_clipboard_write = !grants.allow_clipboard_write;
-                ("剪贴板写入", grants.allow_clipboard_write)
-            }
-            "reminders_body" => {
-                grants.allow_reminders_body_read = !grants.allow_reminders_body_read;
-                ("全部提醒正文读取", grants.allow_reminders_body_read)
-            }
-            "reminders_write" => {
-                grants.allow_reminders_write = !grants.allow_reminders_write;
-                ("提醒写入/通知", grants.allow_reminders_write)
-            }
-            "search_files" => {
-                grants.allow_search_files = !grants.allow_search_files;
-                ("文件搜索", grants.allow_search_files)
-            }
-            _ => return,
-        };
-        match self.service.set_client_grants_ui(&grants) {
-            Ok(()) => {
-                if let Some(slot) = self
-                    .mcp_grants
-                    .iter_mut()
-                    .find(|g| g.client_id == client_id)
-                {
-                    *slot = grants;
-                }
-                self.state.status_message = Some(format!(
-                    "已{} `{client_id}` 的{label}权限",
-                    if enabled { "开启" } else { "关闭" }
-                ));
-            }
-            Err(e) => {
-                self.state.status_message = Some(format!("保存客户端权限失败: {}", e.message));
-            }
-        }
-        cx.notify();
+        })
+        .detach();
     }
 
     pub fn switch_view(&mut self, view: LauncherView, cx: &mut Context<Self>) {
@@ -1671,13 +1708,32 @@ impl LauncherWindow {
         }
 
         // 3. Per-client privacy grants management
-        container = container.child(
-            div()
-                .mt(px(4.0))
-                .text_xs()
-                .text_color(rgb(0x93c5fd))
-                .child("已接入客户端隐私权限（默认最小披露，点击标签即时切换并落盘审计）"),
-        );
+        container =
+            container.child(
+                div()
+                    .mt(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_xs().text_color(rgb(0x93c5fd)).child(
+                        "已接入客户端隐私权限（默认最小披露，点击标签按字段原子切换并审计）",
+                    ))
+                    .child(
+                        div()
+                            .id("mcp-refresh")
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .bg(rgb(0x272d38))
+                            .text_xs()
+                            .text_color(rgb(0xd1d5db))
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.refresh_mcp_state_async(cx);
+                            }))
+                            .child("刷新"),
+                    ),
+            );
 
         if self.mcp_grants.is_empty() {
             container = container.child(
@@ -1688,25 +1744,46 @@ impl LauncherWindow {
                     .bg(rgb(0x1c2028))
                     .text_xs()
                     .text_color(rgb(0x6b7280))
-                    .child("尚无已连接的 MCP 客户端记录。点击上方「一键接入」并在 AI 助手发起一次请求后，将自动出现在此处。"),
+                    .child("尚无已连接的 MCP 客户端记录。点击上方「一键接入」并在 AI 助手发起一次请求后，点击右侧「刷新」即可查看与授权。"),
             );
         } else {
             for (idx, grant) in self.mcp_grants.iter().enumerate() {
-                let pills: [(&'static str, &'static str, bool); 6] = [
-                    ("history", "历史", grant.allow_history_read),
-                    ("clipboard_read", "剪贴板读", grant.allow_clipboard_read),
-                    ("clipboard_write", "剪贴板写", grant.allow_clipboard_write),
+                let pills: [(ClientGrantField, &'static str, bool); 6] = [
                     (
-                        "reminders_body",
+                        ClientGrantField::HistoryRead,
+                        "历史",
+                        grant.allow_history_read,
+                    ),
+                    (
+                        ClientGrantField::ClipboardRead,
+                        "剪贴板读",
+                        grant.allow_clipboard_read,
+                    ),
+                    (
+                        ClientGrantField::ClipboardWrite,
+                        "剪贴板写",
+                        grant.allow_clipboard_write,
+                    ),
+                    (
+                        ClientGrantField::RemindersBodyRead,
                         "提醒正文",
                         grant.allow_reminders_body_read,
                     ),
-                    ("reminders_write", "提醒写", grant.allow_reminders_write),
-                    ("search_files", "搜文件", grant.allow_search_files),
+                    (
+                        ClientGrantField::RemindersWrite,
+                        "提醒写",
+                        grant.allow_reminders_write,
+                    ),
+                    (
+                        ClientGrantField::SearchFiles,
+                        "搜文件",
+                        grant.allow_search_files,
+                    ),
                 ];
                 let mut pill_row = div().flex().flex_wrap().gap(px(5.0));
                 for (p_idx, (field, label, on)) in pills.into_iter().enumerate() {
                     let cid = grant.client_id.clone();
+                    let next_on = !on;
                     pill_row = pill_row.child(
                         div()
                             .id(("mcp-grant", idx * 10 + p_idx))
@@ -1718,7 +1795,7 @@ impl LauncherWindow {
                             .text_xs()
                             .text_color(if on { rgb(0x86efac) } else { rgb(0x9ca3af) })
                             .on_click(cx.listener(move |this, _, _window, cx| {
-                                this.update_client_grant(cid.clone(), field, cx);
+                                this.update_client_grant(cid.clone(), field, next_on, cx);
                             }))
                             .child(format!("{} {}", if on { "✓" } else { "○" }, label)),
                     );
