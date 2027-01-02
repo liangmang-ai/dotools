@@ -38,6 +38,8 @@ const HOTKEY_NOTIFICATION_TAG: &str = "hotkey-conflict";
 #[cfg(all(test, debug_assertions))]
 mod home_tests;
 #[cfg(all(test, debug_assertions))]
+mod keyboard_tests;
+#[cfg(all(test, debug_assertions))]
 mod list_tests;
 #[cfg(all(test, debug_assertions))]
 mod settings_tests;
@@ -51,6 +53,7 @@ mod icons;
 mod inline_fields;
 mod item_actions;
 mod item_icons;
+mod keyboard;
 mod layout;
 mod management;
 mod mcp;
@@ -81,6 +84,8 @@ pub struct LauncherWindow {
     search_input: Entity<SearchInputView>,
     _input_sub: Subscription,
     page_focus: FocusHandle,
+    button_focus: Option<gpui::WeakFocusHandle>,
+    shortcut_focus: keyboard::ButtonRows,
     inline_fields: Vec<inline_fields::Field>,
     _activation_sub: Subscription,
     native_blur: blur::NativeBlur,
@@ -98,7 +103,7 @@ pub struct LauncherWindow {
     nav_menu_open: bool,
     item_action: item_actions::ItemAction,
     item_menu: Option<gpui::Point<gpui::Pixels>>,
-    search_feedback: Option<(String, gpui::Task<()>)>,
+    search_success: Option<(String, gpui::Task<()>)>,
     icon_cache: icons::IconMemoryCache,
     #[cfg(target_os = "macos")]
     icon_cache_fd: Option<Arc<std::os::fd::OwnedFd>>,
@@ -219,6 +224,8 @@ impl LauncherWindow {
             search_input,
             _input_sub: input_sub,
             page_focus: cx.focus_handle(),
+            button_focus: None,
+            shortcut_focus: keyboard::ButtonRows::default(),
             inline_fields: Vec::new(),
             _activation_sub: activation_sub,
             native_blur: blur::NativeBlur::new(window, cx),
@@ -236,7 +243,7 @@ impl LauncherWindow {
             nav_menu_open: false,
             item_action: Default::default(),
             item_menu: None,
-            search_feedback: None,
+            search_success: None,
             icon_cache: icons::IconMemoryCache::default(),
             #[cfg(target_os = "macos")]
             icon_cache_fd,
@@ -450,6 +457,7 @@ impl LauncherWindow {
     }
 
     pub fn on_window_hidden(&mut self, cx: &mut Context<Self>) {
+        self.button_focus = None;
         if self.pending_native_shows > 0 {
             self.discard_stale_activation = true;
         }
@@ -462,7 +470,7 @@ impl LauncherWindow {
         self.nav_menu_open = false;
         self.item_menu = None;
         self.hovered_home = None;
-        self.search_feedback = None;
+        self.search_success = None;
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
         self.view_generation = self.view_generation.wrapping_add(1);
         self.queries.displayed_query.clear();
@@ -509,7 +517,7 @@ impl LauncherWindow {
         self.state.on_query_changed();
         if self.state.view == LauncherView::Search {
             self.state.status_message = None;
-            self.search_feedback = None;
+            self.search_success = None;
             self.item_menu = None;
         }
         self.tab_inputs.insert(self.state.view, query.to_owned());
@@ -529,7 +537,7 @@ impl LauncherWindow {
         self.nav_menu_open = false;
         self.item_menu = None;
         self.hovered_home = None;
-        self.search_feedback = None;
+        self.search_success = None;
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
         self.view_generation = self.view_generation.wrapping_add(1);
         if self.state.view != view {
@@ -606,10 +614,14 @@ impl LauncherWindow {
             cx.stop_propagation();
         }
 
+        if self.handle_control_navigation(event, window, cx) {
+            return;
+        }
         if self.pending_removal.is_some() {
-            if key == "enter" && mods.control {
+            if key == "enter" && keyboard::confirm_modifier(mods) {
                 self.confirm_removal(cx);
             } else if key == "escape" {
+                self.button_focus = None;
                 self.pending_removal = None;
                 cx.notify();
             }
@@ -805,8 +817,7 @@ impl Render for LauncherWindow {
                 input.update(cx, |inp, _| inp.set_theme_mode(self.theme_mode));
             }
         }
-        self.update_search_feedback(cx);
-        window.focus(&self.focus_handle(cx), cx);
+        self.reconcile_control_focus(window, cx);
         let desired = self.desired_window_height(self.is_home_grid_active(cx));
         if (desired - self.last_applied_height).abs() >= 1.0 {
             self.last_applied_height = desired;
@@ -872,14 +883,21 @@ impl Render for LauncherWindow {
                             .cursor_pointer()
                             .child(crate::messages::undo())
                             .on_click(cx.listener(move |view, _, _, cx| {
-                                view.state.status_message =
-                                    Some(match view.service.undo_auto_shortcut_ui(&id, revision) {
-                                        Ok(()) if manual => crate::messages::change_undone().into(),
-                                        Ok(()) => crate::messages::shortcut_disabled().into(),
-                                        Err(error) => {
-                                            crate::messages::undo_error(labels::error(&error))
+                                match view.service.undo_auto_shortcut_ui(&id, revision) {
+                                    Ok(()) => view.show_success(
+                                        if manual {
+                                            crate::messages::change_undone()
+                                        } else {
+                                            crate::messages::shortcut_disabled()
                                         }
-                                    });
+                                        .into(),
+                                        cx,
+                                    ),
+                                    Err(error) => {
+                                        view.state.status_message =
+                                            Some(crate::messages::undo_error(labels::error(&error)))
+                                    }
+                                };
                                 view.new_shortcut = view.service.take_new_shortcut_ui();
                                 if view.state.view == LauncherView::Search {
                                     view.refresh_search(cx);

@@ -1944,6 +1944,27 @@ mod tests {
                 .unwrap()
                 .unwrap();
         assert!(!json!(stored).to_string().contains("private handover note"));
+        let (id, _, _) =
+            f.0.service
+                .run_plugin_by_id("host_ui", "test-plugin", "")
+                .await
+                .unwrap();
+        let mut local = f.0.service.storage.get_operation(&id).unwrap().unwrap();
+        assert!(json!(local).to_string().contains("private handover note"));
+        project_operation(&mut local);
+        assert!(!json!(local).to_string().contains("private handover note"));
+        let logs = f.0.service.get_plugin_logs_redacted("test-plugin", 20);
+        assert!(!logs.join(" ").contains("private handover note"));
+        let activity =
+            f.0.service
+                .storage
+                .client_activity("host_ui", None)
+                .unwrap();
+        assert!(
+            !json!(activity)
+                .to_string()
+                .contains("private handover note")
+        );
         assert_eq!(json!(operation)["steps"][0]["step_id"], "action");
         assert_eq!(json!(operation)["steps"][0]["attempts"], 1);
         let query = IpcCommand::GetOperation {

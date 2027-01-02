@@ -26,11 +26,13 @@ pub(super) fn failure(action: &str, error: DomainError) -> String {
 
 impl LauncherWindow {
     pub(super) fn request_removal(&mut self, target: Removal, cx: &mut Context<Self>) {
+        self.button_focus = None;
         self.pending_removal = Some(target);
         cx.notify();
     }
 
     pub(super) fn confirm_removal(&mut self, cx: &mut Context<Self>) {
+        self.button_focus = None;
         let Some(target) = self.pending_removal.take() else {
             return;
         };
@@ -101,6 +103,7 @@ impl LauncherWindow {
                         crate::messages::back(),
                         cx,
                         |this, cx| {
+                            this.button_focus = None;
                             this.pending_removal = None;
                             cx.notify();
                         },
