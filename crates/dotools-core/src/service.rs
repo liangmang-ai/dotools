@@ -1,4 +1,4 @@
-use crate::builtins::evaluate_instant_builtins;
+use crate::builtins::evaluate_search_builtins;
 use crate::reminders::ReminderService;
 use chrono::Utc;
 use dotools_platform::{
@@ -450,14 +450,14 @@ impl AppService {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let mut results = evaluate_instant_builtins(query);
+        let (mut results, files_first) = evaluate_search_builtins(query);
         results.retain(|item| allow(item.kind));
         results.truncate(limit);
         let idx = self
             .search_index
             .read()
             .map_err(|_| DomainError::new(ErrorCode::Internal, "search index lock poisoned"))?;
-        if !results.is_empty() && crate::builtins::ambiguous_subtraction(query) {
+        if !results.is_empty() && files_first {
             let mut indexed = idx.search_filtered(query, limit, include_history, allow);
             indexed.extend(
                 results
