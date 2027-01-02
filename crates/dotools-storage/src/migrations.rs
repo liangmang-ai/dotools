@@ -13,6 +13,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (4, MIGRATION_V4),
     (5, MIGRATION_V5),
     (6, MIGRATION_V6),
+    (7, MIGRATION_V7),
 ];
 /// Most recent schema version understood by this build.
 pub const LATEST_DB_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -21,6 +22,14 @@ pub const LATEST_DB_VERSION: i64 = MIGRATIONS.len() as i64;
 // Leave legacy revision sources unknown and require an explicit read grant.
 const MIGRATION_V5: &str = r#"
 ALTER TABLE plugin_revisions ADD COLUMN source_client_id TEXT;
+"#;
+
+// Daily retries coexist with the next regular occurrence. Keep the counter
+// durable and independent of the delivery status and any user-visible text.
+const MIGRATION_V7: &str = r#"
+ALTER TABLE reminder_occurrences ADD COLUMN daily_retry INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX idx_daily_retries ON reminder_occurrences(reminder_id, definition_revision)
+    WHERE daily_retry > 0;
 "#;
 
 // Schema v2 shipped with the corrected default. Preserve explicit follow-mode

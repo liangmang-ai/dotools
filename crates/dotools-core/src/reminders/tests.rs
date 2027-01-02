@@ -535,6 +535,95 @@ async fn timezone_changes_retime_followers_only_and_preserve_overdue_on_restart(
 }
 
 #[tokio::test]
+async fn daily_failures_retry_twice_across_restart_without_duplicate_successors() {
+    let notifier = Arc::new(Notifier {
+        replies: Mutex::new([OccurrenceStatus::Failed; 3].into()),
+        ..Default::default()
+    });
+    let service = ReminderService::new(database(), notifier.clone());
+    let (id, first) = daily(&service).await;
+    assert_eq!(service.reconcile_due(first).await.unwrap(), 1);
+    let path = service.storage.paths().root.clone();
+    drop(service);
+    let service = ReminderService::new(Storage::open(path).unwrap(), notifier.clone());
+    for (seconds, attempts) in [(9, 0), (10, 1), (69, 0), (70, 1), (130, 0)] {
+        assert_eq!(
+            service
+                .reconcile_due(first + Duration::seconds(seconds))
+                .await
+                .unwrap(),
+            attempts
+        );
+    }
+    let events = service.storage.list_occurrences(Some(&id)).unwrap();
+    assert_eq!(events.len(), 4);
+    assert!(
+        events[..3]
+            .iter()
+            .all(|e| e.status == OccurrenceStatus::Failed)
+    );
+    let second = first + Duration::days(1);
+    assert_eq!(events[3].scheduled_for, second);
+    assert_eq!(service.reconcile_due(second).await.unwrap(), 1);
+    assert_eq!(service.reconcile_due(second).await.unwrap(), 0);
+    assert_eq!(notifier.sent.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn daily_retry_recovers_without_overlapping_the_next_regular_occurrence() {
+    for delay in [10, 86_400] {
+        let notifier = Arc::new(Notifier {
+            replies: Mutex::new([OccurrenceStatus::Failed].into()),
+            ..Default::default()
+        });
+        let service = ReminderService::new(database(), notifier.clone());
+        let (id, first) = daily(&service).await;
+        assert_eq!(service.reconcile_due(first).await.unwrap(), 1);
+        let wake = first + Duration::seconds(delay);
+        assert_eq!(service.reconcile_due(wake).await.unwrap(), 1);
+        assert_eq!(service.reconcile_due(wake).await.unwrap(), 0);
+        assert_eq!(notifier.sent.lock().unwrap().len(), 2);
+        let events = service.storage.list_occurrences(Some(&id)).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.status == OccurrenceStatus::Scheduled)
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.status == OccurrenceStatus::Submitted)
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn daily_retry_must_be_strictly_before_the_next_delivery() {
+    let notifier = Arc::new(Notifier {
+        replies: Mutex::new([OccurrenceStatus::Failed].into()),
+        ..Default::default()
+    });
+    let service = ReminderService::new(database(), notifier);
+    let (id, first) = daily(&service).await;
+    let next = first + Duration::days(1);
+    assert_eq!(
+        service
+            .reconcile_due(next - Duration::seconds(10))
+            .await
+            .unwrap(),
+        1
+    );
+    let events = service.storage.list_occurrences(Some(&id)).unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1].daily_retry, 0);
+    assert_eq!(events[1].scheduled_for, next);
+}
+
+#[tokio::test]
 async fn daily_successor_is_durable_before_the_notification_returns() {
     let sender = Arc::new(Notifier {
         stall: true,

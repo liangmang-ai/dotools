@@ -134,6 +134,7 @@ impl ReminderService {
             occurrence_id: Uuid::new_v4().to_string(),
             reminder_id: def.id.clone(),
             definition_revision: def.revision,
+            daily_retry: 0,
             scheduled_for: next_fire,
             status: occ_status,
             permission_status: perm,
@@ -283,6 +284,7 @@ impl ReminderService {
                     occurrence_id: Uuid::new_v4().to_string(),
                     reminder_id: updated_def.id.clone(),
                     definition_revision: updated_def.revision,
+                    daily_retry: 0,
                     scheduled_for: next_fire,
                     status: occurrence_status_for_permission(perm),
                     permission_status: perm,
@@ -381,7 +383,7 @@ impl ReminderService {
         let mut summary_items: Vec<(ReminderDefinition, ReminderOccurrence)> = Vec::new();
 
         while let Some((def, mut occ)) = self.storage.claim_and_reschedule(now, |def, occ| {
-            matches!(def.schedule, ScheduleSpec::Daily { .. })
+            (occ.daily_retry == 0 && matches!(def.schedule, ScheduleSpec::Daily { .. }))
                 .then(|| daily_successor(def, now, occ.permission_status))
                 .transpose()
         })? {
@@ -450,29 +452,29 @@ impl ReminderService {
         occ: &ReminderOccurrence,
         now: DateTime<Utc>,
     ) -> DomainResult<()> {
-        if matches!(def.schedule, ScheduleSpec::Daily { .. }) {
-            return self
-                .storage
-                .finalize_occurrence_and_schedule_next(occ, None, None);
-        }
+        let daily = matches!(def.schedule, ScheduleSpec::Daily { .. });
         // Only a definite failure is safe to retry. Count persisted attempts
         // for this revision so a restart cannot reset the backoff budget.
         if occ.status == OccurrenceStatus::Failed {
             const RETRY_DELAYS_SECONDS: [i64; 2] = [10, 60];
-            let prior = self
-                .storage
-                .list_occurrences(Some(&def.id))?
-                .into_iter()
-                .filter(|old| {
-                    old.definition_revision == def.revision
-                        && old.status == OccurrenceStatus::Failed
-                })
-                .count();
+            let prior = if daily {
+                usize::from(occ.daily_retry)
+            } else {
+                self.storage
+                    .list_occurrences(Some(&def.id))?
+                    .into_iter()
+                    .filter(|old| {
+                        old.definition_revision == def.revision
+                            && old.status == OccurrenceStatus::Failed
+                    })
+                    .count()
+            };
             if let Some(delay) = RETRY_DELAYS_SECONDS.get(prior) {
                 let retry = ReminderOccurrence {
                     occurrence_id: Uuid::new_v4().to_string(),
                     reminder_id: def.id.clone(),
                     definition_revision: def.revision,
+                    daily_retry: if daily { occ.daily_retry + 1 } else { 0 },
                     scheduled_for: now + Duration::seconds(*delay),
                     status: occurrence_status_for_permission(occ.permission_status),
                     permission_status: occ.permission_status,
@@ -485,8 +487,11 @@ impl ReminderService {
                     .finalize_occurrence_and_schedule_next(occ, Some(&retry), None);
             }
         }
-        self.storage
-            .finalize_occurrence_and_schedule_next(occ, None, Some(def.revision))
+        self.storage.finalize_occurrence_and_schedule_next(
+            occ,
+            None,
+            (!daily).then_some(def.revision),
+        )
     }
 }
 
@@ -499,6 +504,7 @@ fn daily_successor(
         occurrence_id: Uuid::new_v4().to_string(),
         reminder_id: def.id.clone(),
         definition_revision: def.revision,
+        daily_retry: 0,
         scheduled_for: compute_next_fire_time(&def.schedule, now)?,
         status: occurrence_status_for_permission(perm),
         permission_status: perm,

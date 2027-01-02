@@ -386,6 +386,16 @@ async fn reminder_list_uses_current_schedule_and_last_delivery_result(cx: &mut T
     });
     previous.status = OccurrenceStatus::Failed;
     previous.error_message = Some("private text".into());
+    let mut exhausted = previous.clone();
+    exhausted.daily_retry = 2;
+    exhausted.scheduled_for = chrono::Utc::now();
+    let describe = |events: &[dotools_protocol::ReminderOccurrence]| {
+        super::reminder_details::descriptions(std::slice::from_ref(&def), events)[&def.id].clone()
+    };
+    assert!(describe(&[exhausted]).contains("今天未送达"));
+    let mut retry = later.clone();
+    retry.daily_retry = 1;
+    assert!(describe(&[previous.clone(), retry]).contains("等待重试"));
     storage.upsert_occurrence(&previous).unwrap();
     click(cx, "reminder-edit-0");
     cx.simulate_keystrokes("ctrl-a");

@@ -197,6 +197,9 @@ pub struct ReminderOccurrence {
     pub reminder_id: String,
     /// Revision of `ReminderDefinition` when this occurrence was scheduled (detects stale schedules).
     pub definition_revision: u64,
+    /// Zero for a regular occurrence, one or two for a daily delivery retry.
+    #[serde(default)]
+    pub daily_retry: u8,
     pub scheduled_for: DateTime<Utc>,
     pub status: OccurrenceStatus,
     pub permission_status: NotificationPermissionStatus,
