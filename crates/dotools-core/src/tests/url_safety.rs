@@ -114,6 +114,45 @@ async fn url_run_dispatches_immediately_and_rechecks_revision_and_write_guard() 
     );
 }
 
+#[tokio::test]
+async fn url_reenable_does_not_require_a_live_creator_or_new_consent() {
+    let (service, desktop, _) = make_service(false);
+    let creator = MutationContext::new("original-proxy");
+    let reconnected = MutationContext::new("new-proxy");
+    service
+        .plugins
+        .create_plugin(creator, &shortcut().to_string(), false)
+        .unwrap();
+    service
+        .plugins
+        .toggle_plugin(creator, "tools-url", false, 1)
+        .unwrap();
+    service
+        .plugins
+        .toggle_plugin(reconnected, "tools-url", true, 2)
+        .unwrap();
+    let result = service
+        .dispatch_ipc_command(
+            reconnected.client_id,
+            &RequestMeta {
+                request_id: "reconnected".into(),
+                idempotency_key: None,
+                timeout_ms: None,
+            },
+            IpcCommand::RunPlugin {
+                plugin_id: "tools-url".into(),
+                input: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(result, IpcPayload::RunResult { .. }));
+    assert_eq!(
+        *desktop.opened_urls.lock().unwrap(),
+        ["https://example.org/"]
+    );
+}
+
 #[test]
 fn later_app_discovery_removes_ai_conflicts_from_search() {
     let (service, _, _) = make_service(false);
