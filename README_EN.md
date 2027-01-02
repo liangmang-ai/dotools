@@ -71,6 +71,13 @@ Compare the archive's SHA-256 digest with [SHA256SUMS.txt](https://github.com/li
 gh attestation verify dotools-0.1.0-windows-x64.zip --repo liangmang-ai/dotools --source-ref refs/tags/v0.1.0
 ```
 
+**If the first launch is blocked**　Proceed only if you trust the release, downloaded it from this repository and verified the archive. Verification does not establish safety. Stop if verification fails, the system reports malware or damage, or device policy blocks the app. Keep system protections enabled and contact the maintainer or your administrator.
+
+- **macOS**　Move `DoTools.app` to Applications and double-click it once. For an unidentified developer or missing notarization warning, go to System Settings → Privacy & Security. Find DoTools in the Security section, choose **Open Anyway**, then confirm **Open**. See [Apple’s instructions](https://support.apple.com/en-us/102445) and [example screenshot for macOS Sequoia](https://cdsassets.apple.com/live/7WUAS350/images/macos/sequoia/macos-sequoia-system-settings-privacy-and-security-open-app-anyway.png).
+- **Windows**　For a Microsoft Defender SmartScreen warning about an unrecognized app, select **More info** and check that the file is `dotools.exe`. This unsigned preview shows an unknown publisher. If you trust the download, choose **Run anyway**. Stop if that option is unavailable. See [Microsoft’s SmartScreen guidance](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation).
+
+These vendor instructions are examples. Wording and available buttons vary by OS version and device policy.
+
 Each package includes a CycloneDX inventory of normal Cargo dependencies in `sbom.cdx.json`. Look in the extracted folder on Windows or `DoTools.app/Contents/Resources/` on macOS.
 
 <details>

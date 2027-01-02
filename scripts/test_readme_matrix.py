@@ -52,6 +52,21 @@ class ReadmeMatrixTests(unittest.TestCase):
                     self.assertIn(term, guide)
                 self.assertNotIn("status-in%20development", guide)
 
+    def test_preview_warning_guidance_follows_verification_in_both_languages(self):
+        notes = (ROOT / "docs/releases/v0.1.0.md").read_text(encoding="utf-8")
+        for filename, locale, steps in (
+            ("README.md", "zh-cn", ("应用程序", "隐私与安全性", "仍要打开", "更多信息", "仍然运行", "恶意软件")),
+            ("README_EN.md", "en-us", ("Applications", "Privacy & Security", "Open Anyway", "More info", "Run anyway", "malware")),
+        ):
+            for guide in ((ROOT / filename).read_text(encoding="utf-8"), notes):
+                with self.subTest(filename=filename, release=guide == notes):
+                    for text in (*steps, "SmartScreen", "SHA256SUMS.txt",
+                                 f"https://support.apple.com/{locale}/102445",
+                                 f"https://learn.microsoft.com/{locale}/windows/apps/package-and-deploy/smartscreen-reputation",
+                                 "macos-sequoia-system-settings-privacy-and-security-open-app-anyway.png"):
+                        self.assertIn(text, guide)
+                    self.assertLess(guide.index("gh attestation verify"), guide.index(steps[2]))
+
     def test_bilingual_launcher_demo(self):
         """Both READMEs embed the same short animation and full-size stills."""
         assets = ROOT / "docs" / "assets"

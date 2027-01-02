@@ -71,6 +71,13 @@
 gh attestation verify dotools-0.1.0-windows-x64.zip --repo liangmang-ai/dotools --source-ref refs/tags/v0.1.0
 ```
 
+**首次打开被拦截时**　只在确认来自本仓库的发布页、压缩包校验通过且你信任该版本时继续。校验不代表软件无风险。若系统报告恶意软件或文件损坏、校验不符，或设备策略禁止运行，请停止并联系维护者或管理员，保留系统防护。
+
+- **macOS**　把解压的 `DoTools.app` 移到「应用程序」，双击一次。若仅提示无法验证开发者或未公证，请前往「系统设置 → 隐私与安全性」，在安全性区域核对 DoTools，选择「仍要打开」，再次确认「打开」。参见 [Apple 操作说明](https://support.apple.com/zh-cn/102445)和[官方截图（macOS Sequoia 示例）](https://cdsassets.apple.com/live/7WUAS350/images/macos/sequoia/locale/zh-cn/macos-sequoia-system-settings-privacy-and-security-open-app-anyway.png)。
+- **Windows**　若 Microsoft Defender SmartScreen 仅提示应用无法识别，选择「更多信息」，核对文件为 `dotools.exe`。此预览版显示未知发布者。确认信任后可选择「仍然运行」。如没有该按钮，请停止操作。参见 [Microsoft SmartScreen 说明](https://learn.microsoft.com/zh-cn/windows/apps/package-and-deploy/smartscreen-reputation)。
+
+以上是厂商提供的处理路径。提示和可用按钮随系统版本及管理策略而异。
+
 包内的 `sbom.cdx.json` 按 CycloneDX 格式列出该平台的 Cargo 常规依赖。Windows 存放在解压目录，macOS 存放在 `DoTools.app/Contents/Resources/`。
 
 <details>
