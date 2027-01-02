@@ -188,13 +188,9 @@ fn identify(
             "Missing proxy credential. Restart the AI client.",
         )
     })?;
-    // Bind a fresh 244-bit capability to the verified local identity. Neither
-    // knowledge of the label nor recycling a PID can recover a prior identity.
-    let mut identity = format!(
-        "dotools-mcp-v2\0{}\0{}\0{label}\0",
-        peer.os_uid_or_sid, hello.pid
-    )
-    .into_bytes();
+    // Verify the PID above on every connection, but do not make it part of the
+    // durable identity. A matching label alone cannot recover an old identity.
+    let mut identity = format!("dotools-mcp-v3\0{}\0{label}\0", peer.os_uid_or_sid).into_bytes();
     identity.extend_from_slice(&credential.0);
     let fingerprint = sha256_hex(&identity);
     Ok((
@@ -925,10 +921,14 @@ mod tests {
         }
 
         fn connect(&self) -> BufReader<DuplexStream> {
+            self.connect_as(23)
+        }
+
+        fn connect_as(&self, pid: u32) -> BufReader<DuplexStream> {
             let (client, server) = tokio::io::duplex(64 * 1024);
             let peer = VerifiedPeerIdentity {
                 os_uid_or_sid: "uid:test".into(),
-                peer_pid: Some(23),
+                peer_pid: Some(pid),
             };
             tokio::spawn(handle_connection(self.0.clone(), server, peer, slot()));
             BufReader::new(client)
@@ -1152,7 +1152,7 @@ mod tests {
     }
 
     #[test]
-    fn same_label_does_not_inherit_another_proxy_identity() {
+    fn a_verified_proxy_recovers_its_identity_across_pid_changes() {
         let identity = |pid| {
             let peer = VerifiedPeerIdentity {
                 os_uid_or_sid: "uid:test".into(),
@@ -1163,7 +1163,88 @@ mod tests {
                 .0
                 .assigned_client_id
         };
-        assert_ne!(identity(23), identity(24));
+        assert_eq!(identity(23), identity(24));
+    }
+
+    #[tokio::test]
+    async fn restart_preserves_reminder_ownership_and_grants_across_verified_connections() {
+        let f = Fixture::new();
+        let mut before = f.connect();
+        let IpcResult::Hello(owner) =
+            exchange(&mut before, hello("codex", 23, IPC_PROTOCOL_VERSION))
+                .await
+                .unwrap()
+        else {
+            panic!()
+        };
+        f.0.service
+            .update_client_grant_field_ui(
+                &owner.assigned_client_id,
+                crate::ClientGrantField::HistoryRead,
+                true,
+            )
+            .unwrap();
+        let create = IpcCommand::CreateReminder {
+            title: "tea".into(),
+            body: None,
+            on_click_url: None,
+            schedule: ScheduleSpec::RelativeSeconds { delay_seconds: 600 },
+        };
+        let IpcResult::Payload(result) =
+            exchange(&mut before, JsonRpcRequest::command(meta(), create))
+                .await
+                .unwrap()
+        else {
+            panic!()
+        };
+        let IpcPayload::ReminderMutated { reminder, .. } = *result else {
+            panic!()
+        };
+        drop(before);
+        let mut after = f.connect_as(24);
+        let IpcResult::Hello(reconnected) =
+            exchange(&mut after, hello("codex", 24, IPC_PROTOCOL_VERSION))
+                .await
+                .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(owner.assigned_client_id, reconnected.assigned_client_id);
+        exchange(
+            &mut after,
+            JsonRpcRequest::command(meta(), IpcCommand::ListRecentHistory { limit: None }),
+        )
+        .await
+        .unwrap();
+        let list = IpcCommand::ListReminders {
+            limit: None,
+            offset: 0,
+            include_inactive: false,
+        };
+        let IpcResult::Payload(page) = exchange(&mut after, JsonRpcRequest::command(meta(), list))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        let IpcPayload::Reminders { reminders, .. } = *page else {
+            panic!()
+        };
+        assert_eq!(reminders[0].id, reminder.id);
+        let delete = IpcCommand::DeleteReminder {
+            reminder_id: reminder.id,
+            expected_revision: 1,
+        };
+        assert_eq!(
+            f.command("unrelated", delete.clone())
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
+        exchange(&mut after, JsonRpcRequest::command(meta(), delete))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

@@ -11,6 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use toml_edit::{Array, DocumentMut, Item, Table, Value as TomlValue, value as toml_value};
+use uuid::Uuid;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -181,6 +182,12 @@ pub fn resolve_dotools_binary() -> DomainResult<PathBuf> {
 /// When `custom_data_dir` is provided (i.e. a non-default profile), `--data-dir <path>` is
 /// prepended so the client always connects to the exact profile being configured.
 pub fn build_mcp_args(target: McpClientTarget, custom_data_dir: Option<&Path>) -> Vec<String> {
+    proxy_args(target, custom_data_dir, Uuid::new_v4())
+}
+
+// A slot identifies one installation, not a credential. Never use the
+// caller-supplied client label as a vault key on its own.
+fn proxy_args(target: McpClientTarget, custom_data_dir: Option<&Path>, slot: Uuid) -> Vec<String> {
     let mut args = Vec::new();
     if let Some(dir) = custom_data_dir {
         let resolved = crate::normalize_path_absolute(dir);
@@ -194,6 +201,8 @@ pub fn build_mcp_args(target: McpClientTarget, custom_data_dir: Option<&Path>) -
     args.push("--client-name".to_string());
     args.push(target.client_name().to_string());
     args.push("--auto-wake".to_string());
+    args.push("--identity-slot".to_string());
+    args.push(slot.to_string());
     args
 }
 
@@ -360,6 +369,12 @@ fn check_install_location(binary_path: &Path) -> DomainResult<()> {
     Ok(())
 }
 
+fn identity_slot<'a>(mut args: impl Iterator<Item = Option<&'a str>>) -> Option<Uuid> {
+    args.find(|arg| *arg == Some("--identity-slot"))?;
+    let id = Uuid::parse_str(args.next()??).ok()?;
+    (id.get_version_num() == 4).then_some(id)
+}
+
 fn make_toml_args(args: &[String]) -> Array {
     let mut arr = Array::new();
     for a in args {
@@ -400,7 +415,16 @@ fn upsert_codex_toml(
     })?;
 
     let bin = binary_path.to_string_lossy().into_owned();
-    let args = build_mcp_args(McpClientTarget::Codex, custom_data_dir);
+    let slot = doc
+        .get("mcp_servers")
+        .and_then(Item::as_table_like)
+        .and_then(|table| table.get("dotools"))
+        .and_then(Item::as_table_like)
+        .and_then(|table| table.get("args"))
+        .and_then(Item::as_array)
+        .and_then(|args| identity_slot(args.iter().map(TomlValue::as_str)))
+        .unwrap_or_else(Uuid::new_v4);
+    let args = proxy_args(McpClientTarget::Codex, custom_data_dir, slot);
 
     if let Some(existing_servers) = doc.get("mcp_servers")
         && !existing_servers.is_table_like()
@@ -567,7 +591,12 @@ fn upsert_json_config(
 
     // Update ONLY DoTools transport fields while preserving user-managed fields (`env`, `disabled`, etc.).
     let bin = binary_path.to_string_lossy().into_owned();
-    let args = build_mcp_args(target, custom_data_dir);
+    let slot = entry
+        .get("args")
+        .and_then(Value::as_array)
+        .and_then(|args| identity_slot(args.iter().map(Value::as_str)))
+        .unwrap_or_else(Uuid::new_v4);
+    let args = proxy_args(target, custom_data_dir, slot);
     if target == McpClientTarget::ClaudeCode {
         entry.insert("type".to_string(), Value::String("stdio".to_string()));
     }
@@ -1427,7 +1456,34 @@ fn write_config_atomically(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uuid::Uuid;
+
+    #[test]
+    fn updating_client_paths_preserves_only_that_installations_random_slot() {
+        for target in McpClientTarget::ALL {
+            let update = |previous: &str, binary: &str| {
+                if target.is_toml() {
+                    upsert_codex_toml(previous, Path::new(binary), None)
+                        .unwrap()
+                        .0
+                } else {
+                    upsert_json_config(
+                        target,
+                        previous,
+                        !previous.is_empty(),
+                        Path::new(binary),
+                        None,
+                    )
+                    .unwrap()
+                    .0
+                }
+            };
+            let first = update("", "first");
+            let second = update(&first, "second");
+            assert!(first.contains("--identity-slot"));
+            assert_eq!(first.replace("first", "second"), second);
+            assert_ne!(first, update("", "first"));
+        }
+    }
 
     #[test]
     fn temporary_app_translocation_is_rejected_before_writing() {

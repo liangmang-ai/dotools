@@ -18,6 +18,9 @@ use tokio::{
 };
 use uuid::Uuid;
 
+#[cfg(any(windows, target_os = "macos"))]
+mod identity;
+
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(DEFAULT_IPC_TIMEOUT_MS);
 
 /// Only the embedding application selects the executable and arguments.
@@ -86,6 +89,32 @@ fn timed_out() -> DomainError {
 }
 
 impl HostClient {
+    /// Select the vault entry explicitly provisioned in this installation's
+    /// configuration. A raw `--client-name` never opts into credential reuse.
+    pub fn use_identity_slot(&mut self, slot: &str) -> DomainResult<()> {
+        let slot = Uuid::parse_str(slot)
+            .ok()
+            .filter(|id| id.get_version_num() == 4)
+            .ok_or_else(|| {
+                DomainError::new(ErrorCode::ValidationFailed, "Invalid MCP identity slot")
+            })?;
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let entry = keyring::Entry::new("ai.liangmang.dotools.mcp", &slot.to_string())
+                .map_err(|_| identity::unavailable())?;
+            self.credential = identity::load(&entry, slot, &self.credential)?;
+            Ok(())
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let _ = slot;
+            Err(DomainError::new(
+                ErrorCode::PlatformUnsupported,
+                "MCP identity slots require Windows or macOS",
+            ))
+        }
+    }
+
     pub fn new(
         data_root: impl Into<PathBuf>,
         client_name: impl Into<String>,
