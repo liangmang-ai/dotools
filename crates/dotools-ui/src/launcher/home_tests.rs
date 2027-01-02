@@ -101,33 +101,61 @@ fn seed_recent_apps(
 }
 
 #[gpui::test]
-fn reopen_resets_query_shortcut_form_view_and_stale_status(cx: &mut TestAppContext) {
+fn reopen_resumes_a_shortcut_draft_but_resets_search_and_stale_status(cx: &mut TestAppContext) {
     let (launcher, cx) = setup(cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.simulate_input("old query");
     click(cx, "nav-menu-toggle");
     click(cx, "tab-shortcut");
-    cx.simulate_input("StaleShortcut");
-    launcher.update(cx, |view, cx| {
+    cx.simulate_input("Draft");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("key");
+    cx.simulate_keystrokes("tab");
+    let input = launcher.update(cx, |view, _| {
         view.state.status_message = Some("Launched /Applications/UURemote.app".into());
-        view.on_window_hidden(cx);
+        view.active_input().unwrap().clone()
+    });
+    cx.update(|window, cx| {
+        input.update(cx, |input, cx| {
+            input.replace_and_mark_text_in_range(None, "ni", None, window, cx)
+        })
     });
     cx.run_until_parked();
+    assert!(input.read_with(cx, |input, _| input.is_composing()));
+    cx.deactivate_window();
+    cx.run_until_parked();
+    assert!(!launcher.read_with(cx, |view, _| view.is_visible()));
+    assert!(!input.read_with(cx, |input, _| input.is_composing()));
 
     let prev_epoch = launcher.read_with(cx, |view, _| view.activation_epoch);
     let prev_gen = launcher.read_with(cx, |view, _| view.view_generation);
     cx.update(|window, cx| {
+        window.activate_window();
         launcher.update(cx, |view, cx| view.on_window_shown(window, cx));
     });
     cx.run_until_parked();
 
     launcher.read_with(cx, |view, cx| {
-        assert_eq!(view.state.view, LauncherView::Search);
+        assert_eq!(view.state.view, LauncherView::QuickShortcutForm);
         assert_eq!(view.search_input.read(cx).text(), "");
         assert_eq!(view.state.status_message, None);
-        assert!(view.state.shortcut_form.name.is_empty());
+        assert_eq!(view.state.shortcut_form.name, "Draft");
+        assert_eq!(view.state.shortcut_form.keyword, "key");
         assert!(!view.nav_menu_open);
         assert!(!view.state.actions_panel_open);
         assert_ne!(view.activation_epoch, prev_epoch);
         assert_ne!(view.view_generation, prev_gen);
+    });
+    cx.simulate_input("https://example.org");
+    launcher.read_with(cx, |v, _| {
+        assert_eq!(v.state.shortcut_form.url, "https://example.org")
+    });
+    cx.simulate_keystrokes("escape");
+    launcher.read_with(cx, |v, _| assert_eq!(v.state.view, LauncherView::Search));
+    click(cx, "tab-shortcut");
+    launcher.read_with(cx, |v, _| {
+        assert_eq!(v.state.shortcut_form, Default::default())
     });
 }
 

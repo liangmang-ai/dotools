@@ -276,6 +276,25 @@ impl LauncherWindow {
         self.state.lifecycle == LifecycleTier::Visible
     }
 
+    // Preserve committed form drafts in memory. Never reopen a confirmation
+    // prompt, a selected list row, or a quick reminder already being submitted.
+    fn has_active_draft(&self) -> bool {
+        match self.state.view {
+            LauncherView::QuickShortcutForm => {
+                let form = &self.state.shortcut_form;
+                !form.name.is_empty() || !form.keyword.is_empty() || !form.url.is_empty()
+            }
+            LauncherView::Shortcuts => self.shortcuts.editing(),
+            LauncherView::Reminders if self.reminder_page.editor.is_some() => true,
+            LauncherView::Reminders if self.reminder_page.busy => false,
+            LauncherView::Reminders | LauncherView::Diagnostics => self
+                .tab_inputs
+                .get(&self.state.view)
+                .is_some_and(|value| !value.is_empty()),
+            _ => false,
+        }
+    }
+
     pub fn on_window_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.native_blur.reset();
         let was_visible = self.is_visible();
@@ -286,13 +305,11 @@ impl LauncherWindow {
         self.mcp.guard = self.service.mcp_write_guard();
 
         if !was_visible {
-            // Issue #134: Clean reopen reset — land on a fresh Search home screen without stale
-            // query text, leftover `Launched ...` status, or an unsubmitted shortcut form.
+            let resume = self.has_active_draft().then_some(self.state.view);
             self.queries.cancel();
             self.navigation.clear();
             self.pending_removal = None;
             self.nav_menu_open = false;
-            self.reminder_page.editor = None;
             self.activation_epoch = self.activation_epoch.wrapping_add(1);
             self.view_generation = self.view_generation.wrapping_add(1);
             self.state.reset_for_reopen();
@@ -300,7 +317,11 @@ impl LauncherWindow {
             self.tab_inputs.remove(&LauncherView::Search);
             self.restore_tab_input(cx);
             self.reset_scroll_positions();
-            self.refresh_search(cx);
+            if let Some(view) = resume {
+                self.switch_view(view, cx);
+            } else {
+                self.refresh_search(cx);
+            }
         } else {
             self.state.on_show();
             self.reload_tab_data(cx);
@@ -509,8 +530,11 @@ impl LauncherWindow {
                 self.state.shortcut_form = Default::default();
                 self.state.status_message = None;
             }
-            if self.state.view == LauncherView::Diagnostics {
-                self.tab_inputs.remove(&LauncherView::Diagnostics);
+            if matches!(
+                self.state.view,
+                LauncherView::Diagnostics | LauncherView::Reminders
+            ) {
+                self.tab_inputs.remove(&self.state.view);
             }
             if self.state.view != LauncherView::Search {
                 self.switch_view(LauncherView::Search, cx);

@@ -962,3 +962,33 @@ fn reveal_resyncs_layout_after_the_platform_restores_initial_bounds(cx: &mut Tes
     cx.run_until_parked();
     assert_eq!(cx.update(|win, _| win.viewport_size()), desired);
 }
+
+#[gpui::test]
+fn reopen_resumes_a_reminder_editor_until_explicit_cancellation(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    view.update(cx, |v, cx| v.switch_view(LauncherView::Reminders, cx));
+    cx.simulate_input("Dinner");
+    view.update(cx, |v, cx| v.open_reminder_editor(None, cx));
+    cx.simulate_keystrokes("tab ctrl-a");
+    cx.simulate_input("19:45");
+    reopen_after_long_hide(&view, cx);
+    view.read_with(cx, |v, app| {
+        assert_eq!(v.state.view, LauncherView::Reminders);
+        assert_eq!(v.active_input().unwrap().read(app).text(), "19:45");
+    });
+    cx.simulate_keystrokes("enter");
+    wait_for(&view, cx, |v| v.reminder_page.items.len() == 1);
+    cx.simulate_keystrokes("down ctrl-enter ctrl-a");
+    cx.simulate_input("Tea");
+    reopen_after_long_hide(&view, cx);
+    view.read_with(cx, |v, app| {
+        assert_eq!(v.state.view, LauncherView::Reminders);
+        assert_eq!(v.active_input().unwrap().read(app).text(), "Tea");
+    });
+    cx.simulate_keystrokes("escape");
+    reopen_after_long_hide(&view, cx);
+    view.read_with(cx, |v, _| {
+        assert!(v.reminder_page.editor.is_none());
+        assert_eq!(v.state.view, LauncherView::Search);
+    });
+}

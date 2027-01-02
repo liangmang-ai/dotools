@@ -581,7 +581,7 @@ impl LauncherState {
         self.lifecycle = LifecycleTier::Visible;
     }
 
-    /// Resets transient launcher state on reopen so users always land on a clean search bar.
+    /// Reset search state on reopen. Only explicit cancellation or submission clears a draft.
     pub fn reset_for_reopen(&mut self) {
         self.lifecycle = LifecycleTier::Visible;
         self.view = LauncherView::Search;
@@ -592,7 +592,6 @@ impl LauncherState {
         self.selected_index = 0;
         self.locked_item_id = None;
         self.locked_home_pinned = None;
-        self.shortcut_form = ShortcutFormState::default();
     }
 
     pub fn tick_lifecycle(&mut self, now: Instant) -> bool {
