@@ -4,31 +4,31 @@
 
 | 编号 | 自动化测试函数 | 验收缺口 |
 | --- | --- | --- |
-| S01 | `toggle_raises_an_inactive_pinned_window_then_hides_it_once_active` `hotkey_forwarding_latency_sample` | 双平台实测热键到首帧及输入可用延迟 |
-| S02 | `ime_composition_blocks_enter_and_esc_clears_composition_first` `blur_hides_the_window_except_during_composition_or_when_pinned` | 实机逐项确认输入法候选框跟随、组合态和七项规则 |
-| S03 | — | 双屏负坐标、跨屏移动与 100–200% 混合缩放 |
-| S04 | `s04_scan_to_search_uses_display_name_and_original_stem` `s04_dispatched_application_only_enters_recents_after_success` | 在安装微信的桌面确认 wx 实际启动或聚焦 |
-| S05 | `s05_custom_directory_pinyin_and_system_fusion` | 系统索引提供方及桌面异步结果融合 |
-| S06 | `s06_history_requires_success_and_never_clears_pins_or_leaks_private_items` `s06_storage_snapshot_stale_and_frequency_decay` | 完整窗口历史操作流程 |
-| S07 | `s07_stale_and_cancelled_batches_cannot_replace_selection` `selection_lock_prevents_async_batch_jump_and_long_hide_trims_cache` | — |
-| C01 | `enabling_and_resuming_skip_current_contents_but_capture_the_next_copy` `clipboard_pinned_items_respect_quota_without_auto_deletion` | 图片、模糊检索和跨应用纯文本粘贴 |
-| C02 | `unchanged_generations_are_not_read_and_unstable_snapshots_are_discarded` `either_name_or_bundle_id_blocks_capture_even_after_switching_apps` | 系统剪贴板原生排除标记 |
-| C03 | `a_matching_foreground_window_does_not_authorize_synthetic_input` `clipboard_history_click_copies_and_requests_manual_paste` | 实机快速切换前台应用时确认只复制和手动粘贴提示 |
-| R01 | `reminder_creation_idempotency_body_privacy_and_due_delivery` `notification_test_double_preserves_unknown_permission_and_submission_failure` | 系统调度、实际送达、通知点击及完整编辑和取消流程 |
-| R02 | `daily_successor_is_durable_before_the_notification_returns` `legacy_claim_without_a_daily_successor_recovers_once` `timezone_changes_retime_followers_only_and_preserve_overdue_on_restart` | 真机睡眠唤醒、跨时区和权限拒绝提示 |
-| A01 | `a01_low_risk_persists_and_client_scoped_idempotency_is_checked_first` `end_to_end_shortcut_creation_search_execution_and_privacy_gates` | AI 客户端退出后，桌面打开指定网页 |
-| A02 | `reminder_creation_idempotency_body_privacy_and_due_delivery` `reminder_replays_are_private_and_concurrent_retries_create_once` | — |
-| A03 | `a03_only_live_original_low_risk_draft_is_editable_and_commit_revokes_it` `a03_keyword_prefix_alias_and_hotkey_protection_rechecked_on_approval` | — |
-| A04 | `a04_two_clients_competing_for_same_revision_cannot_overwrite` `a04_concurrent_draft_edits_allow_exactly_one_writer` | — |
-| A05 | `a05_rejection_preserves_exact_version_and_grants_and_is_terminal` `a05_rejects_tampering_expiration_and_cancelled_operations` | — |
-| A06 | `a06_toggle_delete_restore_and_rollback_rebind_permissions_monotonically` | — |
-| A07 | `disabled_missing_binary_and_startup_deadline_never_write_host_data` `running_host_lock_avoids_a_second_launch` `real_listener_rejects_bad_hello_serves_concurrent_peers_and_restarts` | 打包客户端在真实桌面自动唤醒隐藏宿主、托盘与审批窗口 |
-| A08 | `a08_three_dry_run_targets_and_invalid_candidates_have_no_effects` `notify_dry_run_warns_that_os_permission_and_delivery_are_unchecked` | — |
-| W01 | `w01_platform_adapter_orders_two_launches_waits_for_readiness_then_hands_over` | 真机确认应用窗口就绪检测 |
-| W02 | `w02_irreversible_and_unknown_effects_never_repeat_or_continue` `w02_timeout_total_budget_explicit_handover_and_cancellation` `handover_stays_visible_in_operation_status_without_private_details` | — |
-| P01 | — | 24 小时、至少 100 次唤出的内存、句柄、GPU 和唤醒趋势 |
-| P02 | `real_listener_rejects_bad_hello_serves_concurrent_peers_and_restarts` `offline_discovery_and_validation_never_dispatch_unlisted_commands` | 实际断网后的本地全链路 |
-| P03 | `malformed_reminders_cannot_block_due_or_history_queries_after_restart` `native_preview_and_interrupted_approval_recovery_do_not_apply_twice` | 损坏索引、插件崩溃与安全模式恢复 |
+| S01 | `toggle_raises_an_inactive_pinned_window_then_hides_it_once_active` `hotkey_forwarding_latency_sample` <a id="s01"></a> | 双平台实测热键到首帧及输入可用延迟 |
+| S02 | `ime_composition_blocks_enter_and_esc_clears_composition_first` `blur_hides_the_window_except_during_composition_or_when_pinned` <a id="s02"></a> | 实机逐项确认输入法候选框跟随、组合态和七项规则 |
+| S03 | `centers_in_the_target_work_area_including_negative_monitor_origins` `centers_appkit_points_without_double_scaling_and_fits_small_displays` <a id="s03"></a> | 双屏负坐标、跨屏移动与 100–200% 混合缩放 |
+| S04 | `s04_scan_to_search_uses_display_name_and_original_stem` `s04_dispatched_application_only_enters_recents_after_success` <a id="s04"></a> | 在安装微信的桌面确认 wx 实际启动或聚焦 |
+| S05 | `s05_custom_directory_pinyin_and_system_fusion` <a id="s05"></a> | 系统索引提供方及桌面异步结果融合 |
+| S06 | `s06_history_requires_success_and_never_clears_pins_or_leaks_private_items` `s06_storage_snapshot_stale_and_frequency_decay` <a id="s06"></a> | 完整窗口历史操作流程 |
+| S07 | `s07_stale_and_cancelled_batches_cannot_replace_selection` `selection_lock_prevents_async_batch_jump_and_long_hide_trims_cache` <a id="s07"></a> | — |
+| C01 | `enabling_and_resuming_skip_current_contents_but_capture_the_next_copy` `clipboard_pinned_items_respect_quota_without_auto_deletion` <a id="c01"></a> | 图片、模糊检索和跨应用纯文本粘贴 |
+| C02 | `unchanged_generations_are_not_read_and_unstable_snapshots_are_discarded` `either_name_or_bundle_id_blocks_capture_even_after_switching_apps` <a id="c02"></a> | 系统剪贴板原生排除标记 |
+| C03 | `a_matching_foreground_window_does_not_authorize_synthetic_input` `clipboard_history_click_copies_and_requests_manual_paste` <a id="c03"></a> | 实机快速切换前台应用时确认只复制和手动粘贴提示 |
+| R01 | `reminder_creation_idempotency_body_privacy_and_due_delivery` `notification_test_double_preserves_unknown_permission_and_submission_failure` `schedule_and_edit_a_daily_reminder_from_the_window` `stale_reminder_cancellation_leaves_new_revision_intact` <a id="r01"></a> | 系统调度、实际送达与通知点击。当前已停用通知点击参数，见 [#55](https://github.com/liangmang-ai/dotools/issues/55) |
+| R02 | `daily_successor_is_durable_before_the_notification_returns` `legacy_claim_without_a_daily_successor_recovers_once` `timezone_changes_retime_followers_only_and_preserve_overdue_on_restart` <a id="r02"></a> | 真机睡眠唤醒、跨时区和权限拒绝提示 |
+| A01 | `a01_low_risk_persists_and_client_scoped_idempotency_is_checked_first` `end_to_end_shortcut_creation_search_execution_and_privacy_gates` <a id="a01"></a> | AI 客户端退出后，桌面打开指定网页 |
+| A02 | `reminder_creation_idempotency_body_privacy_and_due_delivery` `reminder_replays_are_private_and_concurrent_retries_create_once` <a id="a02"></a> | — |
+| A03 | `a03_only_live_original_low_risk_draft_is_editable_and_commit_revokes_it` `a03_keyword_prefix_alias_and_hotkey_protection_rechecked_on_approval` <a id="a03"></a> | — |
+| A04 | `a04_two_clients_competing_for_same_revision_cannot_overwrite` `a04_concurrent_draft_edits_allow_exactly_one_writer` <a id="a04"></a> | — |
+| A05 | `a05_rejection_preserves_exact_version_and_grants_and_is_terminal` `a05_rejects_tampering_expiration_and_cancelled_operations` <a id="a05"></a> | — |
+| A06 | `a06_toggle_delete_restore_and_rollback_rebind_permissions_monotonically` <a id="a06"></a> | — |
+| A07 | `disabled_missing_binary_and_startup_deadline_never_write_host_data` `running_host_lock_avoids_a_second_launch` `real_listener_rejects_bad_hello_serves_concurrent_peers_and_restarts` <a id="a07"></a> | 打包客户端在真实桌面自动唤醒隐藏宿主、托盘与审批窗口 |
+| A08 | `a08_three_dry_run_targets_and_invalid_candidates_have_no_effects` `notify_dry_run_warns_that_os_permission_and_delivery_are_unchecked` <a id="a08"></a> | — |
+| W01 | `w01_platform_adapter_orders_two_launches_waits_for_readiness_then_hands_over` <a id="w01"></a> | 真机确认应用窗口就绪检测 |
+| W02 | `w02_irreversible_and_unknown_effects_never_repeat_or_continue` `w02_timeout_total_budget_explicit_handover_and_cancellation` `handover_stays_visible_in_operation_status_without_private_details` <a id="w02"></a> | — |
+| P01 | — <a id="p01"></a> | 24 小时、至少 100 次唤出的内存、句柄、GPU 和唤醒趋势 |
+| P02 | `real_listener_rejects_bad_hello_serves_concurrent_peers_and_restarts` `offline_discovery_and_validation_never_dispatch_unlisted_commands` <a id="p02"></a> | 实际断网后的本地全链路 |
+| P03 | `malformed_reminders_cannot_block_due_or_history_queries_after_restart` `native_preview_and_interrupted_approval_recovery_do_not_apply_twice` <a id="p03"></a> | 损坏索引、插件崩溃与安全模式恢复 |
 
 ## 打包冒烟
 

@@ -21,6 +21,7 @@ def check_matrix(prd, matrix, test_lines):
         if not re.match(r"^\|\s*[A-Z]+\d+\s*\|", line):
             continue
         key, tests, gap = (field.strip() for field in line.strip("|").split("|"))
+        tests = tests.removesuffix(f' <a id="{key.lower()}"></a>')
         names = re.findall(r"`(\w+)`", tests)
         if key in mapped or not gap or (not names and (tests != "—" or gap == "—")):
             raise ValueError(f"{key} has an invalid or duplicate mapping")
@@ -32,6 +33,10 @@ def check_matrix(prd, matrix, test_lines):
     gaps = 0
     for key in ids:
         names, gap = mapped[key]
+        state = "核心已覆盖" if gap == "—" else "部分覆盖" if names else "待验证"
+        row = next(line for line in appendix.splitlines() if f"**{key}**" in line)
+        if f"[{state}](ACCEPTANCE.md#{key.lower()})" not in row or f'id="{key.lower()}"' not in matrix:
+            broken.append(f"{key}: expected a linked {state} status")
         missing = set(names) - available
         if missing:
             broken.append(f"{key}: {', '.join(sorted(missing))}")
@@ -40,7 +45,7 @@ def check_matrix(prd, matrix, test_lines):
             print(f"  {key} [{'partial' if names else 'uncovered'}] {gap}")
     print(f"PRD Appendix A: {len(ids)} entries, {gaps} with outstanding verification")
     if broken:
-        raise ValueError("Tests missing from this Cargo target:\n" + "\n".join(broken))
+        raise ValueError("Acceptance mapping errors:\n" + "\n".join(broken))
 
 
 if __name__ == "__main__":
