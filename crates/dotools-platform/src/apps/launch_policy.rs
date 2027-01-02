@@ -75,58 +75,111 @@ fn is_interpreter(path: &str) -> bool {
 pub fn validate_document_path(path: &str) -> DomainResult<()> {
     let label = stem(path).to_lowercase();
     let ext = label.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
-    if label.contains(':')
-        || matches!(
-            ext,
-            "app"
-                | "exe"
-                | "com"
-                | "cmd"
-                | "bat"
-                | "ps1"
-                | "psm1"
-                | "psd1"
-                | "vbs"
-                | "vbe"
-                | "js"
-                | "jse"
-                | "wsf"
-                | "wsh"
-                | "hta"
-                | "scr"
-                | "pif"
-                | "lnk"
-                | "url"
-                | "msi"
-                | "msix"
-                | "cpl"
-                | "reg"
-                | "inf"
-                | "jar"
-                | "command"
-                | "sh"
-                | "bash"
-                | "zsh"
-                | "fish"
-                | "scpt"
-                | "applescript"
-                | "workflow"
-                | "py"
-                | "pyw"
-                | "pl"
-                | "rb"
-                | "pkg"
-                | "desktop"
-        )
-    {
-        return Err(denied());
+    if cfg!(windows) && label.contains(':') {
+        return Err(DomainError::new(
+            ErrorCode::PermissionDenied,
+            "documents cannot target a Windows alternate data stream",
+        ));
+    }
+    if matches!(
+        ext,
+        "app"
+            | "exe"
+            | "com"
+            | "cmd"
+            | "bat"
+            | "ps1"
+            | "psm1"
+            | "psd1"
+            | "vbs"
+            | "vbe"
+            | "js"
+            | "jse"
+            | "wsf"
+            | "wsh"
+            | "hta"
+            | "scr"
+            | "pif"
+            | "lnk"
+            | "url"
+            | "msi"
+            | "msix"
+            | "cpl"
+            | "reg"
+            | "inf"
+            | "jar"
+            | "command"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "scpt"
+            | "applescript"
+            | "workflow"
+            | "py"
+            | "pyw"
+            | "pl"
+            | "rb"
+            | "pkg"
+            | "desktop"
+    ) {
+        return Err(DomainError::new(
+            ErrorCode::PermissionDenied,
+            format!("files of type .{ext} cannot be opened as documents"),
+        ));
     }
     #[cfg(unix)]
-    if let Ok(meta) = std::fs::metadata(path) {
+    if let Ok(meta) = std::fs::metadata(path)
+        && meta.is_file()
+    {
         use std::os::unix::fs::PermissionsExt;
-        if meta.is_file() && meta.permissions().mode() & 0o111 != 0 {
-            return Err(denied());
-        }
+        validate_unix_file(Path::new(path), meta.permissions().mode())?;
+    }
+    Ok(())
+}
+
+// FAT and network mounts may mark every document executable. For named
+// documents inspect only the magic bytes, without parsing or logging contents.
+#[cfg(any(unix, test))]
+fn validate_unix_file(path: &Path, mode: u32) -> DomainResult<()> {
+    use std::io::Read;
+    if mode & 0o111 == 0 {
+        return Ok(());
+    }
+    if path
+        .extension()
+        .is_none_or(|extension| extension.is_empty())
+    {
+        return Err(DomainError::new(
+            ErrorCode::PermissionDenied,
+            "executable files without a document extension cannot be opened",
+        ));
+    }
+    let mut header = Vec::with_capacity(4);
+    std::fs::File::open(path)
+        .and_then(|file| file.take(4).read_to_end(&mut header))
+        .map_err(|_| {
+            DomainError::new(
+                ErrorCode::PermissionDenied,
+                "cannot verify the file header of an executable document",
+            )
+        })?;
+    if header.starts_with(b"#!")
+        || header.starts_with(b"MZ")
+        || matches!(
+            header.as_slice(),
+            b"\x7fELF"
+            // Mach-O and universal binaries, both byte orders and word sizes.
+            | b"\xfe\xed\xfa\xce" | b"\xce\xfa\xed\xfe"
+            | b"\xfe\xed\xfa\xcf" | b"\xcf\xfa\xed\xfe"
+            | b"\xca\xfe\xba\xbe" | b"\xbe\xba\xfe\xca"
+            | b"\xca\xfe\xba\xbf" | b"\xbf\xba\xfe\xca"
+        )
+    {
+        return Err(DomainError::new(
+            ErrorCode::PermissionDenied,
+            "document contains a script or executable file header",
+        ));
     }
     Ok(())
 }
@@ -213,16 +266,70 @@ mod tests {
             assert!(is_interpreter(target), "{target}");
             assert!(plugin_launch_path(target).is_err(), "{target}");
         }
-        for path in [
-            "auto.COMMAND",
-            "test.js. ",
-            "foo.PS1",
-            "program.lnk",
-            "x.exe:run",
-        ] {
+        for path in ["auto.COMMAND", "test.js. ", "foo.PS1", "program.lnk"] {
             assert!(validate_document_path(path).is_err());
         }
         assert!(validate_document_path("meeting notes.docx").is_ok());
+    }
+
+    #[test]
+    fn document_denials_explain_the_restriction() {
+        let error = validate_document_path("install.command").unwrap_err();
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert!(error.message.contains(".command"));
+        #[cfg(windows)]
+        {
+            let error = validate_document_path("x.exe:run").unwrap_err();
+            assert!(error.message.contains("stream"));
+            assert!(validate_document_path(r"C:\docs\plan.pdf").is_ok());
+        }
+    }
+
+    #[test]
+    fn unix_file_check_distinguishes_documents_from_disguised_programs() {
+        let path = std::env::temp_dir().join(format!("dt-test-{}.docx", uuid::Uuid::new_v4()));
+        for mode in [0o700, 0o777] {
+            std::fs::write(&path, b"PK\x03\x04").unwrap();
+            validate_unix_file(&path, mode).unwrap();
+            assert!(
+                validate_unix_file(&path.with_extension(""), mode)
+                    .unwrap_err()
+                    .message
+                    .contains("without a document extension")
+            );
+            for header in [
+                b"#!/b",
+                b"\x7fELF",
+                b"\xcf\xfa\xed\xfe",
+                b"\xca\xfe\xba\xbe",
+                b"MZ\0\0",
+            ] {
+                std::fs::write(&path, header).unwrap();
+                let error = validate_unix_file(&path, mode).unwrap_err();
+                assert!(error.message.contains("header"));
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mounted_documents_can_have_execute_bits_and_colons() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("dt-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        for name in ["plan.docx", "week:1.pdf"] {
+            let path = dir.join(name);
+            std::fs::write(&path, b"ordinary file").unwrap();
+            for mode in [0o700, 0o777] {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+                validate_document_path(path.to_str().unwrap()).unwrap();
+            }
+            std::fs::write(&path, b"#!/bin/sh").unwrap();
+            assert!(validate_document_path(path.to_str().unwrap()).is_err());
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[cfg(windows)]
