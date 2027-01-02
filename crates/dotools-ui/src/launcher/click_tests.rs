@@ -1,5 +1,5 @@
 use super::LauncherView;
-use super::window_tests::setup;
+use super::window_tests::{setup, wait_for};
 use gpui::{Modifiers, TestAppContext, VisualTestContext, point, px};
 
 fn click(cx: &mut VisualTestContext, selector: &'static str) {
@@ -44,5 +44,103 @@ fn clipboard_tab_keeps_accepting_filter_text(cx: &mut TestAppContext) {
     launcher.read_with(cx, |view, cx| {
         assert_eq!(view.state.view, LauncherView::Clipboard);
         assert_eq!(view.search_input.read(cx).text(), "filter");
+    });
+}
+
+#[gpui::test]
+fn each_tab_keeps_its_own_draft(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    cx.simulate_input("weixin");
+    click(cx, "tab-shortcut");
+    cx.simulate_input("A");
+    launcher.read_with(cx, |v, _| assert_eq!(v.state.shortcut_form.name, "A"));
+    click(cx, "sc-kw");
+    cx.simulate_input("alpha");
+    click(cx, "tab-reminders");
+    cx.simulate_input("water");
+    click(cx, "tab-clipboard");
+    cx.simulate_input("notes");
+    for (tab, query) in [
+        ("tab-search", "weixin"),
+        ("tab-shortcut", "alpha"),
+        ("tab-reminders", "water"),
+        ("tab-clipboard", "notes"),
+    ] {
+        click(cx, tab);
+        launcher.read_with(cx, |v, app| {
+            assert_eq!(v.search_input.read(app).text(), query)
+        });
+    }
+}
+
+#[gpui::test]
+fn consecutive_reminder_clicks_create_only_one_and_clear_input(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    cx.simulate_input("weixin");
+    click(cx, "tab-reminders");
+    click(cx, "rem-quick-add");
+    click(cx, "rem-quick-add");
+    wait_for(&launcher, cx, |v| !v.reminders.is_empty());
+    launcher.read_with(cx, |v, app| {
+        assert_eq!(v.reminders.len(), 1);
+        assert_eq!(v.reminders[0].title, "站起来喝水休息");
+        assert!(v.search_input.read(app).text().is_empty());
+    });
+    // Even a fast completion should not permit the second click.
+    click(cx, "rem-quick-add");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.simulate_input("walk");
+    click(cx, "rem-quick-add");
+    wait_for(&launcher, cx, |v| v.reminders.len() > 1);
+    launcher.read_with(cx, |v, app| {
+        assert_eq!(v.reminders.len(), 2);
+        assert!(v.reminders.iter().any(|r| r.title == "walk"));
+        assert!(v.search_input.read(app).text().is_empty());
+    });
+}
+
+#[gpui::test]
+fn submitting_shortcut_clears_form_and_resets_visible_search(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    click(cx, "tab-shortcut");
+    cx.simulate_input("Example");
+    click(cx, "sc-kw");
+    cx.simulate_input("examplelink");
+    click(cx, "sc-url");
+    cx.simulate_input("https://example.org");
+    click(cx, "sc-submit");
+    wait_for(&launcher, cx, |v| v.state.view == LauncherView::Search);
+    launcher.read_with(cx, |v, app| {
+        assert!(v.search_input.read(app).text().is_empty());
+        assert!(v.state.shortcut_form.url.is_empty());
+        assert!(
+            v.service
+                .search_local("examplelink", 9)
+                .unwrap()
+                .iter()
+                .any(|i| i.title.contains("Example"))
+        );
+    });
+}
+
+#[gpui::test]
+fn reminder_completion_leaves_new_drafts_intact(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    click(cx, "tab-reminders");
+    cx.simulate_input("send");
+    click(cx, "rem-quick-add");
+    cx.simulate_input(" later");
+    click(cx, "tab-clipboard");
+    cx.simulate_input("work");
+    wait_for(&launcher, cx, |v| !v.reminders.is_empty());
+    launcher.read_with(cx, |v, app| {
+        assert_eq!(v.reminders[0].title, "send");
+        assert_eq!(v.search_input.read(app).text(), "work");
+    });
+    click(cx, "tab-reminders");
+    launcher.read_with(cx, |v, app| {
+        assert_eq!(v.search_input.read(app).text(), "send later")
     });
 }

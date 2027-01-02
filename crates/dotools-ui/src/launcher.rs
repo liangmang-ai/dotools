@@ -44,6 +44,9 @@ pub struct LauncherWindow {
     window_pinned: bool,
     activation_epoch: u64,
     state: LauncherState,
+    tab_inputs: HashMap<LauncherView, String>,
+    reminder_busy: bool,
+    shortcut_busy: bool,
     search_scroll: gpui::ScrollHandle,
     clipboard_scroll: gpui::ScrollHandle,
     trim_task: Option<gpui::Task<()>>,
@@ -129,6 +132,9 @@ impl LauncherWindow {
             window_pinned: false,
             activation_epoch: 0,
             state: LauncherState::default(),
+            tab_inputs: HashMap::new(),
+            reminder_busy: false,
+            shortcut_busy: false,
             search_scroll: gpui::ScrollHandle::new(),
             clipboard_scroll: gpui::ScrollHandle::new(),
             trim_task: None,
@@ -213,6 +219,9 @@ impl LauncherWindow {
     fn on_query_updated(&mut self, query: &str, cx: &mut Context<Self>) {
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
         self.state.on_query_changed();
+        if self.state.view != LauncherView::QuickShortcutForm {
+            self.tab_inputs.insert(self.state.view, query.to_owned());
+        }
         match self.state.view {
             LauncherView::Search => self.refresh_search(query),
             LauncherView::Clipboard => self.refresh_clipboard(Some(query)),
@@ -672,9 +681,32 @@ impl LauncherWindow {
         .detach();
     }
 
+    fn restore_tab_input(&self, cx: &mut Context<Self>) {
+        let form = &self.state.shortcut_form;
+        let value = if self.state.view == LauncherView::QuickShortcutForm {
+            match form.active_field {
+                0 => form.name.clone(),
+                1 => form.keyword.clone(),
+                _ => form.url.clone(),
+            }
+        } else {
+            self.tab_inputs
+                .get(&self.state.view)
+                .cloned()
+                .unwrap_or_default()
+        };
+        self.search_input.update(cx, |input, cx| {
+            input.buffer.set_text(value);
+            cx.notify();
+        });
+    }
+
     pub fn switch_view(&mut self, view: LauncherView, cx: &mut Context<Self>) {
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
-        self.state.view = view;
+        if self.state.view != view {
+            self.state.view = view;
+            self.restore_tab_input(cx);
+        }
         self.state.actions_panel_open = false;
         match view {
             LauncherView::Approvals => {
@@ -865,6 +897,12 @@ impl LauncherWindow {
     }
 
     fn create_quick_reminder(&mut self, cx: &mut Context<Self>) {
+        if self.reminder_busy || self.search_input.read(cx).is_composing() {
+            return;
+        }
+        self.reminder_busy = true;
+        cx.notify();
+        let submitted = self.tab_inputs.get(&LauncherView::Reminders).cloned();
         let raw = self.search_input.read(cx).text().trim().to_string();
         let title = if raw.is_empty() {
             "站起来喝水休息".to_string()
@@ -887,28 +925,50 @@ impl LauncherWindow {
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(result) = rx.await {
-                let _ = this.update(cx, |this, cx| {
-                    match result {
-                        Ok((def, _, _)) => {
-                            this.state.status_message =
-                                Some(format!("已创建 10 分钟后提醒: {}", def.title));
-                            this.refresh_reminders_async(cx);
+            let result = rx.await;
+            let created = matches!(result, Ok(Ok(_)));
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok((def, _, _))) => {
+                        this.state.status_message =
+                            Some(format!("已创建 10 分钟后提醒: {}", def.title));
+                        // Only clear the submitted draft, never a newly typed title.
+                        if this.tab_inputs.get(&LauncherView::Reminders) == submitted.as_ref() {
+                            this.tab_inputs.remove(&LauncherView::Reminders);
+                            if this.state.view == LauncherView::Reminders
+                                && !this.search_input.read(cx).is_composing()
+                            {
+                                this.restore_tab_input(cx);
+                            }
                         }
-                        Err(e) => {
-                            this.state.status_message =
-                                Some(format!("创建提醒失败: {}", e.message));
-                        }
+                        this.refresh_reminders_async(cx);
                     }
-                    cx.notify();
-                });
+                    Ok(Err(e)) => {
+                        this.state.status_message = Some(format!("创建提醒失败: {}", e.message))
+                    }
+                    Err(_) => this.state.status_message = Some("创建提醒任务已中断".into()),
+                }
+                cx.notify();
+            });
+            if created {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(500))
+                    .await;
             }
+            let _ = this.update(cx, |this, cx| {
+                this.reminder_busy = false;
+                cx.notify();
+            });
         })
         .detach();
     }
 
     fn submit_quick_shortcut(&mut self, cx: &mut Context<Self>) {
-        let manifest_json = match self.state.shortcut_form.build_manifest_json() {
+        if self.shortcut_busy || self.search_input.read(cx).is_composing() {
+            return;
+        }
+        let submitted = self.state.shortcut_form.clone();
+        let manifest_json = match submitted.build_manifest_json() {
             Ok(j) => j,
             Err(e) => {
                 self.state.status_message = Some(format!("快捷指令校验失败: {}", e.message));
@@ -916,30 +976,42 @@ impl LauncherWindow {
                 return;
             }
         };
+        self.shortcut_busy = true;
+        cx.notify();
         let svc = self.service.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.tokio.spawn_blocking(move || {
-            let res = svc.create_local_shortcut_ui(&manifest_json);
-            let _ = tx.send(res);
+        self.tokio.spawn(async move {
+            let res =
+                tokio::task::spawn_blocking(move || svc.create_local_shortcut_ui(&manifest_json))
+                    .await;
+            if let Ok(res) = res {
+                let _ = tx.send(res);
+            }
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(result) = rx.await {
-                let _ = this.update(cx, |this, cx| {
-                    match result {
-                        Ok(_) => {
+            let result = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                this.shortcut_busy = false;
+                match result {
+                    Ok(Ok(_)) => {
+                        this.state.status_message = Some("快捷指令已创建并立即生效！".into());
+                        if this.state.shortcut_form == submitted
+                            && !this.search_input.read(cx).is_composing()
+                        {
                             this.state.shortcut_form = Default::default();
-                            this.state.view = LauncherView::Search;
-                            this.state.status_message = Some("快捷指令已创建并立即生效！".into());
-                            this.refresh_search("");
-                        }
-                        Err(e) => {
-                            this.state.status_message =
-                                Some(format!("创建快捷指令失败: {}", e.message));
+                            if this.state.view == LauncherView::QuickShortcutForm {
+                                this.tab_inputs.remove(&LauncherView::Search);
+                                this.switch_view(LauncherView::Search, cx);
+                            }
                         }
                     }
-                    cx.notify();
-                });
-            }
+                    Ok(Err(e)) => {
+                        this.state.status_message = Some(format!("创建快捷指令失败: {}", e.message))
+                    }
+                    Err(_) => this.state.status_message = Some("创建快捷指令任务已中断".into()),
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -1332,15 +1404,7 @@ impl LauncherWindow {
                     .bg(rgb(0x1c2028))
                     .on_click(cx.listener(move |this, _, _window, cx| {
                         this.state.shortcut_form.active_field = idx;
-                        let current_val = match idx {
-                            0 => this.state.shortcut_form.name.clone(),
-                            1 => this.state.shortcut_form.keyword.clone(),
-                            _ => this.state.shortcut_form.url.clone(),
-                        };
-                        this.search_input.update(cx, |inp, icx| {
-                            inp.buffer.set_text(current_val);
-                            icx.notify();
-                        });
+                        this.restore_tab_input(cx);
                         cx.notify();
                     }))
                     .child(div().text_xs().text_color(rgb(0x9ca3af)).child(label))
@@ -1387,6 +1451,7 @@ impl LauncherWindow {
             .child(
                 div()
                     .id("sc-submit")
+                    .debug_selector(|| "sc-submit".into())
                     .mt(px(6.0))
                     .px(px(12.0))
                     .py(px(7.0))
@@ -1398,7 +1463,11 @@ impl LauncherWindow {
                     .on_click(cx.listener(|this, _, _window, cx| {
                         this.submit_quick_shortcut(cx);
                     }))
-                    .child("创建快捷指令"),
+                    .child(if self.shortcut_busy {
+                        "正在创建…"
+                    } else {
+                        "创建快捷指令"
+                    }),
             )
     }
 
@@ -1658,6 +1727,7 @@ impl LauncherWindow {
                 .child(
                     div()
                         .id("rem-quick-add")
+                        .debug_selector(|| "rem-quick-add".into())
                         .px(px(10.0))
                         .py(px(4.0))
                         .rounded(px(6.0))
@@ -1665,8 +1735,11 @@ impl LauncherWindow {
                         .bg(rgb(0x2563eb))
                         .text_xs()
                         .text_color(rgb(0xffffff))
-                        .on_click(cx.listener(|this, _, _window, cx| {
-                            this.create_quick_reminder(cx);
+                        .when(self.reminder_busy, |button| button.opacity(0.5))
+                        .on_click(cx.listener(|this, event: &gpui::ClickEvent, _window, cx| {
+                            if event.click_count() == 1 {
+                                this.create_quick_reminder(cx);
+                            }
                         }))
                         .child("+ 10分钟后提醒"),
                 ),
