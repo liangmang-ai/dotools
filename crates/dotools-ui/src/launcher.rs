@@ -18,6 +18,9 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::runtime::Handle as TokioHandle;
 
+#[cfg(all(test, debug_assertions))]
+mod click_tests;
+
 const MAX_VISIBLE_SEARCH_ITEMS: usize = 9;
 
 struct ApprovalDisplayItem {
@@ -29,7 +32,6 @@ struct ApprovalDisplayItem {
 pub struct LauncherWindow {
     service: Arc<AppService>,
     tokio: TokioHandle,
-    focus_handle: FocusHandle,
     search_input: Entity<SearchInputView>,
     _input_sub: Subscription,
     state: LauncherState,
@@ -59,7 +61,6 @@ impl LauncherWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let focus_handle = cx.focus_handle();
         let search_input = cx.new(|input_cx| {
             SearchInputView::new(
                 "搜索应用、文件、快捷指令、算式 (=1+1) 或输入指令…",
@@ -77,7 +78,6 @@ impl LauncherWindow {
         let mut this = Self {
             service,
             tokio,
-            focus_handle,
             search_input,
             _input_sub: input_sub,
             state: LauncherState::default(),
@@ -899,6 +899,7 @@ impl LauncherWindow {
         let tab = |id: &'static str, label: String, view: LauncherView, active: bool| {
             div()
                 .id(id)
+                .debug_selector(|| id.into())
                 .px(px(10.0))
                 .py(px(4.0))
                 .rounded(px(6.0))
@@ -1137,6 +1138,7 @@ impl LauncherWindow {
                 let active = f.active_field == idx;
                 div()
                     .id(id)
+                    .debug_selector(|| id.into())
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1941,8 +1943,8 @@ impl LauncherWindow {
 }
 
 impl Focusable for LauncherWindow {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.search_input.focus_handle(cx)
     }
 }
 
@@ -1965,8 +1967,9 @@ impl Render for LauncherWindow {
             .clone()
             .unwrap_or_else(|| "DoTools · 纯本地 Rust 原生引擎 · 零云端服务".into());
 
+        // Only the editor tracks focus. A focusable wrapper would take it on
+        // every mouse-down outside the editor, unregistering text input.
         div()
-            .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
             .flex()
