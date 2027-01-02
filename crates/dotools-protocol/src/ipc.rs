@@ -494,6 +494,10 @@ pub enum IpcCommand {
     ListReminders {
         #[serde(default)]
         include_inactive: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+        #[serde(default)]
+        offset: usize,
     },
     CreateReminder {
         title: String,
@@ -664,6 +668,8 @@ pub enum IpcPayload {
     Reminders {
         reminders: Vec<ReminderDefinition>,
         occurrences: Vec<ReminderOccurrence>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_offset: Option<usize>,
         permission_status: NotificationPermissionStatus,
     },
     ReminderMutated {

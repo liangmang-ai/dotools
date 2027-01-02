@@ -35,6 +35,8 @@ const RESOURCES: [(&str, &str, IpcCommand); 4] = [
         "dotools://reminders/active",
         "Active reminders",
         IpcCommand::ListReminders {
+            limit: None,
+            offset: 0,
             include_inactive: false,
         },
     ),

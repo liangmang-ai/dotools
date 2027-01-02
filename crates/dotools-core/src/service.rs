@@ -1011,7 +1011,11 @@ impl AppService {
                 }
                 Ok(IpcPayload::Operation { operation: updated })
             }
-            IpcCommand::ListReminders { include_inactive } => {
+            IpcCommand::ListReminders {
+                include_inactive,
+                limit,
+                offset,
+            } => {
                 if !grants.allow_reminders_summary_read {
                     return Err(DomainError::new(
                         ErrorCode::PermissionDenied,
@@ -1027,13 +1031,51 @@ impl AppService {
                     for r in &mut reminders {
                         r.body = None;
                     }
-                    let allowed_ids: std::collections::HashSet<&str> =
-                        reminders.iter().map(|r| r.id.as_str()).collect();
-                    occurrences.retain(|o| allowed_ids.contains(o.reminder_id.as_str()));
                 }
+                // Filter first so page size and next_offset do not reveal
+                // other clients' reminders. Bound escaped JSON and history.
+                let limit = limit.unwrap_or(50);
+                if !(1..=50).contains(&limit) {
+                    return Err(DomainError::new(
+                        ErrorCode::ValidationFailed,
+                        "reminder limit must be 1–50",
+                    ));
+                }
+                let end = offset.saturating_add(limit);
+                let next_offset = (end < reminders.len()).then_some(end);
+                let mut reminders: Vec<_> =
+                    reminders.into_iter().skip(offset).take(limit).collect();
+                for reminder in &mut reminders {
+                    // Oversized records from earlier versions remain reachable
+                    // by ID for editing or deletion.
+                    let title_end = reminder.title.char_indices().nth(200).map(|(pos, _)| pos);
+                    if let Some(pos) = title_end {
+                        reminder.title.truncate(pos);
+                    }
+                    if let Some(body) = &mut reminder.body {
+                        body.truncate(body.floor_char_boundary(4096));
+                    }
+                }
+                let mut counts: HashMap<_, _> = reminders
+                    .iter()
+                    .map(|r| (r.id.as_str(), (r.revision, 0usize)))
+                    .collect();
+                occurrences.reverse();
+                occurrences.retain_mut(|o| {
+                    o.error_message = None;
+                    counts
+                        .get_mut(o.reminder_id.as_str())
+                        .filter(|(revision, _)| *revision == o.definition_revision)
+                        .is_some_and(|(_, count)| {
+                            *count += 1;
+                            *count <= 8
+                        })
+                });
+                occurrences.reverse();
                 Ok(IpcPayload::Reminders {
                     reminders,
                     occurrences,
+                    next_offset,
                     permission_status,
                 })
             }

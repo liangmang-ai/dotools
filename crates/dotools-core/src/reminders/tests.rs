@@ -68,6 +68,42 @@ async fn once(
 }
 
 #[tokio::test]
+async fn reminder_text_limits_apply_on_create_and_update() {
+    let (service, id, _) = once([]).await;
+    let create = |title, body| {
+        service.create_reminder(
+            None,
+            title,
+            body,
+            ScheduleSpec::RelativeSeconds { delay_seconds: 60 },
+            None,
+        )
+    };
+    assert!(
+        create("提".repeat(200), Some("x".repeat(4096)))
+            .await
+            .is_ok()
+    );
+    assert!(create("提".repeat(201), None).await.is_err());
+    assert!(create("ok".into(), Some("提".repeat(1366))).await.is_err());
+    for (title, body) in [
+        (Some("x".repeat(201)), None),
+        (None, Some("x".repeat(4097))),
+    ] {
+        assert!(
+            service
+                .update_reminder(&id, 1, title, body, None)
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(
+        service.storage.get_reminder(&id).unwrap().unwrap().revision,
+        1
+    );
+}
+
+#[tokio::test]
 async fn metadata_edits_never_rearm_a_claimed_one_shot() {
     let (service, id, due) = once([]).await;
     let (edited, pending, _) = service

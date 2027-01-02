@@ -169,9 +169,11 @@ pub(crate) static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     );
     add(
         "list_reminders",
-        "Read authorized reminders, occurrences and notification permission status.",
+        "Read authorized reminders with up to 8 latest occurrences each. Pass next_offset as offset for the next page.",
         json!({
-            "include_inactive":{"type":"boolean","default":false}
+            "include_inactive":{"type":"boolean","default":false},
+            "limit":{"type":"integer","minimum":1,"maximum":50,"default":50},
+            "offset":{"type":"integer","minimum":0,"default":0}
         }),
         &[],
     );
@@ -179,7 +181,9 @@ pub(crate) static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
         "create_reminder",
         "Schedule a reminder. Supply an idempotency key for safe retries and inspect the returned schedule status.",
         json!({
-            "title":id, "body":text, "schedule":schedule(), "idempotency_key":key
+            "title":{"type":"string","minLength":1,"maxLength":200},
+            "body":{"type":"string","description":"Up to 4096 UTF-8 bytes"},
+            "schedule":schedule(), "idempotency_key":key
         }),
         &["title", "schedule"],
     );
@@ -187,7 +191,9 @@ pub(crate) static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
         "update_reminder",
         "Update a reminder at its current revision.",
         json!({
-            "reminder_id":id, "expected_revision":rev, "title":id, "body":text, "schedule":schedule()
+            "reminder_id":id, "expected_revision":rev,
+            "title":{"type":"string","minLength":1,"maxLength":200},
+            "body":{"type":"string","description":"Up to 4096 UTF-8 bytes"}, "schedule":schedule()
         }),
         &["reminder_id", "expected_revision"],
     );

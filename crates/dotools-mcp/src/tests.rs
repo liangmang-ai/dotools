@@ -473,7 +473,10 @@ fn cases() -> Vec<(&'static str, Value)> {
         ("get_operation", json!({"operation_id":"o1"})),
         ("list_pending_operations", json!({})),
         ("cancel_operation", json!({"operation_id":"o1"})),
-        ("list_reminders", json!({"include_inactive":true})),
+        (
+            "list_reminders",
+            json!({"include_inactive":true,"offset":10,"limit":5}),
+        ),
         (
             "create_reminder",
             json!({"title":"tea","body":"break","schedule":{"kind":"relative_seconds","delay_seconds":20}}),
@@ -675,9 +678,12 @@ async fn all_resources_forward_and_history_denial_is_structured() {
         (
             "dotools://reminders/active",
             IpcCommand::ListReminders {
+                limit: None,
+                offset: 0,
                 include_inactive: false,
             },
             IpcPayload::Reminders {
+                next_offset: None,
                 reminders: vec![],
                 occurrences: vec![],
                 permission_status: NotificationPermissionStatus::Denied,

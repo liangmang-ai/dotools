@@ -405,6 +405,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reminder_pages_filter_before_offset_and_scope_occurrences() {
+        let (svc, _, _) = make_service(false);
+        for client in ["owner", "other", "owner", "other"] {
+            svc.reminders
+                .create_reminder(
+                    Some(client.into()),
+                    "tea".into(),
+                    None,
+                    ScheduleSpec::RelativeSeconds { delay_seconds: 60 },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let mut ids = std::collections::HashSet::new();
+        for offset in 0..2 {
+            let payload = svc
+                .dispatch_ipc_command(
+                    "owner",
+                    &RequestMeta {
+                        request_id: "list".into(),
+                        idempotency_key: None,
+                        timeout_ms: None,
+                    },
+                    IpcCommand::ListReminders {
+                        include_inactive: false,
+                        limit: Some(1),
+                        offset,
+                    },
+                )
+                .await
+                .unwrap();
+            let IpcPayload::Reminders {
+                reminders,
+                occurrences,
+                next_offset,
+                ..
+            } = payload
+            else {
+                panic!()
+            };
+            assert_eq!(next_offset, (offset == 0).then_some(1));
+            assert_eq!(reminders.len(), 1);
+            assert_eq!(occurrences.len(), 1);
+            assert_eq!(reminders[0].id, occurrences[0].reminder_id);
+            assert_eq!(reminders[0].created_by_client.as_deref(), Some("owner"));
+            assert!(ids.insert(reminders[0].id.clone()));
+        }
+    }
+
+    #[tokio::test]
     async fn reminder_creation_idempotency_body_privacy_and_due_delivery() {
         let (svc, _actions, notifier) = make_service(false);
         let meta = RequestMeta {
@@ -476,6 +527,8 @@ mod tests {
                     timeout_ms: None,
                 },
                 IpcCommand::ListReminders {
+                    limit: None,
+                    offset: 0,
                     include_inactive: false,
                 },
             )
@@ -954,6 +1007,8 @@ mod tests {
                     timeout_ms: None,
                 },
                 IpcCommand::ListReminders {
+                    limit: None,
+                    offset: 0,
                     include_inactive: true,
                 },
             )

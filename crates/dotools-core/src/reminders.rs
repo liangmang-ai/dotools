@@ -10,6 +10,22 @@ use jiff::tz::TimeZone;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
+fn validate_text(title: Option<&str>, body: Option<&str>) -> DomainResult<()> {
+    if title.is_some_and(|s| s.trim().is_empty() || s.chars().count() > 200) {
+        return Err(DomainError::new(
+            ErrorCode::ValidationFailed,
+            "reminder title must contain 1–200 characters",
+        ));
+    }
+    if body.is_some_and(|s| s.len() > 4096) {
+        return Err(DomainError::new(
+            ErrorCode::ValidationFailed,
+            "reminder body exceeds 4096 UTF-8 bytes",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -74,12 +90,7 @@ impl ReminderService {
         }
 
         let now = Utc::now();
-        if title.trim().is_empty() {
-            return Err(DomainError::new(
-                ErrorCode::ValidationFailed,
-                "reminder title cannot be empty",
-            ));
-        }
+        validate_text(Some(&title), body.as_deref())?;
         schedule.validate(now)?;
         let next_fire = compute_next_fire_time(&schedule, now)?;
         let perm = self.notifier.permission_status().await;
@@ -208,6 +219,7 @@ impl ReminderService {
     )> {
         let perm = self.notifier.permission_status().await;
         let now = Utc::now();
+        validate_text(title.as_deref(), body.as_deref())?;
         let reschedule = schedule.is_some();
         let (updated, occ) = self.storage.update_reminder_cas_with_occurrence(
             reminder_id,

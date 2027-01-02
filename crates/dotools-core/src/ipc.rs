@@ -965,6 +965,8 @@ mod tests {
             .command(
                 "owner",
                 IpcCommand::ListReminders {
+                    limit: None,
+                    offset: 0,
                     include_inactive: false,
                 },
             )

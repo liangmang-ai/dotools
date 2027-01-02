@@ -252,7 +252,7 @@ pub fn list_reminders(
         .prepare(
             "SELECT id, title, body, schedule_json, status, missed_policy,
                     on_click_action_json, revision, created_by_client, created_at, updated_at
-             FROM reminders ORDER BY updated_at DESC",
+             FROM reminders ORDER BY updated_at DESC, id ASC",
         )
         .map_err(storage_err)?;
     let rows = stmt.query_map([], row_to_reminder).map_err(storage_err)?;
