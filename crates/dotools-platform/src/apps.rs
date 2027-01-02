@@ -40,12 +40,7 @@ fn discover_macos_apps() -> Vec<DiscoveredApp> {
         dirs_to_scan.push(home.join("Applications"));
     }
 
-    let mut apps = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for dir in dirs_to_scan {
-        scan_macos_dir(&dir, 0, &mut seen, &mut apps);
-    }
-    apps
+    discover_apps_in(&dirs_to_scan)
 }
 
 #[cfg(target_os = "macos")]
@@ -77,7 +72,7 @@ fn scan_macos_dir(
             out.push(DiscoveredApp {
                 app_id,
                 name,
-                localized_name: None,
+                localized_name: localized_name(&path),
                 path: path_str,
                 icon: None,
             });
@@ -108,12 +103,7 @@ fn discover_windows_apps() -> Vec<DiscoveredApp> {
                 .join("Programs"),
         );
     }
-    let mut apps = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for dir in dirs_to_scan {
-        scan_windows_start_menu(&dir, 0, &mut seen, &mut apps);
-    }
-    apps
+    discover_apps_in(&dirs_to_scan)
 }
 
 #[cfg(target_os = "windows")]
@@ -151,7 +141,7 @@ fn scan_windows_start_menu(
             out.push(DiscoveredApp {
                 app_id,
                 name,
-                localized_name: None,
+                localized_name: localized_name(&path),
                 path: path_str,
                 icon: None,
             });
@@ -280,4 +270,86 @@ pub fn is_window_or_app_running(app_or_title: &str) -> DomainResult<bool> {
     {
         Ok(false)
     }
+}
+
+/// Discover applications inside specified platform application directories.
+#[cfg(any(target_os = "macos", windows))]
+pub fn discover_apps_in(roots: &[PathBuf]) -> Vec<DiscoveredApp> {
+    #[cfg(windows)]
+    let _com = ShellApartment::new();
+    let mut apps = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for dir in roots {
+        #[cfg(target_os = "macos")]
+        scan_macos_dir(dir, 0, &mut seen, &mut apps);
+        #[cfg(windows)]
+        scan_windows_start_menu(dir, 0, &mut seen, &mut apps);
+    }
+    apps
+}
+
+#[cfg(windows)]
+struct ShellApartment(bool);
+
+#[cfg(windows)]
+impl ShellApartment {
+    fn new() -> Self {
+        use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+        // SAFETY: reserved pointer must be null. A successful call is balanced
+        // on this scan thread, including when COM was already initialized.
+        Self(unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) } >= 0)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ShellApartment {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: the guard is scoped to discover_apps_in on this thread.
+            unsafe { windows_sys::Win32::System::Com::CoUninitialize() }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn localized_name(path: &Path) -> Option<String> {
+    use windows_sys::Win32::UI::Shell::{SHFILEINFOW, SHGFI_DISPLAYNAME, SHGetFileInfoW};
+    let name = widestring::U16CString::from_os_str(path).ok()?;
+    let mut info = SHFILEINFOW::default();
+    // SAFETY: name is NUL-terminated, info points to writable storage of the
+    // specified size, and SHGFI_DISPLAYNAME does not allocate an icon.
+    if unsafe {
+        SHGetFileInfoW(
+            name.as_ptr(),
+            0,
+            &mut info,
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_DISPLAYNAME,
+        )
+    } == 0
+    {
+        return None;
+    }
+    let units = info.szDisplayName;
+    let len = units.iter().position(|c| *c == 0)?;
+    display_stem(String::from_utf16_lossy(&units[..len]), path)
+}
+
+#[cfg(target_os = "macos")]
+fn localized_name(path: &Path) -> Option<String> {
+    use objc2_foundation::{NSFileManager, NSString};
+    let name =
+        NSFileManager::defaultManager().displayNameAtPath(&NSString::from_str(path.to_str()?));
+    display_stem(name.to_string(), path)
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn display_stem(name: String, path: &Path) -> Option<String> {
+    let mut display = name.trim();
+    if let Some((stem, ext)) = display.rsplit_once('.')
+        && path.extension()?.eq_ignore_ascii_case(ext)
+    {
+        display = stem;
+    }
+    (!display.is_empty()).then(|| display.to_owned())
 }

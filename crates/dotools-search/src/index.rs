@@ -182,7 +182,21 @@ impl SearchIndex {
             target,
         );
         item.icon = app.icon.clone();
-        self.upsert(item, std::slice::from_ref(&app.name));
+        // Keep the file stem searchable even when Finder/Shell localizes the
+        // title. Some vendors also ship an English-only display name.
+        let mut aliases = vec![app.name.clone()];
+        let chinese = match app.name.to_ascii_lowercase().as_str() {
+            "wechat" | "weixin" => Some("微信"),
+            "notes" => Some("备忘录"),
+            "system settings" | "system preferences" => Some("系统设置"),
+            _ => None,
+        };
+        if let Some(alias) = chinese
+            && item.title != alias
+        {
+            aliases.push(alias.to_owned());
+        }
+        self.upsert(item, &aliases);
         id
     }
 

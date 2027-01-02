@@ -1572,6 +1572,7 @@ dependencies = [
  "dotools-protocol",
  "interprocess",
  "notify-rust",
+ "objc2-foundation 0.3.2",
  "open",
  "serde",
  "serde_json",
