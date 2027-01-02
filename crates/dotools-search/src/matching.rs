@@ -1,12 +1,31 @@
 use nucleo_matcher::{Matcher, Utf32Str, Utf32String};
 use pinyin::ToPinyin;
 
+// Resolve common polyphonic phrases as a unit. This keeps the number of
+// indexed forms bounded even for long names with many ambiguous characters.
+const READINGS: &[(&str, &str, &str)] = &[
+    ("重庆", "chongqing", "cq"),
+    ("重启", "chongqi", "cq"),
+    ("重复", "chongfu", "cf"),
+    ("音乐", "yinyue", "yy"),
+    ("乐器", "yueqi", "yq"),
+    ("乐队", "yuedui", "yd"),
+    ("银行", "yinhang", "yh"),
+    ("行业", "hangye", "hy"),
+    ("行情", "hangqing", "hq"),
+    ("会计", "kuaiji", "kj"),
+    ("长城", "changcheng", "cc"),
+    ("长安", "changan", "ca"),
+    ("长沙", "changsha", "cs"),
+    ("长江", "changjiang", "cj"),
+];
+
 /// Pre-segment once, not once per keystroke. Preserve Latin text and extensions
 /// on both phonetic forms (e.g. 项目预算明细.xlsx -> xmysmx.xlsx).
 #[derive(Clone)]
 pub(crate) struct Terms {
     title: Utf32String,
-    phonetic: Option<Box<[Utf32String; 2]>>,
+    phonetic: Box<[Utf32String]>,
 }
 
 impl Terms {
@@ -15,7 +34,19 @@ impl Terms {
         let mut full = String::new();
         let mut initials = String::new();
         if !lower.is_ascii() {
-            for c in lower.chars() {
+            let mut rest = lower.as_str();
+            while let Some(c) = rest.chars().next() {
+                if !c.is_ascii()
+                    && let Some(&(phrase, reading, letters)) = READINGS
+                        .iter()
+                        .find(|(phrase, _, _)| rest.starts_with(phrase))
+                {
+                    full.push_str(reading);
+                    initials.push_str(letters);
+                    rest = &rest[phrase.len()..];
+                    continue;
+                }
+                rest = &rest[c.len_utf8()..];
                 if let Some(py) = c.to_pinyin() {
                     full.push_str(py.plain());
                     initials.push_str(py.first_letter());
@@ -25,11 +56,18 @@ impl Terms {
                 }
             }
         }
-        let phonetic =
-            (!full.is_empty() && full != lower).then(|| Box::new([full.into(), initials.into()]));
+        let mut phonetic = Vec::new();
+        if !full.is_empty() && full != lower {
+            if full.contains('ü') {
+                phonetic.push(full.replace('ü', "v").into());
+                phonetic.push(full.replace('ü', "u").into());
+            }
+            phonetic.push(full.into());
+            phonetic.push(initials.into());
+        }
         Self {
             title: lower.into(),
-            phonetic,
+            phonetic: phonetic.into_boxed_slice(),
         }
     }
 }
@@ -82,11 +120,7 @@ impl Query {
 
     fn score_word(matcher: &mut Matcher, terms: &Terms, needle: Utf32Str<'_>) -> Option<i64> {
         let title = terms.title.slice(..);
-        let forms = terms
-            .phonetic
-            .iter()
-            .flat_map(|p| p.iter())
-            .map(|s| s.slice(..));
+        let forms = terms.phonetic.iter().map(|s| s.slice(..));
         // Literal matches have precedence. Avoid running three dynamic
         // programming searches for every common filename prefix or substring.
         if let Some(score) = literal(title, needle) {

@@ -66,6 +66,24 @@ fn s04_chinese_pinyin_initials_resolve_distinct_launch_targets() {
 }
 
 #[test]
+fn common_polyphones_resolve_in_compound_titles_and_umlaut_input_variants() {
+    for (name, queries) in [
+        ("重庆", ["chongqing", "cq", "重庆"]),
+        ("网易云音乐", ["yinyue", "wyyyy", "wangyiyunyinyue"]),
+        ("招商银行", ["yinhang", "zsyh", "zhaoshangyinhang"]),
+        ("会计", ["kuaiji", "kj", "会计"]),
+        ("长城", ["changcheng", "cc", "长城"]),
+        ("绿色", ["lvse", "luse", "lüse"]),
+    ] {
+        let mut index = SearchIndex::default();
+        index.upsert(file_item(Path::new(name), false), &[]);
+        for q in queries {
+            assert_eq!(index.search(q, 3).len(), 1, "{name} {q}");
+        }
+    }
+}
+
+#[test]
 fn multiword_queries_require_every_word_across_chinese_pinyin_and_initials() {
     let mut index = SearchIndex::default();
     index.upsert(file_item(Path::new("项目预算明细.xlsx"), false), &[]);
