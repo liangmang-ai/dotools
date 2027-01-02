@@ -776,10 +776,20 @@ pub fn get_draft(conn: &Connection, draft_id: &str) -> DomainResult<Option<Draft
     .map_err(storage_err)
 }
 
-/// Safely cleans up orphan `rev_<n>` snapshot directories on startup.
+/// Safely cleans up orphan `rev_<n>` snapshots on startup and during maintenance.
 /// Uses `(plugin_id, revision)` from SQLite rather than stored absolute paths so relocating
 /// `data_root` never deletes referenced snapshots.
 pub fn cleanup_orphan_snapshots(conn: &Connection, paths: &DataPaths) -> DomainResult<usize> {
+    let store = paths.root.join("store");
+    if paths.revisions_dir != store.join("revisions")
+        || [&paths.root, &store, &paths.revisions_dir]
+            .iter()
+            .any(|dir| {
+                !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !crate::paths::is_link(&m))
+            })
+    {
+        return Ok(0);
+    }
     let mut referenced: HashSet<(String, u64)> = HashSet::new();
     let mut stmt = conn
         .prepare("SELECT plugin_id, revision FROM plugin_revisions")
@@ -801,7 +811,7 @@ pub fn cleanup_orphan_snapshots(conn: &Connection, paths: &DataPaths) -> DomainR
     for p_entry in plugin_dirs.flatten() {
         let p_path = p_entry.path();
         if fs::symlink_metadata(&p_path)
-            .map(|m| m.file_type().is_symlink() || !m.is_dir())
+            .map(|m| crate::paths::is_link(&m) || !m.is_dir())
             .unwrap_or(true)
         {
             continue;
@@ -818,7 +828,7 @@ pub fn cleanup_orphan_snapshots(conn: &Connection, paths: &DataPaths) -> DomainR
         for r_entry in rev_dirs.flatten() {
             let r_path = r_entry.path();
             if fs::symlink_metadata(&r_path)
-                .map(|m| m.file_type().is_symlink() || !m.is_dir())
+                .map(|m| crate::paths::is_link(&m) || !m.is_dir())
                 .unwrap_or(true)
             {
                 continue;
@@ -834,10 +844,19 @@ pub fn cleanup_orphan_snapshots(conn: &Connection, paths: &DataPaths) -> DomainR
                 continue;
             };
             if !referenced.contains(&(plugin_dir_name.to_string(), rev_num)) {
-                if let Err(error) = fs::remove_dir_all(&r_path) {
-                    tracing::warn!(revision = rev_num, %error, "orphan snapshot cleanup deferred until next startup");
+                // Unlink only the snapshot written by this host. A user file
+                // added during a long-running session must survive maintenance.
+                let snapshot = r_path.join("plugin.json");
+                if !fs::symlink_metadata(&snapshot)
+                    .is_ok_and(|m| m.is_file() && !crate::paths::is_link(&m))
+                {
                     continue;
                 }
+                if let Err(error) = fs::remove_file(&snapshot) {
+                    tracing::warn!(revision = rev_num, %error, "orphan snapshot cleanup deferred until next maintenance");
+                    continue;
+                }
+                let _ = fs::remove_dir(&r_path);
                 removed += 1;
             }
         }

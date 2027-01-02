@@ -503,6 +503,7 @@ fn run_host(
 
     // Clipboard access can block on another app. Never delay reminder delivery.
     let clipboard_task = rt.spawn(service.clone().monitor_clipboard(shutdown_rx.clone()));
+    let retention_task = rt.spawn(service.clone().maintain_history(shutdown_rx.clone()));
     let bg_task = rt.spawn(service.clone().monitor_reminders(shutdown_rx));
 
     let handle = rt.handle().clone();
@@ -515,7 +516,7 @@ fn run_host(
                     let _ = task.await;
                 }
             };
-            let _ = tokio::join!(ipc_task, bg_task, clipboard_task, index);
+            let _ = tokio::join!(ipc_task, bg_task, clipboard_task, retention_task, index);
         });
         drop(instance_lock);
     };

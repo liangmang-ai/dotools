@@ -198,7 +198,7 @@ impl Storage {
         // Never unlink a snapshot until its deletion transaction has committed.
         // Maintenance failure must not keep an otherwise healthy host offline.
         if let Err(error) = prune_history(&mut conn) {
-            tracing::warn!("history retention deferred until next startup: {error}");
+            tracing::warn!("history retention deferred until next maintenance: {error}");
         }
         let _ = plugins::cleanup_orphan_snapshots(&conn, &paths)?;
         Ok(Self {
@@ -248,6 +248,19 @@ impl Storage {
     pub fn cleanup_orphan_snapshots(&self) -> DomainResult<usize> {
         let conn = self.lock_conn()?;
         plugins::cleanup_orphan_snapshots(&conn, &self.paths)
+    }
+
+    /// Run the daily retention pass. Keep the writer lock until orphan cleanup
+    /// finishes and unlink superseded snapshots only after the SQL commit.
+    pub fn maintain_history(&self) -> DomainResult<()> {
+        let mut conn = self.lock_conn()?;
+        prune_history(&mut conn)?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(plugins::storage_err)?;
+        plugins::cleanup_orphan_snapshots(&tx, &self.paths)?;
+        migrations::snapshots::cleanup(&tx, &self.paths)?;
+        tx.commit().map_err(plugins::storage_err)
     }
 
     // --- Reminders ---

@@ -29,6 +29,7 @@ mod dispatch;
 mod indexing;
 mod launcher;
 mod notifications;
+mod retention;
 mod workers;
 
 /// Host build version reported during IPC negotiation and in diagnostics.
