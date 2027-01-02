@@ -919,6 +919,20 @@ pub fn get_approval(conn: &Connection, operation_id: &str) -> DomainResult<Optio
     .map_err(storage_err)
 }
 
+pub(crate) fn url_run_approved(
+    conn: &Connection,
+    client: &str,
+    record: &PluginRecord,
+) -> DomainResult<bool> {
+    let action = serde_json::to_string(&dotools_protocol::ApprovalAction::AuthorizeUrlRun)
+        .map_err(ser_err)?;
+    let approved = serde_json::to_string(&ApprovalStatus::Approved).map_err(ser_err)?;
+    conn.query_row("SELECT EXISTS(SELECT 1 FROM approvals WHERE client_id=?1 AND plugin_id=?2
+         AND base_revision=?3 AND content_hash=?4 AND action=?5 AND status=?6 AND decided_at IS NOT NULL)",
+        params![client, record.id, record.active_revision as i64,record.content_hash,action,approved], |row|row.get(0))
+        .map_err(storage_err)
+}
+
 pub fn list_pending_approvals(conn: &Connection) -> DomainResult<Vec<ApprovalRecord>> {
     let pending_s = serde_json::to_string(&ApprovalStatus::Pending).map_err(ser_err)?;
     let mut stmt = conn

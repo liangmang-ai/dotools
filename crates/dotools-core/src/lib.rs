@@ -16,6 +16,7 @@ pub const CRATE_NAME: &str = "dotools-core";
 mod tests {
     mod app_launch;
     mod clipboard;
+    mod url_safety;
 
     use super::*;
     use async_trait::async_trait;

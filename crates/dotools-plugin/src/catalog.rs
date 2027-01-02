@@ -11,6 +11,18 @@ use std::{
 pub struct AppCatalog(Arc<RwLock<HashMap<String, DiscoveredApp>>>);
 
 impl AppCatalog {
+    pub fn conflicts(&self, manifest: &PluginManifest) -> DomainResult<bool> {
+        let mut bindings = crate::TriggerBindings::default();
+        bindings.add(manifest);
+        bindings.reserve_keyword(&manifest.name);
+        let apps = self.0.read().map_err(|_| unavailable())?;
+        Ok(apps.values().any(|app| {
+            app.search_names()
+                .iter()
+                .any(|name| bindings.contains(name))
+        }))
+    }
+
     pub fn replace(&self, apps: &[DiscoveredApp]) -> DomainResult<()> {
         let mut entries = HashMap::new();
         for app in apps {

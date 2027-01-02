@@ -11,6 +11,7 @@ use std::{
 use uuid::Uuid;
 
 mod simulate;
+mod url_runs;
 
 // The host is the sole writer. Serialize checks spanning multiple PluginStore
 // calls, including across handles to the same database. Never hold across await.
@@ -47,6 +48,7 @@ pub struct PluginManager {
     reserved: TriggerBindings,
     apps: crate::AppCatalog,
     approval_changes: tokio::sync::watch::Sender<()>,
+    new_shortcuts: Arc<Mutex<std::collections::VecDeque<PluginRecord>>>,
 }
 
 /// Native approval UI data. Contains source and host-only metadata, not an IPC payload.
@@ -108,6 +110,7 @@ impl PluginManager {
             reserved: TriggerBindings::default(),
             apps: crate::AppCatalog::default(),
             approval_changes: tokio::sync::watch::Sender::new(()),
+            new_shortcuts: Default::default(),
         }
     }
 
@@ -164,7 +167,13 @@ impl PluginManager {
         if let Some(existing) = self.store.get_plugin(&manifest.id)? {
             return Err(DomainError::revision_conflict(0, existing.active_revision));
         }
-        self.check_trigger_conflicts(&manifest)?;
+        let conflicts = self.plugin_conflicts(&manifest)?;
+        if !conflicts.is_empty() {
+            return Err(DomainError::new(
+                ErrorCode::PermissionDenied,
+                format!("trigger keyword conflict: {}", conflicts.join(", ")),
+            ));
+        }
         let (record, _) = self.store.activate_plugin(&ActivationPlan {
             approved_permissions: manifest.permissions.clone(),
             manifest,
@@ -284,6 +293,13 @@ impl PluginManager {
     }
 
     fn conflicts(&self, m: &PluginManifest) -> DomainResult<Vec<String>> {
+        if self.apps.conflicts(m)? {
+            return Ok(vec!["installed application".into()]);
+        }
+        self.plugin_conflicts(m)
+    }
+
+    fn plugin_conflicts(&self, m: &PluginManifest) -> DomainResult<Vec<String>> {
         let mut bindings = self.reserved.clone();
         for record in self.list_plugins(None, None, None)? {
             if record.id != m.id && record.status != PluginStatus::Deleted {
@@ -623,6 +639,10 @@ impl PluginManager {
                 audit_action: action_key(action)?.into(),
                 commit_draft_id: draft.map(|d| d.draft_id.clone()),
             })?;
+            if let Ok(mut queue) = self.new_shortcuts.lock() {
+                queue.push_back(record.clone());
+            }
+            self.notify_approval_change();
             return Ok(IpcPayload::PluginMutated {
                 record,
                 operation_id: None,
@@ -650,10 +670,14 @@ impl PluginManager {
             action,
             action_summary: format!("{kind} {} ({status:?})", m.id),
             base_revision,
-            target_revision: base_revision
-                .unwrap_or(0)
-                .checked_add(1)
-                .ok_or_else(corrupt)?,
+            target_revision: if action == ApprovalAction::AuthorizeUrlRun {
+                base_revision.ok_or_else(corrupt)?
+            } else {
+                base_revision
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .ok_or_else(corrupt)?
+            },
             candidate_snapshot_path: Some(path.to_str().ok_or_else(corrupt)?.into()),
             content_hash,
             requested_permissions: m.permissions,
@@ -783,7 +807,10 @@ impl PluginManager {
             || op.kind != action_key(a.action)?
             || (op.status == OperationStatus::PendingApproval
                 && op.summary.as_deref() != Some(&a.action_summary))
-            || a.base_revision.unwrap_or(0).checked_add(1) != Some(a.target_revision)
+            || a.base_revision
+                .unwrap_or(0)
+                .checked_add(u64::from(a.action != ApprovalAction::AuthorizeUrlRun))
+                != Some(a.target_revision)
         {
             return Err(corrupt());
         }
@@ -821,6 +848,17 @@ impl PluginManager {
         }
 
         let m = self.candidate(&a)?;
+        if a.action == ApprovalAction::AuthorizeUrlRun {
+            let current = self.get_plugin(&a.plugin_id)?;
+            if current.status != PluginStatus::Active
+                || current.active_revision != a.target_revision
+                || current.content_hash != a.content_hash
+                || !url_runs::needs_grant(&m)
+            {
+                return Err(invalid("URL shortcut changed before approval"));
+            }
+            return self.finish(a, op, ApprovalStatus::Approved);
+        }
         runnable_runtime(&m)?;
         let change: Change = serde_json::from_str(&a.diff_summary).map_err(|_| corrupt())?;
         if change.after == PluginStatus::Active {
@@ -869,7 +907,7 @@ impl PluginManager {
                 r.content_hash == a.content_hash && change.after == PluginStatus::Deleted
             }),
             ApprovalAction::RestorePlugin => base.is_some() && change.after == PluginStatus::Active,
-            ApprovalAction::ExecuteHighRiskWorkflow => false,
+            ApprovalAction::ExecuteHighRiskWorkflow | ApprovalAction::AuthorizeUrlRun => false,
         };
         if !valid || a.action_summary != format!("{} {} ({:?})", op.kind, m.id, change.after) {
             return Err(corrupt());
@@ -980,6 +1018,7 @@ fn action_key(action: ApprovalAction) -> DomainResult<&'static str> {
         ApprovalAction::DeletePlugin => "delete_plugin",
         ApprovalAction::TogglePlugin => "toggle_plugin",
         ApprovalAction::RestorePlugin => "restore_plugin",
+        ApprovalAction::AuthorizeUrlRun => "authorize_url_run",
         ApprovalAction::ExecuteHighRiskWorkflow => return Err(invalid("not a lifecycle action")),
     })
 }

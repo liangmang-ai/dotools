@@ -1262,6 +1262,14 @@ fn validate_action(
 fn validate_url_syntax_and_scheme(path: &str, raw: &str, issues: &mut Vec<ValidationIssue>) {
     match Url::parse(raw) {
         Ok(parsed) => {
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                issues.push(ValidationIssue::new(
+                    path,
+                    "url_credentials",
+                    "URLs with user information are not permitted",
+                    Some("Remove credentials from the URL.".into()),
+                ));
+            }
             let scheme = parsed.scheme().to_ascii_lowercase();
             let allowed_syntax = matches!(scheme.as_str(), "https" | "http")
                 || (scheme.len() >= 2

@@ -37,8 +37,12 @@ impl ApprovalDisplayItem {
             ApprovalAction::DeletePlugin => "删除",
             ApprovalAction::RestorePlugin => "恢复版本",
             ApprovalAction::ExecuteHighRiskWorkflow => "执行工作流",
+            ApprovalAction::AuthorizeUrlRun => {
+                "授权该客户端运行此版本的网址指令（批准不会立即打开网址）"
+            }
         };
         let status = match preview.target_status {
+            _ if record.action == ApprovalAction::AuthorizeUrlRun => "仅限当前修订",
             Some(PluginStatus::Active) => "批准后启用",
             Some(PluginStatus::Disabled) => "批准后停用",
             Some(PluginStatus::Deleted) => "批准后删除",

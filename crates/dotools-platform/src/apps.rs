@@ -40,6 +40,28 @@ fn link_id(path: &str, target: &str) -> String {
 }
 
 impl DiscoveredApp {
+    /// Names protected from automated keyword registration and used by search.
+    pub fn search_names(&self) -> Vec<String> {
+        let mut names = vec![self.name.clone()];
+        if let Some(label) = &self.localized_name
+            && label != &self.name
+        {
+            names.push(label.clone());
+        }
+        let chinese = match self.name.to_ascii_lowercase().as_str() {
+            "wechat" | "weixin" => Some("微信"),
+            "notes" => Some("备忘录"),
+            "system settings" | "system preferences" => Some("系统设置"),
+            _ => None,
+        };
+        if let Some(alias) = chinese
+            && !names.iter().any(|name| name == alias)
+        {
+            names.push(alias.to_owned());
+        }
+        names
+    }
+
     /// Resolve the approved launch target again, without following an edited shortcut.
     pub fn plugin_target(&self) -> DomainResult<String> {
         let target = plugin_launch_path(&self.path)?;

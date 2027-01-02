@@ -45,6 +45,7 @@ pub struct LauncherWindow {
     reminders: Vec<ReminderDefinition>,
     reminder_perm: NotificationPermissionStatus,
     approvals: Vec<ApprovalDisplayItem>,
+    new_shortcut: Option<dotools_protocol::PluginRecord>,
     approval_cooldown: bool,
     _approval_watcher: gpui::Task<()>,
     mcp_clients: Vec<McpClientStatus>,
@@ -111,6 +112,7 @@ impl LauncherWindow {
         }
         let mcp_guard = service.mcp_write_guard();
         let mut this = Self {
+            new_shortcut: service.plugins.take_new_shortcut_internal(),
             service,
             tokio,
             search_input,
@@ -275,6 +277,13 @@ impl LauncherWindow {
     }
 
     fn on_approval_change(&mut self, cx: &mut Context<Self>) {
+        if self.new_shortcut.is_none() {
+            self.new_shortcut = self.service.plugins.take_new_shortcut_internal();
+        }
+        if self.new_shortcut.is_some() && self.state.view == LauncherView::Search {
+            let query = self.search_input.read(cx).text().to_owned();
+            self.refresh_search(&query);
+        }
         let previous: HashMap<_, _> = self
             .approvals
             .iter()
@@ -2145,6 +2154,59 @@ impl Render for LauncherWindow {
                     ),
             )
             .child(self.render_nav_tabs(cx))
+            .children(self.new_shortcut.as_ref().map(|record| {
+                let id = record.id.clone();
+                let revision = record.active_revision;
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(12.0))
+                    .px(px(14.0))
+                    .py(px(6.0))
+                    .bg(rgb(0x223452))
+                    .text_sm()
+                    .text_color(rgb(0xdbeafe))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("AI 已添加「{}」", record.name)),
+                    )
+                    .child(
+                        div()
+                            .id("undo-shortcut")
+                            .debug_selector(|| "undo-shortcut".into())
+                            .cursor_pointer()
+                            .child("撤销（停用）")
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.state.status_message =
+                                    Some(match view.service.undo_auto_shortcut_ui(&id, revision) {
+                                        Ok(()) => "已停用指令".into(),
+                                        Err(error) => format!("撤销失败，{}", error.message),
+                                    });
+                                view.new_shortcut =
+                                    view.service.plugins.take_new_shortcut_internal();
+                                if view.state.view == LauncherView::Search {
+                                    let query = view.search_input.read(cx).text().to_owned();
+                                    view.refresh_search(&query);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("dismiss-shortcut")
+                            .cursor_pointer()
+                            .child("知道了")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.new_shortcut =
+                                    view.service.plugins.take_new_shortcut_internal();
+                                cx.notify();
+                            })),
+                    )
+            }))
             .child(match self.state.view {
                 LauncherView::Search => self.render_search_body(cx).into_any_element(),
                 LauncherView::QuickShortcutForm => {

@@ -242,8 +242,21 @@ impl AppService {
             self.plugins
                 .list_plugins(None, Some(PluginStatus::Active), None)?
         };
-        let active_ids: std::collections::HashSet<String> =
-            active_plugins.iter().map(|p| p.id.clone()).collect();
+        let mut manifests = Vec::new();
+        for rec in active_plugins {
+            if let Ok(manifest) = self.plugins.current_manifest(&rec) {
+                // An application may have appeared after activation, including
+                // when OS discovery completes after the initial database load.
+                if rec.origin == dotools_protocol::PluginOrigin::AiCreated
+                    && self.plugins.app_catalog().conflicts(&manifest)?
+                {
+                    continue;
+                }
+                manifests.push(manifest);
+            }
+        }
+        let active_ids: std::collections::HashSet<_> =
+            manifests.iter().map(|p| p.id.as_str()).collect();
 
         let keep_target = |kind: ItemKind, target: &ItemTarget| -> bool {
             let is_plugin_item = matches!(
@@ -254,7 +267,7 @@ impl AppService {
                 return false;
             }
             if let ItemTarget::Plugin { plugin_id } = target {
-                return active_ids.contains(plugin_id);
+                return active_ids.contains(plugin_id.as_str());
             }
             true
         };
@@ -268,12 +281,8 @@ impl AppService {
         idx.clear_plugins();
         idx.set_recent(&history, &pins);
 
-        if !self.safe_mode {
-            for rec in active_plugins {
-                if let Ok(manifest) = self.plugins.current_manifest(&rec) {
-                    idx.index_plugin(&manifest);
-                }
-            }
+        for manifest in manifests {
+            idx.index_plugin(&manifest);
         }
         Ok(())
     }
@@ -288,6 +297,8 @@ impl AppService {
         for app in apps {
             idx.index_app(app);
         }
+        drop(idx);
+        self.refresh_index_from_storage()?;
         if let Ok(mut cnt) = self.indexed_apps_count.write() {
             *cnt = apps.len();
         }
@@ -297,6 +308,12 @@ impl AppService {
     pub fn scan_os_apps(&self) -> DomainResult<usize> {
         let apps = discover_installed_apps();
         self.index_discovered_apps(&apps)
+    }
+
+    pub fn undo_auto_shortcut_ui(&self, id: &str, revision: u64) -> DomainResult<()> {
+        self.plugins
+            .disable_created_shortcut_internal(id, revision)?;
+        self.refresh_index_from_storage()
     }
 
     pub fn scan_user_directory(&self, dir: &Path) -> DomainResult<usize> {
@@ -641,7 +658,17 @@ impl AppService {
             ));
         }
         // Bind one immutable `(record, manifest)` snapshot before risk check and execution.
-        let (_record, manifest) = self.plugins.execution_snapshot(plugin_id)?;
+        let (record, manifest) = self.plugins.execution_snapshot(plugin_id)?;
+        if actor_client_id != "host_ui"
+            && !self
+                .plugins
+                .run_authorized(actor_client_id, &record, &manifest)?
+        {
+            return Err(DomainError::new(
+                ErrorCode::PermissionDenied,
+                "this revision requires native URL approval",
+            ));
+        }
         if manifest.runtime == dotools_protocol::PluginRuntime::Js {
             return Err(DomainError::new(
                 ErrorCode::PlatformUnsupported,
@@ -932,6 +959,13 @@ impl AppService {
                 Ok(IpcPayload::TestResult { result })
             }
             IpcCommand::RunPlugin { plugin_id, input } => {
+                if !self.safe_mode
+                    && let Some(pending) = self
+                        .plugins
+                        .request_url_run(authenticated_client_id, &plugin_id)?
+                {
+                    return Ok(pending);
+                }
                 let (operation_id, outcome, message) = self
                     .run_plugin_by_id(
                         authenticated_client_id,

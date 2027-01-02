@@ -504,6 +504,7 @@ pub enum ApprovalAction {
     DeletePlugin,
     RestorePlugin,
     ExecuteHighRiskWorkflow,
+    AuthorizeUrlRun,
 }
 
 /// Asynchronous approval record bound to exact client, base/target revision,
