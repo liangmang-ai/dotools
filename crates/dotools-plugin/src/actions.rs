@@ -197,15 +197,27 @@ impl ActionSink for PlatformActionSink {
                     ));
                 }
                 let receipt = self.notifications.send_now(title, body, None).await?;
-                return Ok(StepResult::Finished(match receipt.status {
-                    OccurrenceStatus::OutcomeUnknown => ExecutionOutcome::OutcomeUnknown,
-                    OccurrenceStatus::Submitted | OccurrenceStatus::Delivered
-                        if can_attempt_notification(receipt.permission_status) =>
-                    {
-                        ExecutionOutcome::Succeeded
+                // Native backends can return a negative receipt without a transport error.
+                // Preserve a stable step code without exposing OS-provided details.
+                return match receipt.status {
+                    OccurrenceStatus::OutcomeUnknown => Err(DomainError::new(
+                        ErrorCode::OutcomeUnknown,
+                        "notification submission could not be confirmed",
+                    )),
+                    _ if !can_attempt_notification(receipt.permission_status) => {
+                        Err(DomainError::new(
+                            ErrorCode::PermissionDenied,
+                            "notification permission unavailable",
+                        ))
                     }
-                    _ => ExecutionOutcome::Failed,
-                }));
+                    OccurrenceStatus::Submitted | OccurrenceStatus::Delivered => {
+                        Ok(StepResult::Finished(ExecutionOutcome::Succeeded))
+                    }
+                    _ => Err(DomainError::new(
+                        ErrorCode::Internal,
+                        "notification submission failed",
+                    )),
+                };
             }
             ActionSpec::ClipboardSet { text } => {
                 let (clipboard, text) = (self.clipboard.clone(), text.clone());
