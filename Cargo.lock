@@ -1545,6 +1545,7 @@ dependencies = [
  "num-bigint",
  "num-rational",
  "num-traits",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

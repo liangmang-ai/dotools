@@ -247,6 +247,11 @@ pub async fn request_running_launcher(root: &std::path::Path) -> DomainResult<()
     })?
 }
 
+fn redacted_failure(id: String, mut error: DomainError) -> JsonRpcResponse {
+    redact_error(&mut error);
+    JsonRpcResponse::err(id, error)
+}
+
 async fn handle_connection(
     host: Arc<Host>,
     stream: impl AsyncRead + AsyncWrite + Unpin,
@@ -280,13 +285,17 @@ async fn handle_connection(
         Err(e) => return write_frame(&mut w, JsonRpcResponse::err(id, e)).await,
     };
     let session_id = hello.assigned_client_id.clone();
-    let cid = host.service.storage.mcp_identity(&session_id)?;
+    // Do not acknowledge a session for which identity or grants cannot be loaded.
+    // Returning a storage error without a response would look like a dead host.
+    let storage = &host.service.storage;
+    let cid = match storage.mcp_identity(&session_id).and_then(|cid| {
+        storage.record_mcp_connection(&cid, &label)?;
+        Ok(cid)
+    }) {
+        Ok(cid) => cid,
+        Err(error) => return write_frame(&mut w, redacted_failure(id, error)).await,
+    };
     hello.assigned_client_id.clone_from(&cid);
-    // Do not acknowledge a session for which grants cannot be loaded.
-    if let Err(mut error) = host.service.storage.record_mcp_connection(&cid, &label) {
-        redact_error(&mut error);
-        return write_frame(&mut w, JsonRpcResponse::err(id, error)).await;
-    }
     write_frame(&mut w, JsonRpcResponse::ok(id, IpcResult::Hello(hello))).await?;
     while let Some(req) = read_jsonrpc_request(&mut reader).await? {
         let IpcParams::Command { meta, command } = req.params else {
@@ -301,7 +310,11 @@ async fn handle_connection(
         };
         // A revoked link invalidates even a long-lived, previously authenticated
         // connection. An existing connection cannot silently gain new rights.
-        if host.service.storage.mcp_identity(&session_id)? != cid {
+        let current = match storage.mcp_identity(&session_id) {
+            Ok(current) => current,
+            Err(error) => return write_frame(&mut w, redacted_failure(req.id, error)).await,
+        };
+        if current != cid {
             return write_frame(
                 &mut w,
                 JsonRpcResponse::err(
@@ -321,10 +334,7 @@ async fn handle_connection(
         let close = matches!(&result, Err(e) if matches!(e.code, ErrorCode::Timeout | ErrorCode::OutcomeUnknown));
         let response = match result {
             Ok(payload) => JsonRpcResponse::ok(req.id, IpcResult::Payload(Box::new(payload))),
-            Err(mut e) => {
-                redact_error(&mut e);
-                JsonRpcResponse::err(req.id, e)
-            }
+            Err(error) => redacted_failure(req.id, error),
         };
         write_frame(&mut w, response).await?;
         if close {
@@ -1271,6 +1281,41 @@ mod tests {
         assert_eq!(find(&cursor).display_label.as_deref(), Some("cursor"));
         assert!(find(&cursor).last_seen_at.is_some());
         assert!(!find(&cursor).grants.allow_history_read);
+    }
+
+    #[tokio::test]
+    async fn identity_lookup_failure_replies_to_hello_and_established_session() {
+        let fixture = Fixture::new();
+        let mut existing = fixture.connect();
+        exchange(&mut existing, hello("client", 23, IPC_PROTOCOL_VERSION))
+            .await
+            .unwrap();
+
+        // Break only the identity lookup in this fixture's temporary database.
+        rusqlite::Connection::open(&fixture.0.service.storage.paths().db_path)
+            .unwrap()
+            .execute_batch("ALTER TABLE host_settings RENAME TO unavailable_settings")
+            .unwrap();
+        let mut new = fixture.connect();
+        for (io, request) in [
+            (&mut new, hello("client", 23, IPC_PROTOCOL_VERSION)),
+            (
+                &mut existing,
+                JsonRpcRequest::command(meta(), IpcCommand::Ping),
+            ),
+        ] {
+            // exchange also verifies the response carries the correct frame ID.
+            let error = exchange(io, request).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::StorageError);
+            assert!(
+                !serde_json::to_string(&error)
+                    .unwrap()
+                    .contains("host_settings")
+            );
+            let diagnostic = error.storage.unwrap();
+            assert!(Uuid::parse_str(&diagnostic.error_id).is_ok());
+            assert_eq!(error.message, diagnostic.storage_kind.message());
+        }
     }
 
     #[tokio::test]
