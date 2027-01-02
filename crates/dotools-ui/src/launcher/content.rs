@@ -127,12 +127,36 @@ enum Installed {
 #[derive(Default)]
 pub(super) struct ContentTools {
     pasted: Option<PasteKind>,
+    // Scope the result to the template the user selected, including across
+    // refreshes and temporary tab changes. Never retain a copy of the paste.
+    reviewed_template: Option<(&'static str, String, String)>,
     catalog: Option<Vec<Installed>>,
     preview: Option<usize>,
     epoch: u64,
     pub(super) busy: bool,
 }
 impl ContentTools {
+    pub(super) fn restrict_template(
+        &mut self,
+        query: &str,
+        items: &mut Vec<dotools_protocol::SearchItem>,
+    ) -> bool {
+        let Some((prefix, id, digest)) = &self.reviewed_template else {
+            return false;
+        };
+        if !query
+            .strip_prefix(prefix)
+            .is_some_and(|suffix| suffix.starts_with(' '))
+        {
+            self.reviewed_template = None;
+            return false;
+        }
+        items.retain(|item| {
+            matches!(&item.target, dotools_protocol::ItemTarget::Plugin { plugin_id } if plugin_id == id)
+                && item.launch_manifest_digest.as_ref() == Some(digest)
+        });
+        true
+    }
     pub(super) fn unsupported_paste(&self) -> bool {
         matches!(self.pasted, Some(PasteKind::Multiple | PasteKind::Image))
     }
@@ -430,6 +454,11 @@ impl LauncherWindow {
                             format!("{} {}", TOOLS[idx].prefix, v.search_input.read(cx).text());
                         v.close_catalog(cx);
                         v.fill_search(&query, cx);
+                        v.content.reviewed_template = Some((
+                            TOOLS[idx].prefix,
+                            reviewed.id.clone(),
+                            reviewed.content_hash.clone(),
+                        ));
                     },
                 ));
             }

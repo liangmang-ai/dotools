@@ -262,7 +262,14 @@ impl LauncherWindow {
                         } else {
                             view.queries.calculation = calculation;
                             view.queries.direct_hint = direct_hint;
-                            if view.content.path_paste() {
+                            if view.content.restrict_template(&view.queries.displayed_query, &mut items) {
+                                if items.is_empty() || guard {
+                                    items.clear();
+                                    view.state.status_message = Some(crate::messages::content_changed().into());
+                                }
+                                view.state.locked_item_id = None;
+                                view.state.selected_index = 0;
+                            } else if view.content.path_paste() {
                                 // Never target a fuzzy neighbour for a pasted path.
                                 items.retain(|item| matches!(&item.target,
                                     dotools_protocol::ItemTarget::Directory{path} | dotools_protocol::ItemTarget::File{path}

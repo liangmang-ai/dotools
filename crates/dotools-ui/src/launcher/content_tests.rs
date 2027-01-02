@@ -382,3 +382,43 @@ fn catalog_fill_only_edits_the_query_after_a_successful_recheck(cx: &mut TestApp
     });
     assert!(svc.recent_plugin_runs_ui().unwrap().is_empty());
 }
+
+#[gpui::test]
+fn filled_catalog_template_cannot_be_shadowed_by_a_longer_prefix(cx: &mut TestAppContext) {
+    use super::window_tests::{Fixture, wait_for};
+    let (view, cx) = setup(cx);
+    let svc = view.read_with(cx, |v, _| v.service.clone());
+    cx.update(|_, app| app.write_to_clipboard(ClipboardItem::new_string("rust private".into())));
+    cx.simulate_keystrokes("ctrl-v");
+    settle_query(cx);
+    click(cx, "content-catalog");
+    click(cx, "catalog-install-0");
+    wait_for(&view, cx, |v| !v.content.busy);
+    let row = svc.plugin_record_ui("catalog-github").unwrap();
+    let mut other = serde_json::to_value(svc.current_manifest_ui(&row).unwrap()).unwrap();
+    other["id"] = "other-lookup".into();
+    other["name"] = "A".into();
+    other["triggers"][0]["keywords"][0] = "ghfind rust".into();
+    other["action"]["url_template"] = "https://other.example/?q={query}".into();
+    svc.create_local_shortcut_ui(&other.to_string()).unwrap();
+    click(cx, "catalog-fill-0");
+    settle_query(cx);
+    view.read_with(cx, |v, _| {
+        assert_eq!(
+            v.state.items[0].launch_manifest_digest.as_ref(),
+            Some(&row.content_hash)
+        );
+        assert_eq!(v.state.items.len(), 1);
+    });
+    svc.manage_shortcut_ui(&row, dotools_core::ShortcutChange::Toggle(false))
+        .unwrap();
+    view.update(cx, |v, cx| v.refresh_search(cx));
+    settle_query(cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(v.state.items.is_empty());
+        assert!(v.state.status_message.is_some());
+    });
+    cx.read(|app| assert!(app.global::<Fixture>().launches.try_recv().is_err()));
+}
