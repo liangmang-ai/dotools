@@ -1,0 +1,37 @@
+# PRD 附录 A 验收记录
+
+每个编号对应 [PRD 附录 A](PRD.md#附录-a核心验收矩阵release-gate) 的一条验收用例。第二列列出可用 `cargo test --workspace --locked 测试函数名` 运行的回归测试。第三列记录仍需补测、实现或在指定环境确认的内容，`—` 表示已覆盖该条核心通过条件。测试名称存在只说明测试被编译，是否通过以 CI 的工作区测试结果为准。
+
+| 编号 | 自动化测试函数 | 验收缺口 |
+| --- | --- | --- |
+| S01 | `toggle_raises_an_inactive_pinned_window_then_hides_it_once_active` `hotkey_forwarding_latency_sample` | 双平台实测热键到首帧及输入可用延迟 |
+| S02 | `ime_composition_blocks_enter_and_esc_clears_composition_first` `blur_hides_the_window_except_during_composition_or_when_pinned` | 实机逐项确认输入法候选框跟随、组合态和七项规则 |
+| S03 | — | 双屏负坐标、跨屏移动与 100–200% 混合缩放 |
+| S04 | `s04_scan_to_search_uses_display_name_and_original_stem` `s04_dispatched_application_only_enters_recents_after_success` | 在安装微信的桌面确认 wx 实际启动或聚焦 |
+| S05 | `s05_custom_directory_pinyin_and_system_fusion` | 系统索引提供方及桌面异步结果融合 |
+| S06 | `s06_history_requires_success_and_never_clears_pins_or_leaks_private_items` `s06_storage_snapshot_stale_and_frequency_decay` | 完整窗口历史操作流程 |
+| S07 | `s07_stale_and_cancelled_batches_cannot_replace_selection` `selection_lock_prevents_async_batch_jump_and_long_hide_trims_cache` | — |
+| C01 | `enabling_and_resuming_skip_current_contents_but_capture_the_next_copy` `clipboard_pinned_items_respect_quota_without_auto_deletion` | 图片、模糊检索和跨应用纯文本粘贴 |
+| C02 | `unchanged_generations_are_not_read_and_unstable_snapshots_are_discarded` `either_name_or_bundle_id_blocks_capture_even_after_switching_apps` | 系统剪贴板原生排除标记 |
+| C03 | `a_matching_foreground_window_does_not_authorize_synthetic_input` `clipboard_history_click_copies_and_requests_manual_paste` | 实机快速切换前台应用时确认只复制和手动粘贴提示 |
+| R01 | `reminder_creation_idempotency_body_privacy_and_due_delivery` `notification_test_double_preserves_unknown_permission_and_submission_failure` | 系统调度、实际送达、通知点击及完整编辑和取消流程 |
+| R02 | `daily_successor_is_durable_before_the_notification_returns` `legacy_claim_without_a_daily_successor_recovers_once` `timezone_changes_retime_followers_only_and_preserve_overdue_on_restart` | 真机睡眠唤醒、跨时区和权限拒绝提示 |
+| A01 | `a01_low_risk_persists_and_client_scoped_idempotency_is_checked_first` `end_to_end_shortcut_creation_search_execution_and_privacy_gates` | AI 客户端退出后，桌面打开指定网页 |
+| A02 | `reminder_creation_idempotency_body_privacy_and_due_delivery` `reminder_replays_are_private_and_concurrent_retries_create_once` | — |
+| A03 | `a03_only_live_original_low_risk_draft_is_editable_and_commit_revokes_it` `a03_keyword_prefix_alias_and_hotkey_protection_rechecked_on_approval` | — |
+| A04 | `a04_two_clients_competing_for_same_revision_cannot_overwrite` `a04_concurrent_draft_edits_allow_exactly_one_writer` | — |
+| A05 | `a05_rejection_preserves_exact_version_and_grants_and_is_terminal` `a05_rejects_tampering_expiration_and_cancelled_operations` | — |
+| A06 | `a06_toggle_delete_restore_and_rollback_rebind_permissions_monotonically` | — |
+| A07 | `disabled_missing_binary_and_startup_deadline_never_write_host_data` `running_host_lock_avoids_a_second_launch` `real_listener_rejects_bad_hello_serves_concurrent_peers_and_restarts` | 打包客户端在真实桌面自动唤醒隐藏宿主、托盘与审批窗口 |
+| A08 | `a08_three_dry_run_targets_and_invalid_candidates_have_no_effects` `notify_dry_run_warns_that_os_permission_and_delivery_are_unchecked` | — |
+| W01 | `w01_platform_adapter_orders_two_launches_waits_for_readiness_then_hands_over` | 真机确认应用窗口就绪检测 |
+| W02 | `w02_irreversible_and_unknown_effects_never_repeat_or_continue` `w02_timeout_total_budget_explicit_handover_and_cancellation` `handover_stays_visible_in_operation_status_without_private_details` | — |
+| P01 | — | 24 小时、至少 100 次唤出的内存、句柄、GPU 和唤醒趋势 |
+| P02 | `real_listener_rejects_bad_hello_serves_concurrent_peers_and_restarts` `offline_discovery_and_validation_never_dispatch_unlisted_commands` | 实际断网后的本地全链路 |
+| P03 | `malformed_reminders_cannot_block_due_or_history_queries_after_restart` `native_preview_and_interrupted_approval_recovery_do_not_apply_twice` | 损坏索引、插件崩溃与安全模式恢复 |
+
+## 打包冒烟
+
+`python scripts/smoke-package.py <打包后的可执行文件>` 接受 Windows 暂存目录中的 `dotools.exe` 或 macOS 的 `DoTools.app/Contents/MacOS/dotools`，同目录应有配套 worker。脚本用临时配置目录启动无界面宿主，禁用应用扫描和桌面索引。通过真实 IPC 读取诊断，通过 MCP 创建并检索临时快捷指令、执行 1 毫秒延迟，再以 `test_plugin` 模拟通知，最后检查代理与宿主正常退出及 worker 渲染。脚本不会投递系统通知、启动外部应用或读取系统剪贴板。
+
+在独立测试账户的 macOS 和 Windows 桌面上，仍需从实际安装位置启动，验证热键前台唤出、失焦后重新唤出、输入和搜索、托盘入口、退出和再次启动。通知送达与点击回调需要在获得明确授权的测试环境中另行验收。

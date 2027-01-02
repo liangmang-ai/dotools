@@ -109,6 +109,7 @@ if [[ -n "$PROFILE" ]]; then
   codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 fi
 
+python3 "$REPO_ROOT/scripts/smoke-package.py" "$APP_DIR/Contents/MacOS/dotools"
 ARCHIVE="$OUT_DIR/dotools-${VERSION}-macos-${ARCH}.tar.gz"
 tar -C "$OUT_DIR" -czf "$ARCHIVE" "DoTools.app"
 (cd "$OUT_DIR" && shasum -a 256 "$(basename "$ARCHIVE")") > "${ARCHIVE}.sha256"
