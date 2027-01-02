@@ -43,7 +43,7 @@ mod tests {
     use uuid::Uuid;
 
     #[derive(Default)]
-    struct TestActions {
+    pub(super) struct TestActions {
         missing_file: std::sync::atomic::AtomicBool,
         opened_urls: Mutex<Vec<String>>,
         launched: Mutex<Vec<String>>,
@@ -97,9 +97,9 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct TestNotifier {
+    pub(super) struct TestNotifier {
         permission: Mutex<Option<NotificationPermissionStatus>>,
-        on_permission_check: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        pub(super) on_permission_check: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         next_receipt: Mutex<Option<DomainResult<NotificationReceipt>>>,
         sent: Mutex<Vec<(String, String)>>,
     }
@@ -166,7 +166,9 @@ mod tests {
         }
     }
 
-    fn make_service(safe_mode: bool) -> (Arc<AppService>, Arc<TestActions>, Arc<TestNotifier>) {
+    pub(super) fn make_service(
+        safe_mode: bool,
+    ) -> (Arc<AppService>, Arc<TestActions>, Arc<TestNotifier>) {
         let dir = std::env::temp_dir().join(format!("dotools-core-test-{}", Uuid::new_v4()));
         let storage = Storage::open(dir).unwrap();
         let actions = Arc::new(TestActions::default());

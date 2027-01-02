@@ -35,6 +35,24 @@ struct Host {
     reminder_creates: Mutex<()>,
 }
 
+#[derive(Clone)]
+struct Session {
+    id: String,
+    client: String,
+}
+
+impl Session {
+    fn check_pairing(&self, service: &AppService) -> DomainResult<()> {
+        if service.storage.mcp_identity(&self.id)? != self.client {
+            return Err(DomainError::new(
+                ErrorCode::PermissionDenied,
+                "Client pairing changed. Reconnect.",
+            ));
+        }
+        Ok(())
+    }
+}
+
 const RETRY_DELAY: Duration = Duration::from_millis(100);
 
 async fn back_off(delay: &mut Duration) {
@@ -296,6 +314,10 @@ async fn handle_connection(
         Err(error) => return write_frame(&mut w, redacted_failure(id, error)).await,
     };
     hello.assigned_client_id.clone_from(&cid);
+    let session = Session {
+        id: session_id,
+        client: cid,
+    };
     write_frame(&mut w, JsonRpcResponse::ok(id, IpcResult::Hello(hello))).await?;
     while let Some(req) = read_jsonrpc_request(&mut reader).await? {
         let IpcParams::Command { meta, command } = req.params else {
@@ -310,26 +332,12 @@ async fn handle_connection(
         };
         // A revoked link invalidates even a long-lived, previously authenticated
         // connection. An existing connection cannot silently gain new rights.
-        let current = match storage.mcp_identity(&session_id) {
-            Ok(current) => current,
-            Err(error) => return write_frame(&mut w, redacted_failure(req.id, error)).await,
-        };
-        if current != cid {
-            return write_frame(
-                &mut w,
-                JsonRpcResponse::err(
-                    req.id,
-                    DomainError::new(
-                        ErrorCode::PermissionDenied,
-                        "Client pairing changed. Reconnect.",
-                    ),
-                ),
-            )
-            .await;
+        if let Err(error) = session.check_pairing(&host.service) {
+            return write_frame(&mut w, redacted_failure(req.id, error)).await;
         }
         let result = host
             .clone()
-            .dispatch(cid.clone(), meta, command, slot.clone())
+            .dispatch(session.clone(), meta, command, slot.clone())
             .await;
         let close = matches!(&result, Err(e) if matches!(e.code, ErrorCode::Timeout | ErrorCode::OutcomeUnknown));
         let response = match result {
@@ -347,7 +355,7 @@ async fn handle_connection(
 impl Host {
     async fn dispatch(
         self: Arc<Self>,
-        cid: String,
+        session: Session,
         meta: RequestMeta,
         command: IpcCommand,
         slot: Arc<OwnedSemaphorePermit>,
@@ -378,12 +386,26 @@ impl Host {
                     "command expired before dispatch",
                 ));
             }
-            check_command(&self.service, &cid, &command)?;
-            let mut payload = self
+            // A queued request must not inherit a link revoked while it waited.
+            session.check_pairing(&self.service)?;
+            check_command(&self.service, &session.client, &command)?;
+            let result = self
                 .service
-                .dispatch_ipc_command(&cid, &meta, command)
-                .await?;
-            let grants = self.service.storage.get_or_create_client_grants(&cid)?;
+                .dispatch_and_recheck_grants(&session.client, &meta, command)
+                .await;
+            // Reconfirm the actual proxy, not just its former owner's grants.
+            if let Err(error) = session.check_pairing(&self.service) {
+                if read_only {
+                    return Err(error);
+                }
+                // A write that passed its admission check may have committed.
+                // Withhold the former owner's result without inviting a retry.
+                return Err(DomainError::new(
+                    ErrorCode::OutcomeUnknown,
+                    "Cannot confirm session after dispatch. Check the result before retrying.",
+                ));
+            }
+            let (mut payload, grants) = result?;
             project(&mut payload, &grants)?;
             Ok(payload)
         });
@@ -835,6 +857,8 @@ pub(crate) fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) ->
 
 #[cfg(test)]
 mod tests {
+    mod revocation;
+
     use super::*;
     use dotools_platform::{DiscoveredApp, read_jsonrpc_response, write_jsonrpc_request};
     use dotools_protocol::{HelloRequest, IPC_PROTOCOL_VERSION, OperationStatus, ScheduleSpec};
@@ -883,6 +907,14 @@ mod tests {
     }
 
     struct Fixture(Arc<Host>);
+    impl From<&str> for Session {
+        fn from(id: &str) -> Self {
+            Self {
+                id: id.into(),
+                client: id.into(),
+            }
+        }
+    }
     impl Fixture {
         fn new() -> Self {
             let root = std::env::temp_dir().join(format!("dotools-ipc-{}", Uuid::new_v4()));
