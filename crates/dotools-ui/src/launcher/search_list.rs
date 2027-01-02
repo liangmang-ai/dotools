@@ -90,6 +90,15 @@ impl LauncherWindow {
         if self.state.items.is_empty() {
             let hint = if self.queries.pending {
                 crate::messages::searching()
+            } else if let Some(hint) = self.queries.direct_hint {
+                use dotools_core::builtins::DirectHint;
+                match hint {
+                    DirectHint::Https => crate::messages::direct_https_hint(),
+                    DirectHint::LocalDirectory => crate::messages::direct_folder_hint(),
+                    DirectHint::Denied => crate::messages::folder_denied(),
+                    DirectHint::Missing => crate::messages::folder_missing(),
+                    DirectHint::Unsupported => crate::messages::settings_unavailable(),
+                }
             } else if let Some(Err(issue)) = &self.queries.calculation {
                 match issue {
                     CalculationError::Incomplete => crate::messages::calc_incomplete(),
@@ -220,7 +229,14 @@ impl LauncherWindow {
             .on_click(
                 cx.listener(move |this, event: &gpui::ClickEvent, _window, cx| {
                     if event.click_count() == 1 && this.queries.accepts_click(epoch) {
-                        this.activate_item(item_clone.clone(), cx);
+                        if super::search::requires_enter(&item_clone) {
+                            this.state.quick_select(idx + 1);
+                            this.state.status_message =
+                                Some(crate::messages::check_destination().into());
+                            cx.notify();
+                        } else {
+                            this.activate_item(item_clone.clone(), cx);
+                        }
                     }
                 }),
             )

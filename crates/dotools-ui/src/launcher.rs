@@ -790,6 +790,12 @@ impl LauncherWindow {
             // determines which target is shown below the Home cards.
             let needs_preview = self.unseen_launch_target(idx - 1, cx);
             if let Some(item) = self.state.quick_select(idx).cloned() {
+                if search::requires_enter(&item) {
+                    self.reveal_selected_item(cx);
+                    self.state.status_message = Some(crate::messages::check_destination().into());
+                    cx.notify();
+                    return;
+                }
                 // The digit explicitly identifies the target even if an open
                 // drawer has reduced the available viewport.
                 self.reveal_selected_item(cx);

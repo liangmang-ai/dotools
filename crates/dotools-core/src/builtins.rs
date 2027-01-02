@@ -12,6 +12,23 @@ pub struct LauncherSearch {
     pub items: Vec<SearchItem>,
     /// The expression used for a calculation or a hint for an explicit '=' query.
     pub calculation: Option<Result<String, CalculationError>>,
+    /// Non-actionable explanation for a direct desktop input.
+    pub direct_hint: Option<DirectHint>,
+}
+
+/// Direct-input explanations are local to the launcher, never IPC results.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectHint {
+    /// A complete HTTPS address is required.
+    Https,
+    /// Only ordinary absolute local paths can be opened.
+    LocalDirectory,
+    /// The folder has disappeared or is not a directory.
+    Missing,
+    /// The system declined access to a path component.
+    Denied,
+    /// No matching system settings page is available.
+    Unsupported,
 }
 
 /// Typed diagnostics for explicit calculator input.
@@ -94,6 +111,7 @@ fn evaluate_builtins(query: &str, ambiguous_pair: bool) -> LauncherSearch {
                 return LauncherSearch {
                     items,
                     calculation: explicit.map(|_| Err(error)),
+                    direct_hint: None,
                 };
             }
         };
@@ -205,7 +223,11 @@ fn evaluate_builtins(query: &str, ambiguous_pair: bool) -> LauncherSearch {
         });
     }
 
-    LauncherSearch { items, calculation }
+    LauncherSearch {
+        items,
+        calculation,
+        direct_hint: None,
+    }
 }
 
 fn digits(word: &str) -> bool {

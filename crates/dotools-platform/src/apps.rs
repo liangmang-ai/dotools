@@ -397,6 +397,80 @@ pub fn open_url_native(url: &str) -> DomainResult<()> {
     })
 }
 
+/// Reject UNC paths, device namespaces, mapped drives and reparse points
+/// before following a path supplied by the launcher. This check is repeated
+/// at activation. It does not expand shell variables or invoke a command.
+#[cfg(windows)]
+pub fn check_local_directory(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, GetDriveTypeW};
+    let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return Err(invalid());
+    };
+    let Prefix::Disk(drive) = prefix.kind() else {
+        return Err(invalid());
+    };
+    if parts.next() != Some(Component::RootDir) {
+        return Err(invalid());
+    }
+    let root = [drive as u16, b':' as u16, b'\\' as u16, 0];
+    // SAFETY: root is NUL terminated and contains only a drive root.
+    // Permit only removable, fixed and RAM disks.
+    if !matches!(unsafe { GetDriveTypeW(root.as_ptr()) }, 2 | 3 | 6) {
+        return Err(invalid());
+    }
+    let mut current = std::path::PathBuf::from(format!("{}:\\", drive as char));
+    for part in parts {
+        let Component::Normal(name) = part else {
+            return Err(invalid());
+        };
+        let value = name.to_string_lossy();
+        if value.contains([':', '"', '<', '>', '|', '*', '?']) || value.ends_with([' ', '.']) {
+            return Err(invalid());
+        }
+        current.push(name);
+        let metadata = current.symlink_metadata()?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(invalid());
+        }
+        if !metadata.is_dir() {
+            return Err(std::io::ErrorKind::NotADirectory.into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn navigate_local(destination: &str) -> DomainResult<()> {
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let target = widestring::U16CString::from_str(destination)
+        .map_err(|_| DomainError::new(ErrorCode::ValidationFailed, "invalid navigation target"))?;
+    let _com = ShellApartment::new();
+    // SAFETY: no arguments, working directory or command string. The shell
+    // receives the validated, NUL-terminated destination as a single target.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            windows_sys::w!("open"),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize > 32 {
+        Ok(())
+    } else {
+        Err(DomainError::new(
+            ErrorCode::NotFound,
+            "system navigation unavailable",
+        ))
+    }
+}
+
 pub fn open_path_native(path: &str) -> DomainResult<()> {
     let p = Path::new(path);
     if !p.exists() {

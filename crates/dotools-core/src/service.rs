@@ -24,6 +24,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 mod clipboard;
+mod direct_input;
 mod dispatch;
 mod indexing;
 mod launcher;
@@ -465,7 +466,20 @@ impl AppService {
         query: &str,
         limit: usize,
     ) -> DomainResult<(LauncherSearch, bool)> {
-        self.search_with_context(query, limit, true, |_| true, true)
+        let (mut result, guard) = self.search_with_context(query, limit, true, |_| true, true)?;
+        if !guard && limit > 0 && result.calculation.is_none() {
+            match direct_input::candidate(query) {
+                Ok(Some(item)) if !result.items.iter().any(|other| other.target == item.target) => {
+                    // Keep the existing ranking while reserving the last slot
+                    // for an exact destination, even with many fuzzy matches.
+                    result.items.truncate(limit - 1);
+                    result.items.push(item);
+                }
+                Err(hint) if result.items.is_empty() => result.direct_hint = Some(hint),
+                _ => {}
+            }
+        }
+        Ok((result, guard))
     }
 
     fn search_with_context(
@@ -483,6 +497,7 @@ impl AppService {
             LauncherSearch {
                 items: mut results,
                 calculation,
+                ..
             },
             files_first,
         ) = evaluate_search_builtins(query);
@@ -503,6 +518,7 @@ impl AppService {
                 LauncherSearch {
                     items: indexed,
                     calculation,
+                    direct_hint: None,
                 },
                 false,
             ));
@@ -517,6 +533,7 @@ impl AppService {
             LauncherSearch {
                 items: results,
                 calculation,
+                direct_hint: None,
             },
             guard,
         ))
@@ -529,6 +546,9 @@ impl AppService {
         input: &str,
         privacy_mode: bool,
     ) -> DomainResult<ActionExecutionResult> {
+        if direct_input::is_direct(item) {
+            return self.activate_direct(item, input);
+        }
         let result = match &item.primary_action {
             ActionSpec::OpenUrl { url } => {
                 self.platform_actions.open_url(url)?;

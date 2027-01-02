@@ -31,6 +31,7 @@ pub(super) struct Queries {
     search_slot: Arc<Mutex<()>>,
     pub(super) displayed_query: String,
     pub(super) calculation: Option<Result<String, CalculationError>>,
+    pub(super) direct_hint: Option<dotools_core::builtins::DirectHint>,
     copy: Option<Task<()>>,
     pub(super) pending: bool,
     activation: Option<PendingActivation>,
@@ -226,6 +227,7 @@ impl LauncherWindow {
                 }
                 view.queries.pending = false;
                 view.queries.calculation = None;
+                view.queries.direct_hint = None;
                 if !clipboard {
                     view.queries.displayed_query =
                         view.search_input.read(cx).committed_text().to_owned();
@@ -248,6 +250,7 @@ impl LauncherWindow {
                         LauncherSearch {
                             mut items,
                             calculation,
+                            direct_hint,
                         },
                         guard,
                     ))) => {
@@ -255,6 +258,7 @@ impl LauncherWindow {
                             view.sync_home_grid_items();
                         } else {
                             view.queries.calculation = calculation;
+                            view.queries.direct_hint = direct_hint;
                             if guard {
                                 items.insert(0, super::search::disabled_notice());
                                 items.truncate(MAX_VISIBLE_SEARCH_ITEMS);
@@ -333,6 +337,7 @@ impl LauncherWindow {
                     && !view.search_input.read(cx).is_composing()
                     && view.search_input.read(cx).committed_text() == intent.query
                 {
+                    let unseen = intent.selected.is_none();
                     let target = match intent.selected {
                         Some(id) => view.state.items.iter().position(|item| item.id == id),
                         None => Some(0),
@@ -342,7 +347,11 @@ impl LauncherWindow {
                     {
                         // A fast Enter can also arrive before the very first
                         // preview. Show the result before accepting that launch.
-                        if item.launch_preview != intent.launch_preview
+                        if unseen && super::search::requires_enter(item) {
+                            view.state.status_message =
+                                Some(crate::messages::check_destination().into());
+                            view.reveal_selected_item(cx);
+                        } else if item.launch_preview != intent.launch_preview
                             || (item.launch_preview.is_some()
                                 && item.launch_manifest_digest != intent.launch_manifest_digest)
                         {
