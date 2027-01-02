@@ -67,6 +67,10 @@ pub struct SearchItem {
     /// paths, arguments or protocol payloads to clients in a search response.
     #[serde(skip)]
     pub launch_preview: Option<String>,
+    /// Content hash of the indexed manifest. Bound locally to the displayed row,
+    /// never accepted from a client or restored from serialized history.
+    #[serde(skip)]
+    pub launch_manifest_digest: Option<String>,
     /// Disambiguation hint for same-name apps/files (e.g., parent path).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_hint: Option<String>,

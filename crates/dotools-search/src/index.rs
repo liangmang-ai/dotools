@@ -251,6 +251,11 @@ impl SearchIndex {
                 plugin_id: m.id.clone(),
             },
         );
+        // Compute this once at registration, not per keystroke. A malformed
+        // snapshot cannot acquire a launch binding and fails closed on use.
+        item.launch_manifest_digest = canonical_manifest_json_and_hash(m)
+            .ok()
+            .map(|(_, digest)| digest);
         item.icon = m.icon.clone();
         if origin == PluginOrigin::AiCreated {
             // Authenticated provenance must precede any author-supplied text.
@@ -464,31 +469,58 @@ impl SearchIndex {
         self.ranked_filtered(text, limit, history, allow)
             .into_iter()
             .map(|(_, mut item)| {
-                // Resolve against the current app snapshot, including apps
-                // discovered after plugin indexing. Never read files here.
-                if let Some(actions) = self.ai_launches.get(&item.id) {
-                    let targets = actions
-                        .iter()
-                        .map(|action| match action {
-                            ActionSpec::LaunchApp { app_id, args, .. } => {
-                                let target = self.app_targets.get(app_id).unwrap_or(app_id);
-                                if args.is_empty() {
-                                    target.clone()
-                                } else {
-                                    format!("{target} {args:?}")
-                                }
-                            }
-                            ActionSpec::OpenPath { path } => path.clone(),
-                            ActionSpec::OpenUrl { url } => url.clone(),
-                            ActionSpec::SearchTemplate { url_template, .. } => url_template.clone(),
-                            _ => unreachable!("only launch actions are retained"),
-                        })
-                        .collect::<Vec<_>>();
-                    item.launch_preview = Some(format!("AI · {}", targets.join(" → ")));
-                }
+                self.bind_plugin_launch(&mut item);
                 item
             })
             .collect()
+    }
+
+    /// Resolve an old pin or history ID by its actual plugin target. A stale
+    /// stored title must never be paired with a fresh launch binding.
+    pub fn bind_plugin_launch(&self, item: &mut SearchItem) {
+        let ItemTarget::Plugin { plugin_id } = &item.target else {
+            return;
+        };
+        let canonical;
+        let id = if item.launch_manifest_digest.is_none() {
+            canonical = ItemId::new(format!("plugin:{plugin_id}"));
+            let Some(entry) = self
+                .catalog
+                .get(&canonical)
+                .filter(|entry| entry.registered)
+            else {
+                return;
+            };
+            item.launch_manifest_digest
+                .clone_from(&entry.item.launch_manifest_digest);
+            item.title.clone_from(&entry.item.title);
+            item.subtitle.clone_from(&entry.item.subtitle);
+            &canonical
+        } else {
+            &item.id
+        };
+        // Resolve against the current app snapshot, including apps
+        // discovered after plugin indexing. Never read files here.
+        if let Some(actions) = self.ai_launches.get(id) {
+            let targets = actions
+                .iter()
+                .map(|action| match action {
+                    ActionSpec::LaunchApp { app_id, args, .. } => {
+                        let target = self.app_targets.get(app_id).unwrap_or(app_id);
+                        if args.is_empty() {
+                            target.clone()
+                        } else {
+                            format!("{target} {args:?}")
+                        }
+                    }
+                    ActionSpec::OpenPath { path } => path.clone(),
+                    ActionSpec::OpenUrl { url } => url.clone(),
+                    ActionSpec::SearchTemplate { url_template, .. } => url_template.clone(),
+                    _ => unreachable!("only launch actions are retained"),
+                })
+                .collect::<Vec<_>>();
+            item.launch_preview = Some(format!("AI · {}", targets.join(" → ")));
+        }
     }
 
     fn ranked_filtered(
@@ -659,6 +691,7 @@ fn make_item(
         subtitle,
         source_hint,
         launch_preview: None,
+        launch_manifest_digest: None,
         icon: None,
         badge: None,
         pinned: false,

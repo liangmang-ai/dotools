@@ -534,7 +534,7 @@ impl AppService {
             } => {
                 let effective_input = preset.as_deref().unwrap_or(input);
                 let (op_id, outcome, message) = self
-                    .run_plugin_by_id("host_ui", plugin_id, effective_input)
+                    .run_plugin("host_ui", plugin_id, effective_input, Some(item))
                     .await?;
                 ActionExecutionResult {
                     outcome,
@@ -814,14 +814,35 @@ impl AppService {
         plugin_id: &str,
         input: &str,
     ) -> DomainResult<(String, ExecutionOutcome, String)> {
+        self.run_plugin(actor_client_id, plugin_id, input, None)
+            .await
+    }
+
+    async fn run_plugin(
+        &self,
+        actor_client_id: &str,
+        plugin_id: &str,
+        input: &str,
+        selected: Option<&SearchItem>,
+    ) -> DomainResult<(String, ExecutionOutcome, String)> {
         if self.safe_mode {
             return Err(DomainError::new(
                 ErrorCode::PermissionDenied,
                 "third-party plugins are disabled in Safe Mode",
             ));
         }
-        // Bind one immutable manifest before risk check and execution.
-        let manifest = self.plugins.execution_manifest(plugin_id)?;
+        // Compare against the exact snapshot sent to the executor. Checking
+        // the cache before loading by ID would leave a second race window.
+        let (record, manifest) = self.plugins.execution_snapshot(plugin_id)?;
+        if let Some(selected) = selected
+            && (manifest.has_high_risk_permissions() || selected.launch_preview.is_some())
+            && selected.launch_manifest_digest.as_ref() != Some(&record.content_hash)
+        {
+            return Err(DomainError::new(
+                ErrorCode::RevisionConflict,
+                "The displayed plugin changed. Refresh and review the new target before launching.",
+            ));
+        }
         if actor_client_id != "host_ui"
             && manifest
                 .permissions

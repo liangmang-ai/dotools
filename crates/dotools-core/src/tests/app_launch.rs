@@ -93,6 +93,113 @@ async fn an_app_from_search_can_be_installed_and_launched_by_id() {
     assert_eq!(*desktop.launched.lock().unwrap(), [app.path]);
 }
 
+#[tokio::test]
+async fn launcher_never_runs_a_replacement_for_an_already_displayed_target() {
+    let (service, desktop, _) = make_service(false);
+    let apps = ["Alpha", "Beta"].map(|name| DiscoveredApp {
+        app_id: format!("app:{name}"),
+        name: name.into(),
+        localized_name: None,
+        path: format!("/private/{name}.app"),
+        icon: None,
+    });
+    service.index_discovered_apps(&apps).unwrap();
+    let actor = || MutationContext::new("client");
+    service
+        .plugins
+        .create_plugin(actor(), &manifest(&apps[0].app_id), false)
+        .unwrap();
+    service.refresh_index_from_storage().unwrap();
+    let old = service.search_local("notebook", 1).unwrap().remove(0);
+    assert!(old.launch_preview.as_ref().unwrap().contains("Alpha.app"));
+    service.set_item_pinned_ui(&old, true).unwrap();
+    let pinned = service.home_grid_snapshot_ui(10).unwrap().1.remove(0);
+
+    // The client commits after the row was drawn but before the launch worker starts.
+    service
+        .plugins
+        .update_plugin(actor(), "quick-notes", &manifest(&apps[1].app_id), 1, None)
+        .unwrap();
+    for selected in [&old, &pinned] {
+        let result = service.activate_ui_item(selected, "", false).await;
+        assert!(
+            matches!(result, Err(ref error) if error.code == ErrorCode::RevisionConflict),
+            "{result:?}"
+        );
+        assert!(desktop.launched.lock().unwrap().is_empty());
+        assert!(service.list_recent_history_ui(1).unwrap().is_empty());
+    }
+    service.refresh_index_from_storage().unwrap();
+    let fresh = service.search_local("notebook", 1).unwrap().remove(0);
+    assert!(fresh.launch_preview.as_ref().unwrap().contains("Beta.app"));
+    let mut unbound = fresh.clone();
+    unbound.launch_manifest_digest = None;
+    assert_eq!(
+        service
+            .activate_ui_item(&unbound, "", false)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::RevisionConflict
+    );
+    assert!(desktop.launched.lock().unwrap().is_empty());
+    service.activate_ui_item(&fresh, "", false).await.unwrap();
+    assert_eq!(*desktop.launched.lock().unwrap(), [apps[1].path.clone()]);
+}
+
+#[test]
+fn legacy_pin_id_shows_the_current_verified_launch_target() {
+    let (service, _, _) = make_service(false);
+    let app = DiscoveredApp {
+        app_id: "app:alpha".into(),
+        name: "Alpha".into(),
+        localized_name: None,
+        path: "/private/Alpha.app".into(),
+        icon: None,
+    };
+    service
+        .index_discovered_apps(std::slice::from_ref(&app))
+        .unwrap();
+    service
+        .plugins
+        .create_plugin(
+            MutationContext::new("client"),
+            &manifest(&app.app_id),
+            false,
+        )
+        .unwrap();
+    service.refresh_index_from_storage().unwrap();
+    let legacy = dotools_protocol::ItemId::new("legacy-pin");
+    service
+        .storage
+        .pin_item(
+            &legacy,
+            dotools_protocol::ItemKind::Shortcut,
+            "Old label",
+            None,
+            &ItemTarget::Plugin {
+                plugin_id: "quick-notes".into(),
+            },
+        )
+        .unwrap();
+    // Cover both the direct storage fallback and the reloaded history index.
+    for reloaded in [false, true] {
+        if reloaded {
+            service.refresh_index_from_storage().unwrap();
+        }
+        let pinned = service.home_grid_snapshot_ui(10).unwrap().1.remove(0);
+        assert_eq!(pinned.id, legacy);
+        assert_eq!(pinned.title, "My notebook");
+        assert!(pinned.launch_manifest_digest.is_some());
+        assert!(
+            pinned
+                .launch_preview
+                .as_deref()
+                .is_some_and(|s| s.contains("Alpha.app"))
+        );
+    }
+}
+
 #[test]
 fn launch_policy_shows_ai_workflow_targets_only_in_local_results() {
     use serde_json::json;
@@ -128,6 +235,7 @@ fn launch_policy_shows_ai_workflow_targets_only_in_local_results() {
         .unwrap();
     service.refresh_index_from_storage().unwrap();
     let item = service.search_local("notebook", 1).unwrap().remove(0);
+    let digest = item.launch_manifest_digest.clone().unwrap();
     let preview = item.launch_preview.as_ref().unwrap();
     assert!(preview.starts_with("AI · Editor (/private/Editor.app)"));
     assert!(preview.contains("private-project.pdf") && preview.contains("notes://search/meeting"));
@@ -139,6 +247,7 @@ fn launch_policy_shows_ai_workflow_targets_only_in_local_results() {
             .contains("private-project.pdf")
     );
     let mut payload = IpcPayload::SearchResults { items: vec![item] };
+    assert!(!serde_json::to_string(&payload).unwrap().contains(&digest));
     assert!(
         !serde_json::to_string(&payload)
             .unwrap()
@@ -153,6 +262,7 @@ fn launch_policy_shows_ai_workflow_targets_only_in_local_results() {
         unreachable!()
     };
     assert!(items[0].launch_preview.is_none());
+    assert!(items[0].launch_manifest_digest.is_none());
     service.index_discovered_apps(&[]).unwrap();
     let refreshed = service.search_local("notebook", 1).unwrap().remove(0);
     assert!(

@@ -57,6 +57,7 @@ labels! {
     invalid_shortcut_url => "请输入完整的 https:// 网址，不能包含用户名或密码", "Enter a full https:// URL without a username or password.";
     invalid_input => "输入格式不正确，请检查后重试", "Check your input and try again";
     too_large => "输入内容过长或嵌套过深", "Input is too long or too deeply nested";
+    review_launch => "请核对当前目标后再按回车", "Review the current target and press Enter to run it.";
     conflict => "记录已更新，请刷新后重试", "Record changed. Refresh and try again.";
     denied_hint => "权限不足，请检查授权设置", "Access denied. Check permissions.";
     expired_action => "此旧版操作已失效，请重试", "This legacy action expired. Try again.";
