@@ -1454,6 +1454,91 @@ fn action_panel_keyboard_controls_never_launch_the_app(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn menu_refresh_preserves_the_target_and_uses_the_new_pin_state(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    seed_recent_apps(&launcher, cx, 3);
+    let storage = fixture_storage(cx);
+    right_click(cx, "home-recent-card-1");
+    assert!(cx.debug_bounds("item-context-menu").is_some());
+    let target = launcher.update(cx, |view, cx| {
+        let item = view.state.selected_item().unwrap().clone();
+        // A concurrent change shifts the selected card and changes its action.
+        view.service
+            .remove_history_ui(&view.state.items[0].id.0)
+            .unwrap();
+        view.service.set_item_pinned_ui(&item, true).unwrap();
+        view.refresh_search(cx);
+        item.id
+    });
+    settle_query(cx);
+    launcher.read_with(cx, |view, _| {
+        assert_eq!(view.state.selected_item().unwrap().id, target);
+        assert_eq!(view.state.selected_index, 0);
+    });
+    cx.simulate_keystrokes("enter");
+    assert_no_launches(cx);
+    assert!(storage.list_pinned_items().unwrap().is_empty());
+    assert!(cx.debug_bounds("item-context-menu").is_none());
+}
+
+#[gpui::test]
+fn menu_refresh_ignores_pending_clicks_and_rebinds_search_actions(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    seed_recent_apps(&launcher, cx, 3);
+    let storage = fixture_storage(cx);
+    cx.simulate_input("App");
+    settle_query(cx);
+    right_click(cx, "search-row-1");
+    let pending = launcher.read_with(cx, |view, _| view.queries.hold_search());
+    let target = launcher.update(cx, |view, cx| {
+        let item = view.state.selected_item().unwrap().clone();
+        view.service.set_item_pinned_ui(&item, true).unwrap();
+        view.refresh_search(cx);
+        item.id
+    });
+    cx.run_until_parked();
+    click(cx, "act-pin");
+    cx.simulate_keystrokes("enter");
+    assert_no_launches(cx);
+    assert_eq!(storage.list_pinned_items().unwrap()[0].item_id, target);
+    drop(pending);
+    settle_query(cx);
+    click(cx, "act-pin");
+    assert_no_launches(cx);
+    assert!(storage.list_pinned_items().unwrap().is_empty());
+}
+
+#[gpui::test]
+fn menu_refresh_never_confirms_a_replacement_row(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    seed_recent_apps(&launcher, cx, 4);
+    let storage = fixture_storage(cx);
+    for pointer in [false, true] {
+        if pointer {
+            right_click(cx, "home-recent-card-0");
+        } else {
+            cx.simulate_keystrokes("tab");
+        }
+        assert!(cx.debug_bounds("act-pin").is_some());
+        launcher.update(cx, |view, cx| {
+            let item = view.state.selected_item().unwrap();
+            view.service.remove_history_ui(&item.id.0).unwrap();
+            view.refresh_search(cx);
+        });
+        settle_query(cx);
+        assert!(cx.debug_bounds("act-pin").is_none());
+        assert!(cx.debug_bounds("act-rm-hist").is_none());
+        assert!(cx.debug_bounds("dismiss-unavailable-action").is_some());
+        cx.simulate_keystrokes("enter");
+        assert_no_launches(cx);
+        assert!(storage.list_pinned_items().unwrap().is_empty());
+        assert!(cx.debug_bounds("item-context-menu").is_none());
+        assert!(cx.debug_bounds("search-actions").is_none());
+    }
+    assert_eq!(storage.list_recent_history(10).unwrap().len(), 2);
+}
+
+#[gpui::test]
 fn search_actions_remain_outside_scroll_after_switching_from_home(cx: &mut TestAppContext) {
     let (launcher, cx) = setup(cx);
     seed_recent_apps(&launcher, cx, 12);

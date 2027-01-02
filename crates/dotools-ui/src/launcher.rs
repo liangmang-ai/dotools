@@ -94,7 +94,7 @@ pub struct LauncherWindow {
     hovered_home: Option<usize>,
     nav_menu_open: bool,
     item_action: item_actions::ItemAction,
-    item_menu: Option<(gpui::Point<gpui::Pixels>, SearchItem)>,
+    item_menu: Option<gpui::Point<gpui::Pixels>>,
     search_feedback: Option<(String, gpui::Task<()>)>,
     icon_cache: icons::IconMemoryCache,
     #[cfg(target_os = "macos")]
