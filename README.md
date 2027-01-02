@@ -58,7 +58,23 @@ cargo build --release --locked
 3. 输入应用或桌面文件的中文、全拼或拼音首字母（如 `xm` → 项目）快速打开；
 4. 点击界面右上角「+ 快捷指令」，创建你的第一个本地网页直达指令。
 
-### 3. 连接 AI 助手，用一句话创建永久本地工具（可选）
+### 3. 一键接入 AI 助手，用一句话创建永久本地工具（可选）
+
+**方式 A — 原生界面 / CLI 一键接入（推荐）**：
+
+- 打开 DoTools 界面，切换到顶部 **「MCP」** 标签页，直接点击 Codex / Claude Desktop / Cursor / Claude Code 右侧的 **「一键接入」**（自动识别当前可执行文件路径并原子写入，原配置文件自动生成 `.dotools.bak` 备份；也可点击「复制片段」手动粘贴）；
+- 或在终端执行：
+
+```bash
+dotools mcp status                       # 检测本机已安装的 AI 客户端及接入状态
+dotools mcp install --target codex       # 支持 codex | claude-desktop | cursor | claude-code
+dotools mcp install --target cursor --dry-run   # 预览将要写入的配置，不修改文件
+dotools mcp snippet --target claude-desktop     # 输出可直接粘贴的配置片段
+```
+
+> 同一个 **「MCP」** 标签页还内置了 **全局 MCP 只读总开关**（一键暂停所有 AI 写入/执行工具，亦可通过 `DOTOOLS_MCP_READ_ONLY=1` 或 `DOTOOLS_MCP_ALLOW_WRITES=0` 环境变量强制锁定）与 **分客户端隐私权限开关**（历史、剪贴板读写、提醒正文/写入、文件搜索）。
+
+**方式 B — 手动写入配置**：
 
 **Codex（`~/.codex/config.toml`）**：
 

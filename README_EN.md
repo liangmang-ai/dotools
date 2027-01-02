@@ -58,7 +58,23 @@ cargo build --release --locked
 3. Search apps and Desktop files with keywords or Chinese/pinyin initials.
 4. Click `+ 快捷指令` to create your first persistent HTTPS shortcut.
 
-### 3. Connect Your AI Assistant via Local MCP (Optional)
+### 3. One-Click AI Assistant Setup via Local MCP (Optional)
+
+**Option A — Native UI or CLI One-Click Installer (Recommended)**:
+
+- Open DoTools, switch to the **`MCP`** tab, and click **一键接入** next to Codex, Claude Desktop, Cursor, or Claude Code (resolves the current binary path, writes atomically, and backs up existing configs to `.dotools.bak`).
+- Or run from the terminal:
+
+```bash
+dotools mcp status                               # Inspect detected AI clients & install state
+dotools mcp install --target codex               # codex | claude-desktop | cursor | claude-code
+dotools mcp install --target cursor --dry-run    # Preview changes without modifying files
+dotools mcp snippet --target claude-desktop      # Print a copy-pasteable config snippet
+```
+
+> The native **`MCP`** tab also includes a **Global MCP Read-Only Switch** (pauses all mutating MCP tools while keeping read-only queries & dry-runs working; can also be locked via `DOTOOLS_MCP_READ_ONLY=1` or `DOTOOLS_MCP_ALLOW_WRITES=0`) and **per-client privacy grant toggles** (history, clipboard read/write, reminder body/write, file search).
+
+**Option B — Manual Configuration**:
 
 **Codex (`~/.codex/config.toml`)**:
 

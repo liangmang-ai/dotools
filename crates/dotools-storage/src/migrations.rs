@@ -3,7 +3,15 @@ use chrono::Utc;
 use dotools_protocol::{DomainError, DomainResult, ErrorCode};
 use rusqlite::Connection;
 
-pub const LATEST_DB_VERSION: i64 = 1;
+pub const LATEST_DB_VERSION: i64 = 2;
+
+const MIGRATION_V2: &str = r#"
+CREATE TABLE IF NOT EXISTS host_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"#;
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -266,19 +274,37 @@ pub fn run_migrations(conn: &mut Connection, paths: &DataPaths) -> DomainResult<
             format!("migration tx start failed: {e}"),
         )
     })?;
-    tx.execute_batch(MIGRATION_V1).map_err(|e| {
-        DomainError::new(ErrorCode::StorageError, format!("migration v1 failed: {e}"))
-    })?;
-    tx.execute(
-        "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
-        rusqlite::params![LATEST_DB_VERSION, Utc::now().to_rfc3339()],
-    )
-    .map_err(|e| {
-        DomainError::new(
-            ErrorCode::StorageError,
-            format!("failed to record migration version: {e}"),
+    let now = Utc::now().to_rfc3339();
+    if applied_version < 1 {
+        tx.execute_batch(MIGRATION_V1).map_err(|e| {
+            DomainError::new(ErrorCode::StorageError, format!("migration v1 failed: {e}"))
+        })?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
+            rusqlite::params![now],
         )
-    })?;
+        .map_err(|e| {
+            DomainError::new(
+                ErrorCode::StorageError,
+                format!("failed to record migration v1: {e}"),
+            )
+        })?;
+    }
+    if applied_version < 2 {
+        tx.execute_batch(MIGRATION_V2).map_err(|e| {
+            DomainError::new(ErrorCode::StorageError, format!("migration v2 failed: {e}"))
+        })?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
+            rusqlite::params![now],
+        )
+        .map_err(|e| {
+            DomainError::new(
+                ErrorCode::StorageError,
+                format!("failed to record migration v2: {e}"),
+            )
+        })?;
+    }
     tx.commit().map_err(|e| {
         DomainError::new(
             ErrorCode::StorageError,

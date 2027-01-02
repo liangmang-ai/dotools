@@ -393,6 +393,21 @@ impl Storage {
         operations::list_mcp_clients(&conn)
     }
 
+    pub fn list_all_client_grants(&self) -> DomainResult<Vec<ClientPrivacyGrants>> {
+        let conn = self.lock_conn()?;
+        operations::list_all_client_grants(&conn)
+    }
+
+    pub fn get_host_setting(&self, key: &str) -> DomainResult<Option<String>> {
+        let conn = self.lock_conn()?;
+        operations::get_host_setting(&conn, key)
+    }
+
+    pub fn set_host_setting(&self, key: &str, value: &str) -> DomainResult<()> {
+        let conn = self.lock_conn()?;
+        operations::set_host_setting(&conn, key, value)
+    }
+
     pub fn append_audit_log(
         &self,
         actor_client_id: &str,

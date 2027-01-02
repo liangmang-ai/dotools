@@ -1,6 +1,7 @@
 pub mod apps;
 pub mod clipboard;
 pub mod ipc;
+pub mod mcp_setup;
 pub mod notifications;
 pub mod search;
 #[cfg(target_os = "windows")]
@@ -14,6 +15,10 @@ pub use clipboard::{ClipboardBackend, ForegroundWindowIdentity, OsClipboardBacke
 pub use ipc::{
     SingleInstanceLock, VerifiedPeerIdentity, ipc_socket_path, read_jsonrpc_request,
     read_jsonrpc_response, transport, write_jsonrpc_request, write_jsonrpc_response,
+};
+pub use mcp_setup::{
+    McpClientInstallState, McpClientStatus, McpClientTarget, McpInstallOutcome, detect_all_clients,
+    install_client_config, render_snippet, resolve_dotools_binary, uninstall_client_config,
 };
 pub use notifications::{NotificationBackend, NotificationReceipt, OsNotificationBackend};
 pub use search::{NoopPlatformSearch, PlatformFileHit, PlatformSearch};

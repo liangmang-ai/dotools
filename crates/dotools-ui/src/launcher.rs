@@ -1,9 +1,11 @@
 use crate::input::{InputChanged, SearchInputView};
 use crate::state::{EscOutcome, LauncherState, LauncherView, LifecycleTier};
-use dotools_core::AppService;
+use dotools_core::{
+    AppService, McpClientInstallState, McpClientStatus, McpClientTarget, McpWriteGuardStatus,
+};
 use dotools_protocol::{
-    ApprovalRecord, ClipboardEntry, DiagnosticReport, ItemKind, NotificationPermissionStatus,
-    OperationStatus, ReminderDefinition, ScheduleSpec, SearchItem,
+    ApprovalRecord, ClientPrivacyGrants, ClipboardEntry, DiagnosticReport, ItemKind,
+    NotificationPermissionStatus, OperationStatus, ReminderDefinition, ScheduleSpec, SearchItem,
 };
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
@@ -34,6 +36,9 @@ pub struct LauncherWindow {
     reminders: Vec<ReminderDefinition>,
     reminder_perm: NotificationPermissionStatus,
     approvals: Vec<ApprovalDisplayItem>,
+    mcp_clients: Vec<McpClientStatus>,
+    mcp_grants: Vec<ClientPrivacyGrants>,
+    mcp_guard: McpWriteGuardStatus,
     diagnostics: Option<DiagnosticReport>,
 }
 
@@ -58,6 +63,7 @@ impl LauncherWindow {
         let input_focus = search_input.read(cx).focus_handle(cx);
         window.focus(&input_focus, cx);
 
+        let mcp_guard = service.mcp_write_guard();
         let mut this = Self {
             service,
             tokio,
@@ -70,6 +76,9 @@ impl LauncherWindow {
             reminders: Vec::new(),
             reminder_perm: NotificationPermissionStatus::NotDetermined,
             approvals: Vec::new(),
+            mcp_clients: Vec::new(),
+            mcp_grants: Vec::new(),
+            mcp_guard,
             diagnostics: None,
         };
         this.refresh_search("");
@@ -89,6 +98,10 @@ impl LauncherWindow {
         let q = self.search_input.read(cx).text().to_string();
         self.refresh_search(&q);
         self.refresh_approvals();
+        self.mcp_guard = self.service.mcp_write_guard();
+        if self.state.view == LauncherView::Mcp {
+            self.refresh_mcp_state_async(cx);
+        }
         cx.notify();
     }
 
@@ -110,6 +123,8 @@ impl LauncherWindow {
         if self.state.tick_lifecycle(Instant::now()) {
             self.clipboard_items.clear();
             self.reminders.clear();
+            self.mcp_clients.clear();
+            self.mcp_grants.clear();
             self.diagnostics = None;
             cx.notify();
         }
@@ -254,6 +269,221 @@ impl LauncherWindow {
         .detach();
     }
 
+    /// Non-blocking MCP client detection + per-client privacy grants refresh.
+    fn refresh_mcp_state_async(&mut self, cx: &mut Context<Self>) {
+        self.mcp_guard = self.service.mcp_write_guard();
+        let svc = self.service.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.tokio.spawn_blocking(move || {
+            let clients = svc.detect_mcp_clients_ui();
+            let grants = svc.list_mcp_client_grants_ui();
+            let guard = svc.mcp_write_guard();
+            let _ = tx.send((clients, grants, guard));
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((clients, grants, guard)) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.mcp_guard = guard;
+                    match clients {
+                        Ok(list) => this.mcp_clients = list,
+                        Err(e) => {
+                            this.state.status_message =
+                                Some(format!("检测 AI 客户端失败: {}", e.message));
+                        }
+                    }
+                    match grants {
+                        Ok(list) => this.mcp_grants = list,
+                        Err(e) => {
+                            this.state.status_message =
+                                Some(format!("读取 MCP 权限失败: {}", e.message));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn toggle_mcp_read_only(&mut self, cx: &mut Context<Self>) {
+        let current = self.service.mcp_write_guard();
+        if current.enforced_by_env {
+            self.state.status_message = Some(
+                "当前由环境变量 DOTOOLS_MCP_READ_ONLY / DOTOOLS_MCP_ALLOW_WRITES 强制锁定只读"
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let next = !current.read_only;
+        match self.service.set_mcp_read_only_ui(next) {
+            Ok(guard) => {
+                self.mcp_guard = guard;
+                self.state.status_message = Some(if guard.read_only {
+                    "已开启 MCP 全局只读保护：暂停所有 AI 写入/执行工具，仅允许只读查询与试运行"
+                        .into()
+                } else {
+                    "已恢复 MCP 写入通道（高危操作仍需在原生审批中心逐一确认）".into()
+                });
+            }
+            Err(e) => {
+                self.state.status_message = Some(format!("切换 MCP 只读保护失败: {}", e.message));
+            }
+        }
+        cx.notify();
+    }
+
+    fn install_mcp_client(&mut self, target: McpClientTarget, cx: &mut Context<Self>) {
+        let svc = self.service.clone();
+        self.state.status_message =
+            Some(format!("正在为 {} 写入 MCP 配置…", target.display_name()));
+        cx.notify();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.tokio.spawn_blocking(move || {
+            let res = svc.install_mcp_client_ui(target);
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(out) => {
+                            let backup_note = out
+                                .backup_path
+                                .as_deref()
+                                .map(|_| "（已自动备份原配置）")
+                                .unwrap_or("");
+                            this.state.status_message = Some(format!(
+                                "已为 {} 写入配置{}，重启该客户端后即可生效",
+                                target.display_name(),
+                                backup_note
+                            ));
+                            this.refresh_mcp_state_async(cx);
+                        }
+                        Err(e) => {
+                            this.state.status_message = Some(format!(
+                                "写入 {} 配置失败: {}",
+                                target.display_name(),
+                                e.message
+                            ));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn uninstall_mcp_client(&mut self, target: McpClientTarget, cx: &mut Context<Self>) {
+        let svc = self.service.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.tokio.spawn_blocking(move || {
+            let res = svc.uninstall_mcp_client_ui(target);
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(out) => {
+                            this.state.status_message = Some(if out.changed {
+                                format!("已从 {} 移除 DoTools MCP 配置", target.display_name())
+                            } else {
+                                format!("{} 中未发现 DoTools 配置项", target.display_name())
+                            });
+                            this.refresh_mcp_state_async(cx);
+                        }
+                        Err(e) => {
+                            this.state.status_message = Some(format!(
+                                "移除 {} 配置失败: {}",
+                                target.display_name(),
+                                e.message
+                            ));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn copy_mcp_snippet(&mut self, display_name: String, snippet: String, cx: &mut Context<Self>) {
+        match self.service.copy_text_to_clipboard_ui(&snippet) {
+            Ok(()) => {
+                self.state.status_message = Some(format!("已复制 {display_name} 的 MCP 配置片段"));
+            }
+            Err(e) => {
+                self.state.status_message = Some(format!("复制配置失败: {}", e.message));
+            }
+        }
+        cx.notify();
+    }
+
+    fn update_client_grant(
+        &mut self,
+        client_id: String,
+        field: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut grants) = self
+            .mcp_grants
+            .iter()
+            .find(|g| g.client_id == client_id)
+            .cloned()
+        else {
+            return;
+        };
+        let (label, enabled) = match field {
+            "history" => {
+                grants.allow_history_read = !grants.allow_history_read;
+                ("最近历史/置顶读取", grants.allow_history_read)
+            }
+            "clipboard_read" => {
+                grants.allow_clipboard_read = !grants.allow_clipboard_read;
+                ("剪贴板读取", grants.allow_clipboard_read)
+            }
+            "clipboard_write" => {
+                grants.allow_clipboard_write = !grants.allow_clipboard_write;
+                ("剪贴板写入", grants.allow_clipboard_write)
+            }
+            "reminders_body" => {
+                grants.allow_reminders_body_read = !grants.allow_reminders_body_read;
+                ("全部提醒正文读取", grants.allow_reminders_body_read)
+            }
+            "reminders_write" => {
+                grants.allow_reminders_write = !grants.allow_reminders_write;
+                ("提醒写入/通知", grants.allow_reminders_write)
+            }
+            "search_files" => {
+                grants.allow_search_files = !grants.allow_search_files;
+                ("文件搜索", grants.allow_search_files)
+            }
+            _ => return,
+        };
+        match self.service.set_client_grants_ui(&grants) {
+            Ok(()) => {
+                if let Some(slot) = self
+                    .mcp_grants
+                    .iter_mut()
+                    .find(|g| g.client_id == client_id)
+                {
+                    *slot = grants;
+                }
+                self.state.status_message = Some(format!(
+                    "已{} `{client_id}` 的{label}权限",
+                    if enabled { "开启" } else { "关闭" }
+                ));
+            }
+            Err(e) => {
+                self.state.status_message = Some(format!("保存客户端权限失败: {}", e.message));
+            }
+        }
+        cx.notify();
+    }
+
     pub fn switch_view(&mut self, view: LauncherView, cx: &mut Context<Self>) {
         self.state.view = view;
         self.state.actions_panel_open = false;
@@ -265,6 +495,7 @@ impl LauncherWindow {
             LauncherView::Clipboard => self.refresh_clipboard(None),
             LauncherView::Reminders => self.refresh_reminders_async(cx),
             LauncherView::Approvals => self.refresh_approvals(),
+            LauncherView::Mcp => self.refresh_mcp_state_async(cx),
             LauncherView::Diagnostics => self.refresh_diagnostics_async(cx),
             LauncherView::QuickShortcutForm => {
                 self.state.status_message =
@@ -615,6 +846,16 @@ impl LauncherWindow {
                 },
                 LauncherView::Approvals,
                 self.state.view == LauncherView::Approvals,
+            ))
+            .child(tab(
+                "tab-mcp",
+                if self.mcp_guard.read_only {
+                    "MCP (只读)".into()
+                } else {
+                    "MCP".into()
+                },
+                LauncherView::Mcp,
+                self.state.view == LauncherView::Mcp,
             ))
             .child(tab(
                 "tab-shortcut",
@@ -1212,6 +1453,300 @@ impl LauncherWindow {
         container
     }
 
+    fn render_mcp_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let guard = self.mcp_guard;
+        let guard_desc = if guard.enforced_by_env {
+            "全局只读已由环境变量强制锁定（DOTOOLS_MCP_READ_ONLY / DOTOOLS_MCP_ALLOW_WRITES）"
+        } else if guard.read_only {
+            "全局只读保护已开启：阻止所有 AI 写入/创建/修改/执行，仅保留只读查询与试运行"
+        } else {
+            "MCP 写入通道已开放：低风险快捷指令可创建，高危权限与修改仍须人工审批"
+        };
+
+        let mut container = div()
+            .id("mcp-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .overflow_y_scroll()
+            .p(px(12.0))
+            .gap(px(8.0));
+
+        // 1. Global MCP read-only master switch
+        container = container.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .p(px(8.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(if guard.read_only {
+                    rgb(0xd97706)
+                } else {
+                    rgb(0x262b36)
+                })
+                .bg(rgb(0x1e222a))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(if guard.read_only {
+                                    rgb(0xfcd34d)
+                                } else {
+                                    rgb(0x93c5fd)
+                                })
+                                .child(if guard.read_only {
+                                    "全局 MCP 只读保护（写入已暂停）"
+                                } else {
+                                    "全局 MCP 写保护总开关"
+                                }),
+                        )
+                        .child(div().text_xs().text_color(rgb(0x9ca3af)).child(guard_desc)),
+                )
+                .child(
+                    div()
+                        .id("mcp-ro-toggle")
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .bg(if guard.enforced_by_env {
+                            rgb(0x374151)
+                        } else if guard.read_only {
+                            rgb(0x15803d)
+                        } else {
+                            rgb(0xb45309)
+                        })
+                        .text_xs()
+                        .text_color(rgb(0xffffff))
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.toggle_mcp_read_only(cx);
+                        }))
+                        .child(if guard.enforced_by_env {
+                            "环境锁定"
+                        } else if guard.read_only {
+                            "恢复写入"
+                        } else {
+                            "开启只读"
+                        }),
+                ),
+        );
+
+        // 2. One-click AI client installer
+        container = container.child(
+            div()
+                .text_xs()
+                .text_color(rgb(0x93c5fd))
+                .child("一键接入 AI 客户端（自动识别本机可执行路径并原子写入，原配置自动生成 .dotools.bak 备份）"),
+        );
+
+        if self.mcp_clients.is_empty() {
+            container = container.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .text_xs()
+                    .text_color(rgb(0x6b7280))
+                    .child("正在检测本机 AI 客户端配置…"),
+            );
+        } else {
+            for (idx, client) in self.mcp_clients.iter().enumerate() {
+                let target = client.target;
+                let (badge_text, badge_color) = match client.state {
+                    McpClientInstallState::Configured => ("已配置", rgb(0x4ade80)),
+                    McpClientInstallState::InstalledNotConfigured => ("已检测到", rgb(0xfbbf24)),
+                    McpClientInstallState::NotDetected => ("未检测到", rgb(0x6b7280)),
+                };
+                let install_label = match client.state {
+                    McpClientInstallState::Configured => "更新配置",
+                    _ => "一键接入",
+                };
+                let display_name = client.display_name.clone();
+                let snippet = client.snippet.clone();
+                let is_configured = client.state == McpClientInstallState::Configured;
+
+                let mut actions_row = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .id(("mcp-install", idx))
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .bg(rgb(0x2563eb))
+                            .text_xs()
+                            .text_color(rgb(0xffffff))
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.install_mcp_client(target, cx);
+                            }))
+                            .child(install_label),
+                    )
+                    .child(
+                        div()
+                            .id(("mcp-copy", idx))
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .bg(rgb(0x374151))
+                            .text_xs()
+                            .text_color(rgb(0xe5e7eb))
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.copy_mcp_snippet(display_name.clone(), snippet.clone(), cx);
+                            }))
+                            .child("复制片段"),
+                    );
+
+                if is_configured {
+                    actions_row = actions_row.child(
+                        div()
+                            .id(("mcp-remove", idx))
+                            .px(px(7.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .bg(rgb(0x7f1d1d))
+                            .text_xs()
+                            .text_color(rgb(0xfecaca))
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.uninstall_mcp_client(target, cx);
+                            }))
+                            .child("移除"),
+                    );
+                }
+
+                container = container.child(
+                    div()
+                        .id(("mcp-client-row", idx))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(rgb(0x1c2028))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(0xf3f4f6))
+                                                .child(client.display_name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(badge_color)
+                                                .child(badge_text),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0x6b7280))
+                                        .child(client.config_path.clone()),
+                                ),
+                        )
+                        .child(actions_row),
+                );
+            }
+        }
+
+        // 3. Per-client privacy grants management
+        container = container.child(
+            div()
+                .mt(px(4.0))
+                .text_xs()
+                .text_color(rgb(0x93c5fd))
+                .child("已接入客户端隐私权限（默认最小披露，点击标签即时切换并落盘审计）"),
+        );
+
+        if self.mcp_grants.is_empty() {
+            container = container.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(0x1c2028))
+                    .text_xs()
+                    .text_color(rgb(0x6b7280))
+                    .child("尚无已连接的 MCP 客户端记录。点击上方「一键接入」并在 AI 助手发起一次请求后，将自动出现在此处。"),
+            );
+        } else {
+            for (idx, grant) in self.mcp_grants.iter().enumerate() {
+                let pills: [(&'static str, &'static str, bool); 6] = [
+                    ("history", "历史", grant.allow_history_read),
+                    ("clipboard_read", "剪贴板读", grant.allow_clipboard_read),
+                    ("clipboard_write", "剪贴板写", grant.allow_clipboard_write),
+                    (
+                        "reminders_body",
+                        "提醒正文",
+                        grant.allow_reminders_body_read,
+                    ),
+                    ("reminders_write", "提醒写", grant.allow_reminders_write),
+                    ("search_files", "搜文件", grant.allow_search_files),
+                ];
+                let mut pill_row = div().flex().flex_wrap().gap(px(5.0));
+                for (p_idx, (field, label, on)) in pills.into_iter().enumerate() {
+                    let cid = grant.client_id.clone();
+                    pill_row = pill_row.child(
+                        div()
+                            .id(("mcp-grant", idx * 10 + p_idx))
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .bg(if on { rgb(0x14532d) } else { rgb(0x272d38) })
+                            .text_xs()
+                            .text_color(if on { rgb(0x86efac) } else { rgb(0x9ca3af) })
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.update_client_grant(cid.clone(), field, cx);
+                            }))
+                            .child(format!("{} {}", if on { "✓" } else { "○" }, label)),
+                    );
+                }
+                container = container.child(
+                    div()
+                        .id(("mcp-grant-row", idx))
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(6.0))
+                        .bg(rgb(0x1c2028))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0xf3f4f6))
+                                .child(format!("客户端：{}", grant.client_id)),
+                        )
+                        .child(pill_row),
+                );
+            }
+        }
+
+        container
+    }
+
     fn render_diagnostics_body(&self) -> impl IntoElement {
         let mut container = div().flex().flex_col().flex_1().p(px(14.0)).gap(px(6.0));
         if let Some(ref d) = self.diagnostics {
@@ -1331,6 +1866,7 @@ impl Render for LauncherWindow {
                 LauncherView::Clipboard => self.render_clipboard_body(cx).into_any_element(),
                 LauncherView::Reminders => self.render_reminders_body(cx).into_any_element(),
                 LauncherView::Approvals => self.render_approvals_body(cx).into_any_element(),
+                LauncherView::Mcp => self.render_mcp_body(cx).into_any_element(),
                 LauncherView::Diagnostics => self.render_diagnostics_body().into_any_element(),
             })
             .child(

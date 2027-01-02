@@ -2,9 +2,11 @@ use crate::builtins::evaluate_instant_builtins;
 use crate::reminders::ReminderService;
 use chrono::Utc;
 use dotools_platform::{
-    ClipboardBackend, DiscoveredApp, ForegroundWindowIdentity, NoopPlatformSearch,
-    NotificationBackend, OsClipboardBackend, OsNotificationBackend, OsPlatformActions,
-    PasteOutcome, PlatformActions, PlatformSearch, discover_installed_apps,
+    ClipboardBackend, DiscoveredApp, ForegroundWindowIdentity, McpClientStatus, McpClientTarget,
+    McpInstallOutcome, NoopPlatformSearch, NotificationBackend, OsClipboardBackend,
+    OsNotificationBackend, OsPlatformActions, PasteOutcome, PlatformActions, PlatformSearch,
+    detect_all_clients, discover_installed_apps, install_client_config, resolve_dotools_binary,
+    uninstall_client_config,
 };
 use dotools_plugin::{
     ApprovalPreview, MutationContext, PlatformActionSink, PluginManager, TriggerBindings,
@@ -21,13 +23,50 @@ use dotools_search::{IndexConfig, SearchIndex, SearchSession};
 use dotools_storage::{PluginStore, Storage};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::watch;
 use uuid::Uuid;
 
 pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
+const HOST_SETTING_MCP_READ_ONLY: &str = "mcp_read_only";
 #[cfg(test)]
 const WORKER_REQUEST_ID: &str = "host-js-1";
+
+/// Global MCP write-protection state exposed to the native host UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct McpWriteGuardStatus {
+    pub read_only: bool,
+    pub enforced_by_env: bool,
+}
+
+fn mcp_read_only_enforced_by_env() -> bool {
+    let ro = std::env::var("DOTOOLS_MCP_READ_ONLY")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let deny_writes = std::env::var("DOTOOLS_MCP_ALLOW_WRITES")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"));
+    ro || deny_writes
+}
+
+fn is_mutating_ipc_command(cmd: &IpcCommand) -> bool {
+    matches!(
+        cmd,
+        IpcCommand::CreatePlugin { .. }
+            | IpcCommand::UpdatePlugin { .. }
+            | IpcCommand::CommitDraft { .. }
+            | IpcCommand::TogglePlugin { .. }
+            | IpcCommand::DeletePlugin { .. }
+            | IpcCommand::RestorePlugin { .. }
+            | IpcCommand::RunPlugin { .. }
+            | IpcCommand::CreateReminder { .. }
+            | IpcCommand::UpdateReminder { .. }
+            | IpcCommand::DeleteReminder { .. }
+            | IpcCommand::SendNotification { .. }
+            | IpcCommand::ClipboardWrite { .. }
+    )
+}
 
 /// Single authoritative DoTools host service (PRD §11.1 & §13.1).
 /// All UI, MCP IPC, and CLI state mutations go through `AppService`.
@@ -44,6 +83,7 @@ pub struct AppService {
     pub clipboard: Arc<dyn ClipboardBackend>,
     clipboard_policy: RwLock<ClipboardPolicy>,
     last_clipboard_hash: Mutex<Option<String>>,
+    mcp_read_only: AtomicBool,
     active_cancellations: Mutex<HashMap<String, watch::Sender<bool>>>,
     plugin_logs: Mutex<HashMap<String, Vec<String>>>,
     hotkey_registered: RwLock<bool>,
@@ -100,6 +140,12 @@ impl AppService {
 
         let search_index = Arc::new(RwLock::new(SearchIndex::new(IndexConfig::default())));
 
+        let persisted_read_only = storage
+            .get_host_setting(HOST_SETTING_MCP_READ_ONLY)
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == "true");
+
         let svc = Arc::new(Self {
             storage,
             safe_mode,
@@ -113,6 +159,7 @@ impl AppService {
             clipboard,
             clipboard_policy: RwLock::new(ClipboardPolicy::default()),
             last_clipboard_hash: Mutex::new(None),
+            mcp_read_only: AtomicBool::new(persisted_read_only),
             active_cancellations: Mutex::new(HashMap::new()),
             plugin_logs: Mutex::new(HashMap::new()),
             hotkey_registered: RwLock::new(false),
@@ -454,7 +501,87 @@ impl AppService {
     }
 
     pub fn set_client_grants_ui(&self, grants: &ClientPrivacyGrants) -> DomainResult<()> {
-        self.storage.save_client_grants(grants)
+        self.storage.save_client_grants(grants)?;
+        let _ = self.storage.append_audit_log(
+            "host_ui",
+            "set_client_grants",
+            Some(&grants.client_id),
+            &serde_json::to_value(grants).unwrap_or_default(),
+        );
+        Ok(())
+    }
+
+    pub fn list_mcp_client_grants_ui(&self) -> DomainResult<Vec<ClientPrivacyGrants>> {
+        self.storage.list_all_client_grants()
+    }
+
+    pub fn detect_mcp_clients_ui(&self) -> DomainResult<Vec<McpClientStatus>> {
+        let bin = resolve_dotools_binary()?;
+        Ok(detect_all_clients(&bin))
+    }
+
+    pub fn install_mcp_client_ui(
+        &self,
+        target: McpClientTarget,
+    ) -> DomainResult<McpInstallOutcome> {
+        let bin = resolve_dotools_binary()?;
+        let outcome = install_client_config(target, &bin, false)?;
+        let _ = self.storage.append_audit_log(
+            "host_ui",
+            "mcp_client_install",
+            Some(target.id()),
+            &serde_json::json!({
+                "config_path": outcome.config_path,
+                "changed": outcome.changed,
+            }),
+        );
+        Ok(outcome)
+    }
+
+    pub fn uninstall_mcp_client_ui(
+        &self,
+        target: McpClientTarget,
+    ) -> DomainResult<McpInstallOutcome> {
+        let bin = resolve_dotools_binary()?;
+        let outcome = uninstall_client_config(target, &bin, false)?;
+        let _ = self.storage.append_audit_log(
+            "host_ui",
+            "mcp_client_uninstall",
+            Some(target.id()),
+            &serde_json::json!({
+                "config_path": outcome.config_path,
+                "changed": outcome.changed,
+            }),
+        );
+        Ok(outcome)
+    }
+
+    pub fn copy_text_to_clipboard_ui(&self, text: &str) -> DomainResult<()> {
+        self.clipboard.write_text(text)
+    }
+
+    pub fn mcp_write_guard(&self) -> McpWriteGuardStatus {
+        let enforced_by_env = mcp_read_only_enforced_by_env();
+        let read_only = enforced_by_env || self.mcp_read_only.load(Ordering::Relaxed);
+        McpWriteGuardStatus {
+            read_only,
+            enforced_by_env,
+        }
+    }
+
+    pub fn set_mcp_read_only_ui(&self, read_only: bool) -> DomainResult<McpWriteGuardStatus> {
+        self.storage.set_host_setting(
+            HOST_SETTING_MCP_READ_ONLY,
+            if read_only { "true" } else { "false" },
+        )?;
+        self.mcp_read_only.store(read_only, Ordering::Relaxed);
+        let _ = self.storage.append_audit_log(
+            "host_ui",
+            "set_mcp_read_only",
+            None,
+            &serde_json::json!({ "read_only": read_only }),
+        );
+        Ok(self.mcp_write_guard())
     }
 
     /// Native host-UI entrypoint for creating a brand-new low-risk local User shortcut
@@ -650,6 +777,12 @@ impl AppService {
         let grants = self
             .storage
             .get_or_create_client_grants(authenticated_client_id)?;
+        if is_mutating_ipc_command(&command) && self.mcp_write_guard().read_only {
+            return Err(DomainError::new(
+                ErrorCode::PermissionDenied,
+                "MCP writes are paused by host global read-only mode",
+            ));
+        }
         let ctx = MutationContext {
             client_id: authenticated_client_id,
             idempotency_key: meta.idempotency_key.as_deref(),

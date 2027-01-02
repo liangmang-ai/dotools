@@ -252,6 +252,45 @@ pub fn list_mcp_clients(conn: &Connection) -> DomainResult<Vec<String>> {
     rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)
 }
 
+pub fn list_all_client_grants(conn: &Connection) -> DomainResult<Vec<ClientPrivacyGrants>> {
+    let mut stmt = conn
+        .prepare("SELECT grants_json FROM mcp_clients ORDER BY updated_at DESC")
+        .map_err(storage_err)?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(storage_err)?;
+    let mut out = Vec::new();
+    for raw in rows {
+        let json = raw.map_err(storage_err)?;
+        let grants: ClientPrivacyGrants = serde_json::from_str(&json).map_err(ser_err)?;
+        out.push(grants);
+    }
+    Ok(out)
+}
+
+pub fn get_host_setting(conn: &Connection, key: &str) -> DomainResult<Option<String>> {
+    conn.query_row(
+        "SELECT value FROM host_settings WHERE key = ?1",
+        params![key],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(storage_err)
+}
+
+pub fn set_host_setting(conn: &Connection, key: &str, value: &str) -> DomainResult<()> {
+    conn.execute(
+        "INSERT INTO host_settings (key, value, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value,
+            updated_at = excluded.updated_at",
+        params![key, value, Utc::now().to_rfc3339()],
+    )
+    .map_err(storage_err)?;
+    Ok(())
+}
+
 pub fn append_audit_log(
     conn: &Connection,
     actor_client_id: &str,

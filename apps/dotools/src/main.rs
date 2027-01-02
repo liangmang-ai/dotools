@@ -1,7 +1,11 @@
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use dotools_core::{AppService, ipc::serve_local_ipc};
 use dotools_mcp::{AutoWakeConfig, HostClient, run_stdio_server};
-use dotools_platform::{SingleInstanceLock, default_data_dir, transport::LocalIpcListener};
+use dotools_platform::{
+    McpClientTarget, SingleInstanceLock, default_data_dir, detect_all_clients,
+    install_client_config, render_snippet, resolve_dotools_binary, transport::LocalIpcListener,
+    uninstall_client_config,
+};
 use dotools_protocol::IpcCommand;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -37,10 +41,58 @@ struct Cli {
     command: Option<Command>,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum McpTargetArg {
+    Codex,
+    ClaudeDesktop,
+    Cursor,
+    ClaudeCode,
+}
+
+impl From<McpTargetArg> for McpClientTarget {
+    fn from(value: McpTargetArg) -> Self {
+        match value {
+            McpTargetArg::Codex => Self::Codex,
+            McpTargetArg::ClaudeDesktop => Self::ClaudeDesktop,
+            McpTargetArg::Cursor => Self::Cursor,
+            McpTargetArg::ClaudeCode => Self::ClaudeCode,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum McpAction {
+    /// Automatically configure DoTools MCP in Codex, Claude Desktop, Cursor, or Claude Code.
+    Install {
+        /// Target AI client to configure.
+        #[arg(long, value_enum)]
+        target: McpTargetArg,
+
+        /// Preview changes without writing to disk.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Remove only the `dotools` MCP entry from the target client config.
+        #[arg(long)]
+        uninstall: bool,
+    },
+    /// Show detected AI clients, their config paths, and current DoTools MCP installation status.
+    Status,
+    /// Print the copy-ready TOML/JSON snippet for a specific AI client.
+    Snippet {
+        /// Target AI client.
+        #[arg(long, value_enum)]
+        target: McpTargetArg,
+    },
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Start the local MCP stdio proxy (forwards strictly over verified local IPC to the single host).
+    /// Start the local MCP stdio proxy, or manage one-click AI client integration (`install`, `status`, `snippet`).
     Mcp {
+        #[command(subcommand)]
+        action: Option<McpAction>,
+
         /// Stable client label configured by the caller (e.g. "codex", "claude-desktop", "cursor").
         #[arg(long, default_value = "mcp-stdio-client")]
         client_name: String,
@@ -112,6 +164,57 @@ fn main() -> ExitCode {
 
     match cli.command {
         Some(Command::Mcp {
+            action: Some(mcp_action),
+            ..
+        }) => {
+            let binary = match resolve_dotools_binary() {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match mcp_action {
+                McpAction::Install {
+                    target,
+                    dry_run,
+                    uninstall,
+                } => {
+                    let res = if uninstall {
+                        uninstall_client_config(target.into(), &binary, dry_run)
+                    } else {
+                        install_client_config(target.into(), &binary, dry_run)
+                    };
+                    match res {
+                        Ok(outcome) => {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&outcome).unwrap_or_default()
+                            );
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => {
+                            eprintln!("MCP install error: {e}");
+                            ExitCode::FAILURE
+                        }
+                    }
+                }
+                McpAction::Status => {
+                    let statuses = detect_all_clients(&binary);
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&statuses).unwrap_or_default()
+                    );
+                    ExitCode::SUCCESS
+                }
+                McpAction::Snippet { target } => {
+                    println!("{}", render_snippet(target.into(), &binary));
+                    ExitCode::SUCCESS
+                }
+            }
+        }
+        Some(Command::Mcp {
+            action: None,
             client_name,
             auto_wake,
             auto_wake_headless,
