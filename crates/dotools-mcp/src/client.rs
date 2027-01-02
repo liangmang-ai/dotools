@@ -3,8 +3,8 @@ use dotools_platform::{
 };
 use dotools_protocol::{
     DEFAULT_IPC_TIMEOUT_MS, DomainError, DomainResult, ErrorCode, HelloReply, HelloRequest,
-    IPC_PROTOCOL_VERSION, IpcCommand, IpcParams, IpcPayload, IpcResult, JsonRpcRequest,
-    JsonRpcResponse, RequestMeta, SessionCredential,
+    IPC_PROTOCOL_VERSION, IpcCommand, IpcParams, IpcPayload, IpcResult, IpcVersions,
+    JsonRpcRequest, JsonRpcResponse, RequestMeta, SUPPORTED_IPC_VERSIONS, SessionCredential,
 };
 use std::{
     ffi::OsString, fs::File, io::ErrorKind, path::PathBuf, process::Stdio, sync::Arc,
@@ -277,6 +277,7 @@ impl HostClient {
             Uuid::new_v4().to_string(),
             HelloRequest {
                 protocol_version: IPC_PROTOCOL_VERSION,
+                supported_versions: Some(SUPPORTED_IPC_VERSIONS),
                 client_name: self.client_name.clone(),
                 credential: Some(self.credential.clone()),
                 client_version: env!("CARGO_PKG_VERSION").into(),
@@ -286,13 +287,26 @@ impl HostClient {
         let remaining = budget
             .saturating_sub(started.elapsed())
             .min(DEFAULT_TIMEOUT);
-        let IpcResult::Hello(hello) = exchange(&mut stream, &req, remaining).await? else {
+        let result = exchange(&mut stream, &req, remaining).await.map_err(|error| {
+            // Older hosts reject the handshake without advertising their range.
+            if error.code == ErrorCode::ProtocolMismatch && error.message == "unsupported IPC version" {
+                DomainError::new(ErrorCode::ProtocolMismatch, format!(
+                    "客户端支持 IPC {}..={}，旧宿主未报告支持的版本。请更新并重启 DoTools，然后重启 AI 客户端。",
+                    SUPPORTED_IPC_VERSIONS.min, SUPPORTED_IPC_VERSIONS.max))
+            } else {
+                error
+            }
+        })?;
+        let IpcResult::Hello(hello) = result else {
             return Err(mismatch());
         };
-        if hello.protocol_version != IPC_PROTOCOL_VERSION
-            || hello.host_version.trim().is_empty()
-            || hello.assigned_client_id.trim().is_empty()
-        {
+        let host = hello
+            .supported_versions
+            .unwrap_or(IpcVersions::exact(hello.protocol_version));
+        if SUPPORTED_IPC_VERSIONS.highest_common(host) != Some(hello.protocol_version) {
+            return Err(SUPPORTED_IPC_VERSIONS.mismatch(host));
+        }
+        if hello.host_version.trim().is_empty() || hello.assigned_client_id.trim().is_empty() {
             return Err(mismatch());
         }
         Ok(HostSession { stream, hello })

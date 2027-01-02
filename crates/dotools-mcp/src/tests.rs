@@ -219,6 +219,7 @@ impl Drop for Root {
 fn hello() -> HelloReply {
     HelloReply {
         protocol_version: IPC_PROTOCOL_VERSION,
+        supported_versions: Some(dotools_protocol::SUPPORTED_IPC_VERSIONS),
         host_version: "test-host".into(),
         safe_mode: true,
         assigned_client_id: "verified-123".into(),
@@ -233,6 +234,10 @@ async fn accept(listener: &Listener) -> (BufReader<LocalIpcStream>, String) {
         panic!("hello required")
     };
     assert_eq!(h.protocol_version, IPC_PROTOCOL_VERSION);
+    assert_eq!(
+        h.supported_versions,
+        Some(dotools_protocol::SUPPORTED_IPC_VERSIONS)
+    );
     assert_eq!(h.client_name, "configured-client");
     assert!(h.credential.is_some());
     assert!(!h.client_version.is_empty());
@@ -378,6 +383,48 @@ async fn verified_handshake_and_command_forwarding() {
         );
     };
     tokio::join!(serve, call);
+}
+
+#[tokio::test]
+async fn client_checks_host_range_and_handles_legacy_rejections() {
+    use dotools_protocol::IpcVersions;
+    let root = Root::new();
+    let listener = root.listen();
+    for case in ["newer", "legacy", "disjoint", "unsupported"] {
+        let serve = async {
+            let (mut r, id) = accept(&listener).await;
+            let mut reply = hello();
+            reply.supported_versions = match case {
+                "newer" => Some(IpcVersions {
+                    min: IPC_PROTOCOL_VERSION,
+                    max: IPC_PROTOCOL_VERSION + 1,
+                }),
+                "disjoint" => Some(IpcVersions::exact(8192)),
+                _ => None,
+            };
+            let frame = if case == "unsupported" {
+                JsonRpcResponse::err(
+                    id,
+                    DomainError::new(ErrorCode::ProtocolMismatch, "unsupported IPC version"),
+                )
+            } else {
+                JsonRpcResponse::ok(id, IpcResult::Hello(reply))
+            };
+            write_jsonrpc_response(r.get_mut(), &frame).await.unwrap();
+        };
+        let client = root.client();
+        let ((), result) = tokio::join!(serve, client.connect());
+        if matches!(case, "newer" | "legacy") {
+            assert!(result.is_ok());
+        } else {
+            let error = result.err().unwrap();
+            assert_eq!(error.code, ErrorCode::ProtocolMismatch);
+            assert!(error.message.contains("重启 AI 客户端"));
+            if case == "disjoint" {
+                assert!(error.message.contains("8192"));
+            }
+        }
+    }
 }
 
 #[tokio::test]

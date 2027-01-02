@@ -297,6 +297,7 @@ mod tests {
                     hello.id,
                     IpcResult::Hello(HelloReply {
                         protocol_version: IPC_PROTOCOL_VERSION,
+                        supported_versions: Some(dotools_protocol::SUPPORTED_IPC_VERSIONS),
                         host_version: "0.1.0".into(),
                         assigned_client_id: "client-verified-1".into(),
                         safe_mode: false,
@@ -331,6 +332,7 @@ mod tests {
             "h1",
             HelloRequest {
                 protocol_version: IPC_PROTOCOL_VERSION,
+                supported_versions: Some(dotools_protocol::SUPPORTED_IPC_VERSIONS),
                 client_name: "test-mcp".into(),
                 credential: Some(dotools_protocol::SessionCredential([11; 32])),
                 client_version: "0.1.0".into(),

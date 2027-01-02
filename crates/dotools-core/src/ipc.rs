@@ -6,10 +6,10 @@ use dotools_platform::{
 };
 use dotools_protocol::{
     ActionSpec, ClientPrivacyGrants, DEFAULT_IPC_TIMEOUT_MS, DomainError, DomainResult, ErrorCode,
-    HelloReply, IPC_PROTOCOL_VERSION, IpcCommand, IpcParams, IpcPayload, IpcResult, ItemId,
-    ItemKind, ItemTarget, JsonRpcRequest, JsonRpcResponse, MAX_STRING_LEN, OperationRecord,
-    Permission, PluginManifest, PluginRecord, PreferenceType, ReminderDefinition, RequestMeta,
-    StorageDiagnostic, StorageErrorKind, sha256_hex,
+    HelloReply, IpcCommand, IpcParams, IpcPayload, IpcResult, IpcVersions, ItemId, ItemKind,
+    ItemTarget, JsonRpcRequest, JsonRpcResponse, MAX_STRING_LEN, OperationRecord, Permission,
+    PluginManifest, PluginRecord, PreferenceType, ReminderDefinition, RequestMeta,
+    SUPPORTED_IPC_VERSIONS, StorageDiagnostic, StorageErrorKind, sha256_hex,
 };
 use std::{
     collections::HashSet,
@@ -137,12 +137,13 @@ fn identify(
             "first IPC frame must be hello",
         ));
     };
-    if hello.protocol_version != IPC_PROTOCOL_VERSION {
-        return Err(DomainError::new(
-            ErrorCode::ProtocolMismatch,
-            "unsupported IPC version",
-        ));
-    }
+    let client = hello
+        .supported_versions
+        .unwrap_or(IpcVersions::exact(hello.protocol_version));
+    let selected = client
+        .highest_common(SUPPORTED_IPC_VERSIONS)
+        .filter(|_| hello.protocol_version == client.max)
+        .ok_or_else(|| client.mismatch(SUPPORTED_IPC_VERSIONS))?;
     if hello.pid == 0 || peer.peer_pid.is_some_and(|pid| pid != hello.pid) {
         return Err(DomainError::new(
             ErrorCode::PermissionDenied,
@@ -178,7 +179,8 @@ fn identify(
     let fingerprint = sha256_hex(&identity);
     Ok((
         HelloReply {
-            protocol_version: IPC_PROTOCOL_VERSION,
+            protocol_version: selected,
+            supported_versions: Some(SUPPORTED_IPC_VERSIONS),
             host_version: HOST_VERSION.to_string(),
             assigned_client_id: format!("mcp-{}", &fingerprint[..32]),
             safe_mode,
@@ -810,7 +812,7 @@ pub(crate) fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) ->
 mod tests {
     use super::*;
     use dotools_platform::{DiscoveredApp, read_jsonrpc_response, write_jsonrpc_request};
-    use dotools_protocol::{HelloRequest, OperationStatus, ScheduleSpec};
+    use dotools_protocol::{HelloRequest, IPC_PROTOCOL_VERSION, OperationStatus, ScheduleSpec};
     use dotools_storage::PluginStore;
     use serde_json::json;
     use tokio::io::DuplexStream;
@@ -903,6 +905,7 @@ mod tests {
             "first",
             HelloRequest {
                 protocol_version: version,
+                supported_versions: None,
                 client_name: label.into(),
                 credential: Some(dotools_protocol::SessionCredential([1; 32])),
                 client_version: "test".into(),
@@ -1055,6 +1058,40 @@ mod tests {
         })
         .await
         .expect("IPC lifecycle timed out");
+    }
+
+    #[tokio::test]
+    async fn legacy_hello_gets_an_actionable_version_mismatch() {
+        let f = Fixture::new();
+        let mut request = hello("codex", 23, 1);
+        let IpcParams::Hello(hello) = &mut request.params else {
+            unreachable!()
+        };
+        hello.credential = None;
+        let error = exchange(&mut f.connect(), request).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::ProtocolMismatch);
+        for expected in ["1..=1", "2..=2", "重启 AI 客户端"] {
+            assert!(error.message.contains(expected), "{error:?}");
+        }
+        assert!(f.0.service.storage.list_mcp_clients().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn newer_proxy_can_offer_an_older_authenticated_protocol() {
+        let f = Fixture::new();
+        let mut request = hello("codex", 23, IPC_PROTOCOL_VERSION + 1);
+        let IpcParams::Hello(body) = &mut request.params else {
+            unreachable!()
+        };
+        body.supported_versions = Some(IpcVersions {
+            min: IPC_PROTOCOL_VERSION,
+            max: IPC_PROTOCOL_VERSION + 1,
+        });
+        let IpcResult::Hello(reply) = exchange(&mut f.connect(), request).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(reply.protocol_version, IPC_PROTOCOL_VERSION);
+        assert_eq!(reply.supported_versions, Some(SUPPORTED_IPC_VERSIONS));
     }
 
     #[test]
