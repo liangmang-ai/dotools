@@ -65,9 +65,9 @@ This 16-second demo shows the native **DoTools v0.1.0 development build** on Win
 
 | Platform | v0.1.0 download | Launch |
 | --- | --- | --- |
-| Windows x64 | [dotools-0.1.0-windows-x64.zip](https://github.com/liangmang-ai/dotools/releases/download/v0.1.0/dotools-0.1.0-windows-x64.zip) | Extract both executables to the same directory and run `dotools.exe` |
-| macOS Apple Silicon | [dotools-0.1.0-macos-arm64.tar.gz](https://github.com/liangmang-ai/dotools/releases/download/v0.1.0/dotools-0.1.0-macos-arm64.tar.gz) | Extract and open `DoTools.app` |
-| macOS Intel | [dotools-0.1.0-macos-x64.tar.gz](https://github.com/liangmang-ai/dotools/releases/download/v0.1.0/dotools-0.1.0-macos-x64.tar.gz) | Extract and open `DoTools.app` |
+| Windows x64 | [dotools-0.1.0-windows-x64.zip](https://github.com/liangmang-ai/dotools/releases/download/v0.1.0/dotools-0.1.0-windows-x64.zip) | Extract both executables to the same permanent directory and run `dotools.exe` |
+| macOS Apple Silicon | [dotools-0.1.0-macos-arm64.tar.gz](https://github.com/liangmang-ai/dotools/releases/download/v0.1.0/dotools-0.1.0-macos-arm64.tar.gz) | Extract, move to Applications, then open `DoTools.app` |
+| macOS Intel | [dotools-0.1.0-macos-x64.tar.gz](https://github.com/liangmang-ai/dotools/releases/download/v0.1.0/dotools-0.1.0-macos-x64.tar.gz) | Extract, move to Applications, then open `DoTools.app` |
 
 Compare the archive's SHA-256 digest with [SHA256SUMS.txt](https://github.com/liangmang-ai/dotools/releases/download/v0.1.0/SHA256SUMS.txt) using `Get-FileHash` in PowerShell or `shasum -a 256` on macOS. To verify build provenance with GitHub CLI, substitute the archive you downloaded in this command.
 

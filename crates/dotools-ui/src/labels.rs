@@ -64,6 +64,9 @@ pub(crate) fn activation(
 
 pub(crate) fn error(error: &DomainError) -> &str {
     use ErrorCode::*;
+    if error.message == dotools_core::MCP_MOVE_TO_APPLICATIONS {
+        return "请先将 DoTools.app 移至「应用程序」并重新打开，再配置 MCP";
+    }
     if matches!(error.message.as_str(), MISSING_FIELDS | HTTPS_ONLY) {
         return &error.message;
     }
