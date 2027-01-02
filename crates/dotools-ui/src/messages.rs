@@ -448,7 +448,7 @@ messages! {
     incompatible(arg1, arg2) => "不兼容，需要修复或重建 · {arg1} · {arg2}", "Incompatible. Repair or rebuild · {arg1} · {arg2}";
     invalid_version(arg1) => "无法核验版本 · {arg1}", "Cannot verify version · {arg1}";
     load_error(arg1) => "加载指令失败 ({arg1})", "Cannot load shortcuts ({arg1})";
-    history_error(arg1) => "无法核验历史版本 ({arg1})", "Cannot verify history ({arg1})";
+    history_error(rev, error) => "版本 {rev} 不兼容或不可用，无法恢复（{error}）", "Revision {rev} is incompatible or unavailable and cannot be restored ({error})";
     verify_error(arg1) => "无法核验变更 ({arg1})", "Cannot verify changes ({arg1})";
     restore_hint(revision, status) => "恢复修订 {revision} 为新版本，恢复后{status}", "Restore revision {revision} as a new version · {status}";
     review_details(arg1, arg2, arg3, arg4, arg5) => "{arg1} · {arg2} · 修订 {arg3}\n{arg4}\n{arg5}", "{arg1} · {arg2} · Revision {arg3}\n{arg4}\n{arg5}";

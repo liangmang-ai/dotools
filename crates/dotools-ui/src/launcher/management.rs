@@ -27,7 +27,7 @@ pub(super) struct ShortcutManager {
 
 struct History {
     row: PluginRecord,
-    entries: Vec<PluginRevisionRecord>,
+    entries: Vec<(u64, DomainResult<PluginRevisionRecord>)>,
     newest: u64,
 }
 
@@ -221,21 +221,13 @@ impl LauncherWindow {
     fn show_history(&mut self, row: PluginRecord, newest: u64, cx: &mut Context<Self>) {
         let entries = (newest.saturating_sub(PAGE_SIZE - 1).max(1)..=newest)
             .rev()
-            .map(|rev| self.service.shortcut_revision_ui(&row.id, rev))
-            .collect::<DomainResult<Vec<_>>>();
-        match entries {
-            Ok(entries) => {
-                self.shortcuts.history = Some(History {
-                    row,
-                    entries,
-                    newest,
-                })
-            }
-            Err(e) => {
-                self.state.status_message =
-                    Some(crate::messages::history_error(crate::labels::error(&e)))
-            }
-        }
+            .map(|rev| (rev, self.service.shortcut_revision_ui(&row.id, rev)))
+            .collect();
+        self.shortcuts.history = Some(History {
+            row,
+            entries,
+            newest,
+        });
         self.update_manager(cx);
     }
 
@@ -446,8 +438,23 @@ impl LauncherWindow {
                 }
             }
             let mut list = scroll("shortcut-history");
-            for entry in &history.entries {
-                let rev = entry.revision;
+            for (rev, result) in &history.entries {
+                let rev = *rev;
+                let entry = match result {
+                    Ok(entry) => entry,
+                    Err(err) => {
+                        list = list.child(
+                            div()
+                                .debug_selector(|| format!("incompatible-revision-{rev}"))
+                                .p(px(8.))
+                                .child(crate::messages::history_error(
+                                    rev,
+                                    crate::labels::error(err),
+                                )),
+                        );
+                        continue;
+                    }
+                };
                 let mut row = bar().child(label(crate::messages::revision(
                     rev,
                     entry

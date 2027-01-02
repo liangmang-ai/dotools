@@ -318,6 +318,31 @@ async fn legacy_cleanup_via_ipc_rechecks_revision_and_idempotency(cx: &mut TestA
 }
 
 #[gpui::test]
+fn legacy_history_keeps_repaired_revisions_recoverable(cx: &mut TestAppContext) {
+    let (view, cx) = legacy(cx);
+    let service = view.read_with(cx, |v, _| v.service.clone());
+    click(cx, "edit-0");
+    click(cx, "preview-edit");
+    cx.simulate_keystrokes("tab ctrl-a");
+    cx.simulate_input("fixed");
+    click(cx, "preview-edit");
+    confirm(&view, cx);
+    click(cx, "delete-0");
+    confirm(&view, cx);
+    click(cx, "manage-trash");
+    click(cx, "history-0");
+    assert!(cx.debug_bounds("restore-2").is_some());
+    assert!(cx.debug_bounds("incompatible-revision-1").is_some());
+    assert!(cx.debug_bounds("restore-1").is_none());
+    click(cx, "restore-2");
+    confirm(&view, cx);
+    let row = service.plugin_record_ui("legacy-link").unwrap();
+    assert_eq!(row.active_revision, 4);
+    assert_ne!(row.status, PluginStatus::Deleted);
+    assert!(service.current_manifest_ui(&row).is_ok());
+}
+
+#[gpui::test]
 fn legacy_edit_must_pass_current_validation_and_mismatched_hash_blocks_cleanup(
     cx: &mut TestAppContext,
 ) {
