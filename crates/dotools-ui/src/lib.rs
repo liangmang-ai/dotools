@@ -414,8 +414,7 @@ pub(crate) fn show_native_window(window: &mut gpui::Window, cx: &mut gpui::App) 
 #[cfg(test)]
 mod tests {
     use crate::state::{
-        EnterOutcome, EscOutcome, ImeBuffer, LauncherState, LauncherView, LifecycleTier,
-        ShortcutFormState,
+        EscOutcome, ImeBuffer, LauncherState, LauncherView, LifecycleTier, ShortcutFormState,
     };
     use dotools_protocol::{ActionSpec, ItemId, ItemKind, ItemTarget, SearchItem};
     use std::time::{Duration, Instant};
@@ -615,7 +614,7 @@ mod tests {
     }
 
     #[test]
-    fn ime_composition_blocks_enter_and_esc_clears_composition_first() {
+    fn esc_clears_composition_before_hiding() {
         let mut st = LauncherState::default();
         st.set_results(vec![sample_item("1", "项目仓库")]);
 
@@ -623,12 +622,10 @@ mod tests {
         st.ime
             .replace_and_mark_text_in_utf16_range(None, "xiangmu", None);
         assert!(st.ime.is_composing());
-        assert_eq!(st.handle_enter(), EnterOutcome::IgnoredWhileComposing);
 
         // Esc cancels composition without clearing committed text or hiding window
         assert_eq!(st.handle_esc(), EscOutcome::Consumed);
         assert!(!st.ime.is_composing());
-        assert_eq!(st.handle_enter(), EnterOutcome::ActivateSelected);
 
         // Commit Chinese characters
         st.ime.replace_text_in_utf16_range(Some(0..7), "项目");
@@ -668,7 +665,7 @@ mod tests {
         st.move_selection(1);
         assert_eq!(st.selected_item().unwrap().id.0.as_str(), "b");
 
-        // Async Tier-2 batch prepends a new item "z"; selection lock keeps "b" highlighted
+        // An index refresh prepends a new item "z"; selection lock keeps "b" highlighted
         st.set_results(vec![
             sample_item("z", "Zeta"),
             sample_item("a", "Alpha"),

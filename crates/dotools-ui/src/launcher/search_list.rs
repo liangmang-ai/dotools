@@ -1,0 +1,232 @@
+//! Search results and the fixed UI surrounding the scroll viewport.
+use super::layout::{RESULT_GAP, RESULT_HEIGHT, RESULT_PADDING};
+use super::search::{kind_badge, search_subtitle};
+use super::{LauncherView, LauncherWindow, MAX_VISIBLE_SEARCH_ITEMS, single_line};
+use dotools_protocol::SearchItem;
+use gpui::{
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, div, px, rgb,
+};
+
+impl LauncherWindow {
+    pub(super) fn render_search_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let scroll_content = if self.is_home_grid_active(cx) {
+            self.render_home_grid(cx)
+        } else {
+            self.render_result_list(cx)
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(scroll_content)
+            .children(self.action_panel(cx))
+            .children(self.search_feedback.as_ref().map(|(message, _)| {
+                div()
+                    .debug_selector(|| "search-feedback".into())
+                    .flex_shrink_0()
+                    .px(px(14.0))
+                    .py(px(4.0))
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(self.theme.secondary))
+                    .child(single_line(message))
+            }))
+            .children(self.context_menu(cx))
+    }
+
+    fn render_result_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut scroll = div()
+            .id("search-scroll")
+            .role(gpui::Role::ListBox)
+            .aria_label(crate::messages::results())
+            .debug_selector(|| "search-scroll".into())
+            .track_scroll(&self.search_scroll)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(10.0))
+            .py(px(RESULT_PADDING))
+            .gap(px(RESULT_GAP));
+
+        if self.state.items.is_empty() {
+            scroll = scroll.child(
+                div()
+                    .p(px(20.0))
+                    .text_sm()
+                    .text_color(rgb(self.theme.secondary))
+                    .child(if self.queries.pending {
+                        crate::messages::searching()
+                    } else {
+                        crate::messages::no_matches()
+                    }),
+            );
+        } else {
+            let visible = &self.state.items[..self.state.items.len().min(MAX_VISIBLE_SEARCH_ITEMS)];
+            for (idx, item) in visible.iter().enumerate() {
+                scroll = scroll.child(self.result_row(idx, item, visible.len(), cx));
+            }
+        }
+        scroll.into_any_element()
+    }
+
+    fn result_text(&self, item: &SearchItem, subtitle: &str) -> gpui::Div {
+        let mut text_col = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .gap(px(1.0))
+            .child(
+                div()
+                    .truncate()
+                    .text_sm()
+                    .line_height(px(18.0))
+                    .text_color(rgb(if item.stale {
+                        self.theme.secondary
+                    } else {
+                        self.theme.primary
+                    }))
+                    .child(single_line(&item.title)),
+            );
+        if !subtitle.is_empty() {
+            text_col = text_col.child(
+                div()
+                    .truncate()
+                    .text_xs()
+                    .line_height(px(16.0))
+                    .text_color(rgb(self.theme.secondary))
+                    .child(subtitle.to_owned()),
+            );
+        }
+
+        text_col
+    }
+
+    fn result_row(
+        &self,
+        idx: usize,
+        item: &SearchItem,
+        visible_total: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let selected = idx == self.state.selected_index;
+        let badge = kind_badge(item.kind);
+        let item_clone = item.clone();
+        let subtitle = single_line(&search_subtitle(item));
+
+        let right_col = div()
+            .flex_shrink_0()
+            .px(px(6.0))
+            .py(px(2.0))
+            .rounded(px(4.0))
+            .bg(rgb(self.theme.chip))
+            .text_xs()
+            .text_color(rgb(if item.stale {
+                self.theme.secondary
+            } else {
+                self.theme.accent
+            }))
+            .child(badge);
+
+        let row_selector = format!("search-row-{idx}");
+        let hover_bg = rgb(self.theme.card);
+        div()
+            .id(gpui::SharedString::from(format!(
+                "search-row:{}",
+                item.id.0
+            )))
+            .role(gpui::Role::ListBoxOption)
+            .aria_label(format!(
+                "{}{} · {badge}",
+                if item.pinned {
+                    crate::messages::pinned_prefix()
+                } else {
+                    ""
+                },
+                single_line(&item.title)
+            ))
+            .aria_description(subtitle.clone())
+            .aria_selected(selected)
+            .aria_position_in_set(idx + 1)
+            .aria_size_of_set(visible_total)
+            .debug_selector(move || row_selector.clone())
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .px(px(10.0))
+            .h(px(RESULT_HEIGHT))
+            .rounded(px(8.0))
+            .cursor_pointer()
+            .bg(rgb(if selected {
+                self.theme.selected
+            } else {
+                self.theme.canvas
+            }))
+            .hover(move |s| s.bg(hover_bg))
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    this.open_item_menu(idx, event.position, cx);
+                }),
+            )
+            .on_click(
+                cx.listener(move |this, event: &gpui::ClickEvent, _window, cx| {
+                    if event.click_count() == 1 {
+                        this.activate_item(item_clone.clone(), cx);
+                    }
+                }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(10.0))
+                    .child(self.render_item_icon(item, 28.0, 7.0))
+                    .child(self.result_text(item, &subtitle)),
+            )
+            .child(right_col)
+    }
+
+    /// Start one timer per distinct search message, not per frame or icon refresh.
+    pub(super) fn update_search_feedback(&mut self, cx: &mut Context<Self>) {
+        let Some(message) = self
+            .state
+            .status_message
+            .as_ref()
+            .filter(|_| self.is_visible() && self.state.view == LauncherView::Search)
+        else {
+            self.search_feedback = None;
+            return;
+        };
+        if self
+            .search_feedback
+            .as_ref()
+            .is_some_and(|(shown, _)| shown == message)
+        {
+            return;
+        }
+        let timer = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(4))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some((shown, _)) = this.search_feedback.take()
+                    && this.state.status_message.as_ref() == Some(&shown)
+                {
+                    this.state.status_message = None;
+                    cx.notify();
+                }
+            });
+        });
+        self.search_feedback = Some((message.clone(), timer));
+    }
+}

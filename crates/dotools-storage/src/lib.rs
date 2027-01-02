@@ -366,16 +366,6 @@ impl Storage {
         )
     }
 
-    /// Completes an enabled one-shot reminder. A newer revision is left untouched.
-    pub fn complete_reminder_if_revision(
-        &self,
-        reminder_id: &str,
-        expected_revision: u64,
-    ) -> DomainResult<()> {
-        let conn = self.lock_conn()?;
-        reminders::complete_reminder_if_revision(&conn, reminder_id, expected_revision)
-    }
-
     /// Changes the current definition and replaces its pending occurrence atomically.
     /// The builder runs inside the write transaction and receives the previous fire
     /// time for text-only edits when available. A stale revision fails with `RevisionConflict`.
@@ -437,27 +427,6 @@ impl Storage {
     ) -> DomainResult<Vec<ReminderOccurrence>> {
         let conn = self.lock_conn()?;
         reminders::list_due_occurrences(&conn, now)
-    }
-
-    /// Updates a matching revision and invalidates old pending deliveries.
-    /// Use [Self::update_reminder_cas_with_occurrence] to schedule a replacement.
-    pub fn update_reminder_cas(
-        &self,
-        reminder_id: &str,
-        expected_revision: u64,
-        title: Option<String>,
-        body: Option<String>,
-        schedule: Option<ScheduleSpec>,
-    ) -> DomainResult<ReminderDefinition> {
-        let mut conn = self.lock_conn()?;
-        reminders::update_reminder_cas(
-            &mut conn,
-            reminder_id,
-            expected_revision,
-            title,
-            body,
-            schedule,
-        )
     }
 
     /// Cancels the matching revision and pending deliveries as the local user.

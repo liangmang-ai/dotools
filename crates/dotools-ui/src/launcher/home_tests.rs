@@ -101,6 +101,78 @@ fn seed_recent_apps(
 }
 
 #[gpui::test]
+fn rechecking_identical_icons_preserves_the_gpui_decoded_asset(cx: &mut TestAppContext) {
+    use gpui::{Image, ImageFormat, ImageSource};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let (launcher, cx) = setup(cx);
+    let path = "/Applications/App01.app";
+    let png = super::icons::encode_rgba32_png(2, 2, &[255; 16]).unwrap();
+    launcher.update(cx, |view, _| {
+        view.test_icon_loader = Some(Arc::new(move |_, _| {
+            Some(Arc::new(Image::from_bytes(ImageFormat::Png, png.clone())))
+        }));
+    });
+    seed_recent_apps(&launcher, cx, 1);
+    launcher.update(cx, |view, cx| {
+        let original = view.icon_cache.peek_image(path).unwrap().clone();
+        let source = ImageSource::Image(original.clone());
+        assert!(source.is_asset_cached(cx));
+        let expired = Instant::now() - Duration::from_secs(61);
+        view.icon_cache
+            .insert(path.into(), Some(original.clone()), expired);
+        assert!(view.icon_cache.needs_load(path, Instant::now()));
+        view.schedule_icon_loads_for_visible_items(cx);
+        assert!(
+            source.is_asset_cached(cx),
+            "recheck evicted the decoded icon"
+        );
+        assert!(Arc::ptr_eq(
+            view.icon_cache.peek_image(path).unwrap(),
+            &original
+        ));
+        assert!(!view.icon_cache.needs_load(path, Instant::now()));
+    });
+}
+
+#[gpui::test]
+fn fallback_icons_meet_normal_text_contrast_for_all_tile_colors(cx: &mut TestAppContext) {
+    use super::icons::{fallback_glyph_color, fallback_icon_tile};
+    use crate::theme::contrast_ratio;
+
+    let (launcher, cx) = setup(cx);
+    seed_recent_apps(&launcher, cx, 1);
+    let mut item = launcher.read_with(cx, |view, _| view.state.items[0].clone());
+    let check = |item: &dotools_protocol::SearchItem| {
+        let (_, background) = fallback_icon_tile(item);
+        let text = fallback_glyph_color(background);
+        let ratio = contrast_ratio(text, background);
+        assert!(ratio >= 4.5, "{text:06x} on {background:06x}: {ratio:.2}");
+    };
+    for initial in 'A'..='Z' {
+        item.title = initial.to_string();
+        check(&item);
+    }
+    for kind in [
+        ItemKind::File,
+        ItemKind::Directory,
+        ItemKind::Shortcut,
+        ItemKind::Workflow,
+        ItemKind::Plugin,
+        ItemKind::Clipboard,
+        ItemKind::Reminder,
+        ItemKind::Calculator,
+        ItemKind::BuiltinCommand,
+    ] {
+        item.kind = kind;
+        check(&item);
+    }
+    item.id = ItemId::new("uuid");
+    check(&item);
+}
+
+#[gpui::test]
 fn reopen_resumes_a_shortcut_draft_but_resets_search_and_stale_status(cx: &mut TestAppContext) {
     let (launcher, cx) = setup(cx);
     cx.update(|window, _| window.activate_window());
@@ -1354,4 +1426,30 @@ fn action_panel_keyboard_controls_never_launch_the_app(cx: &mut TestAppContext) 
     assert_no_launches(cx);
     assert!(cx.debug_bounds("item-context-menu").is_none());
     assert_eq!(storage.list_recent_history(10).unwrap().len(), 2);
+}
+
+#[gpui::test]
+fn search_actions_remain_outside_scroll_after_switching_from_home(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    seed_recent_apps(&launcher, cx, 12);
+    assert!(cx.debug_bounds("home-recent-card-0").is_some());
+    cx.simulate_input("App");
+    settle_query(cx);
+    cx.simulate_keystrokes("tab");
+    apply_requested_size(cx);
+    assert!(cx.debug_bounds("home-recent-card-0").is_none());
+    let scroll = cx.debug_bounds("search-scroll").unwrap();
+    let panel = cx.debug_bounds("search-actions").unwrap();
+    assert!(scroll.bottom() <= panel.top(), "{scroll:?} vs {panel:?}");
+    for action in ["act-pin", "act-rm-hist"] {
+        let button = cx.debug_bounds(action).unwrap();
+        assert!(
+            button.is_contained_within(&panel),
+            "{action} {button:?} vs {panel:?}"
+        );
+    }
+    cx.simulate_keystrokes("escape");
+    assert!(cx.debug_bounds("search-actions").is_none());
+    assert!(cx.debug_bounds("search-row-0").is_some());
+    assert_no_launches(cx);
 }

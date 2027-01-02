@@ -1,12 +1,11 @@
 use super::*;
 use crate::index::file_item;
 use chrono::{Duration, Utc};
-use dotools_platform::{DiscoveredApp, NoopPlatformSearch, PlatformFileHit, PlatformSearch};
+use dotools_platform::DiscoveredApp;
 use dotools_protocol::*;
 use std::{
     fs,
     path::{Path, PathBuf},
-    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -313,40 +312,13 @@ fn shortcuts_aliases_prefixes_win_over_pins_and_frecency() {
     assert_eq!(index.search("chajian", 1)[0].kind, ItemKind::Plugin);
 }
 
-struct Platform(Vec<PathBuf>);
-impl PlatformSearch for Platform {
-    fn search_files<'s, 'q, 'f>(
-        &'s self,
-        _: &'q str,
-        limit: usize,
-    ) -> Pin<Box<dyn Future<Output = DomainResult<Vec<PlatformFileHit>>> + Send + 'f>>
-    where
-        's: 'f,
-        'q: 'f,
-        Self: 'f,
-    {
-        Box::pin(async move {
-            tokio::task::yield_now().await;
-            Ok(self
-                .0
-                .iter()
-                .take(limit)
-                .map(|p| PlatformFileHit {
-                    name: p.file_name().unwrap().to_string_lossy().into_owned(),
-                    path: p.clone(),
-                    is_dir: false,
-                })
-                .collect())
-        })
-    }
-}
-
-#[tokio::test]
-async fn s05_custom_directory_pinyin_and_system_fusion() {
+#[test]
+fn s05_custom_directories_support_pinyin_and_distinguish_same_name_hits() {
     let temp = Temp::new();
     let local = temp.file("docs/项目预算明细.xlsx");
     let mut index = SearchIndex::default();
-    index.scan_directory(&temp.0).unwrap();
+    let docs = temp.0.join("docs");
+    index.scan_directory(&docs).unwrap();
     for q in [
         "项目",
         "预算明细",
@@ -357,21 +329,17 @@ async fn s05_custom_directory_pinyin_and_system_fusion() {
     ] {
         assert_eq!(index.search(q, 10)[0].title, "项目预算明细.xlsx", "{q}");
     }
-    let remote = PathBuf::from("/other/项目预算明细.xlsx");
-    let mut session = SearchSession::new(Arc::new(Platform(vec![
-        local,
-        remote.clone(),
-        remote,
-        "/src/.git/项目预算明细.xlsx".into(),
-    ])));
-    let first = session.begin(&index, "xmysmx", 10);
-    assert!(!first.is_final);
-    assert_eq!(first.items.len(), 1);
-    let late = session.take_extension().unwrap().await;
-    let merged = session.merge(late).unwrap();
-    assert!(merged.is_final);
-    assert_eq!(merged.items.len(), 2);
-    assert_ne!(merged.items[0].source_hint, merged.items[1].source_hint);
+    temp.file("other/项目预算明细.xlsx");
+    temp.file("other/.git/项目预算明细.xlsx");
+    index
+        .scan_directories(&[docs, temp.0.join("other")])
+        .unwrap();
+    // A history entry and a scan of the same file share one result.
+    let hit = file_item(&local, false);
+    assert!(index.record_execution(&hit, ExecutionOutcome::Succeeded, false));
+    let hits = index.search("xmysmx", 10);
+    assert_eq!(hits.len(), 2);
+    assert_ne!(hits[0].source_hint, hits[1].source_hint);
 }
 
 #[test]
@@ -439,42 +407,6 @@ fn s06_storage_snapshot_stale_and_frequency_decay() {
     index.set_recent(&[recent], &[pin]);
     assert_eq!(index.search("", 2)[0].id, old.item_id);
     assert!(index.search("gone", 1).is_empty());
-}
-
-#[tokio::test]
-async fn s07_stale_and_cancelled_batches_cannot_replace_selection() {
-    let mut index = SearchIndex::default();
-    index.index_app(&app("/a"));
-    index.index_app(&app("/b"));
-    // Use an app prefix, since exact initials now count as an app binding.
-    let mut session = SearchSession::new(Arc::new(Platform(vec!["/wec".into()])));
-    let old = session.begin(&index, "we", 3);
-    let previous = session.take_extension().unwrap();
-    let initial = session.begin(&index, "wec", 3);
-    assert!(initial.query_id > old.query_id);
-    assert!(session.merge(previous.await).is_none());
-    let selected = initial.items[1].clone();
-    assert!(session.select(Some(selected.id.clone())));
-    assert!(!session.select(Some(ItemId::new("missing"))));
-    let mut late = session.take_extension().unwrap().await;
-    let mut impostor = file_item(Path::new("/wrong"), false);
-    impostor.id = selected.id.clone();
-    late.items.insert(0, impostor);
-    let merged = session.merge(late.clone()).unwrap();
-    assert_eq!(merged.items[1], selected);
-    assert_eq!(session.selected_item_id(), Some(&selected.id));
-    assert_eq!(merged.items[2].title, "wec");
-    assert!(session.merge(late).is_none());
-    session.begin(&index, "wec", 3);
-    let next = session.take_extension().unwrap().await;
-    assert!(session.selected_item_id().is_none());
-    assert_eq!(session.merge(next).unwrap().items[0].title, "wec");
-    session.begin(&index, "wec", 1);
-    let future = session.take_extension().unwrap();
-    session.cancel();
-    assert!(session.merge(future.await).is_none());
-    assert!(session.begin(&index, "", 1).is_final);
-    assert!(session.take_extension().is_none());
 }
 
 #[test]
@@ -578,10 +510,9 @@ fn links_cannot_loop_or_escape_even_on_rescan() {
     assert_eq!(index.indexed_files(), 2);
 }
 
-#[tokio::test]
-async fn file_budget_and_disk_overflow_preserve_priority_and_rescan() {
+#[test]
+fn file_budget_preserves_app_priority_and_rescans_stop_at_the_limit() {
     let root = Temp::new();
-    let cache = Temp::new();
     for i in 0..6 {
         root.file(&format!("docs/文件{i}"));
     }
@@ -594,29 +525,23 @@ async fn file_budget_and_disk_overflow_preserve_priority_and_rescan() {
     assert_eq!(index.indexed_files(), 2);
     index.index_app(&app("/a"));
     assert_eq!(index.search("wx", 1).len(), 1);
-    let mut index = SearchIndex::new(IndexConfig {
+    let mut empty = SearchIndex::new(IndexConfig {
         max_indexed_files: 0,
-        disk_cache_dir: Some(cache.0.clone()),
         ..Default::default()
     });
-    assert_eq!(index.scan_directory(&root.0).unwrap().spilled, 7);
-    let mut session = SearchSession::new(Arc::new(NoopPlatformSearch));
-    for expected in [6, 5] {
-        session.begin(&index, "docs", 10);
-        let late = session.take_extension().unwrap().await;
-        assert_eq!(
-            session.merge(late).unwrap().items[0].kind,
-            ItemKind::Directory
-        );
-        assert!(session.begin(&index, "wj", 10).items.is_empty());
-        let late = session.take_extension().unwrap().await;
-        assert_eq!(session.merge(late).unwrap().items.len(), expected);
-        if expected == 6 {
-            fs::remove_file(root.0.join("docs/文件0")).unwrap();
-            index.rescan_subtree(root.0.join("docs")).unwrap();
-        }
-    }
-    assert_eq!(index.indexed_files(), 0);
+    assert!(empty.scan_directory(&root.0).unwrap().truncated);
+    assert_eq!(empty.indexed_files(), 0);
+    let mut index = SearchIndex::new(IndexConfig {
+        max_indexed_files: 7,
+        ..Default::default()
+    });
+    assert!(!index.scan_directory(&root.0).unwrap().truncated);
+    assert_eq!(index.search("docs", 10)[0].kind, ItemKind::Directory);
+    assert_eq!(index.search("wj", 10).len(), 6);
+    fs::remove_file(root.0.join("docs/文件0")).unwrap();
+    index.rescan_subtree(root.0.join("docs")).unwrap();
+    assert_eq!(index.search("wj", 10).len(), 5);
+    assert_eq!(index.indexed_files(), 6);
 }
 
 /// Run with cargo test -p dotools-search --release ten_thousand -- --nocapture.

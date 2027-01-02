@@ -1,7 +1,7 @@
 use super::{AppService, LauncherView, LauncherWindow, LifecycleTier};
 use dotools_platform::{
-    ClipboardBackend, DiscoveredApp, ForegroundWindowIdentity, NoopPlatformSearch,
-    NotificationBackend, NotificationReceipt, PlatformActions,
+    ClipboardBackend, DiscoveredApp, ForegroundWindowIdentity, NotificationBackend,
+    NotificationReceipt, PlatformActions,
 };
 use dotools_protocol::{DomainResult, NotificationPermissionStatus};
 use dotools_storage::Storage;
@@ -100,7 +100,6 @@ pub(super) fn setup(cx: &mut TestAppContext) -> (Entity<LauncherWindow>, &mut Vi
         storage.clone(),
         false,
         Arc::new(LaunchRecorder(tx)),
-        Arc::new(NoopPlatformSearch),
         Arc::new(TestNotifications),
         clipboard.clone(),
     )
@@ -167,6 +166,60 @@ fn duplicate_names_show_distinct_sources_and_long_paths_keep_the_parent(cx: &mut
             super::search::search_subtitle(&file),
             "已失效 · 自定义副标题"
         );
+    });
+}
+
+#[gpui::test]
+fn search_enter_waits_for_ime_commit_and_activates_the_committed_query(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler;
+    let (launcher, cx) = setup(cx);
+    let input = launcher.read_with(cx, |view, _| {
+        view.service
+            .index_discovered_apps(&[DiscoveredApp {
+                app_id: "app:notes".into(),
+                name: "Notes".into(),
+                localized_name: None,
+                path: "Notes.app".into(),
+                icon: None,
+            }])
+            .unwrap();
+        view.search_input.clone()
+    });
+    cx.simulate_input("no");
+    settle_query(cx);
+    assert_eq!(launcher.read_with(cx, |view, _| view.state.items.len()), 1);
+    cx.update(|window, cx| {
+        input.update(cx, |input, cx| {
+            input.replace_and_mark_text_in_range(None, "tes", None, window, cx)
+        });
+    });
+    // A hardware event lets the IME retain marked text until it commits.
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        is_held: false,
+        prefer_character_input: true,
+    });
+    settle_query(cx);
+    launcher.read_with(cx, |view, app| {
+        assert!(view.is_visible());
+        assert!(input.read(app).is_composing());
+        assert!(app.global::<Fixture>().launches.try_recv().is_err());
+    });
+    cx.update(|window, cx| {
+        input.update(cx, |input, cx| input.unmark_text(window, cx));
+    });
+    settle_query(cx);
+    assert_eq!(
+        input.read_with(cx, |input, _| input.text().to_owned()),
+        "notes"
+    );
+    cx.simulate_keystrokes("enter");
+    wait_for(&launcher, cx, |view| !view.is_visible());
+    cx.read(|app| {
+        assert_eq!(
+            app.global::<Fixture>().launches.try_recv().unwrap(),
+            "Notes.app"
+        )
     });
 }
 

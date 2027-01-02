@@ -3,6 +3,7 @@ pub mod clipboard;
 pub mod ipc;
 pub mod mcp_setup;
 pub mod notifications;
+#[cfg(windows)]
 pub mod search;
 mod startup;
 pub use startup::show_startup_error;
@@ -23,7 +24,6 @@ pub use mcp_setup::{
     install_client_config, render_snippet, resolve_dotools_binary, uninstall_client_config,
 };
 pub use notifications::{NotificationBackend, NotificationReceipt, OsNotificationBackend};
-pub use search::{NoopPlatformSearch, PlatformFileHit, PlatformSearch};
 
 use dotools_protocol::DomainResult;
 use std::path::{Path, PathBuf};

@@ -5,12 +5,12 @@
 | 编号 | 自动化测试函数 | 验收缺口 |
 | --- | --- | --- |
 | S01 | `toggle_raises_a_hidden_window_then_hides_it_once_active` `hotkey_forwarding_latency_sample` `typing_retains_height_until_results_settle_and_fits_the_last_row` <a id="s01"></a> | 双平台实测热键到首帧及输入可用延迟 |
-| S02 | `ime_composition_blocks_enter_and_esc_clears_composition_first` `blur_cancels_preedit_and_hides_without_waiting_for_ime` `native_blur_hides_an_active_panel_once_and_ignores_old_notifications` `reopen_resumes_a_shortcut_draft_but_resets_search_and_stale_status` `reopen_resumes_a_reminder_editor_until_explicit_cancellation` <a id="s02"></a> | 实机逐项确认输入法候选框跟随、组合态和七项规则，并执行[失焦检查](#blur) |
+| S02 | `search_enter_waits_for_ime_commit_and_activates_the_committed_query` `esc_clears_composition_before_hiding` `blur_cancels_preedit_and_hides_without_waiting_for_ime` `native_blur_hides_an_active_panel_once_and_ignores_old_notifications` `reopen_resumes_a_shortcut_draft_but_resets_search_and_stale_status` `reopen_resumes_a_reminder_editor_until_explicit_cancellation` <a id="s02"></a> | 实机逐项确认输入法候选框跟随、组合态和七项规则，并执行[失焦检查](#blur) |
 | S03 | `centers_in_the_target_work_area_including_negative_monitor_origins` `centers_appkit_points_without_double_scaling_and_fits_small_displays` <a id="s03"></a> | 双屏负坐标、跨屏移动与 100–200% 混合缩放 |
 | S04 | `s04_scan_to_search_uses_display_name_and_original_stem` `s04_dispatched_application_only_enters_recents_after_success` <a id="s04"></a> | 在安装微信的桌面确认 wx 实际启动或聚焦 |
-| S05 | `s05_custom_directory_pinyin_and_system_fusion` <a id="s05"></a> | 系统索引提供方及桌面异步结果融合 |
+| S05 | `s05_custom_directories_support_pinyin_and_distinguish_same_name_hits` <a id="s05"></a> | 系统索引提供方及桌面异步结果融合 |
 | S06 | `s06_history_requires_success_and_never_clears_pins_or_leaks_private_items` `s06_storage_snapshot_stale_and_frequency_decay` <a id="s06"></a> | 完整窗口历史操作流程 |
-| S07 | `s07_stale_and_cancelled_batches_cannot_replace_selection` `selection_lock_prevents_async_batch_jump_and_long_hide_trims_cache` `fast_enter_activates_once_after_the_same_debounced_query` <a id="s07"></a> | — |
+| S07 | `enter_during_index_refresh_keeps_the_selected_target` `pending_enter_does_not_survive_edits_escape_or_hiding` `selection_lock_prevents_async_batch_jump_and_long_hide_trims_cache` `fast_enter_activates_once_after_the_same_debounced_query` <a id="s07"></a> | — |
 | C01 | `enabling_and_resuming_skip_current_contents_but_capture_the_next_copy` `clipboard_pinned_items_respect_quota_without_auto_deletion` <a id="c01"></a> | 图片、模糊检索和跨应用纯文本粘贴 |
 | C02 | `unchanged_generations_are_not_read_and_unstable_snapshots_are_discarded` `either_name_or_bundle_id_blocks_capture_even_after_switching_apps` <a id="c02"></a> | 系统剪贴板原生排除标记 |
 | C03 | `a_matching_foreground_window_does_not_authorize_synthetic_input` `clipboard_history_click_copies_and_requests_manual_paste` <a id="c03"></a> | 实机快速切换前台应用时确认只复制和手动粘贴提示 |

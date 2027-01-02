@@ -298,6 +298,7 @@ labels! {
     clear_warning => "清空全部未置顶的剪贴板记录？包括当前筛选范围以外的记录，无法撤销。", "Clear all unpinned entries, even outside the current filter? This cannot be undone.";
     confirm_clear => "确认清空", "Clear all unpinned";
     confirm_cancel => "确认取消提醒", "Cancel reminder";
+    approximate_result => "近似值 · 按回车复制", "Approximate result · Enter to copy";
     copy_result => "按回车复制计算结果", "Press Enter to copy the result";
     copy_uuid => "生成 UUID · 按回车复制", "Generate UUID · Enter to copy";
     app => "应用", "App";
@@ -308,6 +309,14 @@ labels! {
     calculation => "计算", "Calculation";
     command => "命令", "Command";
     run_interrupted => "执行任务已中断", "Run interrupted";
+    run_pending => "待确认（旧版）", "Pending (legacy)";
+    run_running => "执行中", "Running";
+    run_cancelling => "正在取消", "Canceling";
+    run_succeeded => "已成功", "Succeeded";
+    run_handover => "需手动处理", "User action required";
+    run_failed => "执行失败", "Failed";
+    run_rejected => "已拒绝", "Rejected";
+    run_expired => "已过期", "Expired";
     step_skipped => "已跳过", "Skipped";
     prompt_error => "无法保存提示偏好", "Cannot save prompt preference";
     login_registered => "已登记登录启动", "Registered to start at login";
@@ -535,6 +544,7 @@ messages! {
     run_error(arg1) => "执行失败: {arg1}", "Run failed · {arg1}";
     removed_recent(title) => "已从最近历史移除: {title}", "Removed from Recent · {title}";
     history_remove_error(arg1) => "移除历史失败: {arg1}", "Cannot remove from Recent · {arg1}";
+    clock_reading(utc, local) => "UTC {utc} · 本地 {local}", "UTC {utc} · Local {local}";
     step_attempts(status, arg1, arg2) => "\n  {arg1} · {arg2} 次 · {status}", "\n  {arg1} · Attempts {arg2} · {status}";
     diagnostics_error(arg1) => "读取诊断失败: {arg1}", "Cannot load diagnostics · {arg1}";
     start_login(state) => "登录时启动 DoTools · {state}", "Start DoTools at login · {state}";

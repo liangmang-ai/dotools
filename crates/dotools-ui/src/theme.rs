@@ -143,8 +143,9 @@ impl Palette {
         }
     }
 }
-#[test]
-fn text_meets_normal_size_contrast_on_selected_rows_and_buttons() {
+
+/// WCAG contrast ratio of two opaque sRGB colors.
+pub(crate) fn contrast_ratio(text: u32, background: u32) -> f64 {
     fn luminance(rgb: u32) -> f64 {
         let channel = |shift: u32| {
             let value = f64::from((rgb >> shift) & 255) / 255.;
@@ -156,6 +157,12 @@ fn text_meets_normal_size_contrast_on_selected_rows_and_buttons() {
         };
         0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
     }
+    let (a, b) = (luminance(text), luminance(background));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+#[test]
+fn text_meets_normal_size_contrast_on_selected_rows_and_buttons() {
     use gpui::WindowAppearance::*;
     for appearance in [Light, VibrantLight, Dark, VibrantDark] {
         let theme = Palette::for_appearance(appearance);
@@ -173,9 +180,7 @@ fn text_meets_normal_size_contrast_on_selected_rows_and_buttons() {
             (ON_BUTTON, BLUE),
         ] {
             assert!(
-                (luminance(text).max(luminance(background)) + 0.05)
-                    / (luminance(text).min(luminance(background)) + 0.05)
-                    >= 4.5,
+                contrast_ratio(text, background) >= 4.5,
                 "{text:x} on {background:x}"
             );
         }

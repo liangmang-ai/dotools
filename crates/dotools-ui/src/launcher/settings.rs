@@ -10,20 +10,37 @@ fn task_status(status: dotools_protocol::BackgroundTaskStatus) -> String {
     }
 }
 
-fn run_summary(op: &dotools_protocol::OperationRecord) -> String {
+pub(super) fn run_summary(op: &dotools_protocol::OperationRecord) -> String {
+    use crate::messages;
+    use dotools_protocol::{ExecutionOutcome, OperationStatus};
+    let status = match op.status {
+        OperationStatus::PendingApproval => messages::run_pending(),
+        OperationStatus::Running => messages::run_running(),
+        OperationStatus::Cancelling => messages::run_cancelling(),
+        OperationStatus::Succeeded => messages::run_succeeded(),
+        OperationStatus::HandoverRequired => messages::run_handover(),
+        OperationStatus::Failed => messages::run_failed(),
+        OperationStatus::Rejected => messages::run_rejected(),
+        OperationStatus::Cancelled => messages::cancelled(),
+        OperationStatus::Expired => messages::run_expired(),
+        OperationStatus::OutcomeUnknown => messages::outcome_unknown(),
+    };
     let mut line = format!(
-        "{}  {}  {:?}",
+        "{}  {}  {status}",
         op.updated_at
             .with_timezone(&chrono::Local)
             .format("%m-%d %H:%M:%S"),
         op.kind.trim_start_matches("run_plugin:"),
-        op.status
     );
     for step in &op.steps {
         let status = match (step.error_code, step.outcome) {
-            (Some(code), _) => format!("{code:?}"),
-            (_, Some(outcome)) => format!("{outcome:?}"),
-            _ => crate::messages::step_skipped().into(),
+            (Some(code), _) => labels::error_code(code),
+            (_, Some(ExecutionOutcome::Succeeded)) => messages::run_succeeded(),
+            (_, Some(ExecutionOutcome::Failed)) => messages::run_failed(),
+            (_, Some(ExecutionOutcome::Cancelled)) => messages::cancelled(),
+            (_, Some(ExecutionOutcome::HandoverRequired)) => messages::run_handover(),
+            (_, Some(ExecutionOutcome::OutcomeUnknown)) => messages::outcome_unknown(),
+            (_, None) => messages::step_skipped(),
         };
         line.push_str(&crate::messages::step_attempts(
             status,
@@ -298,6 +315,15 @@ impl LauncherWindow {
         } else {
             self.language = mode;
             i18n::apply(mode);
+            // Descriptions are localized before delivery from the reminder task.
+            // Drop both cached values and replies pending in the previous locale.
+            self.reminder_page.info.clear();
+            self.reminder_page.refresh = self.reminder_page.refresh.wrapping_add(1);
+            // Login errors are localized by the platform when querying the state.
+            self.login_state = cx
+                .try_global::<crate::LoginGlobal>()
+                .map(|login| login.0.state())
+                .unwrap_or_else(|| LoginState::Unavailable(crate::messages::login_unavailable()));
             if let Some(shell) = cx.try_global::<crate::ShellGlobal>() {
                 shell.0.refresh_labels();
             }
