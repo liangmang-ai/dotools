@@ -474,7 +474,7 @@ pub fn update_reminder_cas(
 
 /// Marks a one-shot reminder definition as Completed after its occurrence finishes.
 pub fn complete_reminder_if_revision(
-    conn: &mut Connection,
+    conn: &Connection,
     reminder_id: &str,
     expected_revision: u64,
 ) -> DomainResult<()> {
@@ -646,7 +646,7 @@ pub(crate) fn claim_and_reschedule(
     Ok(None)
 }
 
-pub(crate) fn restore_daily_schedules(
+pub(crate) fn recover_schedules(
     conn: &mut Connection,
     next: impl Fn(&ReminderDefinition, DateTime<Utc>) -> DomainResult<ReminderOccurrence>,
 ) -> DomainResult<()> {
@@ -657,7 +657,8 @@ pub(crate) fn restore_daily_schedules(
         let mut statement = tx.prepare(
             r#"SELECT r.id, r.title, r.body, r.schedule_json, r.status, r.missed_policy,
                       r.on_click_action_json, r.revision, r.created_by_client, r.created_at,
-                      r.updated_at, MAX(o.scheduled_for_ms)
+                      r.updated_at, MAX(o.scheduled_for_ms),
+                      COUNT(*) FILTER (WHERE o.status = '"outcome_unknown"') > 0
                FROM reminders r LEFT JOIN reminder_occurrences o
                  ON o.reminder_id = r.id AND o.definition_revision = r.revision
                WHERE r.status = '"enabled"' GROUP BY r.id
@@ -666,7 +667,11 @@ pub(crate) fn restore_daily_schedules(
         let mut missing = Vec::new();
         for row in statement
             .query_map([], |row| {
-                Ok((row_to_reminder(row)?, row.get::<_, Option<i64>>(11)?))
+                Ok((
+                    row_to_reminder(row)?,
+                    row.get::<_, Option<i64>>(11)?,
+                    row.get::<_, bool>(12)?,
+                ))
             })
             .map_err(storage_err)?
         {
@@ -674,8 +679,13 @@ pub(crate) fn restore_daily_schedules(
         }
         missing
     };
-    for (def, last) in missing {
+    for (def, last, interrupted) in missing {
         if !matches!(def.schedule, ScheduleSpec::Daily { .. }) {
+            // A previous host could have exited after sending but before
+            // recording a receipt. Retain the ambiguous claim, never resend.
+            if interrupted {
+                complete_reminder_if_revision(&tx, &def.id, def.revision)?;
+            }
             continue;
         }
         // Never re-send an ambiguous claim. An overdue successor is still

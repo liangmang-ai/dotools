@@ -122,6 +122,11 @@ pub(super) fn descriptions(
                 Some(OccurrenceStatus::Delivered) => crate::messages::delivered(),
                 Some(OccurrenceStatus::Failed) => crate::messages::delivery_failed(),
                 Some(OccurrenceStatus::Missed) => crate::messages::missed(),
+                Some(OccurrenceStatus::OutcomeUnknown)
+                    if def.status == ReminderDefinitionStatus::Completed =>
+                {
+                    crate::messages::check_delivery()
+                }
                 Some(OccurrenceStatus::OutcomeUnknown) => crate::messages::outcome_unknown(),
                 _ => crate::messages::no_entries(),
             };

@@ -340,6 +340,34 @@ fn schedule_and_edit_a_daily_reminder_from_the_window(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn interrupted_reminder_shows_terminal_uncertainty_and_user_check(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let svc = view.read_with(cx, |v, _| v.service.clone());
+    let mut def = svc
+        .create_reminder_ui(
+            "Meeting".into(),
+            ScheduleSpec::RelativeSeconds { delay_seconds: 1 },
+        )
+        .await
+        .unwrap();
+    let storage = super::window_tests::fixture_storage(cx);
+    let mut event = storage
+        .list_occurrences(Some(&def.id))
+        .unwrap()
+        .pop()
+        .unwrap();
+    event.status = dotools_protocol::OccurrenceStatus::OutcomeUnknown;
+    def.status = dotools_protocol::ReminderDefinitionStatus::Completed;
+    let info = super::reminder_details::descriptions(std::slice::from_ref(&def), &[event]);
+    let line = &info[&def.id];
+    assert!(
+        line.contains("结果未知") && line.contains("已结束") && line.contains("请确认"),
+        "{line}"
+    );
+    assert!(!line.contains("下次"));
+}
+
+#[gpui::test]
 async fn reminder_list_uses_current_schedule_and_last_delivery_result(cx: &mut TestAppContext) {
     use dotools_protocol::OccurrenceStatus;
     let (view, cx) = setup(cx);

@@ -31,6 +31,7 @@ macro_rules! messages {
 labels! {
     startup_title => "DoTools 启动失败", "DoTools could not start";
     headless_host => "请先退出无界面宿主，再打开桌面版。", "Quit the headless host before opening the desktop app.";
+    check_delivery => "结果未知，请确认是否已收到提醒", "Delivery unknown. Check whether the reminder arrived.";
     search => "搜索", "Search";
     create_keys => "Tab 切换字段 · 回车创建 · Ctrl+Tab 切页", "Tab for next field · Enter to create · Ctrl+Tab to switch";
     clipboard_keys => "↑↓ 选择 · 回车复制 · PgUp/PgDn 翻页 · Ctrl+Tab 切页", "↑↓ Select · Enter Copy · PgUp/PgDn Page · Ctrl+Tab Switch";

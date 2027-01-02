@@ -319,13 +319,13 @@ impl Storage {
         reminders::claim_and_reschedule(&mut conn, now, next)
     }
 
-    /// Restore daily schedules interrupted by a previous host version.
-    pub fn restore_daily_schedules(
+    /// Restore daily schedules and close interrupted one-shots at startup.
+    pub fn recover_schedules(
         &self,
         next: impl Fn(&ReminderDefinition, DateTime<Utc>) -> DomainResult<ReminderOccurrence>,
     ) -> DomainResult<()> {
         let mut conn = self.lock_conn()?;
-        reminders::restore_daily_schedules(&mut conn, next)
+        reminders::recover_schedules(&mut conn, next)
     }
 
     /// Re-evaluate active, unclaimed reminders after a system time zone change.
@@ -359,8 +359,8 @@ impl Storage {
         reminder_id: &str,
         expected_revision: u64,
     ) -> DomainResult<()> {
-        let mut conn = self.lock_conn()?;
-        reminders::complete_reminder_if_revision(&mut conn, reminder_id, expected_revision)
+        let conn = self.lock_conn()?;
+        reminders::complete_reminder_if_revision(&conn, reminder_id, expected_revision)
     }
 
     /// Changes the current definition and replaces its pending occurrence atomically.

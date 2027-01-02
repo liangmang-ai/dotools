@@ -39,13 +39,13 @@ pub struct ReminderService {
 }
 
 impl ReminderService {
-    /// Attaches a notification backend and attempts to restore missing daily schedules.
+    /// Attaches a notification backend and recovers interrupted reminders.
     /// Recovery performs synchronous storage operations.
     pub fn new(storage: Storage, notifier: Arc<dyn NotificationBackend>) -> Self {
-        if let Err(error) = storage.restore_daily_schedules(|def, anchor| {
+        if let Err(error) = storage.recover_schedules(|def, anchor| {
             daily_successor(def, anchor, NotificationPermissionStatus::NotDetermined)
         }) {
-            tracing::warn!("daily reminder recovery failed: {error}");
+            tracing::warn!("reminder recovery failed: {error}");
         }
         let service = Self {
             storage,
