@@ -7,6 +7,7 @@ use gpui::{
 };
 
 impl LauncherWindow {
+    #[cfg(test)]
     pub(super) fn cycle_theme_mode(&mut self, cx: &mut Context<Self>) {
         self.theme_mode = self.theme_mode.next();
         self.flush_theme_pref(cx);
@@ -15,7 +16,7 @@ impl LauncherWindow {
 
     /// Serializes and coalesces `theme_mode` SQLite writes so rapid cycling can never commit out
     /// of order; at most one write is in flight and always converges to latest state.
-    fn flush_theme_pref(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn flush_theme_pref(&mut self, cx: &mut Context<Self>) {
         if self.theme_pref_writing {
             return;
         }
@@ -98,7 +99,7 @@ impl LauncherWindow {
                 this.nav_menu_open = !this.nav_menu_open;
                 cx.notify();
             }))
-            .child("DT");
+            .child(format!("{} · Ctrl+Tab", crate::messages::functions()));
 
         div()
             .flex()

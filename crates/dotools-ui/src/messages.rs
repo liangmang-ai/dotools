@@ -191,10 +191,10 @@ labels! {
     change_undone => "已撤销变更", "Change undone";
     grant_files => "文件搜索", "Search files";
     forced_guard => "全局只读已由环境变量强制锁定（DOTOOLS_MCP_READ_ONLY / DOTOOLS_MCP_ALLOW_WRITES）", "Read-only mode enforced by DOTOOLS_MCP_READ_ONLY / DOTOOLS_MCP_ALLOW_WRITES";
-    guard_hint => "全局只读保护已开启：阻止所有 AI 写入/创建/修改/执行，仅保留只读查询与试运行", "AI writes and execution are blocked. Only queries and dry runs are allowed.";
+    guard_hint => "允许写入后，所有客户端将恢复各自获准的写入与执行操作", "Allowing writes restores permitted changes and actions for all clients.";
     direct_access => "允许 AI 创建、修改和运行本地指令，变更可在版本历史中回滚", "AI can create, edit and run local shortcuts. Restore changes from History.";
     read_only_guard => "全局 MCP 只读保护（写入已暂停）", "MCP read-only mode (writes paused)";
-    write_guard => "全局 MCP 写保护总开关", "MCP write protection";
+    write_guard => "MCP 当前可写 · 切换后所有客户端将暂停写入与执行", "MCP writable · Switching pauses writes and execution for all clients";
     env_lock => "环境锁定", "Locked by environment";
     allow_writes => "恢复写入", "Allow writes";
     read_only => "开启只读", "Make read-only";
@@ -440,7 +440,23 @@ labels! {
     quit => "退出 DoTools", "Quit DoTools";
     tray_name => "DoTools — 本地 AI 启动器", "DoTools — Local AI Launcher";
     no_registrar => "系统热键服务不可用，请通过托盘打开", "System hotkeys unavailable. Open DoTools from the tray.";
-    conflict_key => "热键被占用或不可用，请换一个组合键", "Hotkey unavailable or in use. Choose another combination.";
+    conflict_key => "热键已被占用，试试 Ctrl+Shift+F11", "Hotkey already in use. Try Ctrl+Shift+F11.";
+    #[cfg(windows)]
+    reserved_key => "系统保留组合键，试试 Ctrl+Shift+F11", "Reserved system shortcut. Try Ctrl+Shift+F11.";
+    registration_failed => "系统注册失败，请检查权限或试用其他热键", "Registration failed. Check permissions or try another key.";
+    capture_key => "更换热键", "Change hotkey";
+    capture_hint => "按组合键或输入名称", "Press or type a hotkey";
+    recording_key => "按组合键或手动输入，如 Ctrl+Shift+F11。回车保存，Esc 放弃", "Press a shortcut or type Ctrl+Shift+F11. Enter saves, Esc cancels.";
+    test_key => "试按", "Test";
+    hotkey_saved => "启动热键已保存并注册，可点击试按", "Hotkey saved and registered. Select Test to verify.";
+    press_saved => "请按已注册的组合键进行验证，Esc 结束", "Press the registered hotkey to test it. Esc cancels.";
+    tested_key => "已收到系统热键，验证成功", "Registered hotkey received.";
+    functions => "全部功能", "Menu";
+    examples => "使用示例", "Examples";
+    hide_examples => "收起示例", "Hide examples";
+    home_tips => "试试 =12*34 计算，或用 Ctrl+Tab 切换到剪贴板、提醒、快捷指令和设置", "Try =12*34 or use Ctrl+Tab for Clipboard, Reminders, Shortcuts and Settings.";
+    copy_build => "复制版本信息", "Copy version";
+    build_copied => "已复制版本信息，不含用户或路径", "Version copied without personal information or paths.";
     release_key => "原热键释放失败，请重试", "Cannot release the previous hotkey. Try again.";
     save_key_error => "热键设置保存失败，请重试", "Cannot save hotkey. Try again.";
 }
@@ -587,9 +603,9 @@ messages! {
     start_login(state) => "登录时启动 DoTools · {state}", "Start DoTools at login · {state}";
     #[cfg(windows)]
     old_login(command) => "原登录项 · {command}", "Previous login item · {command}";
-    hotkey_saved(name) => "已保存启动热键 {name}", "Saved launcher hotkey {name}";
+
     launcher_hotkey(name) => "启动热键 {name}", "Launcher hotkey {name}";
-    change_theme(arg1) => "切换外观主题 · {arg1}", "Change theme · {arg1}";
+
     index_counts(arg1, arg2, arg3) => "{arg1} 个应用 · {arg2} 个文件及目录{arg3}", "{arg1} apps · {arg2} files and folders{arg3}";
     active_counts(arg1, arg2) => "{arg1} 活跃插件 · {arg2} 活跃提醒", "{arg1} active plugins · {arg2} active reminders";
     root_count(count, suffix) => "{count} 项{suffix}", "{count} items{suffix}";

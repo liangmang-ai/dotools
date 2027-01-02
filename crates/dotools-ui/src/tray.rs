@@ -23,12 +23,24 @@ pub(crate) const DEFAULT_HOTKEY: &str = "Alt+Space";
 
 pub(crate) trait HotkeyRegistrar {
     fn register(&self, key: HotKey) -> bool;
+    fn try_register(&self, key: HotKey) -> Result<(), &'static str> {
+        self.register(key)
+            .then_some(())
+            .ok_or_else(crate::messages::conflict_key)
+    }
     fn unregister(&self, key: HotKey) -> bool;
 }
 
 impl HotkeyRegistrar for GlobalHotKeyManager {
     fn register(&self, key: HotKey) -> bool {
         GlobalHotKeyManager::register(self, key).is_ok()
+    }
+
+    fn try_register(&self, key: HotKey) -> Result<(), &'static str> {
+        GlobalHotKeyManager::register(self, key).map_err(|err| match err {
+            global_hotkey::Error::AlreadyRegistered(_) => crate::messages::conflict_key(),
+            _ => crate::messages::registration_failed(),
+        })
     }
 
     fn unregister(&self, key: HotKey) -> bool {
@@ -46,6 +58,20 @@ fn parse_key(input: &str) -> Result<HotKey, &'static str> {
         .intersects(Modifiers::ALT | Modifiers::CONTROL | Modifiers::META)
     {
         return Err(crate::messages::missing_modifier());
+    }
+    #[cfg(windows)]
+    {
+        use global_hotkey::hotkey::Code;
+        let reserved = match key.key {
+            Code::Delete => key.mods.contains(Modifiers::CONTROL | Modifiers::ALT),
+            Code::Tab | Code::Escape => key.mods.contains(Modifiers::ALT),
+            Code::KeyL => key.mods == Modifiers::META,
+            Code::F12 => true,
+            _ => false,
+        };
+        if reserved {
+            return Err(crate::messages::reserved_key());
+        }
     }
     Ok(key)
 }
@@ -168,9 +194,7 @@ impl HostShellHandles {
         if self.active == Some(key) {
             return Ok(key_name(key));
         }
-        if !mgr.register(key) {
-            return Err(crate::messages::conflict_key());
-        }
+        mgr.try_register(key)?;
         if let Some(old) = self.active
             && !mgr.unregister(old)
         {
@@ -242,4 +266,27 @@ fn make_dotools_icon_rgba() -> Result<Icon, tray_icon::BadIcon> {
         }
     }
     Icon::from_rgba(rgba, W, H)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn reserved_shortcuts_do_not_replace_a_working_binding() {
+    struct Working;
+    impl HotkeyRegistrar for Working {
+        fn register(&self, _: HotKey) -> bool {
+            true
+        }
+        fn unregister(&self, _: HotKey) -> bool {
+            true
+        }
+    }
+    let mut shell = HostShellHandles::with_registrar(Some(Box::new(Working)), DEFAULT_HOTKEY);
+    for key in ["Ctrl+Alt+Delete", "Alt+Tab", "Ctrl+F12", "Super+L"] {
+        assert_eq!(
+            shell.change_hotkey(key, |_| panic!("not expected")),
+            Err(crate::messages::reserved_key()),
+            "{key}"
+        );
+        assert_eq!(shell.active_name().unwrap(), DEFAULT_HOTKEY);
+    }
 }

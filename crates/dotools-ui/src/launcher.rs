@@ -128,6 +128,8 @@ pub struct LauncherWindow {
     queries: queries::Queries,
     new_shortcut: Option<dotools_protocol::PluginRecord>,
     status_expanded: bool,
+    settings_ui: settings::SettingsUi,
+    examples_expanded: bool,
     _plugin_watcher: gpui::Task<()>,
     _index_watcher: gpui::Task<()>,
     login_state: LoginState,
@@ -270,6 +272,8 @@ impl LauncherWindow {
             pending_removal: None,
             queries: Default::default(),
             status_expanded: false,
+            settings_ui: Default::default(),
+            examples_expanded: false,
             _plugin_watcher: plugin_watcher,
             _index_watcher: index_watcher,
             login_state: LoginState::Unavailable(crate::messages::login_unavailable()),
@@ -467,6 +471,7 @@ impl LauncherWindow {
     }
 
     pub fn on_window_hidden(&mut self, cx: &mut Context<Self>) {
+        self.settings_ui = Default::default();
         self.button_focus = None;
         if self.pending_native_shows > 0 {
             self.discard_stale_activation = true;
@@ -559,6 +564,7 @@ impl LauncherWindow {
                 self.state.status_message = None;
             }
             self.status_expanded = false;
+            self.settings_ui = Default::default();
             self.state.view = view;
             self.restore_tab_input(cx);
         }
@@ -898,6 +904,9 @@ impl Render for LauncherWindow {
                 self.state.actions_panel_open || self.item_menu.is_some(),
                 |root| root.capture_key_down(cx.listener(Self::on_item_action_key)),
             )
+            .when(self.state.view == LauncherView::Settings, |root| {
+                root.capture_key_down(cx.listener(Self::capture_setting_key))
+            })
             .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
             .flex()

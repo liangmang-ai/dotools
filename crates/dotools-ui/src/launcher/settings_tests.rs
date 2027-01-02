@@ -259,7 +259,7 @@ fn settings_replaces_approval_mcp_and_diagnostics_tabs(cx: &mut TestAppContext) 
     click(cx, "tab-settings");
     for selector in [
         "hotkey-input",
-        "theme-toggle",
+        "theme-light",
         "mcp-ro-toggle",
         "mcp-refresh",
         "toggle-status",
@@ -281,6 +281,22 @@ fn settings_replaces_approval_mcp_and_diagnostics_tabs(cx: &mut TestAppContext) 
     click(cx, "toggle-status");
     wait_for(&launcher, cx, |v| v.diagnostics.is_some());
     assert!(cx.debug_bounds("settings-status").is_some());
+    assert!(
+        cx.debug_bounds("copy-build")
+            .unwrap()
+            .is_contained_within(&viewport)
+    );
+    click(cx, "copy-build");
+    let copied = cx.read(|app| app.read_from_clipboard().unwrap().text().unwrap());
+    assert!(copied.contains(crate::BUILD_VERSION));
+    assert!(!copied.contains(['/', '\\']));
+    click(cx, "toggle-status");
+    assert!(cx.debug_bounds("settings-status").is_none());
+    assert!(
+        cx.debug_bounds("toggle-status")
+            .unwrap()
+            .is_contained_within(&viewport)
+    );
     cx.simulate_keystrokes("escape ctrl-shift-tab");
     assert!(cx.debug_bounds("settings-status").is_none());
     assert!(cx.debug_bounds("hotkey-input").is_some());
@@ -330,7 +346,7 @@ fn language_changes_live_across_views_and_survives_reload(cx: &mut TestAppContex
     assert!(i18n::english());
     let viewport = cx.debug_bounds("settings-scroll").unwrap();
     for selector in [
-        "theme-toggle",
+        "theme-light",
         "language-system",
         "language-zh",
         "language-en",
@@ -581,4 +597,19 @@ fn failed_search_feedback_stays_until_a_new_query(cx: &mut TestAppContext) {
     cx.simulate_input("next");
     settle_query(cx);
     assert!(cx.debug_bounds("search-feedback").is_none());
+}
+
+#[gpui::test]
+fn explicit_theme_choices_do_not_move_language_or_cycle(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    click(cx, "tab-settings");
+    let first = cx.debug_bounds("language-system").unwrap();
+    for id in ["theme-dark", "theme-light", "theme-system", "theme-system"] {
+        click(cx, id);
+        assert_eq!(first, cx.debug_bounds("language-system").unwrap());
+        assert_eq!(
+            view.read_with(cx, |v, _| v.theme_mode.as_str()),
+            id.strip_prefix("theme-").unwrap()
+        );
+    }
 }

@@ -212,7 +212,7 @@ impl LauncherWindow {
             LauncherView::Settings => vec![Field::new(
                 0,
                 crate::messages::key_input(),
-                "Ctrl+Shift+K",
+                crate::messages::capture_hint(),
                 draft,
                 cx,
             )],

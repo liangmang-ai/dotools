@@ -11,6 +11,9 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[build-dependencies]
+chrono.workspace = true
+
 [dependencies]
 dotools-protocol = { workspace = true }
 dotools-core = { workspace = true }
