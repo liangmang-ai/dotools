@@ -1251,3 +1251,50 @@ fn enter_during_index_refresh_keeps_the_selected_target(cx: &mut TestAppContext)
         );
     });
 }
+
+#[gpui::test]
+fn duplicate_home_files_show_folders_and_paths_on_hover_and_keyboard(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    let storage = fixture_storage(cx);
+    cx.simulate_accessibility_activation();
+    for (i, path) in [r"C:\客户一\合同.docx", "/Users/test/客户二/合同.docx"]
+        .into_iter()
+        .enumerate()
+    {
+        let id = ItemId::new(format!("file:{i}"));
+        storage
+            .record_history_launch(
+                &id,
+                ItemKind::File,
+                "合同.docx",
+                None,
+                &ItemTarget::File { path: path.into() },
+            )
+            .unwrap();
+        if i == 0 {
+            storage.mark_history_stale(&id.0, true).unwrap();
+        }
+    }
+    launcher.update(cx, |view, cx| view.refresh_search(cx));
+    cx.run_until_parked();
+    let nodes = super::window_tests::accessibility_nodes(cx);
+    for expected in [
+        r"已失效 · C:\客户一\合同.docx",
+        "/Users/test/客户二/合同.docx",
+    ] {
+        assert!(
+            nodes.iter().any(|node| node["label"] == "合同.docx"
+                && node["role"] == "ListBoxOption"
+                && node["description"] == expected),
+            "{nodes:?}"
+        );
+    }
+    assert!(cx.debug_bounds("home-folder-0").is_some());
+    assert!(cx.debug_bounds("home-folder-1").is_some());
+    let pos = cx.debug_bounds("home-recent-card-1").unwrap().center();
+    cx.simulate_mouse_move(pos, None, Modifiers::none());
+    assert!(cx.debug_bounds("home-path-1").is_some());
+    cx.simulate_keystrokes("right left");
+    assert!(cx.debug_bounds("home-path-0").is_some());
+    assert!(cx.debug_bounds("home-path-1").is_none());
+}

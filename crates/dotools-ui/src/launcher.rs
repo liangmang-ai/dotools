@@ -45,6 +45,7 @@ mod settings_tests;
 mod blur;
 mod clipboard;
 mod controls;
+mod home_card;
 mod home_grid;
 mod icons;
 mod inline_fields;
@@ -85,6 +86,7 @@ pub struct LauncherWindow {
     home_recent: Vec<SearchItem>,
     home_pinned: Vec<SearchItem>,
     home_scroll: gpui::ScrollHandle,
+    hovered_home: Option<usize>,
     nav_menu_open: bool,
     item_menu: Option<(gpui::Point<gpui::Pixels>, SearchItem)>,
     search_feedback: Option<(String, gpui::Task<()>)>,
@@ -215,6 +217,7 @@ impl LauncherWindow {
             home_recent: Vec::new(),
             home_pinned: Vec::new(),
             home_scroll: gpui::ScrollHandle::new(),
+            hovered_home: None,
             nav_menu_open: false,
             item_menu: None,
             search_feedback: None,
@@ -343,6 +346,7 @@ impl LauncherWindow {
         self.pending_removal = None;
         self.nav_menu_open = false;
         self.item_menu = None;
+        self.hovered_home = None;
         self.search_feedback = None;
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
         self.view_generation = self.view_generation.wrapping_add(1);
@@ -407,6 +411,7 @@ impl LauncherWindow {
         self.pending_removal = None;
         self.nav_menu_open = false;
         self.item_menu = None;
+        self.hovered_home = None;
         self.search_feedback = None;
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
         self.view_generation = self.view_generation.wrapping_add(1);
@@ -464,6 +469,7 @@ impl LauncherWindow {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
         if key != "enter" {
+            self.hovered_home = None;
             self.queries.cancel_enter();
         }
         if event.is_held

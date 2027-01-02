@@ -1,0 +1,183 @@
+//! Home cards keep the visible source folder separate from the full accessible path.
+use super::{LauncherWindow, single_line};
+use dotools_protocol::{ItemTarget, SearchItem};
+use gpui::prelude::FluentBuilder;
+use gpui::{
+    AnchoredPositionMode, Context, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, anchored, deferred, div, point, px, rgb,
+};
+use std::collections::{HashMap, HashSet};
+
+pub(super) fn duplicate_titles(items: &[SearchItem]) -> HashSet<&str> {
+    let mut seen = HashMap::new();
+    let mut duplicates = HashSet::new();
+    for item in items {
+        let title = item.title.as_str();
+        // A pin can also occur in Recent. Only distinct items need disambiguation.
+        if seen
+            .insert(title, &item.id)
+            .is_some_and(|id| id != &item.id)
+        {
+            duplicates.insert(title);
+        }
+    }
+    duplicates
+}
+
+fn item_path(item: &SearchItem) -> &str {
+    match &item.target {
+        ItemTarget::File { path }
+        | ItemTarget::Directory { path }
+        | ItemTarget::Application { path, .. } => path,
+        _ => "",
+    }
+}
+
+fn parent_folder(path: &str) -> Option<&str> {
+    let (parent, _) = path
+        .trim_end_matches(['/', '\\'])
+        .rsplit_once(['/', '\\'])?;
+    Some(
+        parent
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("/"),
+    )
+}
+
+fn card_description(path: &str, stale: bool) -> String {
+    let path = single_line(path);
+    if !stale {
+        path
+    } else if path.is_empty() {
+        "已失效".into()
+    } else {
+        format!("已失效 · {path}")
+    }
+}
+
+impl LauncherWindow {
+    pub(super) fn render_grid_card(
+        &self,
+        item: &SearchItem,
+        global_idx: usize,
+        duplicate: bool,
+        card_prefix: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let selected = global_idx == self.state.selected_index;
+        let item_activate = item.clone();
+        let path = item_path(item);
+        let description = card_description(path, item.stale);
+        let folder = duplicate.then(|| parent_folder(path)).flatten();
+        let show_path = !path.is_empty()
+            && self.item_menu.is_none()
+            && !self.state.actions_panel_open
+            && self.hovered_home.map_or(
+                selected && self.state.locked_item_id.as_ref() == Some(&item.id),
+                |hovered| hovered == global_idx,
+            );
+        let has_caption = folder.is_some() || item.stale;
+        let card_selector = format!("{card_prefix}-{global_idx}");
+
+        let hover_bg = rgb(self.theme.card);
+        div()
+            .id(gpui::SharedString::from(format!(
+                "{card_prefix}:{}",
+                item.id.0
+            )))
+            .role(gpui::Role::ListBoxOption)
+            .aria_label(single_line(&item.title))
+            .aria_selected(selected)
+            .aria_description(description.clone())
+            .debug_selector(move || card_selector.clone())
+            .w(px(80.0))
+            .h(px(86.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(if has_caption { 2.0 } else { 6.0 }))
+            .p(px(5.0))
+            .rounded(px(10.0))
+            .cursor_pointer()
+            .bg(rgb(if selected {
+                self.theme.selected
+            } else {
+                self.theme.canvas
+            }))
+            .hover(move |s| s.bg(hover_bg))
+            .on_hover(cx.listener(move |view, hovered, _, cx| {
+                if *hovered {
+                    view.hovered_home = Some(global_idx);
+                } else if view.hovered_home == Some(global_idx) {
+                    view.hovered_home = None;
+                }
+                cx.notify();
+            }))
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    this.open_item_menu(global_idx, event.position, cx);
+                }),
+            )
+            .on_click(
+                cx.listener(move |this, event: &gpui::ClickEvent, _window, cx| {
+                    if event.click_count() == 1 {
+                        this.activate_item(item_activate.clone(), cx);
+                    }
+                }),
+            )
+            .child(self.render_item_icon(item, if has_caption { 36.0 } else { 40.0 }, 10.0))
+            .child(
+                div()
+                    .max_w(px(72.0))
+                    .truncate()
+                    .text_size(px(11.0))
+                    .line_height(px(15.0))
+                    .text_color(rgb(if item.stale {
+                        self.theme.secondary
+                    } else {
+                        self.theme.primary
+                    }))
+                    .child(single_line(&item.title)),
+            )
+            .when(has_caption, |card| {
+                let caption = card_description(folder.unwrap_or_default(), item.stale);
+                card.child(
+                    div()
+                        .debug_selector(move || format!("home-folder-{global_idx}"))
+                        .max_w(px(72.))
+                        .truncate()
+                        .text_size(px(10.))
+                        .line_height(px(14.))
+                        .text_color(rgb(self.theme.secondary))
+                        .child(caption),
+                )
+            })
+            .when(show_path, |card| {
+                card.child(deferred(
+                    anchored()
+                        .position_mode(AnchoredPositionMode::Local)
+                        .position(point(px(0.), px(88.)))
+                        .snap_to_window_with_margin(px(4.))
+                        .child(
+                            div()
+                                .debug_selector(move || format!("home-path-{global_idx}"))
+                                .max_w(px(660.))
+                                .truncate()
+                                .px(px(8.))
+                                .py(px(4.))
+                                .rounded(px(5.))
+                                .bg(rgb(self.theme.panel))
+                                .shadow_md()
+                                .text_xs()
+                                .text_color(rgb(self.theme.primary))
+                                .child(description),
+                        ),
+                ))
+            })
+    }
+}

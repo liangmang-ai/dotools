@@ -347,7 +347,12 @@ impl LauncherWindow {
     }
 
     /// Renders an already-validated in-memory `Arc<Image>` (with GPUI decode fallback) or tile.
-    fn render_item_icon(&self, item: &SearchItem, size_px: f32, radius_px: f32) -> AnyElement {
+    pub(super) fn render_item_icon(
+        &self,
+        item: &SearchItem,
+        size_px: f32,
+        radius_px: f32,
+    ) -> AnyElement {
         let (glyph, color_hex) = fallback_icon_tile(item);
         if let ItemTarget::Application { path, .. } = &item.target
             && let Some(image) = self.icon_cache.peek_image(path)
@@ -564,6 +569,7 @@ impl LauncherWindow {
                 .gap(px(6.0));
 
             let recent_count = self.visible_recent_count();
+            let duplicates = super::home_card::duplicate_titles(&self.state.items);
             let has_recent = recent_count > 0;
             let has_pinned = !self.home_pinned.is_empty();
 
@@ -586,6 +592,7 @@ impl LauncherWindow {
                         row_el = row_el.child(self.render_grid_card(
                             item,
                             global_idx,
+                            duplicates.contains(item.title.as_str()),
                             "home-recent-card",
                             cx,
                         ));
@@ -625,6 +632,7 @@ impl LauncherWindow {
                         row_el = row_el.child(self.render_grid_card(
                             item,
                             global_idx,
+                            duplicates.contains(item.title.as_str()),
                             "home-pinned-card",
                             cx,
                         ));
@@ -882,7 +890,7 @@ impl LauncherWindow {
             }))
     }
 
-    fn open_item_menu(
+    pub(super) fn open_item_menu(
         &mut self,
         index: usize,
         position: Point<gpui::Pixels>,
@@ -990,71 +998,5 @@ impl LauncherWindow {
             });
         });
         self.search_feedback = Some((message.clone(), timer));
-    }
-
-    fn render_grid_card(
-        &self,
-        item: &SearchItem,
-        global_idx: usize,
-        card_prefix: &'static str,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let selected = global_idx == self.state.selected_index;
-        let item_activate = item.clone();
-        let card_selector = format!("{card_prefix}-{global_idx}");
-
-        let hover_bg = rgb(self.theme.card);
-        div()
-            .id(gpui::SharedString::from(format!(
-                "{card_prefix}:{}",
-                item.id.0
-            )))
-            .role(gpui::Role::ListBoxOption)
-            .aria_label(single_line(&item.title))
-            .aria_selected(selected)
-            .debug_selector(move || card_selector.clone())
-            .w(px(80.0))
-            .h(px(86.0))
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(6.0))
-            .p(px(5.0))
-            .rounded(px(10.0))
-            .cursor_pointer()
-            .bg(rgb(if selected {
-                self.theme.selected
-            } else {
-                self.theme.canvas
-            }))
-            .hover(move |s| s.bg(hover_bg))
-            .on_mouse_down(
-                gpui::MouseButton::Right,
-                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
-                    this.open_item_menu(global_idx, event.position, cx);
-                }),
-            )
-            .on_click(
-                cx.listener(move |this, event: &gpui::ClickEvent, _window, cx| {
-                    if event.click_count() == 1 {
-                        this.activate_item(item_activate.clone(), cx);
-                    }
-                }),
-            )
-            .child(self.render_item_icon(item, 40.0, 10.0))
-            .child(
-                div()
-                    .max_w(px(72.0))
-                    .truncate()
-                    .text_size(px(11.0))
-                    .text_color(rgb(if item.stale {
-                        self.theme.secondary
-                    } else {
-                        self.theme.primary
-                    }))
-                    .child(single_line(&item.title)),
-            )
     }
 }
