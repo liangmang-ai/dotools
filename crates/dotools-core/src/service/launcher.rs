@@ -2,17 +2,194 @@
 //! in-memory index invalidation together instead of exposing database handles.
 use super::*;
 use dotools_protocol::{
-    NotificationPermissionStatus, PluginKind, PluginRevisionRecord, ReminderDefinition,
-    ReminderOccurrence, ScheduleSpec,
+    IfRunningPolicy, ItemId, NotificationPermissionStatus, PluginKind, PluginRevisionRecord,
+    ReminderDefinition, ReminderOccurrence, ScheduleSpec,
 };
 
 const HOTKEY_SETTING: &str = "launcher.hotkey";
 const LOGIN_PROMPT_DISMISSED: &str = "launcher.dismissed-login-prompt";
+const THEME_MODE_SETTING: &str = "launcher.theme-mode";
+const SHOW_RECENT_ON_HOME_SETTING: &str = "launcher.show-recent-on-home";
+
+fn synthesize_home_item(
+    id: ItemId,
+    kind: ItemKind,
+    title: String,
+    subtitle: Option<String>,
+    target: ItemTarget,
+    pinned: bool,
+    stale: bool,
+) -> SearchItem {
+    let primary_action = match &target {
+        ItemTarget::Application { app_id, path } => ActionSpec::LaunchApp {
+            app_id: if path.is_empty() {
+                app_id.clone()
+            } else {
+                path.clone()
+            },
+            args: Vec::new(),
+            if_running: IfRunningPolicy::default(),
+        },
+        ItemTarget::File { path } | ItemTarget::Directory { path } => {
+            ActionSpec::OpenPath { path: path.clone() }
+        }
+        ItemTarget::Url { url } => ActionSpec::OpenUrl { url: url.clone() },
+        ItemTarget::Plugin { plugin_id } => ActionSpec::RunPlugin {
+            plugin_id: plugin_id.clone(),
+            input: None,
+        },
+        ItemTarget::Builtin { .. } => ActionSpec::ClipboardSet {
+            text: title.clone(),
+        },
+    };
+    SearchItem {
+        id,
+        kind,
+        title,
+        subtitle,
+        icon: None,
+        target,
+        primary_action,
+        secondary_actions: Vec::new(),
+        source_hint: None,
+        badge: None,
+        pinned,
+        stale,
+    }
+}
 
 impl AppService {
     /// Reports whether the host started with third-party plugin execution disabled.
     pub fn safe_mode(&self) -> bool {
         self.safe_mode
+    }
+
+    /// Returns the local cache directory path under the profile data root.
+    pub fn cache_dir_ui(&self) -> std::path::PathBuf {
+        self.storage.paths().root.join("cache")
+    }
+
+    /// Reads the saved launcher theme mode preference (`"system"`, `"light"`, or `"dark"`).
+    pub fn launcher_theme_mode_ui(&self) -> DomainResult<Option<String>> {
+        self.storage.get_host_setting(THEME_MODE_SETTING)
+    }
+
+    /// Persists the launcher theme mode preference.
+    pub fn set_launcher_theme_mode_ui(&self, mode: &str) -> DomainResult<()> {
+        self.storage.set_host_setting(THEME_MODE_SETTING, mode)
+    }
+
+    /// Reports whether the "最近使用" section is shown on the empty-state launcher home grid.
+    pub fn show_recent_on_home_ui(&self) -> DomainResult<bool> {
+        Ok(self
+            .storage
+            .get_host_setting(SHOW_RECENT_ON_HOME_SETTING)?
+            .map(|raw| raw != "false")
+            .unwrap_or(true))
+    }
+
+    /// Persists whether the "最近使用" section is shown on the empty-state launcher home grid.
+    pub fn set_show_recent_on_home_ui(&self, show: bool) -> DomainResult<()> {
+        self.storage.set_host_setting(
+            SHOW_RECENT_ON_HOME_SETTING,
+            if show { "true" } else { "false" },
+        )
+    }
+
+    /// Returns a complete, policy-filtered `(recent, pinned)` snapshot for the empty-state
+    /// launcher Home Grid without truncation by a fixed search cap, excluding private
+    /// Clipboard/Reminder data and sharing Safe Mode / platform / AI-conflict eligibility.
+    pub fn home_grid_snapshot_ui(
+        &self,
+        recent_limit: usize,
+    ) -> DomainResult<(Vec<SearchItem>, Vec<SearchItem>)> {
+        let pinned_rows = self.storage.list_pinned_items()?;
+        let recent_rows = self.storage.list_recent_history(recent_limit)?;
+
+        let catalog_limit = pinned_rows
+            .len()
+            .saturating_add(recent_rows.len())
+            .saturating_add(32);
+        let catalog = self.search_local("", catalog_limit).unwrap_or_default();
+        let by_id: std::collections::HashMap<String, SearchItem> = catalog
+            .into_iter()
+            .map(|item| (item.id.0.clone(), item))
+            .collect();
+
+        let active_plugin_ids: std::collections::HashSet<String> = self
+            .eligible_active_plugin_manifests()?
+            .into_iter()
+            .map(|(manifest, _)| manifest.id)
+            .collect();
+
+        let keep_policy = |kind: ItemKind, target: &ItemTarget| -> bool {
+            if matches!(kind, ItemKind::Clipboard | ItemKind::Reminder) {
+                return false;
+            }
+            let is_plugin_item = matches!(
+                kind,
+                ItemKind::Plugin | ItemKind::Shortcut | ItemKind::Workflow
+            );
+            if self.safe_mode && is_plugin_item {
+                return false;
+            }
+            if let ItemTarget::Plugin { plugin_id } = target {
+                return active_plugin_ids.contains(plugin_id);
+            }
+            true
+        };
+
+        let pinned_ids: std::collections::HashSet<String> = pinned_rows
+            .iter()
+            .map(|row| row.item_id.0.clone())
+            .collect();
+
+        let mut pinned_items = Vec::with_capacity(pinned_rows.len());
+        for row in pinned_rows {
+            if !keep_policy(row.kind, &row.target) {
+                continue;
+            }
+            let item = if let Some(mut existing) = by_id.get(&row.item_id.0).cloned() {
+                existing.pinned = true;
+                existing
+            } else {
+                synthesize_home_item(
+                    row.item_id,
+                    row.kind,
+                    row.title,
+                    row.subtitle,
+                    row.target,
+                    true,
+                    false,
+                )
+            };
+            pinned_items.push(item);
+        }
+
+        let mut recent_items = Vec::with_capacity(recent_rows.len());
+        for row in recent_rows {
+            if row.use_count == 0 || !keep_policy(row.kind, &row.target) {
+                continue;
+            }
+            let is_pinned = pinned_ids.contains(&row.item_id.0);
+            let item = if let Some(mut existing) = by_id.get(&row.item_id.0).cloned() {
+                existing.pinned = is_pinned;
+                existing
+            } else {
+                synthesize_home_item(
+                    row.item_id,
+                    row.kind,
+                    row.title,
+                    row.subtitle,
+                    row.target,
+                    is_pinned,
+                    row.stale,
+                )
+            };
+            recent_items.push(item);
+        }
+
+        Ok((recent_items, pinned_items))
     }
 
     /// Instant results carry a one-off copy action which a stored target cannot recreate.

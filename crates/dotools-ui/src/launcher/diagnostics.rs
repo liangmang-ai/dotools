@@ -4,6 +4,7 @@ impl LauncherWindow {
     /// Non-blocking diagnostics collection.
     pub(super) fn refresh_diagnostics_async(&self, cx: &mut Context<Self>) {
         let svc = self.service.clone();
+        let req_gen = self.view_generation;
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio.spawn(async move {
             let res = svc.diagnostics_report().await.and_then(|d| {
@@ -18,6 +19,9 @@ impl LauncherWindow {
         cx.spawn(async move |this, cx| {
             if let Ok(result) = rx.await {
                 let _ = this.update(cx, |this, cx| {
+                    if this.view_generation != req_gen {
+                        return;
+                    }
                     match result {
                         Ok((rep, runs, entries)) => {
                             this.diagnostics = Some(rep);
@@ -25,8 +29,10 @@ impl LauncherWindow {
                             this.audit_entries = entries;
                         }
                         Err(e) => {
-                            this.state.status_message =
-                                Some(format!("读取诊断失败: {}", labels::error(&e)))
+                            if this.state.view == LauncherView::Diagnostics {
+                                this.state.status_message =
+                                    Some(format!("读取诊断失败: {}", labels::error(&e)));
+                            }
                         }
                     }
                     cx.notify();

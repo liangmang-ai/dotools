@@ -257,6 +257,7 @@ impl LauncherWindow {
             }
         };
         self.reminder_page.busy = true;
+        let req_gen = self.view_generation;
         let svc = self.service.clone();
         let existing = editor.existing.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -273,7 +274,9 @@ impl LauncherWindow {
             let result = rx.await;
             let _ = this.update(cx, |this, cx| {
                 this.reminder_page.busy = false;
-                this.state.status_message = Some(match result {
+                let show_status =
+                    this.state.view == LauncherView::Reminders && this.view_generation == req_gen;
+                match result {
                     Ok(Ok(def)) => {
                         if this.reminder_page.editor.as_ref() == Some(&editor)
                             && !this.search_input.read(cx).is_composing()
@@ -283,11 +286,22 @@ impl LauncherWindow {
                             }
                             this.cancel_reminder_editor(cx);
                         }
-                        format!("已保存提醒 · {}", def.title)
+                        if show_status {
+                            this.state.status_message = Some(format!("已保存提醒 · {}", def.title));
+                        }
                     }
-                    Ok(Err(error)) => format!("保存失败 · {}", labels::error(&error)),
-                    Err(_) => "保存任务已中断".into(),
-                });
+                    Ok(Err(error)) => {
+                        if show_status {
+                            this.state.status_message =
+                                Some(format!("保存失败 · {}", labels::error(&error)));
+                        }
+                    }
+                    Err(_) => {
+                        if show_status {
+                            this.state.status_message = Some("保存任务已中断".into());
+                        }
+                    }
+                }
                 this.refresh_reminders_async(cx);
                 cx.notify();
             });

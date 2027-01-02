@@ -166,6 +166,12 @@ fn clipboard_pin_and_capture_toggle_keep_the_current_filter(cx: &mut TestAppCont
 }
 
 fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    if selector.starts_with("tab-")
+        && cx.debug_bounds(selector).is_none()
+        && let Some(toggle) = cx.debug_bounds("nav-menu-toggle")
+    {
+        cx.simulate_click(toggle.center(), Default::default());
+    }
     let target = cx.debug_bounds(selector).unwrap().center();
     cx.simulate_click(target, Default::default());
 }

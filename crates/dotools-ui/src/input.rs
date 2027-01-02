@@ -25,6 +25,7 @@ pub struct SearchInputView {
     scroll_x: Pixels,
     dragging: bool,
     before_composition: Option<String>,
+    theme_mode: crate::theme::LauncherThemeMode,
 }
 
 impl EventEmitter<InputChanged> for SearchInputView {}
@@ -42,11 +43,30 @@ impl SearchInputView {
             scroll_x: px(0.),
             dragging: false,
             before_composition: None,
+            theme_mode: crate::theme::LauncherThemeMode::System,
         }
+    }
+
+    pub fn theme_mode(&self) -> crate::theme::LauncherThemeMode {
+        self.theme_mode
+    }
+
+    pub fn set_theme_mode(&mut self, mode: crate::theme::LauncherThemeMode) {
+        self.theme_mode = mode;
     }
 
     pub fn text(&self) -> &str {
         self.buffer.text()
+    }
+
+    /// Returns the last committed text, ignoring uncommitted IME preedit characters while
+    /// composition is active so background refreshes never search preedit text.
+    pub fn committed_text(&self) -> &str {
+        if self.buffer.is_composing() {
+            self.before_composition.as_deref().unwrap_or("")
+        } else {
+            self.buffer.text()
+        }
     }
 
     pub fn is_composing(&self) -> bool {
@@ -229,6 +249,17 @@ impl SearchInputView {
         }
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
+        // Let bare Left/Right arrows propagate to the launcher when the input is empty
+        // so 4-way keyboard navigation works across the empty-state Home icon grid.
+        if self.text().is_empty()
+            && matches!(key, "left" | "right")
+            && !mods.shift
+            && !mods.platform
+            && !mods.control
+            && !mods.alt
+        {
+            return;
+        }
         let command = (mods.platform || mods.control) && !mods.alt;
         match key {
             "home" => self.buffer.move_to(0, mods.shift),
@@ -319,7 +350,7 @@ impl SearchInputView {
 
     // One shaped line supplies glyph positions for paint, hit-testing and the IME.
     fn paint_line(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let theme = crate::theme::Palette::for_appearance(window.appearance());
+        let theme = crate::theme::Palette::for_mode(self.theme_mode, window.appearance());
         let empty = self.text().is_empty();
         let text = if empty {
             &self.placeholder

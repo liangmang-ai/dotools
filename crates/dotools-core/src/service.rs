@@ -142,6 +142,7 @@ pub struct AppService {
     pub(crate) ipc_online: AtomicBool,
     mcp_read_only: AtomicBool,
     launcher_requests: watch::Sender<()>,
+    index_changes: watch::Sender<u64>,
     active_cancellations: Mutex<HashMap<String, watch::Sender<bool>>>,
     plugin_logs: Mutex<HashMap<String, Vec<String>>>,
     hotkey_registered: RwLock<bool>,
@@ -152,6 +153,11 @@ impl AppService {
     /// Subscribe before binding IPC so requests during GUI startup are retained.
     pub fn subscribe_launcher_requests(&self) -> watch::Receiver<()> {
         self.launcher_requests.subscribe()
+    }
+
+    /// Subscribes to app-catalog index changes so open UI views drop stale items.
+    pub fn subscribe_index_changes_ui(&self) -> watch::Receiver<u64> {
+        self.index_changes.subscribe()
     }
 
     /// Signals the local GUI to show the launcher. Returns `PlatformUnsupported`
@@ -250,6 +256,7 @@ impl AppService {
             ipc_online: AtomicBool::new(false),
             mcp_read_only: AtomicBool::new(persisted_read_only),
             launcher_requests: watch::channel(()).0,
+            index_changes: watch::channel(0).0,
             active_cancellations: Mutex::new(HashMap::new()),
             plugin_logs: Mutex::new(HashMap::new()),
             hotkey_registered: RwLock::new(false),
@@ -260,12 +267,11 @@ impl AppService {
         Ok(svc)
     }
 
-    /// Rebuilds in-memory Tier-1 index from history, pins, and active plugins (skipped in safe mode).
-    /// Also filters out history/pins referencing deleted or disabled plugins.
-    pub(crate) fn refresh_index_from_storage(&self) -> DomainResult<()> {
-        let mut history = self.storage.list_recent_history(200)?;
-        let mut pins = self.storage.list_pinned_items()?;
-
+    /// Returns active plugin manifests passing Safe Mode, platform compatibility, and AI-shortcut
+    /// app-conflict checks. Shared by Tier-1 search indexing and Home Grid snapshot construction.
+    pub(crate) fn eligible_active_plugin_manifests(
+        &self,
+    ) -> DomainResult<Vec<(PluginManifest, dotools_protocol::PluginOrigin)>> {
         let active_plugins = if self.safe_mode {
             Vec::new()
         } else {
@@ -288,6 +294,16 @@ impl AppService {
                 manifests.push((manifest, rec.origin));
             }
         }
+        Ok(manifests)
+    }
+
+    /// Rebuilds in-memory Tier-1 index from history, pins, and active plugins (skipped in safe mode).
+    /// Also filters out history/pins referencing deleted or disabled plugins.
+    pub(crate) fn refresh_index_from_storage(&self) -> DomainResult<()> {
+        let mut history = self.storage.list_recent_history(200)?;
+        let mut pins = self.storage.list_pinned_items()?;
+
+        let manifests = self.eligible_active_plugin_manifests()?;
         let active_ids: std::collections::HashSet<_> =
             manifests.iter().map(|(p, _)| p.id.as_str()).collect();
 
@@ -338,6 +354,7 @@ impl AppService {
         if let Ok(mut cnt) = self.indexed_apps_count.write() {
             *cnt = apps.len();
         }
+        self.index_changes.send_modify(|n| *n = n.wrapping_add(1));
         Ok(apps.len())
     }
 
@@ -771,6 +788,14 @@ impl AppService {
         }
         // Bind one immutable `(record, manifest)` snapshot before risk check and execution.
         let (record, manifest) = self.plugins.execution_snapshot(plugin_id)?;
+        if record.origin == dotools_protocol::PluginOrigin::AiCreated
+            && self.plugins.app_catalog().conflicts(&manifest)?
+        {
+            return Err(DomainError::new(
+                ErrorCode::KeywordConflict,
+                "AI-created shortcut conflicts with an installed application",
+            ));
+        }
         if actor_client_id != "host_ui"
             && !self
                 .plugins
