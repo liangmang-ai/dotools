@@ -482,6 +482,9 @@ impl PluginManifest {
     /// Stable, non-sensitive diagnostics shared by CLI validation and IPC responses.
     pub fn runtime_warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
+        if self.runtime == PluginRuntime::Js {
+            warnings.push("Only the manifest was checked. L2 JS activation and execution are disabled in v0.1.0.".into());
+        }
         for trigger in &self.triggers {
             let warning = match trigger {
                 TriggerSpec::Keyword { .. } | TriggerSpec::Prefix { .. } => continue,

@@ -149,7 +149,21 @@ impl McpServer {
             }
             Err(error) => {
                 let mut data = json!(error);
-                data["suggestion"] = json!(error.recovery_hint());
+                let hint = if error.code == ErrorCode::PlatformUnsupported
+                    && matches!(
+                        request.name.as_ref(),
+                        "create_plugin"
+                            | "update_plugin"
+                            | "restore_plugin"
+                            | "commit_draft"
+                            | "toggle_plugin"
+                            | "run_plugin"
+                    ) {
+                    "Check the target platform with test_plugin. Use a declarative action such as open_url, or test JavaScript offline with the render method of dotools-plugin-worker."
+                } else {
+                    error.recovery_hint()
+                };
+                data["suggestion"] = json!(hint);
                 CallToolResult::structured_error(data)
             }
         })

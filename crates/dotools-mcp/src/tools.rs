@@ -133,7 +133,7 @@ pub(crate) static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     add(
         "test_plugin",
         &format!(
-            "Simulate an active plugin, draft or unsaved candidate without external effects. For raw JSON use target.target=candidate_json and pass target.manifest_json as a string. Call get_plugin_schema for all fields. Example manifest_json: {EXAMPLE_MANIFEST}"
+            "Simulate an active plugin, draft or unsaved candidate without external effects. Check result.preflight.activatable, triggers[].available, simulated, reason_codes and next_steps even when valid=true. For raw JSON use target.target=candidate_json and pass target.manifest_json as a string. Call get_plugin_schema for all fields. Example manifest_json: {EXAMPLE_MANIFEST}"
         ),
         json!({
             "target":{"oneOf":[

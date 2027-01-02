@@ -489,6 +489,8 @@ pub struct MockStepTrace {
 pub struct TestPluginResult {
     pub valid: bool,
     pub dry_run: bool,
+    #[serde(default)]
+    pub preflight: crate::PluginPreflight,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub issues: Vec<ValidationIssue>,
     pub detected_permissions: Vec<Permission>,

@@ -279,6 +279,13 @@ labels! {
     queue => "排队运行", "Queue runs";
     action => "动作", "Action";
     triggers => "触发方式", "Triggers";
+    preflight_supported => "本机支持激活", "Host supports activation";
+    preflight_blocked => "本机无法激活", "Activation unavailable";
+    preflight_static => "仅检查本机能力，未试跑", "Capability check only. No simulation.";
+    preflight_js => "请改用声明式动作，或通过 dotools-plugin-worker 离线调试 JS。", "Use declarative actions or test JavaScript offline with dotools-plugin-worker.";
+    preflight_trigger => "请使用关键词或前缀触发。", "Use a keyword or prefix trigger.";
+    preflight_action => "请核对当前平台与受支持的声明式动作。", "Check the platform and supported declarative actions.";
+    trigger_available => "可用", "Available";
     version => "版本", "Version";
     kind => "类型", "Type";
     declarative => "声明式", "Declarative";

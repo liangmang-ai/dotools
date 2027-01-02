@@ -25,6 +25,112 @@ fn delay_workflow() -> Value {
 }
 
 #[tokio::test]
+async fn preflight_reports_mixed_trigger_support_without_dispatching_actions() {
+    let mut m = shortcut("example.trigger", "test");
+    m["permissions"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"kind":"clipboard_read"}));
+    m["triggers"] = json!([
+        {"type":"keyword","keywords":["kkw8427"]},
+        {"type":"prefix","keywords":["kkp8427"]},
+        {"type":"regex","pattern":"^rx8427$"},
+        {"type":"hotkey","accelerator":"Ctrl+Shift+F10"},
+        {"type":"clipboard","content_types":["text"]}
+    ]);
+    let result = preview(m).await;
+    assert!(
+        result.valid && result.dry_run && result.warnings.len() >= 3,
+        "{result:?}"
+    );
+    let p = &json!(result)["preflight"];
+    assert_eq!(p["activatable"], true);
+    assert_eq!(p["simulated"], true);
+    assert_eq!(p["host_checked"], true);
+    for (index, kind) in ["keyword", "prefix", "regex", "hotkey", "clipboard"]
+        .into_iter()
+        .enumerate()
+    {
+        let trigger = &p["triggers"][index];
+        assert_eq!(trigger["index"], index);
+        assert_eq!(trigger["kind"], kind);
+        assert_eq!(trigger["available"], index < 2);
+        if index >= 2 {
+            assert_eq!(trigger["reason_code"], format!("{kind}_unsupported"));
+            assert!(trigger["next_step"].as_str().unwrap().contains("keyword"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn preflight_distinguishes_a_valid_js_manifest_from_host_activation() {
+    let manifest_json =
+        include_str!("../../../../examples/plugins/temperature-converter/plugin.json");
+    let h = host();
+    let result = h
+        .manager
+        .test_plugin(
+            A.client_id,
+            TestPluginTarget::CandidateJson {
+                manifest_json: manifest_json.into(),
+            },
+            Some("25"),
+        )
+        .await
+        .unwrap();
+    assert!(result.valid && result.dry_run && result.step_traces.is_empty());
+    assert!(result.warnings.iter().any(|warning| warning.contains("JS")));
+    let p = &json!(result)["preflight"];
+    assert_eq!(p["activatable"], false);
+    assert_eq!(p["simulated"], false);
+    assert_eq!(p["triggers"][0]["available"], false);
+    assert_eq!(p["triggers"][0]["reason_code"], "js_disabled");
+    assert!(
+        p["next_steps"]
+            .to_string()
+            .contains("dotools-plugin-worker")
+    );
+    assert_eq!(
+        h.manager
+            .create_plugin(A, manifest_json, false)
+            .unwrap_err()
+            .code,
+        ErrorCode::PlatformUnsupported
+    );
+}
+
+#[tokio::test]
+async fn preflight_marks_invalid_and_conflicting_candidates_unavailable() {
+    let bad = preview(json!({"id":"malformed"})).await;
+    assert!(!bad.preflight.activatable && !bad.preflight.simulated);
+    assert!(
+        bad.preflight
+            .reason_codes
+            .contains(&PreflightReason::ManifestInvalid)
+    );
+    let h = host();
+    h.manager.create_plugin(A, &low(), false).unwrap();
+    let candidate = shortcut("second.repo", "dt");
+    let result = h
+        .manager
+        .test_plugin(
+            A.client_id,
+            TestPluginTarget::CandidateJson {
+                manifest_json: candidate.to_string(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!result.valid && !result.preflight.activatable);
+    assert_eq!(
+        result.preflight.triggers[0].reason_code,
+        Some(PreflightReason::KeywordConflict)
+    );
+    assert!(result.preflight.triggers[0].supported && !result.preflight.triggers[0].available);
+}
+
+#[tokio::test]
 async fn preview_rejects_impossible_delays_and_unsafe_paths() {
     let mut m = delay_workflow();
     assert!(preview(m.clone()).await.valid);
