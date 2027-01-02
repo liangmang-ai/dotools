@@ -57,7 +57,77 @@ fn card_description(path: &str, stale: bool) -> String {
     }
 }
 
+// Never let a path, protocol payload or argument reorder adjacent UI text.
+fn target_text(preview: &str) -> String {
+    let mut text = String::with_capacity(preview.len());
+    for ch in preview.chars() {
+        if dotools_protocol::is_unsafe_display_char(ch) {
+            text.extend(ch.escape_unicode());
+        } else {
+            text.push(ch);
+        }
+    }
+    text
+}
+
+pub(super) const TARGET_HEIGHT: f32 = 44.;
+
 impl LauncherWindow {
+    // Keep the default Enter target visible even before the first arrow
+    // key. Hovering another shortcut must not conceal the keyboard target.
+    pub(super) fn home_launch_targets(&self) -> impl Iterator<Item = (usize, &str)> {
+        let target = |index: usize| {
+            Some((
+                index,
+                self.state.items.get(index)?.launch_preview.as_deref()?,
+            ))
+        };
+        let hovered = self.hovered_home.and_then(target);
+        // A pin can be a second copy of a recent item.
+        let selected = target(self.state.selected_index)
+            .filter(|&(_, preview)| hovered.is_none_or(|(_, other)| preview != other));
+        [selected, hovered].into_iter().flatten()
+    }
+
+    pub(super) fn scroll_home_target(&self, down: bool) {
+        let scroll = &self.home_target_scroll;
+        let delta = px(if down { -34. } else { 34. });
+        let y = (scroll.offset().y + delta).clamp(-scroll.max_offset().y, px(0.));
+        scroll.set_offset(point(px(0.), y));
+    }
+
+    pub(super) fn render_home_target(&self, index: usize, preview: &str) -> impl IntoElement {
+        let text = if self.hovered_home == Some(index) {
+            crate::messages::hover_target(target_text(preview))
+        } else if preview.len() > 112 {
+            crate::messages::selected_long_target(target_text(preview))
+        } else {
+            crate::messages::selected_target(target_text(preview))
+        };
+        let selected = self
+            .state
+            .selected_item()
+            .and_then(|item| item.launch_preview.as_deref())
+            == Some(preview);
+        div()
+            .id(("home-launch-target", index))
+            .debug_selector(move || format!("home-launch-target-{index}"))
+            .role(gpui::Role::Status)
+            .aria_label(text.clone())
+            .flex_shrink_0()
+            .max_h(px(TARGET_HEIGHT))
+            .overflow_y_scroll()
+            .when(selected, |row| row.track_scroll(&self.home_target_scroll))
+            .whitespace_normal()
+            .px(px(14.))
+            .py(px(4.))
+            .text_xs()
+            .line_height(px(17.))
+            .bg(rgb(self.theme.panel))
+            .text_color(rgb(self.theme.primary))
+            .child(text)
+    }
+
     pub(super) fn render_grid_card(
         &self,
         item: &SearchItem,
@@ -69,7 +139,8 @@ impl LauncherWindow {
         let selected = global_idx == self.state.selected_index;
         let item_activate = item.clone();
         let path = item_path(item);
-        let description = card_description(path, item.stale);
+        let preview = item.launch_preview.as_deref().map(target_text);
+        let description = card_description(preview.as_deref().unwrap_or(path), item.stale);
         let folder = duplicate.then(|| parent_folder(path)).flatten();
         let show_path = !path.is_empty()
             && self.item_menu.is_none()
@@ -78,7 +149,7 @@ impl LauncherWindow {
                 selected && self.state.locked_item_id.as_ref() == Some(&item.id),
                 |hovered| hovered == global_idx,
             );
-        let has_caption = folder.is_some() || item.stale;
+        let has_caption = preview.is_some() || folder.is_some() || item.stale;
         let card_selector = format!("{card_prefix}-{global_idx}");
 
         let epoch = self.queries.ready_epoch();
@@ -148,10 +219,17 @@ impl LauncherWindow {
                     .child(single_line(&item.title)),
             )
             .when(has_caption, |card| {
-                let caption = card_description(folder.unwrap_or_default(), item.stale);
+                let (selector, caption) = if let Some(preview) = preview {
+                    ("home-launch-summary", preview)
+                } else {
+                    (
+                        "home-folder",
+                        card_description(folder.unwrap_or_default(), item.stale),
+                    )
+                };
                 card.child(
                     div()
-                        .debug_selector(move || format!("home-folder-{global_idx}"))
+                        .debug_selector(move || format!("{selector}-{global_idx}"))
                         .max_w(px(72.))
                         .truncate()
                         .text_size(px(10.))

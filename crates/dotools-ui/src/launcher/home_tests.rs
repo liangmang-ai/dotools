@@ -714,6 +714,148 @@ fn rapid_preference_toggles_coalesce_to_final_persisted_state(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+async fn home_exposes_ai_launch_targets_before_click_or_enter(cx: &mut TestAppContext) {
+    use dotools_protocol::{IpcCommand, RequestMeta};
+    let (launcher, cx) = setup(cx);
+    cx.simulate_accessibility_activation();
+    let service = launcher.read_with(cx, |v, _| v.service.clone());
+    let storage = fixture_storage(cx);
+    let path = format!("/private/{}/Editor.app", "long-project/".repeat(36));
+    service
+        .index_discovered_apps(&[DiscoveredApp {
+            app_id: "app:editor".into(),
+            name: "Editor".into(),
+            localized_name: None,
+            path: path.clone(),
+            icon: None,
+        }])
+        .unwrap();
+    let mut manifest = serde_json::json!({
+        "schema_version":1, "api_version":1, "id":"launch-docs", "version":"1.0",
+        "name":"Docs", "description":"Friendly description",
+        "kind":"shortcut", "runtime":"declarative",
+        "triggers":[{"type":"keyword","keywords":["read-docs"]}],
+        "permissions":[{"kind":"open_url","schemes":["https"]}],
+        "action":{"type":"open_url","url":"https://example.org"}
+    });
+    let request = |name: &str| RequestMeta {
+        request_id: name.to_owned(),
+        idempotency_key: None,
+        timeout_ms: None,
+    };
+    service
+        .dispatch_ipc_command(
+            "writer",
+            &request("create-home"),
+            IpcCommand::CreatePlugin {
+                manifest_json: manifest.to_string(),
+                as_draft: false,
+            },
+        )
+        .await
+        .unwrap();
+    let item = service.search_local("read-docs", 1).unwrap().remove(0);
+    service.set_item_pinned_ui(&item, true).unwrap();
+    storage
+        .record_history_launch(&item.id, item.kind, &item.title, None, &item.target)
+        .unwrap();
+    manifest["permissions"] =
+        serde_json::json!([{"kind":"launch_app","allowed_apps":["app:editor"]}]);
+    manifest["action"] = serde_json::json!({"type":"launch_app", "app_id":"app:editor"});
+    service
+        .dispatch_ipc_command(
+            "writer",
+            &request("update-home"),
+            IpcCommand::UpdatePlugin {
+                plugin_id: "launch-docs".into(),
+                manifest_json: manifest.to_string(),
+                expected_revision: 1,
+                draft_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    launcher.update(cx, |v, cx| v.refresh_search(cx));
+    settle_query(cx);
+
+    let preview = format!("AI · Editor ({path})");
+    launcher.read_with(cx, |v, _| {
+        assert_eq!(v.state.items.len(), 2);
+        assert!(
+            v.state
+                .items
+                .iter()
+                .all(|item| item.launch_preview.as_deref() == Some(&preview))
+        );
+    });
+    let nodes = super::window_tests::accessibility_nodes(cx);
+    assert_eq!(
+        nodes
+            .iter()
+            .filter(|n| n["role"] == "ListBoxOption"
+                && n["label"] == "Docs"
+                && n["description"] == preview)
+            .count(),
+        2,
+        "{nodes:?}"
+    );
+    assert!(cx.debug_bounds("home-launch-summary-0").is_some());
+    assert!(cx.debug_bounds("home-launch-summary-1").is_some());
+    // The default Enter target has a full-width preview before any navigation.
+    let details = cx.debug_bounds("home-launch-target-0").unwrap();
+    assert!(details.size.width > px(500.) && details.bottom() <= px(480.));
+    assert!(nodes.iter().any(|n| {
+        n["role"] == "Status"
+            && n["label"]
+                .as_str()
+                .is_some_and(|label| label.ends_with(&preview))
+    }));
+    cx.simulate_keystrokes("pagedown");
+    launcher.read_with(cx, |v, _| assert!(v.home_target_scroll.offset().y < px(0.)));
+    cx.simulate_keystrokes("pageup");
+    launcher.read_with(cx, |v, _| {
+        assert_eq!(v.home_target_scroll.offset().y, px(0.))
+    });
+    cx.simulate_keystrokes("down");
+    assert!(cx.debug_bounds("home-launch-target-1").is_some());
+    cx.simulate_keystrokes("up");
+    assert!(cx.debug_bounds("home-launch-target-0").is_some());
+    let pinned = cx.debug_bounds("home-pinned-card-1").unwrap();
+    cx.simulate_mouse_move(pinned.center(), None, Modifiers::none());
+    assert!(cx.debug_bounds("home-launch-target-1").is_some());
+    // A different hovered target cannot obscure the keyboard activation.
+    launcher.update(cx, |v, cx| {
+        let mut different = v.home_pinned[0].clone();
+        different.id = ItemId::new("plugin:other");
+        different.launch_preview = Some("AI · /private/other.pdf\u{202e}doc".into());
+        v.home_pinned[0] = different;
+        v.sync_home_grid_items();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("home-launch-target-0").is_some());
+    assert!(cx.debug_bounds("home-launch-target-1").is_some());
+    let nodes = super::window_tests::accessibility_nodes(cx);
+    assert!(nodes.iter().any(|n| {
+        n["role"] == "Status"
+            && n["label"]
+                .as_str()
+                .is_some_and(|text| text.ends_with(r"/private/other.pdf\u{202e}doc"))
+    }));
+    assert_no_launches(cx);
+    cx.simulate_input("editor");
+    settle_query(cx);
+    assert!(cx.debug_bounds("home-launch-target-0").is_none());
+    assert!(cx.debug_bounds("home-launch-target-1").is_none());
+    for data in [
+        serde_json::to_string(&storage.list_pinned_items().unwrap()).unwrap(),
+        serde_json::to_string(&storage.list_recent_history(8).unwrap()).unwrap(),
+    ] {
+        assert!(!data.contains("/private/"));
+    }
+}
+
+#[gpui::test]
 async fn home_grid_keeps_pinned_ai_shortcut_but_search_prioritizes_the_discovered_app(
     cx: &mut TestAppContext,
 ) {
