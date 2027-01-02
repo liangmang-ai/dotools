@@ -369,6 +369,36 @@ fn blur_cancels_preedit_and_hides_without_waiting_for_ime(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn toggle_uses_live_key_state_while_gpui_callbacks_are_queued(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        assert!(window.is_window_active());
+        launcher.update(app, |view, cx| {
+            // The system has already ordered the old panel out while GPUI still thinks it has focus.
+            view.test_native_active = Some(false);
+            view.native_blur.trigger_for_test();
+            crate::handle_launcher_event(crate::ShellEvent::Toggle, view, window, cx);
+            assert!(view.is_visible());
+            view.test_native_active = Some(true);
+        });
+    });
+    cx.run_until_parked();
+    assert!(launcher.read_with(cx, |v, _| v.is_visible()));
+    cx.deactivate_window();
+    cx.update(|window, app| {
+        assert!(!window.is_window_active());
+        launcher.update(app, |view, cx| {
+            // A fresh key panel must toggle off even if GPUI hasn't delivered activation yet.
+            assert!(view.is_visible());
+            crate::handle_launcher_event(crate::ShellEvent::Toggle, view, window, cx);
+            assert!(!view.is_visible());
+        });
+    });
+}
+
+#[gpui::test]
 fn toggle_raises_a_hidden_window_then_hides_it_once_active(cx: &mut TestAppContext) {
     let (launcher, cx) = setup(cx);
     cx.update(|window, _| window.activate_window());
@@ -504,6 +534,118 @@ fn reopen_after_long_hide(view: &Entity<LauncherWindow>, cx: &mut VisualTestCont
     });
     cx.update(|window, app| view.update(app, |v, cx| v.on_window_shown(window, cx)));
     cx.run_until_parked();
+}
+
+#[gpui::test]
+fn shortcut_validation_explains_the_limit_and_moves_typing_to_the_field(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    view.update(cx, |v, cx| {
+        v.switch_view(LauncherView::QuickShortcutForm, cx)
+    });
+    cx.simulate_input(&"字".repeat(121));
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input(&"x".repeat(65));
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("https://");
+    for (index, parts) in [
+        (0, ["名称", "120"]),
+        (1, ["关键词", "64"]),
+        (2, ["网址", "https://"]),
+    ] {
+        cx.simulate_keystrokes("enter");
+        view.read_with(cx, |v, _| {
+            let text = v.state.status_message.as_deref().unwrap();
+            assert!(parts.iter().all(|p| text.contains(p)), "{text}");
+            assert_eq!(v.state.shortcut_form.active_field, index);
+        });
+        if index < 2 {
+            cx.simulate_keystrokes("backspace");
+            view.read_with(cx, |v, _| assert!(v.state.status_message.is_none()));
+        }
+    }
+    reopen_after_long_hide(&view, cx);
+    view.read_with(cx, |v, _| {
+        assert!(v.state.status_message.as_deref().unwrap().contains("网址"));
+        assert_eq!(v.state.shortcut_form.name.chars().count(), 120);
+        assert_eq!(v.state.shortcut_form.keyword.chars().count(), 64);
+    });
+}
+
+#[gpui::test]
+fn duplicate_keyword_failure_survives_blur_only_for_the_submitted_draft(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    view.update(cx, |v, cx| {
+        v.switch_view(LauncherView::QuickShortcutForm, cx)
+    });
+    cx.simulate_input("Sample");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("sample");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("https://example.org");
+    view.update(cx, |v, cx| {
+        let manifest = v.state.shortcut_form.build_manifest_json().unwrap();
+        v.service.create_local_shortcut_ui(&manifest).unwrap();
+        v.submit_quick_shortcut(cx);
+        assert!(v.shortcut_busy);
+        v.on_window_hidden(cx);
+    });
+    wait_for(&view, cx, |v| !v.shortcut_busy);
+    reopen_after_long_hide(&view, cx);
+    view.read_with(cx, |v, _| {
+        assert_eq!(
+            v.state.status_message.as_deref(),
+            Some(crate::messages::keyword_taken())
+        );
+        assert_eq!(v.state.shortcut_form.active_field, 1);
+    });
+    cx.simulate_input("2");
+    reopen_after_long_hide(&view, cx);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.shortcut_form.keyword, "sample2");
+        assert!(v.state.status_message.is_none());
+    });
+    cx.simulate_keystrokes("backspace");
+    view.update(cx, |v, cx| {
+        v.submit_quick_shortcut(cx);
+        assert!(v.shortcut_busy);
+        v.switch_view(LauncherView::Search, cx);
+    });
+    wait_for(&view, cx, |v| !v.shortcut_busy);
+    view.update(cx, |v, cx| {
+        assert!(v.state.status_message.is_none());
+        crate::i18n::apply(crate::i18n::Language::English);
+        v.switch_view(LauncherView::QuickShortcutForm, cx);
+        assert!(
+            v.state
+                .status_message
+                .as_deref()
+                .unwrap()
+                .contains("keyword")
+        );
+    });
+    // Discard the draft while a duplicate check is running and reopen an
+    // empty form before GPUI can deliver its response.
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.submit_quick_shortcut(cx);
+            assert!(v.shortcut_busy);
+            v.on_key_down(
+                &gpui::KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse("escape").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                },
+                window,
+                cx,
+            );
+            v.switch_view(LauncherView::QuickShortcutForm, cx);
+        });
+    });
+    wait_for(&view, cx, |v| !v.shortcut_busy);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.shortcut_form, Default::default());
+        assert!(v.state.status_message.is_none());
+    });
 }
 
 #[gpui::test]

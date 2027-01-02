@@ -282,9 +282,9 @@ impl LauncherWindow {
                 let enabled = snapshot.restore_status() == PluginStatus::Active;
                 after = Some(snapshot.manifest);
                 let status = if enabled {
-                    crate::messages::enable()
+                    crate::messages::shortcut_enabled_status()
                 } else {
-                    crate::messages::disable()
+                    crate::messages::shortcut_disabled_status()
                 };
                 crate::messages::restore_hint(revision, status)
             }
@@ -428,10 +428,20 @@ impl LauncherWindow {
                     )
             };
             return view
-                .child(bar().child(label(review.title.clone())))
+                .child(
+                    bar().child(
+                        label(review.title.clone())
+                            .id("review-title")
+                            .role(gpui::Role::Label)
+                            .aria_label(review.title.clone()),
+                    ),
+                )
                 .child(
                     scroll("review-body").child(
                         div()
+                            .id("review-details")
+                            .role(gpui::Role::Label)
+                            .aria_label(review.details.clone())
                             .flex_shrink_0()
                             .text_xs()
                             .text_color(rgb(self.theme.secondary))
@@ -641,18 +651,19 @@ impl LauncherWindow {
         let issue = self.shortcuts.issues.get(&record.id);
         let status = match record.status {
             PluginStatus::Active if issue.is_some() => crate::messages::cannot_run(),
-            PluginStatus::Active => crate::messages::enable(),
-            PluginStatus::Disabled => crate::messages::disable(),
+            PluginStatus::Active => crate::messages::shortcut_enabled_status(),
+            PluginStatus::Disabled => crate::messages::shortcut_disabled_status(),
             PluginStatus::Deleted => crate::messages::deleted(),
             PluginStatus::PendingApproval => crate::messages::inactive_legacy(),
             PluginStatus::Quarantined => crate::messages::quarantined(),
         };
-        let mut controls = bar().child(label(crate::messages::plugin_summary(
-            kind,
-            source,
-            status,
-            record.active_revision,
-        )));
+        let summary = crate::messages::plugin_summary(kind, source, status, record.active_revision);
+        let mut controls = bar().child(
+            label(summary.clone())
+                .id(("shortcut-summary", idx))
+                .role(gpui::Role::Label)
+                .aria_label(summary),
+        );
         let change = |id: &str, label, change: ShortcutChange, cx: &mut Context<Self>| {
             let record = record.clone();
             button(format!("{id}-{idx}"), label, cx, move |this, cx| {

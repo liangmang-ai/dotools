@@ -31,6 +31,8 @@ macro_rules! messages {
 labels! {
     startup_title => "DoTools 启动失败", "DoTools could not start";
     headless_host => "请先退出无界面宿主，再打开桌面版。", "Quit the headless host before opening the desktop app.";
+    reopen_timeout => "DoTools 已在运行，但唤窗请求超时。请从托盘打开或重启 DoTools。", "DoTools is running, but the window request timed out. Open it from the tray or restart DoTools.";
+    reopen_mismatch => "DoTools 未确认唤窗请求。请重启已运行的 DoTools。", "DoTools did not confirm the window request. Restart the running copy of DoTools.";
     running => "运行中", "Running";
     worker_inactive => "未运行", "Inactive";
     scheduler => "提醒调度", "Reminder scheduler";
@@ -52,6 +54,7 @@ labels! {
     move_to_apps => "请先将 DoTools.app 移至「应用程序」并重新打开，再配置 MCP", "Move DoTools.app to Applications, then reopen it before configuring MCP";
     missing_fields => "请填写名称、关键词和网址", "Enter a name, keyword and URL";
     https_only => "网址必须以 https:// 开头", "The URL must start with https://";
+    invalid_shortcut_url => "请输入完整的 https:// 网址，不能包含用户名或密码", "Enter a full https:// URL without a username or password.";
     invalid_input => "输入格式不正确，请检查后重试", "Check your input and try again";
     too_large => "输入内容过长或嵌套过深", "Input is too long or too deeply nested";
     conflict => "记录已更新，请刷新后重试", "Record changed. Refresh and try again.";
@@ -136,6 +139,10 @@ labels! {
     disable_hint => "停用后指令将退出搜索", "Disabling removes this shortcut from search";
     enable => "启用", "Enable";
     disable => "停用", "Disable";
+    shortcut_enabled_status => "已启用", "Enabled";
+    shortcut_disabled_status => "已停用", "Disabled";
+    list_separator => "、", ", ";
+    clause_separator => "；", "; ";
     permissions => "权限", "Permissions";
     interrupted => "指令变更已中断", "Shortcut update interrupted";
     back => "返回", "Back";
@@ -493,7 +500,7 @@ messages! {
     remove_error(arg1, arg2) => "移除 {arg1} 配置失败: {arg2}", "Cannot remove settings for {arg1} · {arg2}";
     snippet_copied(display_name) => "已复制 {display_name} 的 MCP 配置片段", "Copied MCP configuration for {display_name}";
     snippet_error(arg1) => "复制配置失败: {arg1}", "Cannot copy configuration · {arg1}";
-    grant_changed(client_id, arg1, arg2) => "已{arg1} `{client_id}` 的{arg2}权限", "{arg1} {arg2} for `{client_id}`";
+    grant_changed(client_id, status, permission) => "{status} `{client_id}` 的{permission}权限", "{permission} for `{client_id}` · {status}";
     grant_error(arg1) => "保存客户端权限失败: {arg1}", "Cannot save client permissions · {arg1}";
     copy_client(arg1) => "复制 {arg1} 配置片段", "Copy configuration for {arg1}";
     remove_mcp_warning(client) => "移除 {client} 的 DoTools 接入？删除凭据后，重新接入将无法直接访问原身份的提醒和授权。配置备份可能包含其他服务的密钥。", "Remove DoTools from {client}? Deleting the credential loses direct access to existing reminders and grants. Backups may contain keys for other services.";
@@ -543,6 +550,9 @@ messages! {
     action_failed(action, arg1) => "{action}失败 · {arg1}", "{action} failed · {arg1}";
     copy_error(arg1) => "复制失败 · {arg1}", "Copy failed · {arg1}";
     shortcut_validation(arg1) => "快捷指令校验失败: {arg1}", "Check shortcut · {arg1}";
+    shortcut_required(field) => "请填写{field}", "{field} is required.";
+    shortcut_name_limit(limit) => "名称限 1 到 {limit} 个字符，不能含控制符或双向格式字符", "Use 1 to {limit} characters for the name. Remove control and bidi characters.";
+    shortcut_keyword_limit(limit) => "关键词最多 {limit} 个字符", "Use at most {limit} characters for the keyword.";
     create_error(arg1) => "创建快捷指令失败: {arg1}", "Cannot create shortcut · {arg1}";
     daily(hour, minute) => "每天 {hour:02}:{minute:02}", "Daily at {hour:02}:{minute:02}";
     retries_stopped(arg1) => "发送失败，已停止重试{arg1}", "Delivery failed. Retries stopped{arg1}";

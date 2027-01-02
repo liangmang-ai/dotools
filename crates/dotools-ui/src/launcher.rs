@@ -117,6 +117,8 @@ pub struct LauncherWindow {
     test_native_active: Option<bool>,
     tab_inputs: HashMap<LauncherView, String>,
     shortcut_busy: bool,
+    shortcut_edit_epoch: u64,
+    shortcut_failure: Option<quick_shortcut::Failure>,
     shortcuts: management::ShortcutManager,
     search_scroll: gpui::ScrollHandle,
     trim_task: Option<gpui::Task<()>>,
@@ -250,13 +252,15 @@ impl LauncherWindow {
             pending_icon_paths: HashMap::new(),
             pin_busy_ids: HashSet::new(),
             theme_pref_writing: false,
-            last_applied_height: 480.0,
+            last_applied_height: crate::position::MAX_HEIGHT,
             #[cfg(test)]
             test_icon_loader: Some(Arc::new(|_, _| None)),
             #[cfg(test)]
             test_native_active: None,
             tab_inputs: HashMap::new(),
             shortcut_busy: false,
+            shortcut_edit_epoch: 0,
+            shortcut_failure: None,
             shortcuts: Default::default(),
             search_scroll: gpui::ScrollHandle::new(),
             trim_task: None,
@@ -349,6 +353,9 @@ impl LauncherWindow {
             if self.pending_native_shows == 0 {
                 self.discard_stale_activation = false;
             }
+            // macOS already placed the panel before ordering it in. Do not
+            // chase pointer motion or move the top edge after it appears.
+            #[cfg(not(target_os = "macos"))]
             crate::center_launcher(window, cx);
         } else {
             crate::hide_native_window(window, cx);
@@ -367,7 +374,7 @@ impl LauncherWindow {
         }
     }
 
-    fn live_native_active(&self, window: &Window) -> Option<bool> {
+    pub(crate) fn live_native_active(&self, window: &Window) -> Option<bool> {
         #[cfg(test)]
         if let Some(active) = self.test_native_active {
             return Some(active);
@@ -542,8 +549,11 @@ impl LauncherWindow {
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
         self.view_generation = self.view_generation.wrapping_add(1);
         if self.state.view != view {
-            // Never carry private reminder titles in the shared footer when leaving Reminders.
-            if self.state.view == LauncherView::Reminders {
+            // Reminder titles and shortcut form errors belong to their own page.
+            if matches!(
+                self.state.view,
+                LauncherView::Reminders | LauncherView::QuickShortcutForm
+            ) {
                 self.state.status_message = None;
             }
             self.status_expanded = false;
@@ -552,7 +562,7 @@ impl LauncherWindow {
         }
         self.state.actions_panel_open = false;
         match view {
-            LauncherView::QuickShortcutForm => self.state.status_message = None,
+            LauncherView::QuickShortcutForm => self.restore_shortcut_failure(cx),
             _ => {
                 self.reload_tab_data(cx);
                 if view == LauncherView::Search {
@@ -659,6 +669,7 @@ impl LauncherWindow {
             }
             if self.state.view == LauncherView::QuickShortcutForm {
                 self.state.shortcut_form = Default::default();
+                self.shortcut_draft_changed();
                 self.state.status_message = None;
             }
             if matches!(
@@ -822,7 +833,20 @@ impl Render for LauncherWindow {
         let desired = self.desired_window_height(self.is_home_grid_active(cx));
         if (desired - self.last_applied_height).abs() >= 1.0 {
             self.last_applied_height = desired;
-            window.resize(gpui::size(px(720.0), px(desired)));
+            #[cfg(target_os = "macos")]
+            window.defer(cx, move |window, cx| {
+                crate::position::resize_window(window, desired, cx)
+            });
+            #[cfg(not(target_os = "macos"))]
+            {
+                let mut size = gpui::size(px(720.0), px(desired));
+                if let Some(display) = window.display(cx) {
+                    let work = display.visible_bounds().size;
+                    size.height = size.height.min(work.height);
+                    size.width = size.width.min(work.width);
+                }
+                window.resize(size);
+            }
         }
 
         let show_nav_drawer = self.nav_menu_open || self.state.view != LauncherView::Search;

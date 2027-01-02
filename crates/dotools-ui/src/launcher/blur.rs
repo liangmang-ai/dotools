@@ -8,7 +8,7 @@ pub(super) struct NativeBlur {
     pending: watch::Sender<bool>,
     _task: gpui::Task<()>,
     #[cfg(target_os = "macos")]
-    _observers: Option<[macos::Observer; 2]>,
+    _observers: Option<[macos::Observer; 3]>,
 }
 
 impl NativeBlur {
@@ -100,11 +100,11 @@ mod macos {
     use block2::RcBlock;
     use objc2::{
         rc::Retained,
-        runtime::{NSObjectProtocol, ProtocolObject},
+        runtime::{AnyObject, NSObjectProtocol, ProtocolObject},
     };
     use objc2_app_kit::{
         NSApplicationDidResignActiveNotification, NSView, NSWindowCollectionBehavior as Behavior,
-        NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
+        NSWindowDidResignKeyNotification, NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
     };
     use objc2_foundation::{NSNotification, NSNotificationCenter, NSNotificationName};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -119,15 +119,16 @@ mod macos {
         fn new(
             center: Retained<NSNotificationCenter>,
             name: &NSNotificationName,
+            object: Option<&AnyObject>,
             pending: Sender<bool>,
         ) -> Self {
             let block = RcBlock::new(move |_: NonNull<NSNotification>| {
                 pending.send_replace(true);
             });
-            // SAFETY: no object filter or queue, and the block captures only a
-            // thread-safe channel sender. The center copies the block.
+            // SAFETY: the optional filter is the observed window, no queue
+            // is supplied and the copied block only owns a thread-safe sender.
             let token = unsafe {
-                center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block)
+                center.addObserverForName_object_queue_usingBlock(Some(name), object, None, &block)
             };
             Self { center, token }
         }
@@ -143,51 +144,75 @@ mod macos {
     fn observe(
         app: Retained<NSNotificationCenter>,
         workspace: Retained<NSNotificationCenter>,
+        panel: &AnyObject,
         pending: Sender<bool>,
-    ) -> [Observer; 2] {
-        // SAFETY: both notification names are immutable AppKit constants.
-        let (resign, space) = unsafe {
+    ) -> [Observer; 3] {
+        // SAFETY: these notification names are immutable AppKit constants.
+        let (resign, resign_key, space) = unsafe {
             (
                 NSApplicationDidResignActiveNotification,
+                NSWindowDidResignKeyNotification,
                 NSWorkspaceActiveSpaceDidChangeNotification,
             )
         };
         [
-            Observer::new(app, resign, pending.clone()),
-            Observer::new(workspace, space, pending),
+            Observer::new(app.clone(), resign, None, pending.clone()),
+            // A nonactivating panel can lose key status without NSApp ever
+            // being active. Ignore IME candidate windows and other panels.
+            Observer::new(app, resign_key, Some(panel), pending.clone()),
+            Observer::new(workspace, space, None, pending),
         ]
     }
 
-    pub(super) fn install(window: &Window, pending: Sender<bool>) -> Option<[Observer; 2]> {
+    fn panel_behavior() -> Behavior {
+        Behavior::CanJoinAllSpaces | Behavior::FullScreenAuxiliary | Behavior::Transient
+    }
+
+    pub(super) fn install(window: &Window, pending: Sender<bool>) -> Option<[Observer; 3]> {
         let RawWindowHandle::AppKit(app) = HasWindowHandle::window_handle(window).ok()?.as_raw()
         else {
             return None;
         };
         // SAFETY: GPUI lends this live content view on the AppKit main thread.
         let view = unsafe { app.ns_view.cast::<NSView>().as_ref() };
-        if let Some(panel) = view.window() {
-            panel.setHidesOnDeactivate(true);
-            // Follow explicit activations to the current Space, without
-            // remaining visible on every desktop as the user switches Spaces.
-            panel
-                .setCollectionBehavior(Behavior::MoveToActiveSpace | Behavior::FullScreenAuxiliary);
-        }
+        let panel = view.window()?;
+        panel.setHidesOnDeactivate(true);
+        panel.setCollectionBehavior(panel_behavior());
         Some(observe(
             NSNotificationCenter::defaultCenter(),
             NSWorkspace::sharedWorkspace().notificationCenter(),
+            &panel,
             pending,
         ))
+    }
+
+    #[test]
+    fn popup_can_appear_on_the_current_space_without_moving_spaces() {
+        let behavior = panel_behavior();
+        assert!(behavior.contains(
+            Behavior::CanJoinAllSpaces | Behavior::FullScreenAuxiliary | Behavior::Transient
+        ));
+        assert!(!behavior.contains(Behavior::MoveToActiveSpace));
     }
 
     #[test]
     fn app_and_space_notifications_use_separate_centers_and_unregister_on_drop() {
         let app = NSNotificationCenter::new();
         let workspace = NSNotificationCenter::new();
+        let panel = NSNotificationCenter::new();
         let (pending, mut events) = super::watch::channel(false);
-        let observers = observe(app.clone(), workspace.clone(), pending.clone());
+        let observers = observe(app.clone(), workspace.clone(), &panel, pending.clone());
         // SAFETY: these private centers have no observers other than the
         // registration above, which ignores the notification's object.
         unsafe {
+            // Private notification centers let us check object identity
+            // without opening any real windows in the macOS test process.
+            app.postNotificationName_object(NSWindowDidResignKeyNotification, Some(&workspace));
+            assert!(!events.has_changed().unwrap());
+            app.postNotificationName_object(NSWindowDidResignKeyNotification, Some(&panel));
+            assert!(*events.borrow_and_update());
+            pending.send_replace(false);
+            assert!(!*events.borrow_and_update());
             app.postNotificationName_object(NSWorkspaceActiveSpaceDidChangeNotification, None);
             assert!(!events.has_changed().unwrap());
             workspace
@@ -197,6 +222,7 @@ mod macos {
             app.postNotificationName_object(NSApplicationDidResignActiveNotification, None);
             assert!(*events.borrow_and_update());
             drop(observers);
+            app.postNotificationName_object(NSWindowDidResignKeyNotification, Some(&panel));
             app.postNotificationName_object(NSApplicationDidResignActiveNotification, None);
             workspace
                 .postNotificationName_object(NSWorkspaceActiveSpaceDidChangeNotification, None);

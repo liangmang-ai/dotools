@@ -418,9 +418,9 @@ impl LauncherWindow {
                             this.state.status_message = Some(crate::messages::grant_changed(
                                 client_id,
                                 if next_enabled {
-                                    crate::messages::on()
+                                    crate::messages::enabled()
                                 } else {
-                                    crate::messages::off()
+                                    crate::messages::disabled()
                                 },
                                 match field {
                                     ClientGrantField::HistoryRead => {
