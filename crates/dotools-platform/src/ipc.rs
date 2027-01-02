@@ -665,7 +665,15 @@ pub mod transport {
         })
     }
 
+    #[test]
+    fn pipe_name_agrees_for_external_and_verbatim_paths() {
+        let dir = std::env::current_dir().unwrap();
+        let verbatim = std::fs::canonicalize(&dir).unwrap();
+        assert_eq!(windows_pipe_name(&dir), windows_pipe_name(&verbatim));
+    }
+
     fn windows_pipe_name(data_root: &Path) -> String {
+        let data_root = crate::normalize_path_absolute(data_root);
         let hash = dotools_protocol::sha256_hex(data_root.to_string_lossy().as_bytes());
         format!("dotools-host-{}", &hash[..16])
     }
