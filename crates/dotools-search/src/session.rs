@@ -210,6 +210,8 @@ async fn extend(
     if let Ok(Ok(hits)) = hits {
         for hit in hits.into_iter().take(limit) {
             if hit.path.to_str().is_none()
+                || hit.path.ancestors().any(crate::files::dotfile)
+                || hit.path.ancestors().skip(1).any(crate::files::package)
                 || hit
                     .path
                     .ancestors()

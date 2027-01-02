@@ -377,11 +377,11 @@ impl SearchIndex {
             }
         }
         let mut files = Vec::new();
-        for (path, terms) in &self.files.hot {
+        for (path, (terms, is_dir)) in &self.files.hot {
             if let Some(score) = query.score(terms)
                 && !paths.contains(path.as_path())
             {
-                files.push((Reverse(score), path.as_os_str()));
+                files.push((Reverse(score), path, *is_dir));
             }
         }
         if files.len() > limit {
@@ -391,7 +391,7 @@ impl SearchIndex {
         rows.extend(
             files
                 .into_iter()
-                .map(|(Reverse(score), path)| ((1, score), file_item(Path::new(path), false))),
+                .map(|(Reverse(score), path, is_dir)| ((1, score), file_item(path, is_dir))),
         );
         sort_rows(&mut rows);
         dedup(&mut rows);
@@ -418,11 +418,11 @@ impl SearchIndex {
         if !query.text.is_empty() {
             // Rank borrowed filenames, then allocate UI models for only the top K.
             let mut files = Vec::new();
-            for (path, terms) in &self.files.hot {
+            for (path, (terms, is_dir)) in &self.files.hot {
                 if let Some(score) = query.score(terms)
                     && !paths.contains(path.as_path())
                 {
-                    files.push((Reverse(score), path.as_os_str()));
+                    files.push((Reverse(score), path, *is_dir));
                 }
             }
             if files.len() > limit {
@@ -432,7 +432,7 @@ impl SearchIndex {
             rows.extend(
                 files
                     .into_iter()
-                    .map(|(Reverse(score), path)| ((1, score), file_item(Path::new(path), false))),
+                    .map(|(Reverse(score), path, is_dir)| ((1, score), file_item(path, is_dir))),
             );
         }
         sort_rows(&mut rows);

@@ -80,7 +80,7 @@ pub struct ScanReport {
 pub(crate) struct FileIndex {
     pub config: IndexConfig,
     roots: HashSet<PathBuf>,
-    pub hot: HashMap<PathBuf, Terms>,
+    pub hot: HashMap<PathBuf, (Terms, bool)>,
     pub cold: Option<Arc<DiskIndex>>,
 }
 
@@ -110,12 +110,11 @@ impl FileIndex {
         // after dropped watcher events. Never descend into links or junctions.
         let mut cursor = root.to_owned();
         let mut skip = false;
-        for part in std::iter::once(None).chain(relative.components().map(Some)) {
-            if let Some(part) = part {
-                cursor.push(part);
-            }
+        for part in relative.components() {
             match fs::symlink_metadata(&cursor) {
-                Ok(meta) if !linked(&meta) && !self.excluded(&cursor) => {}
+                Ok(meta)
+                    if !ignored(&cursor, &meta) && !self.excluded(&cursor) && !package(&cursor) => {
+                }
                 Ok(_) => {
                     skip = true;
                     break;
@@ -126,6 +125,7 @@ impl FileIndex {
                 }
                 Err(e) => return Err(e),
             }
+            cursor.push(part);
         }
         let mut report = ScanReport::default();
         let mut disk = self
@@ -136,9 +136,9 @@ impl FileIndex {
             .transpose()?;
         if let (Some(old), Some((_, output))) = (&self.cold, &mut disk) {
             for path in old.paths()? {
-                let path = path?;
+                let (path, is_dir) = path?;
                 if !path.starts_with(subtree) {
-                    write_path(output, &path)?;
+                    write_path(output, &path, is_dir)?;
                 }
             }
         }
@@ -148,42 +148,70 @@ impl FileIndex {
         if skip {
             report.skipped += 1;
         } else {
-            let mut stack = vec![fs::read_dir(subtree)?];
-            while let Some(dir) = stack.last_mut() {
-                let Some(entry) = dir.next() else {
-                    stack.pop();
-                    continue;
+            // Include the subtree itself on watcher refreshes. Otherwise
+            // updating a child would remove its parent from the index.
+            let mut first = Some(subtree.to_owned());
+            let mut stack: Vec<fs::ReadDir> = Vec::new();
+            loop {
+                let path = if let Some(path) = first.take() {
+                    path
+                } else if let Some(dir) = stack.last_mut() {
+                    match dir.next() {
+                        Some(Ok(entry)) => entry.path(),
+                        Some(Err(_)) => {
+                            report.skipped += 1;
+                            continue;
+                        }
+                        None => {
+                            stack.pop();
+                            continue;
+                        }
+                    }
+                } else {
+                    break;
                 };
-                let Ok(entry) = entry else {
-                    report.skipped += 1;
-                    continue;
+                let meta = match fs::symlink_metadata(&path) {
+                    Ok(meta) => meta,
+                    Err(e) if path == subtree && e.kind() != io::ErrorKind::NotFound => {
+                        return Err(e);
+                    }
+                    Err(_) => {
+                        report.skipped += 1;
+                        continue;
+                    }
                 };
-                let path = entry.path();
-                let Ok(meta) = fs::symlink_metadata(&path) else {
-                    report.skipped += 1;
-                    continue;
-                };
-                if linked(&meta) || path.to_str().is_none() {
+                if ignored(&path, &meta)
+                    || path.to_str().is_none()
+                    || (!meta.is_file() && !meta.is_dir())
+                {
                     report.skipped += 1;
                     continue;
                 }
+                let bundle = meta.is_dir() && package(&path);
                 if meta.is_dir() {
                     if self.excluded(&path) || stack.len() >= 96 {
                         report.skipped += 1;
                         continue;
                     }
-                    match fs::read_dir(path) {
-                        Ok(children) => stack.push(children),
-                        Err(_) => report.skipped += 1,
+                    if !bundle {
+                        match fs::read_dir(&path) {
+                            Ok(children) => stack.push(children),
+                            Err(e) if path == subtree => return Err(e),
+                            Err(_) => report.skipped += 1,
+                        }
                     }
-                } else if meta.is_file() {
+                } else if path == root {
+                    return Err(io::ErrorKind::NotADirectory.into());
+                }
+                if path != root || bundle {
                     if fresh.len() < slots {
-                        let terms = Terms::new(&entry.file_name().to_string_lossy());
-                        fresh.insert(path, terms);
+                        let terms =
+                            Terms::new(&path.file_name().unwrap_or_default().to_string_lossy());
+                        fresh.insert(path, (terms, meta.is_dir()));
                     } else {
                         report.truncated = true;
                         let Some((_, output)) = &mut disk else { break };
-                        write_path(output, &path)?;
+                        write_path(output, &path, meta.is_dir())?;
                         report.spilled += 1;
                     }
                 }
@@ -221,16 +249,51 @@ impl IndexConfig {
     }
 }
 
-fn linked(metadata: &fs::Metadata) -> bool {
+pub(crate) fn package(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            [
+                "app",
+                "photoslibrary",
+                "bundle",
+                "framework",
+                "plugin",
+                "rtfd",
+                "pages",
+                "numbers",
+                "key",
+                "xcodeproj",
+                "xcworkspace",
+            ]
+            .iter()
+            .any(|p| ext.eq_ignore_ascii_case(p))
+        })
+}
+
+pub(crate) fn dotfile(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
+}
+
+fn ignored(path: &Path, metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         // Reparse points include directory junctions and cloud placeholders.
-        if metadata.file_attributes() & 0x400 != 0 {
+        if metadata.file_attributes() & (0x400 | 0x2) != 0 {
             return true;
         }
     }
-    metadata.is_symlink()
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        if metadata.st_flags() & 0x8000 != 0 {
+            // UF_HIDDEN
+            return true;
+        }
+    }
+    metadata.is_symlink() || dotfile(path)
 }
 
 impl SearchIndex {
@@ -312,7 +375,7 @@ impl SearchIndex {
 }
 
 // Each generation is immutable while an async query holds an Arc. The cache
-// contains only UTF-8 paths separated by NUL (a byte forbidden in filenames).
+// contains NUL-separated UTF-8 paths prefixed by their kind (D/F).
 pub(crate) struct DiskIndex(PathBuf);
 
 impl Drop for DiskIndex {
@@ -343,10 +406,13 @@ impl DiskIndex {
         }
     }
 
-    fn paths(&self) -> io::Result<impl Iterator<Item = io::Result<PathBuf>>> {
+    fn paths(&self) -> io::Result<impl Iterator<Item = io::Result<(PathBuf, bool)>>> {
         Ok(BufReader::new(File::open(&self.0)?).split(0).map(|bytes| {
             let path = String::from_utf8(bytes?).map_err(|_| io::ErrorKind::InvalidData)?;
-            Ok(PathBuf::from(path))
+            match path.as_bytes().first() {
+                Some(kind @ (b'D' | b'F')) => Ok((PathBuf::from(&path[1..]), *kind == b'D')),
+                _ => Err(io::ErrorKind::InvalidData.into()),
+            }
         }))
     }
 
@@ -362,10 +428,10 @@ impl DiskIndex {
             if cancelled.load(Ordering::Relaxed) {
                 break;
             }
-            let path = path?;
+            let (path, is_dir) = path?;
             let terms = Terms::new(&path.file_name().unwrap_or_default().to_string_lossy());
             if let Some(score) = query.score(&terms) {
-                best.push((Reverse(score), path));
+                best.push((Reverse(score), path, is_dir));
                 if best.len() > limit {
                     best.pop();
                 }
@@ -374,12 +440,13 @@ impl DiskIndex {
         Ok(best
             .into_sorted_vec()
             .into_iter()
-            .map(|(_, p)| file_item(&p, false))
+            .map(|(_, p, is_dir)| file_item(&p, is_dir))
             .collect())
     }
 }
 
-fn write_path(output: &mut BufWriter<File>, path: &Path) -> io::Result<()> {
+fn write_path(output: &mut BufWriter<File>, path: &Path, is_dir: bool) -> io::Result<()> {
+    output.write_all(if is_dir { b"D" } else { b"F" })?;
     output.write_all(path.as_os_str().as_encoded_bytes())?;
     output.write_all(&[0])
 }

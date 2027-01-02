@@ -258,6 +258,38 @@ async fn s07_stale_and_cancelled_batches_cannot_replace_selection() {
 }
 
 #[test]
+fn folders_packages_and_hidden_entries_survive_rescans() {
+    let root = Temp::new();
+    root.file("项目资料/notes.txt");
+    root.file("Foo.app/Contents/inner.plist");
+    root.file("Vacation.PhotosLibrary/inner.jpg");
+    root.file(".DS_Store");
+    root.file(".secrets/inner.txt");
+    let mut index = SearchIndex::default();
+    index.scan_directory(&root.0).unwrap();
+    for rescan in [false, true] {
+        if rescan {
+            for dir in ["项目资料", "Foo.app", "Foo.app/Contents", ".secrets"] {
+                index.rescan_subtree(root.0.join(dir)).unwrap();
+            }
+        }
+        for q in ["项目资料", "xmzl", "foo", "vacation"] {
+            let hits = index.search(q, 10);
+            assert_eq!(hits.len(), 1, "{q}");
+            assert_eq!(hits[0].kind, ItemKind::Directory);
+            assert_eq!(
+                index.search_without_history(q, 10)[0].kind,
+                ItemKind::Directory
+            );
+        }
+        assert_eq!(index.search("notes", 10)[0].kind, ItemKind::File);
+        for q in ["inner", "DS_Store", "secrets", "Contents"] {
+            assert!(index.search(q, 10).is_empty(), "{q}");
+        }
+    }
+}
+
+#[test]
 fn exclusions_and_local_rescan_do_not_touch_siblings() {
     let temp = Temp::new();
     for name in [".git", "target", "node_modules", "Library/Caches", ".cache"] {
@@ -267,7 +299,7 @@ fn exclusions_and_local_rescan_do_not_touch_siblings() {
     let unaffected = temp.file("b/keep");
     let mut index = SearchIndex::default();
     assert!(index.scan_volume(&temp.0, VolumeKind::Network).is_err());
-    assert_eq!(index.scan_directory(&temp.0).unwrap().indexed, 2);
+    assert_eq!(index.scan_directory(&temp.0).unwrap().indexed, 5);
     assert!(index.search("private", 5).is_empty());
     fs::remove_file(&old).unwrap();
     fs::remove_file(unaffected).unwrap();
@@ -279,7 +311,7 @@ fn exclusions_and_local_rescan_do_not_touch_siblings() {
     assert_eq!(index.search("keep", 5).len(), 1);
     fs::remove_dir_all(temp.0.join("a")).unwrap();
     index.rescan_subtree(temp.0.join("a")).unwrap();
-    assert_eq!(index.indexed_files(), 1);
+    assert_eq!(index.indexed_files(), 3);
     assert!(index.rescan_subtree(temp.0.parent().unwrap()).is_err());
 }
 
@@ -293,10 +325,10 @@ fn links_cannot_loop_or_escape_even_on_rescan() {
     std::os::unix::fs::symlink(&root.0, root.0.join("a/loop")).unwrap();
     std::os::unix::fs::symlink(&outside.0, root.0.join("link")).unwrap();
     let mut index = SearchIndex::default();
-    assert_eq!(index.scan_directory(&root.0).unwrap().indexed, 1);
+    assert_eq!(index.scan_directory(&root.0).unwrap().indexed, 2);
     index.rescan_subtree(root.0.join("link")).unwrap();
     assert!(index.search("secret", 1).is_empty());
-    assert_eq!(index.indexed_files(), 1);
+    assert_eq!(index.indexed_files(), 2);
 }
 
 #[tokio::test]
@@ -320,9 +352,15 @@ async fn file_budget_and_disk_overflow_preserve_priority_and_rescan() {
         disk_cache_dir: Some(cache.0.clone()),
         ..Default::default()
     });
-    assert_eq!(index.scan_directory(&root.0).unwrap().spilled, 6);
+    assert_eq!(index.scan_directory(&root.0).unwrap().spilled, 7);
     let mut session = SearchSession::new(Arc::new(NoopPlatformSearch));
     for expected in [6, 5] {
+        session.begin(&index, "docs", 10);
+        let late = session.take_extension().unwrap().await;
+        assert_eq!(
+            session.merge(late).unwrap().items[0].kind,
+            ItemKind::Directory
+        );
         assert!(session.begin(&index, "wj", 10).items.is_empty());
         let late = session.take_extension().unwrap().await;
         assert_eq!(session.merge(late).unwrap().items.len(), expected);
@@ -341,10 +379,10 @@ fn ten_thousand_filenames_recall_and_latency_sample() {
     let mut index = SearchIndex::default();
     for i in 0..10_000 {
         let title = format!("项目预算明细-{i:05}.xlsx");
-        index
-            .files
-            .hot
-            .insert(PathBuf::from(&title), crate::matching::Terms::new(&title));
+        index.files.hot.insert(
+            PathBuf::from(&title),
+            (crate::matching::Terms::new(&title), false),
+        );
     }
     for q in ["预算", "xiangmuyusuan", "xmysmx"] {
         let mut elapsed = Vec::new();
