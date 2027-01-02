@@ -141,15 +141,19 @@ dotools plugin pack ./my-shortcut --out ./my-shortcut.bundle.json
 
 ## Platform & Feature Matrix (`v0.1.0`)
 
-| Capability | Status | macOS | Windows | Notes |
-|---|:---:|:---:|:---:|---|
-| Native GPUI launcher, tray, event-driven hotkey & CJK IME | Available | Verified | CI builds; desktop feedback welcome | Win32 `ShowWindow` hide/restore on Windows |
-| App & Desktop file search, recent history & instant calculator | Available | ✅ | ✅ | Spotlight / Windows Search bridges planned in M2 |
-| Local authoritative MCP (`4 Resources + 24 Tools`) | Available | ✅ | ✅ | 11 portable MCP tests run on both OSes |
-| L1 shortcuts, declarative workflows & native approval UI | Available | ✅ | ✅ | Zero-side-effect `test_plugin` + immutable snapshots |
-| Local reminders (`jiff` IANA TZDB/DST) | Available | ✅ | ✅ | Polled every 5s while host runs; OS offline schedule in M2 |
-| Clipboard history (opt-in, sensitive marker filtering) | Available | ✅ | ✅ | Source-app attribution is best-effort |
-| L2 QuickJS worker & developer CLI (`validate` / `pack`) | Experimental | ✅ | ✅ | End-to-end JS bundle install & code approval in M2 |
+**Implemented** means the code and linked automated checks exist. Check [CI runs for the exact commit](https://github.com/liangmang-ai/dotools/actions/workflows/ci.yml) for **CI pass** results on macOS and Windows. **Desktop verification** requires a record of the OS version, steps and results. Full desktop acceptance records for both platforms are still pending.
+
+| Capability | Implementation | Automated checks | Limits and desktop checks for macOS and Windows |
+|---|---|---|---|
+| GPUI launcher, tray, hotkey and CJK input | Implemented | [Keyboard navigation and hotkey conflicts](./crates/dotools-ui/src/launcher/window_tests.rs) · [Caret and paste](./crates/dotools-ui/src/launcher/editor_tests.rs) | Headless tests simulate input. Global hotkeys, window focus and IME candidate placement need desktop checks. |
+| App and file search, history and calculator | Implemented | [Localized names, pinyin and history](./crates/dotools-search/src/tests.rs) · [Instant calculations](./crates/dotools-core/src/lib.rs) | Check localized app names from Finder and Windows Shell on each OS. File coverage depends on indexed folders. |
+| Local MCP (4 Resources + 24 Tools) and `--auto-wake` | Implemented | [Tool routing, `get_plugin_schema` and auto-wake](./crates/dotools-mcp/src/tests.rs) | MCP clients vary in how they expose tools and resources. |
+| MCP client permissions | Implemented | [Per-client grants and revocation](./crates/dotools-ui/src/launcher/mcp_tests.rs) | Clipboard reads and writes require separate grants. Clients supply their own display names. |
+| L1 multi-step workflows | Implemented | [Notification permissions and submission](./crates/dotools-plugin/src/tests/execution.rs) · [Running app policies](./crates/dotools-core/src/tests/app_launch.rs) | Tests use platform substitutes. Notification delivery and foreground focus depend on OS permissions and window policies. |
+| Shortcut management and native approvals | Implemented | [Approval previews](./crates/dotools-ui/src/launcher/approval_tests.rs) · [Lock, delete and restore](./crates/dotools-ui/src/launcher/management_tests.rs) | Opening approvals from the tray and system notifications needs desktop verification. |
+| Local reminders | Implemented | [Time zones, restart recovery and retries](./crates/dotools-core/src/reminders/tests.rs) | Timely delivery requires a running host. Reminders cannot fire while DoTools or the computer is off. |
+| Clipboard history | Implemented | [Capture, retention and restarts](./crates/dotools-core/src/tests/clipboard.rs) | Opt-in. Source identification and sensitive markers depend on the OS and originating app. |
+| L2 QuickJS developer tools | Experimental | [Validation and packaging](./crates/dotools-cli/src/tests.rs) · [Standalone worker example](./scripts/ci-check.sh) | Host-side JS package installation, code approval and execution remain disabled. |
 
 ---
 
