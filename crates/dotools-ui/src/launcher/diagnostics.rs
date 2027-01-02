@@ -109,7 +109,19 @@ impl LauncherWindow {
         row
     }
 
+    pub(super) fn submit_hotkey(&mut self, cx: &mut Context<Self>) {
+        let key = self
+            .tab_inputs
+            .get(&LauncherView::Diagnostics)
+            .cloned()
+            .unwrap_or_default();
+        self.save_hotkey(&key, cx);
+    }
+
     fn save_hotkey(&mut self, key: &str, cx: &mut Context<Self>) {
+        if self.is_composing(cx) {
+            return;
+        }
         if cx.try_global::<crate::ShellGlobal>().is_none() {
             self.state.status_message = Some("系统热键服务不可用".into());
         } else {
@@ -162,21 +174,12 @@ impl LauncherWindow {
                         })
                         .child(status),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .text_xs()
-                        .text_color(rgb(self.theme.secondary))
-                        .child("在顶部输入组合键，如 Ctrl+Shift+K"),
-                )
+                .child(self.render_field("hotkey-input", 0, cx).flex_1().min_w_0())
                 .child(controls::button(
                     "hotkey-save",
                     "保存热键",
                     cx,
-                    |this, cx| {
-                        let key = this.search_input.read(cx).text().to_owned();
-                        this.save_hotkey(&key, cx);
-                    },
+                    Self::submit_hotkey,
                 ))
                 .child(controls::button(
                     "hotkey-reset",

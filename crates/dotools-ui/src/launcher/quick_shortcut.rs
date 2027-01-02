@@ -2,7 +2,7 @@ use super::*;
 
 impl LauncherWindow {
     pub(super) fn submit_quick_shortcut(&mut self, cx: &mut Context<Self>) {
-        if self.shortcut_busy || self.search_input.read(cx).is_composing() {
+        if self.shortcut_busy || self.is_composing(cx) {
             return;
         }
         let submitted = self.state.shortcut_form.clone();
@@ -35,7 +35,8 @@ impl LauncherWindow {
                     Ok(Ok(_)) => {
                         this.state.status_message = Some("快捷指令已创建并立即生效！".into());
                         if this.state.shortcut_form == submitted
-                            && !this.search_input.read(cx).is_composing()
+                            && !(this.state.view == LauncherView::QuickShortcutForm
+                                && this.is_composing(cx))
                         {
                             this.state.shortcut_form = Default::default();
                             if this.state.view == LauncherView::QuickShortcutForm {
@@ -67,56 +68,6 @@ impl LauncherWindow {
     }
 
     pub(super) fn render_quick_shortcut_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let f = &self.state.shortcut_form;
-        let field_row =
-            |id: &'static str, idx: usize, label: &'static str, val: &str, hint: &'static str| {
-                let active = f.active_field == idx;
-                div()
-                    .id(id)
-                    .role(gpui::Role::Button)
-                    .aria_label(format!("编辑{label}"))
-                    .debug_selector(|| id.into())
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(6.0))
-                    .cursor_pointer()
-                    .border_1()
-                    .border_color(if active {
-                        rgb(crate::theme::FOCUS_BORDER)
-                    } else {
-                        rgb(self.theme.border)
-                    })
-                    .bg(rgb(self.theme.card))
-                    .on_click(cx.listener(move |this, _, _window, cx| {
-                        this.state.shortcut_form.active_field = idx;
-                        this.restore_tab_input(cx);
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(self.theme.secondary))
-                            .child(label),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(if val.is_empty() {
-                                rgb(self.theme.secondary)
-                            } else {
-                                rgb(self.theme.primary)
-                            })
-                            .child(if val.is_empty() {
-                                hint.to_string()
-                            } else {
-                                val.to_string()
-                            }),
-                    )
-            };
-
         div()
             .flex()
             .flex_col()
@@ -132,7 +83,7 @@ impl LauncherWindow {
                         div()
                             .text_xs()
                             .text_color(rgb(self.theme.accent))
-                            .child("创建 HTTPS 快捷指令 · 点击字段后在顶部编辑"),
+                            .child("创建 HTTPS 快捷指令 · Tab 切换字段，回车创建"),
                     )
                     .child(controls::button(
                         "manage-shortcuts",
@@ -143,21 +94,9 @@ impl LauncherWindow {
                         },
                     )),
             )
-            .child(field_row(
-                "sc-name",
-                0,
-                "指令名称",
-                &f.name,
-                "例如：DoTools GitHub 仓库",
-            ))
-            .child(field_row("sc-kw", 1, "触发关键词", &f.keyword, "例如：dt"))
-            .child(field_row(
-                "sc-url",
-                2,
-                "目标网址",
-                &f.url,
-                "https://github.com/liangmang-ai/dotools",
-            ))
+            .child(self.render_field("sc-name", 0, cx))
+            .child(self.render_field("sc-kw", 1, cx))
+            .child(self.render_field("sc-url", 2, cx))
             .child(
                 div()
                     .id("sc-submit")

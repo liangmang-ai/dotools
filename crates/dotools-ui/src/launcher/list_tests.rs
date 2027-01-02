@@ -444,6 +444,6 @@ fn absolute_reminder_uses_the_selected_zone_and_detects_revision_conflicts(
                 .unwrap()
                 .contains("记录已更新")
         );
-        assert_eq!(v.search_input.read(app).text(), "Stale edit");
+        assert_eq!(v.active_input().unwrap().read(app).text(), "Stale edit");
     });
 }

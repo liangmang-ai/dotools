@@ -19,7 +19,8 @@ pub struct SearchInputView {
     focus_handle: FocusHandle,
     pub(crate) accessible_label: &'static str,
     pub(crate) accessible_role: gpui::Role,
-    placeholder: String,
+    pub(crate) placeholder: String,
+    pub(crate) selector: String,
     last_bounds: Bounds<Pixels>,
     last_layout: Option<ShapedLine>,
     scroll_x: Pixels,
@@ -38,6 +39,7 @@ impl SearchInputView {
             accessible_label: "搜索",
             accessible_role: gpui::Role::SearchInput,
             placeholder: placeholder.into(),
+            selector: "launcher-input".into(),
             last_bounds: Bounds::default(),
             last_layout: None,
             scroll_x: px(0.),
@@ -108,13 +110,6 @@ impl SearchInputView {
         self.buffer.clear();
         cx.notify();
         String::new()
-    }
-
-    /// Applies backspace and returns the updated text without synchronously re-entering parent.
-    pub fn backspace_direct(&mut self, cx: &mut Context<Self>) -> String {
-        self.buffer.backspace();
-        cx.notify();
-        self.buffer.text().to_string()
     }
 }
 
@@ -276,6 +271,10 @@ impl SearchInputView {
             "left" if mods.platform => self.buffer.move_to(0, mods.shift),
             "right" if mods.platform => self.buffer.move_to(self.text().len(), mods.shift),
             "left" | "right" => self.buffer.move_horizontal(key == "right", mods.shift),
+            "backspace" => {
+                self.buffer.backspace();
+                cx.emit(InputChanged(self.text().to_owned()));
+            }
             "delete" => {
                 self.buffer.delete_forward();
                 cx.emit(InputChanged(self.text().to_owned()));
@@ -301,7 +300,7 @@ impl SearchInputView {
             _ => return,
         }
         cx.stop_propagation();
-        if matches!(key, "delete" | "v" | "x") {
+        if matches!(key, "delete" | "backspace" | "v" | "x") {
             window.notify_text_input_changed(&self.focus_handle);
         } else {
             window.notify_text_selection_changed(&self.focus_handle);
@@ -440,13 +439,13 @@ impl Render for SearchInputView {
         let entity: Entity<Self> = cx.entity().clone();
         let focus = self.focus_handle.clone();
         div()
-            .id("launcher-input")
+            .id(self.selector.clone())
             .role(self.accessible_role)
             .aria_label(self.accessible_label)
             .aria_value(self.text().to_owned())
             .aria_placeholder(self.placeholder.clone())
             .track_focus(&self.focus_handle)
-            .debug_selector(|| "launcher-input".into())
+            .debug_selector(|| self.selector.clone())
             .flex_1()
             .min_w_0()
             .overflow_hidden()

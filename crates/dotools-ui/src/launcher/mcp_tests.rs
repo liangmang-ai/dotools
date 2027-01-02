@@ -42,6 +42,8 @@ async fn refresh_grant_and_revoke_enforce_history_for_only_one_client(cx: &mut T
     let denied = ErrorCode::PermissionDenied;
     assert_eq!(history(&service, "first").await.unwrap_err().code, denied);
     click(cx, "tab-mcp");
+    assert!(cx.debug_bounds("launcher-input").is_none());
+    assert!(cx.debug_bounds("inline-input-0").is_none());
     wait_for(&launcher, cx, |view| view.mcp.grants.len() == 1);
     assert_eq!(history(&service, "second").await.unwrap_err().code, denied);
     assert!(cx.debug_bounds("mcp-grant-second-HistoryRead").is_none());

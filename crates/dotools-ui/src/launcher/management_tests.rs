@@ -185,3 +185,32 @@ async fn manage_an_ai_created_shortcut_without_changing_its_origin(cx: &mut Test
         PluginStatus::Deleted
     );
 }
+
+#[gpui::test]
+fn editor_enter_previews_changes_and_escape_restores_the_filter(cx: &mut TestAppContext) {
+    let (launcher, cx) = start(cx);
+    cx.simulate_input("Doc");
+    click(cx, "edit-0");
+    assert!(cx.debug_bounds("launcher-input").is_none());
+    cx.simulate_keystrokes("shift-tab ctrl-a");
+    cx.simulate_input("https://example.org/updated");
+    cx.simulate_keystrokes("enter");
+    assert!(cx.debug_bounds("confirm-change").is_some());
+    assert!(cx.debug_bounds("inline-input-2").is_none());
+    cx.simulate_keystrokes("enter escape");
+    launcher.read_with(cx, |v, app| {
+        assert_eq!(
+            v.active_input().unwrap().read(app).text(),
+            "https://example.org/updated"
+        );
+        assert_eq!(
+            v.service.list_shortcuts_ui(false).unwrap()[0].active_revision,
+            1
+        );
+    });
+    cx.simulate_keystrokes("escape");
+    launcher.read_with(cx, |v, app| {
+        assert_eq!(v.search_input.read(app).text(), "Doc")
+    });
+    assert!(cx.debug_bounds("edit-0").is_some());
+}

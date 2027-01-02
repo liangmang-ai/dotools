@@ -553,6 +553,15 @@ fn hotkey_conflict_offers_a_replacement_in_diagnostics(cx: &mut TestAppContext) 
         view.read_with(cx, |v, _| v.state.view),
         LauncherView::Diagnostics
     );
+    assert!(cx.debug_bounds("launcher-input").is_none());
+    assert!(cx.debug_bounds("hotkey-input").is_some());
+    cx.simulate_input("K");
+    cx.simulate_keystrokes("enter");
+    view.read_with(cx, |v, app| {
+        assert_eq!(v.active_input().unwrap().read(app).text(), "K");
+        assert!(v.service.launcher_hotkey_ui().unwrap().is_none());
+    });
+    cx.simulate_keystrokes("ctrl-a");
     cx.simulate_input("Ctrl+Shift+K");
     let save = cx.debug_bounds("hotkey-save").unwrap().center();
     cx.simulate_click(save, Default::default());
@@ -800,7 +809,8 @@ fn tab_shortcuts_walk_fields_and_restore_queries(cx: &mut TestAppContext) {
     cx.simulate_input("https://example.org");
     cx.simulate_keystrokes("shift-tab");
     view.read_with(cx, |v, app| {
-        assert_eq!(v.search_input.read(app).text(), "keyword");
+        assert_eq!(v.active_input().unwrap().read(app).text(), "keyword");
+        assert_eq!(v.search_input.read(app).text(), "query");
         assert_eq!(v.state.shortcut_form.name, "Name");
         assert_eq!(v.state.shortcut_form.url, "https://example.org");
     });

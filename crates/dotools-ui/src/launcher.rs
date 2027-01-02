@@ -32,6 +32,7 @@ mod mcp_tests;
 
 const MAX_VISIBLE_SEARCH_ITEMS: usize = 9;
 const CLIPBOARD_PAGE_SIZE: usize = 30;
+const SEARCH_HINT: &str = "搜索应用、文件、快捷指令...";
 const HOTKEY_NOTIFICATION_TAG: &str = "hotkey-conflict";
 const APPROVAL_NOTIFICATION_TAG: &str = "approvals";
 
@@ -50,6 +51,7 @@ mod controls;
 mod diagnostics;
 mod home_grid;
 mod icons;
+mod inline_fields;
 mod management;
 mod mcp;
 mod navigation;
@@ -75,6 +77,8 @@ pub struct LauncherWindow {
     tokio: TokioHandle,
     search_input: Entity<SearchInputView>,
     _input_sub: Subscription,
+    page_focus: FocusHandle,
+    inline_fields: Vec<inline_fields::Field>,
     _activation_sub: Subscription,
     native_blur: blur::NativeBlur,
     activation_epoch: u64,
@@ -124,8 +128,7 @@ impl LauncherWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search_input =
-            cx.new(|input_cx| SearchInputView::new("搜索应用、文件、快捷指令...", input_cx));
+        let search_input = cx.new(|input_cx| SearchInputView::new(SEARCH_HINT, input_cx));
         // Subscribe asynchronously via GPUI EventEmitter instead of synchronous parent re-entry
         let input_sub = cx.subscribe(&search_input, |this, _input, ev: &InputChanged, cx| {
             this.on_query_updated(&ev.0, cx);
@@ -210,6 +213,8 @@ impl LauncherWindow {
             tokio,
             search_input,
             _input_sub: input_sub,
+            page_focus: cx.focus_handle(),
+            inline_fields: Vec::new(),
             _activation_sub: activation_sub,
             native_blur: blur::NativeBlur::new(window, cx),
             activation_epoch: 0,
@@ -277,8 +282,6 @@ impl LauncherWindow {
         let was_visible = self.is_visible();
         self.trim_task = None;
         self.window_appearance = window.appearance();
-        let input_focus = self.search_input.read(cx).focus_handle(cx);
-        window.focus(&input_focus, cx);
         self.refresh_approvals();
         self.update_approval_badge(cx);
         self.mcp.guard = self.service.mcp_write_guard();
@@ -296,17 +299,14 @@ impl LauncherWindow {
             self.state.reset_for_reopen();
             self.sync_home_grid_items();
             self.tab_inputs.remove(&LauncherView::Search);
-            self.search_input.update(cx, |inp, icx| {
-                inp.accessible_role = gpui::Role::SearchInput;
-                inp.accessible_label = "搜索";
-                inp.clear_direct(icx);
-            });
+            self.restore_tab_input(cx);
             self.reset_scroll_positions();
             self.refresh_search(cx);
         } else {
             self.state.on_show();
             self.reload_tab_data(cx);
         }
+        window.focus(&self.focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -318,8 +318,9 @@ impl LauncherWindow {
     }
 
     pub fn on_window_hidden(&mut self, cx: &mut Context<Self>) {
-        self.search_input
-            .update(cx, |input, cx| input.cancel_composition(cx));
+        if let Some(input) = self.active_input() {
+            input.update(cx, |input, cx| input.cancel_composition(cx));
+        }
         self.queries.cancel();
         self.navigation.clear();
         self.pending_removal = None;
@@ -362,8 +363,10 @@ impl LauncherWindow {
     }
 
     fn on_query_updated(&mut self, query: &str, cx: &mut Context<Self>) {
+        if !self.shows_search_input() {
+            return;
+        }
         self.navigation.clear();
-        self.pending_removal = None;
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
         self.state.on_query_changed();
         if self.state.view == LauncherView::Search {
@@ -371,82 +374,14 @@ impl LauncherWindow {
             self.search_feedback = None;
             self.item_menu = None;
         }
-        if self.state.view == LauncherView::Reminders
-            && let Some(editor) = self.reminder_page.editor.as_mut()
-        {
-            editor.change(query);
-            cx.notify();
-            return;
-        }
-        if self.state.view == LauncherView::Shortcuts && self.shortcuts.set_field(query) {
-            cx.notify();
-            return;
-        }
-        if self.state.view != LauncherView::QuickShortcutForm {
-            self.tab_inputs.insert(self.state.view, query.to_owned());
-        }
-        match self.state.view {
-            LauncherView::Search | LauncherView::Clipboard => {
-                self.request_results(query.to_owned(), 0, true, cx)
-            }
-            LauncherView::QuickShortcutForm => match self.state.shortcut_form.active_field {
-                0 => self.state.shortcut_form.name = query.to_string(),
-                1 => self.state.shortcut_form.keyword = query.to_string(),
-                _ => self.state.shortcut_form.url = query.to_string(),
-            },
-            _ => {}
+        self.tab_inputs.insert(self.state.view, query.to_owned());
+        if matches!(
+            self.state.view,
+            LauncherView::Search | LauncherView::Clipboard
+        ) {
+            self.request_results(query.to_owned(), 0, true, cx);
         }
         cx.notify();
-    }
-
-    fn restore_tab_input(&self, cx: &mut Context<Self>) {
-        let form = &self.state.shortcut_form;
-        let value = if self.state.view == LauncherView::Reminders
-            && let Some(editor) = &self.reminder_page.editor
-        {
-            editor.input().1.to_owned()
-        } else if self.state.view == LauncherView::Shortcuts
-            && let Some(text) = self.shortcuts.input_value()
-        {
-            text
-        } else if self.state.view == LauncherView::QuickShortcutForm {
-            match form.active_field {
-                0 => form.name.clone(),
-                1 => form.keyword.clone(),
-                _ => form.url.clone(),
-            }
-        } else {
-            self.tab_inputs
-                .get(&self.state.view)
-                .cloned()
-                .unwrap_or_default()
-        };
-        self.search_input.update(cx, |input, cx| {
-            input.accessible_role = if matches!(
-                self.state.view,
-                LauncherView::Search | LauncherView::Clipboard
-            ) {
-                gpui::Role::SearchInput
-            } else {
-                gpui::Role::TextInput
-            };
-            input.accessible_label = match self.state.view {
-                LauncherView::Search => "搜索",
-                LauncherView::Clipboard => "筛选剪贴板",
-                LauncherView::Reminders => self
-                    .reminder_page
-                    .editor
-                    .as_ref()
-                    .map_or("提醒标题", |editor| editor.input().0),
-                LauncherView::QuickShortcutForm => {
-                    ["指令名称", "触发关键词", "目标网址"][form.active_field.min(2)]
-                }
-                LauncherView::Shortcuts => "快捷指令",
-                LauncherView::Diagnostics => "快捷键",
-                _ => "输入",
-            };
-            input.restore_draft(value.replace(['\r', '\n'], " "), cx);
-        });
     }
 
     pub fn switch_view(&mut self, view: LauncherView, cx: &mut Context<Self>) {
@@ -472,10 +407,7 @@ impl LauncherWindow {
                 self.refresh_approvals();
                 self.update_approval_badge(cx);
             }
-            LauncherView::QuickShortcutForm => {
-                self.state.status_message =
-                    Some("点击下方字段并在顶部输入框填写名称、关键词与 https:// 网址".into());
-            }
+            LauncherView::QuickShortcutForm => self.state.status_message = None,
             _ => {
                 self.reload_tab_data(cx);
                 if view == LauncherView::Search {
@@ -509,7 +441,7 @@ impl LauncherWindow {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.search_input.read(cx).is_composing() {
+        if self.is_composing(cx) {
             // PRD §3.2: Never let Enter / arrows / shortcuts hijack an active CJK IME composition
             return;
         }
@@ -574,6 +506,13 @@ impl LauncherWindow {
             if self.state.view == LauncherView::Shortcuts && self.exit_shortcut_detail(cx) {
                 return;
             }
+            if self.state.view == LauncherView::QuickShortcutForm {
+                self.state.shortcut_form = Default::default();
+                self.state.status_message = None;
+            }
+            if self.state.view == LauncherView::Diagnostics {
+                self.tab_inputs.remove(&LauncherView::Diagnostics);
+            }
             if self.state.view != LauncherView::Search {
                 self.switch_view(LauncherView::Search, cx);
                 return;
@@ -589,15 +528,6 @@ impl LauncherWindow {
                 self.on_window_hidden(cx);
                 crate::hide_native_window(window, cx);
             }
-            return;
-        }
-
-        if key == "backspace" {
-            let next = self
-                .search_input
-                .update(cx, |inp, icx| inp.backspace_direct(icx));
-            window.notify_text_input_changed(&self.search_input.focus_handle(cx));
-            self.on_query_updated(&next, cx);
             return;
         }
 
@@ -704,7 +634,8 @@ impl LauncherWindow {
 
 impl Focusable for LauncherWindow {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.search_input.focus_handle(cx)
+        self.active_input()
+            .map_or_else(|| self.page_focus.clone(), |input| input.focus_handle(cx))
     }
 }
 
@@ -712,12 +643,15 @@ impl Render for LauncherWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.window_appearance = window.appearance();
         self.theme = crate::theme::Palette::for_mode(self.theme_mode, self.window_appearance);
-        if self.search_input.read(cx).theme_mode() != self.theme_mode {
-            let mode = self.theme_mode;
-            self.search_input
-                .update(cx, |inp, _| inp.set_theme_mode(mode));
+        for input in std::iter::once(&self.search_input)
+            .chain(self.inline_fields.iter().map(|field| &field.input))
+        {
+            if input.read(cx).theme_mode() != self.theme_mode {
+                input.update(cx, |inp, _| inp.set_theme_mode(self.theme_mode));
+            }
         }
         self.update_search_feedback(cx);
+        window.focus(&self.focus_handle(cx), cx);
         #[cfg(not(test))]
         {
             let desired = self.desired_window_height(self.is_home_grid_active(cx));
@@ -729,9 +663,12 @@ impl Render for LauncherWindow {
 
         let show_nav_drawer = self.nav_menu_open || self.state.view != LauncherView::Search;
 
-        // Only the editor tracks focus. A focusable wrapper would take it on
-        // every mouse-down outside the editor, unregistering text input.
+        // Non-editable pages still need a keyboard target. On editable pages the
+        // field owns focus, including when the user clicks a blank margin.
         div()
+            .when(self.active_input().is_none(), |root| {
+                root.track_focus(&self.page_focus)
+            })
             .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
             .flex()

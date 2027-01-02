@@ -1,0 +1,230 @@
+//! The top input is only a query. Each visible form field owns a GPUI input
+//! handler, selection, composition and subscription for the lifetime of its form.
+use super::*;
+
+pub(super) struct Field {
+    pub(super) input: Entity<SearchInputView>,
+    _subscription: Subscription,
+}
+
+impl Field {
+    fn new(
+        idx: usize,
+        label: &'static str,
+        hint: &str,
+        value: &str,
+        cx: &mut Context<LauncherWindow>,
+    ) -> Self {
+        let input = cx.new(|cx| {
+            let mut input = SearchInputView::new(hint, cx);
+            input.selector = format!("inline-input-{idx}");
+            input.accessible_role = gpui::Role::TextInput;
+            input.accessible_label = label;
+            input.buffer.set_text(single_line(value));
+            input
+        });
+        let subscription = cx.subscribe(&input, move |view, source, event: &InputChanged, cx| {
+            // InputChanged is asynchronous. Bind the edit to the originating
+            // field, even if the user has already moved focus.
+            if view
+                .inline_fields
+                .get(idx)
+                .is_some_and(|field| field.input == source)
+            {
+                view.on_field_changed(idx, &event.0, cx);
+            }
+        });
+        Self {
+            input,
+            _subscription: subscription,
+        }
+    }
+}
+
+impl LauncherWindow {
+    pub(super) fn shows_search_input(&self) -> bool {
+        self.pending_removal.is_none()
+            && (matches!(
+                self.state.view,
+                LauncherView::Search | LauncherView::Clipboard
+            ) || self.state.view == LauncherView::Shortcuts && self.shortcuts.showing_list())
+    }
+
+    pub(super) fn active_input(&self) -> Option<&Entity<SearchInputView>> {
+        if self.shows_search_input() {
+            return Some(&self.search_input);
+        }
+        if self.pending_removal.is_some() {
+            return None;
+        }
+        self.inline_fields
+            .get(self.field_index())
+            .map(|field| &field.input)
+    }
+
+    pub(super) fn is_composing(&self, cx: &App) -> bool {
+        self.active_input()
+            .is_some_and(|input| input.read(cx).is_composing())
+    }
+
+    fn field_index(&self) -> usize {
+        match self.state.view {
+            LauncherView::QuickShortcutForm => self.state.shortcut_form.active_field,
+            LauncherView::Shortcuts => self.shortcuts.editor.as_ref().map_or(0, |e| e.active),
+            LauncherView::Reminders => self.reminder_page.editor.as_ref().map_or(0, |e| e.active),
+            _ => 0,
+        }
+    }
+
+    fn focus_field(&mut self, idx: usize, cx: &mut Context<Self>) {
+        match self.state.view {
+            LauncherView::QuickShortcutForm => self.state.shortcut_form.active_field = idx,
+            LauncherView::Shortcuts => {
+                if let Some(editor) = self.shortcuts.editor.as_mut() {
+                    editor.active = idx;
+                }
+            }
+            LauncherView::Reminders => {
+                if let Some(editor) = self.reminder_page.editor.as_mut() {
+                    editor.active = idx;
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    pub(super) fn step_field(&mut self, backward: bool, cx: &mut Context<Self>) {
+        if self.inline_fields.len() > 1 {
+            let next =
+                navigation::next_index(self.field_index(), self.inline_fields.len(), backward);
+            self.focus_field(next, cx);
+        }
+    }
+
+    fn on_field_changed(&mut self, idx: usize, value: &str, cx: &mut Context<Self>) {
+        self.navigation.clear();
+        self.activation_epoch = self.activation_epoch.wrapping_add(1);
+        self.state.status_message = None;
+        match self.state.view {
+            LauncherView::QuickShortcutForm => {
+                let form = &mut self.state.shortcut_form;
+                value.clone_into([&mut form.name, &mut form.keyword, &mut form.url][idx]);
+            }
+            LauncherView::Shortcuts => {
+                if let Some(editor) = self.shortcuts.editor.as_mut() {
+                    value.clone_into(&mut editor.fields[idx].1);
+                }
+            }
+            LauncherView::Reminders => {
+                if let Some(editor) = self.reminder_page.editor.as_mut() {
+                    value.clone_into(&mut editor.fields[idx]);
+                } else {
+                    self.tab_inputs.insert(self.state.view, value.to_owned());
+                }
+            }
+            LauncherView::Diagnostics => {
+                self.tab_inputs.insert(self.state.view, value.to_owned());
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    // Rebuild only on a page/editor transition, never when tabbing between fields.
+    pub(super) fn restore_tab_input(&mut self, cx: &mut Context<Self>) {
+        self.inline_fields.clear();
+        let draft = self
+            .tab_inputs
+            .get(&self.state.view)
+            .map_or("", String::as_str);
+        if self.shows_search_input() {
+            self.search_input.update(cx, |input, cx| {
+                let (label, hint) = match self.state.view {
+                    LauncherView::Clipboard => ("筛选剪贴板", "筛选剪贴板"),
+                    LauncherView::Shortcuts => ("筛选快捷指令", "搜索名称或 ID"),
+                    _ => ("搜索", SEARCH_HINT),
+                };
+                input.accessible_label = label;
+                input.placeholder = hint.into();
+                input.restore_draft(single_line(draft), cx);
+            });
+            return;
+        }
+        let form = &self.state.shortcut_form;
+        self.inline_fields = match self.state.view {
+            LauncherView::QuickShortcutForm => vec![
+                Field::new(0, "指令名称", "例如：DoTools GitHub 仓库", &form.name, cx),
+                Field::new(1, "触发关键词", "例如：dt", &form.keyword, cx),
+                Field::new(
+                    2,
+                    "目标网址",
+                    "https://github.com/liangmang-ai/dotools",
+                    &form.url,
+                    cx,
+                ),
+            ],
+            LauncherView::Shortcuts if self.shortcuts.editing() => self
+                .shortcuts
+                .editor
+                .iter()
+                .flat_map(|e| &e.fields)
+                .enumerate()
+                .map(|(idx, (label, value))| Field::new(idx, label, "", value, cx))
+                .collect(),
+            LauncherView::Reminders => match &self.reminder_page.editor {
+                Some(editor) => reminder_details::FIELDS
+                    .iter()
+                    .zip(&editor.fields)
+                    .enumerate()
+                    .map(|(idx, (label, value))| Field::new(idx, label, "", value, cx))
+                    .collect(),
+                None => vec![Field::new(0, "提醒标题", "站起来喝水休息", draft, cx)],
+            },
+            LauncherView::Diagnostics => vec![Field::new(0, "启动热键", "Ctrl+Shift+K", draft, cx)],
+            _ => Vec::new(),
+        };
+    }
+
+    pub(super) fn render_field(
+        &self,
+        id: impl Into<String>,
+        idx: usize,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let id = id.into();
+        let input = &self.inline_fields[idx].input;
+        div()
+            .id(id.clone())
+            .debug_selector(|| id)
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .px(px(10.))
+            .py(px(2.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(if self.field_index() == idx {
+                crate::theme::FOCUS_BORDER
+            } else {
+                self.theme.border
+            }))
+            .bg(rgb(self.theme.field))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    if !this.is_composing(cx) {
+                        this.focus_field(idx, cx);
+                    }
+                    window.focus(&this.focus_handle(cx), cx);
+                }),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(self.theme.accent))
+                    .child(input.read(cx).accessible_label),
+            )
+            .child(input.clone())
+    }
+}

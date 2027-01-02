@@ -447,7 +447,11 @@ impl LauncherWindow {
             .border_b_1()
             .border_color(rgb(self.theme.border))
             .child(drag_grip)
-            .child(self.search_input.clone())
+            .child(if self.shows_search_input() {
+                self.search_input.clone().into_any_element()
+            } else {
+                div().flex_1().h(px(34.)).into_any_element()
+            })
             .children(safe_badge)
             .child(menu_btn)
     }
