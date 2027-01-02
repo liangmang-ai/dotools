@@ -56,7 +56,7 @@ impl PendingReceipt {
 pub struct ReminderService {
     storage: Storage,
     notifier: Arc<dyn NotificationBackend>,
-    last_zone: Mutex<Option<TimeZone>>,
+    last_clock: Mutex<Option<(DateTime<Utc>, TimeZone)>>,
     changes: tokio::sync::watch::Sender<()>,
     receipts: Mutex<std::collections::VecDeque<PendingReceipt>>,
 }
@@ -68,7 +68,7 @@ impl ReminderService {
         let service = Self {
             storage,
             notifier,
-            last_zone: Mutex::new(None),
+            last_clock: Mutex::new(None),
             changes: tokio::sync::watch::channel(()).0,
             receipts: Mutex::default(),
         };
@@ -367,14 +367,19 @@ impl ReminderService {
     }
 
     fn refresh_local_schedules(&self, now: DateTime<Utc>, zone: TimeZone) -> DomainResult<()> {
-        let mut previous = self.last_zone.lock().map_err(|_| {
+        let mut previous = self.last_clock.lock().map_err(|_| {
             DomainError::new(ErrorCode::Internal, "reminder time zone lock poisoned")
         })?;
-        if previous.as_ref() == Some(&zone) {
-            return Ok(());
+        let went_back = previous.as_ref().is_some_and(|(last, _)| now < *last);
+        if went_back {
+            // A forward jump may already have produced a successor years away,
+            // even for a fixed-zone reminder whose wall time still matches.
+            self.retime_daily_schedules(now, None)?;
         }
-        self.retime_daily_schedules(now, Some(&zone))?;
-        *previous = Some(zone);
+        if went_back || previous.as_ref().is_none_or(|(_, last)| *last != zone) {
+            self.retime_daily_schedules(now, Some(&zone))?;
+        }
+        *previous = Some((now, zone));
         Ok(())
     }
 
@@ -395,16 +400,24 @@ impl ReminderService {
             else {
                 return Ok(None);
             };
+            // An already due occurrence belongs to the previous schedule.
+            // Claim it with its original missed policy, then compute its
+            // successor from the current zone in claim_and_reschedule.
+            if old <= now {
+                return Ok(None);
+            }
             let follows = *follow_current_timezone || timezone.trim().eq_ignore_ascii_case("local");
             let target = match (follows, local) {
                 (true, Some(zone)) => zone,
                 (false, None) => &resolve_jiff_timezone(timezone, false)?,
                 _ => return Ok(None),
             };
-            // On restart a legitimate missed occurrence still belongs to the
-            // configured wall time. Keep it for the normal missed policy.
-            let before = old - Duration::nanoseconds(1);
-            if next_daily_fire_time(*hour, *minute, target, before)? == old {
+            // Leave room for daylight-saving transitions. A matching wall
+            // time alone cannot validate a daily date in the distant future.
+            if old - now <= Duration::hours(48)
+                && next_daily_fire_time(*hour, *minute, target, old - Duration::nanoseconds(1))?
+                    == old
+            {
                 return Ok(None);
             }
             next_daily_fire_time(*hour, *minute, target, now - Duration::nanoseconds(1)).map(Some)

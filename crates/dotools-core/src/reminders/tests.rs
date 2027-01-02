@@ -595,7 +595,10 @@ async fn timezone_changes_retime_followers_only_and_preserve_overdue_on_restart(
         .unwrap();
     let ny = TimeZone::get("America/New_York").unwrap();
     let expected = next_daily_fire_time(8, 15, &ny, first).unwrap();
-    service.refresh_local_schedules(first, ny.clone()).unwrap();
+    // The move happens while these occurrences are still in the future.
+    service
+        .refresh_local_schedules(first - Duration::minutes(1), ny.clone())
+        .unwrap();
     let due = service.storage.list_due_occurrences(first).unwrap();
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].reminder_id, fixed);
@@ -613,6 +616,77 @@ async fn timezone_changes_retime_followers_only_and_preserve_overdue_on_restart(
         service.storage.list_due_occurrences(later).unwrap().len(),
         3
     );
+}
+
+#[tokio::test]
+async fn daily_clock_recovery_repairs_matching_wall_times_years_ahead() {
+    for restart in [false, true] {
+        let notifier = Arc::new(Notifier::default());
+        let mut service = ReminderService::new(database(), notifier.clone());
+        let (id, first) = daily(&service).await;
+        let path = service.storage.paths().root.clone();
+        let jumped = first + Duration::days(1095);
+        assert_eq!(service.reconcile_due(jumped).await.unwrap(), 1);
+        if restart {
+            drop(service);
+            service = ReminderService::new(Storage::open(path).unwrap(), notifier.clone());
+        }
+        let corrected = first - Duration::minutes(5);
+        assert_eq!(service.reconcile_due(corrected).await.unwrap(), 0);
+        let pending = service.storage.list_due_occurrences(first).unwrap();
+        assert_eq!(pending.len(), 1, "restart={restart}");
+        assert_eq!(pending[0].reminder_id, id);
+        assert_eq!(pending[0].scheduled_for, first);
+        for day in 0..30 {
+            let next = first + Duration::days(day);
+            assert_eq!(service.reconcile_due(next).await.unwrap(), 1);
+            assert_eq!(service.reconcile_due(next).await.unwrap(), 0);
+        }
+        assert_eq!(notifier.sent.lock().unwrap().len(), 31);
+    }
+}
+
+#[tokio::test]
+async fn daily_clock_recovery_delivers_original_occurrence_after_eastbound_sleep() {
+    for delay in [0, 1800] {
+        let notifier = Arc::new(Notifier::default());
+        let service = ReminderService::new(database(), notifier.clone());
+        let (def, first, _) = service
+            .create_reminder(
+                None,
+                "meeting".into(),
+                None,
+                ScheduleSpec::Daily {
+                    hour: 8,
+                    minute: 15,
+                    timezone: "UTC".into(),
+                    follow_current_timezone: true,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        // The saved wall time in the previous zone was three hours later in
+        // UTC than today's wall time here. Avoid changing the process TZ.
+        let old = first.scheduled_for + Duration::hours(3);
+        service
+            .storage
+            .retime_pending_reminders(|_, _| Ok(Some(old)))
+            .unwrap();
+        let wake = old + Duration::seconds(delay);
+        assert_eq!(service.reconcile_due(wake).await.unwrap(), 1);
+        assert_eq!(service.reconcile_due(wake).await.unwrap(), 0);
+        let events = service.storage.list_occurrences(Some(&def.id)).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].scheduled_for, old);
+        assert_eq!(events[0].status, OccurrenceStatus::Submitted);
+        assert_eq!(
+            events[1].scheduled_for,
+            compute_next_fire_time(&def.schedule, wake).unwrap()
+        );
+        assert_eq!(events[1].status, OccurrenceStatus::Scheduled);
+        assert_eq!(notifier.sent.lock().unwrap().len(), 1);
+    }
 }
 
 #[tokio::test]
