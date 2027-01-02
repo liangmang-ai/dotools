@@ -8,6 +8,22 @@ from scripts.generate_sbom import ROOT, host, inventory
 
 
 class SbomTest(unittest.TestCase):
+    def test_preview_uses_verified_archives_and_discloses_signing_limits(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        attest, publish = workflow.split("  attest-archives:", 1)[1].split("  publish-release:", 1)
+        self.assertIn("steps.verify.outputs.digest", attest)
+        self.assertIn("needs.attest-archives.outputs.digest", publish)
+        self.assertLess(publish.index("sha256sum --check"), publish.index("gh release create"))
+        # A CR before the line feed is treated as part of the ZIP name by some checksum tools.
+        windows = (ROOT / "scripts/package-windows.ps1").read_text(encoding="utf-8")
+        self.assertIn('`n" | Set-Content -Encoding ascii -NoNewline', windows)
+        for flag in ("--verify-tag", "--prerelease", "--latest=false", "--notes-file"):
+            self.assertIn(flag, publish)
+        notes = (ROOT / "docs/releases/v0.1.0.md").read_text(encoding="utf-8")
+        for text in ("ad-hoc", "Developer ID", "Authenticode", "SHA256SUMS.txt",
+                     "gh attestation verify", "macos-arm64", "macos-x64", "windows-x64"):
+            self.assertIn(text, notes)
+
     def test_attested_manifest_covers_only_the_verified_release_archives(self):
         release = runpy.run_path(str(ROOT / "scripts/check-release.py"))
         names = release["check_docs"]()

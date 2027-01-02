@@ -21,6 +21,9 @@ Examples of unacceptable behavior:
 
 ## Enforcement
 
+To report a Code of Conduct violation privately, email the DoTools maintainer
+directly at [xykyankun123@gmail.com](mailto:xykyankun123@gmail.com).
+
 Use the menu beside the offending post and select **Report to repository admins**
 when available. You can also [report abuse privately to GitHub Support](https://github.com/contact/report-abuse).
 Include a link, the date and enough context to identify the conduct. Keep private
