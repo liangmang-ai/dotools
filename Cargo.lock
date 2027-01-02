@@ -1574,6 +1574,7 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "async-trait",
+ "block2 0.6.2",
  "chrono",
  "dirs 6.0.0",
  "dotools-protocol",
@@ -1582,6 +1583,7 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "objc2-user-notifications",
  "open",
  "serde",
  "serde_json",
@@ -1591,6 +1593,7 @@ dependencies = [
  "widestring",
  "windows 0.62.2",
  "windows-sys 0.61.2",
+ "winreg",
 ]
 
 [[package]]

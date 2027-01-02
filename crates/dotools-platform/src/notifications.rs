@@ -1,6 +1,12 @@
 use async_trait::async_trait;
 use dotools_protocol::{DomainResult, NotificationPermissionStatus, OccurrenceStatus};
 
+#[cfg(target_os = "macos")]
+mod apple;
+
+#[cfg(any(windows, target_os = "macos", test))]
+const APP_ID: &str = "ai.liangmang.dotools";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotificationReceipt {
     pub status: OccurrenceStatus,
@@ -29,10 +35,15 @@ pub struct OsNotificationBackend;
 #[async_trait]
 impl NotificationBackend for OsNotificationBackend {
     async fn permission_status(&self) -> NotificationPermissionStatus {
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(target_os = "macos")]
         {
-            // Without an active signed bundle + UNUserNotificationCenter / WinRT AppNotificationManager
-            // runtime query, honestly report NotDetermined rather than fabricating Granted.
+            tokio::task::spawn_blocking(apple::permission)
+                .await
+                .unwrap_or(NotificationPermissionStatus::Unavailable)
+        }
+        #[cfg(windows)]
+        {
+            // A registered AUMID does not imply the user has enabled notifications.
             NotificationPermissionStatus::NotDetermined
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -51,36 +62,84 @@ impl NotificationBackend for OsNotificationBackend {
         let body_owned = body.to_string();
         let perm = self.permission_status().await;
 
-        let res = tokio::task::spawn_blocking(move || {
-            notify_rust::Notification::new()
-                .appname("DoTools")
-                .summary(&title_owned)
-                .body(&body_owned)
-                .show()
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        })
-        .await;
-
-        match res {
-            Ok(Ok(())) => Ok(NotificationReceipt {
-                status: OccurrenceStatus::Submitted,
-                permission_status: perm,
-                os_notification_id: None,
-                detail: Some("submitted to OS notification daemon".into()),
-            }),
-            Ok(Err(err_msg)) => Ok(NotificationReceipt {
-                status: OccurrenceStatus::Failed,
-                permission_status: perm,
-                os_notification_id: None,
-                detail: Some(err_msg),
-            }),
-            Err(join_err) => Ok(NotificationReceipt {
-                status: OccurrenceStatus::OutcomeUnknown,
-                permission_status: perm,
-                os_notification_id: None,
-                detail: Some(join_err.to_string()),
-            }),
-        }
+        let res =
+            tokio::task::spawn_blocking(move || submit(&title_owned, &body_owned, perm)).await;
+        Ok(receipt(
+            perm,
+            res.unwrap_or_else(|error| Submission::Unknown(error.to_string())),
+        ))
     }
+}
+
+enum Submission {
+    Accepted(Option<String>),
+    Failed(String),
+    Unknown(String),
+}
+
+fn receipt(perm: NotificationPermissionStatus, result: Submission) -> NotificationReceipt {
+    let (status, os_notification_id, detail) = match result {
+        Submission::Accepted(id) => (
+            OccurrenceStatus::Submitted,
+            id,
+            "submitted to OS notification daemon".to_owned(),
+        ),
+        Submission::Failed(reason) => (OccurrenceStatus::Failed, None, reason),
+        Submission::Unknown(reason) => (OccurrenceStatus::OutcomeUnknown, None, reason),
+    };
+    NotificationReceipt {
+        status,
+        permission_status: perm,
+        os_notification_id,
+        detail: Some(detail),
+    }
+}
+
+#[cfg(target_os = "macos")]
+use apple::submit;
+
+#[cfg(windows)]
+fn register_app_id() -> std::io::Result<()> {
+    use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+    let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
+        .create_subkey(format!(r"Software\Classes\AppUserModelId\{APP_ID}"))?;
+    key.set_value("DisplayName", &"DoTools")?;
+    key.set_value("ShowInSettings", &1u32)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn submit(title: &str, body: &str, _: NotificationPermissionStatus) -> Submission {
+    let mut toast = notify_rust::Notification::new();
+    #[cfg(windows)]
+    {
+        if let Err(error) = register_app_id() {
+            return Submission::Failed(format!(
+                "notification identity registration failed: {error}"
+            ));
+        }
+        toast.app_id(APP_ID);
+    }
+    match toast.appname("DoTools").summary(title).body(body).show() {
+        Ok(_) => Submission::Accepted(None),
+        Err(error) => Submission::Failed(error.to_string()),
+    }
+}
+
+#[test]
+fn submissions_require_native_acceptance_and_the_packaged_identity() {
+    assert!(
+        include_str!("../../../scripts/package-macos.sh")
+            .contains(&format!("<string>{APP_ID}</string>"))
+    );
+    let permission = NotificationPermissionStatus::Granted;
+    let failed = receipt(permission, Submission::Failed("rejected".into()));
+    assert_eq!(failed.status, OccurrenceStatus::Failed);
+    assert_eq!(failed.detail.as_deref(), Some("rejected"));
+    assert_eq!(
+        receipt(permission, Submission::Unknown("timeout".into())).status,
+        OccurrenceStatus::OutcomeUnknown
+    );
+    let accepted = receipt(permission, Submission::Accepted(Some("request".into())));
+    assert_eq!(accepted.status, OccurrenceStatus::Submitted);
+    assert_eq!(accepted.os_notification_id.as_deref(), Some("request"));
 }
