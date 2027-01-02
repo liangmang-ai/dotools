@@ -493,6 +493,20 @@ impl AppService {
         Ok(op)
     }
 
+    /// Applies only an explicitly reviewed native change. Locked records and
+    /// revisions superseded since the preview are rejected by the writer.
+    pub fn manage_shortcut_ui(
+        &self,
+        reviewed: &PluginRecord,
+        change: crate::ShortcutChange,
+    ) -> DomainResult<PluginRecord> {
+        let record = self.plugins.manage_shortcut_internal(reviewed, change)?;
+        if let Err(err) = self.refresh_index_from_storage() {
+            tracing::warn!("search index refresh after shortcut management failed: {err}");
+        }
+        Ok(record)
+    }
+
     pub fn set_plugin_locked_ui(
         &self,
         plugin_id: &str,

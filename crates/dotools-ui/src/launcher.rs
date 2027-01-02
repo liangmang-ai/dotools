@@ -24,6 +24,8 @@ use tokio::runtime::Handle as TokioHandle;
 mod click_tests;
 #[cfg(all(test, debug_assertions))]
 mod editor_tests;
+#[cfg(all(test, debug_assertions))]
+mod management_tests;
 
 const MAX_VISIBLE_SEARCH_ITEMS: usize = 9;
 const CLIPBOARD_PAGE_SIZE: usize = 30;
@@ -35,6 +37,7 @@ mod approval_tests;
 mod list_tests;
 
 mod approval_details;
+mod management;
 use approval_details::ApprovalDisplayItem;
 
 pub struct LauncherWindow {
@@ -49,6 +52,7 @@ pub struct LauncherWindow {
     tab_inputs: HashMap<LauncherView, String>,
     reminder_busy: bool,
     shortcut_busy: bool,
+    shortcuts: management::ShortcutManager,
     search_scroll: gpui::ScrollHandle,
     clipboard_scroll: gpui::ScrollHandle,
     trim_task: Option<gpui::Task<()>>,
@@ -137,6 +141,7 @@ impl LauncherWindow {
             tab_inputs: HashMap::new(),
             reminder_busy: false,
             shortcut_busy: false,
+            shortcuts: Default::default(),
             search_scroll: gpui::ScrollHandle::new(),
             clipboard_scroll: gpui::ScrollHandle::new(),
             trim_task: None,
@@ -221,6 +226,10 @@ impl LauncherWindow {
     fn on_query_updated(&mut self, query: &str, cx: &mut Context<Self>) {
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
         self.state.on_query_changed();
+        if self.state.view == LauncherView::Shortcuts && self.shortcuts.set_field(query) {
+            cx.notify();
+            return;
+        }
         if self.state.view != LauncherView::QuickShortcutForm {
             self.tab_inputs.insert(self.state.view, query.to_owned());
         }
@@ -685,7 +694,11 @@ impl LauncherWindow {
 
     fn restore_tab_input(&self, cx: &mut Context<Self>) {
         let form = &self.state.shortcut_form;
-        let value = if self.state.view == LauncherView::QuickShortcutForm {
+        let value = if self.state.view == LauncherView::Shortcuts
+            && let Some(text) = self.shortcuts.input_value()
+        {
+            text
+        } else if self.state.view == LauncherView::QuickShortcutForm {
             match form.active_field {
                 0 => form.name.clone(),
                 1 => form.keyword.clone(),
@@ -698,7 +711,7 @@ impl LauncherWindow {
                 .unwrap_or_default()
         };
         self.search_input.update(cx, |input, cx| {
-            input.buffer.set_text(value);
+            input.buffer.set_text(value.replace(['\r', '\n'], " "));
             cx.notify();
         });
     }
@@ -737,6 +750,7 @@ impl LauncherWindow {
             LauncherView::Reminders => self.refresh_reminders_async(cx),
             LauncherView::Mcp => self.refresh_mcp_state_async(cx),
             LauncherView::Diagnostics => self.refresh_diagnostics_async(cx),
+            LauncherView::Shortcuts => self.refresh_shortcuts(),
             LauncherView::QuickShortcutForm | LauncherView::Approvals => {}
         }
     }
@@ -1041,6 +1055,9 @@ impl LauncherWindow {
                 cx.notify();
                 return;
             }
+            if self.state.view == LauncherView::Shortcuts && self.exit_shortcut_detail(cx) {
+                return;
+            }
             if self.state.view != LauncherView::Search {
                 self.switch_view(LauncherView::Search, cx);
                 return;
@@ -1199,9 +1216,12 @@ impl LauncherWindow {
             ))
             .child(tab(
                 "tab-shortcut",
-                "+ 快捷指令".into(),
+                "快捷指令".into(),
                 LauncherView::QuickShortcutForm,
-                self.state.view == LauncherView::QuickShortcutForm,
+                matches!(
+                    self.state.view,
+                    LauncherView::QuickShortcutForm | LauncherView::Shortcuts
+                ),
             ))
             .child(tab(
                 "tab-diag",
@@ -1433,9 +1453,26 @@ impl LauncherWindow {
             .flex_1()
             .p(px(14.0))
             .gap(px(8.0))
-            .child(div().text_xs().text_color(rgb(0x93c5fd)).child(
-                "快速创建本地 HTTPS 快捷指令（选中字段后在顶部输入框键入，按回车或点击创建）",
-            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x93c5fd))
+                            .child("创建 HTTPS 快捷指令 · 点击字段后在顶部编辑"),
+                    )
+                    .child(management::button(
+                        "manage-shortcuts",
+                        "管理指令",
+                        cx,
+                        |this, cx| {
+                            this.switch_view(LauncherView::Shortcuts, cx);
+                        },
+                    )),
+            )
             .child(field_row(
                 "sc-name",
                 0,
@@ -2467,6 +2504,7 @@ impl Render for LauncherWindow {
                 LauncherView::QuickShortcutForm => {
                     self.render_quick_shortcut_body(cx).into_any_element()
                 }
+                LauncherView::Shortcuts => self.render_shortcuts(cx).into_any_element(),
                 LauncherView::Clipboard => self.render_clipboard_body(cx).into_any_element(),
                 LauncherView::Reminders => self.render_reminders_body(cx).into_any_element(),
                 LauncherView::Approvals => self.render_approvals_body(cx).into_any_element(),

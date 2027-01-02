@@ -7,6 +7,7 @@ pub use builtins::{eval_arithmetic, evaluate_instant_builtins};
 pub use dotools_platform::{
     McpClientInstallState, McpClientStatus, McpClientTarget, McpInstallOutcome,
 };
+pub use dotools_plugin::ShortcutChange;
 pub use reminders::{ReminderService, compute_next_fire_time};
 pub use service::{AppService, ClientGrantField, HOST_VERSION, McpWriteGuardStatus};
 
