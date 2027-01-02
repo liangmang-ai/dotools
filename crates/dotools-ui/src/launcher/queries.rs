@@ -120,6 +120,10 @@ impl LauncherWindow {
         typed: bool,
         cx: &mut Context<Self>,
     ) {
+        if !self.is_visible() {
+            self.queries.cancel();
+            return;
+        }
         let tab = self.state.view;
         let clipboard = tab == LauncherView::Clipboard;
         let is_home_query = !clipboard && query.is_empty();

@@ -1125,3 +1125,192 @@ fn reopen_resumes_a_reminder_editor_until_explicit_cancellation(cx: &mut TestApp
         assert_eq!(v.state.view, LauncherView::Search);
     });
 }
+
+#[gpui::test]
+fn hidden_query_never_stalls_pending_and_native_reactivation_restores_search(
+    cx: &mut TestAppContext,
+) {
+    let (launcher, cx) = setup(cx);
+    launcher.read_with(cx, |view, _| {
+        view.service
+            .index_discovered_apps(&[DiscoveredApp {
+                app_id: "safari".into(),
+                name: "Safari".into(),
+                localized_name: None,
+                path: "/Applications/Safari.app".into(),
+                icon: None,
+            }])
+            .unwrap();
+    });
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.deactivate_window();
+    assert!(!launcher.read_with(cx, |view, _| view.is_visible()));
+
+    // A query triggered while the launcher is logically hidden must never leave
+    // `queries.pending` stuck true (which previously froze the UI on "正在搜索…").
+    launcher.update(cx, |view, cx| {
+        view.request_results("Safari".into(), 0, true, cx);
+    });
+    launcher.read_with(cx, |view, _| {
+        assert!(!view.queries.pending);
+    });
+
+    // If the OS reactivates the window directly (without ShellEvent::Toggle),
+    // `observe_window_activation` must resync visibility so search works normally.
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    assert!(launcher.read_with(cx, |view, _| view.is_visible()));
+    cx.simulate_input("Safari");
+    settle_query(cx);
+    launcher.read_with(cx, |view, _| {
+        assert!(!view.queries.pending);
+        assert_eq!(view.state.items.len(), 1);
+        assert_eq!(view.state.items[0].title, "Safari");
+    });
+}
+
+#[gpui::test]
+fn immediate_hide_after_show_does_not_recenter_or_resurrect_visibility(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.deactivate_window();
+    assert!(!launcher.read_with(cx, |view, _| view.is_visible()));
+
+    cx.update(|window, app| {
+        launcher.update(app, |view, cx| {
+            crate::show_launcher_window(view, window, cx);
+            view.on_window_hidden(cx);
+            crate::hide_native_window(window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(!launcher.read_with(cx, |view, _| view.is_visible()));
+
+    // A rapid show -> hide -> show burst must end visible and clean.
+    cx.update(|window, app| {
+        launcher.update(app, |view, cx| {
+            crate::show_launcher_window(view, window, cx);
+            view.on_window_hidden(cx);
+            crate::hide_native_window(window, cx);
+            crate::show_launcher_window(view, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(launcher.read_with(cx, |view, _| view.is_visible()));
+}
+
+#[gpui::test]
+fn delayed_deactivation_after_reopen_does_not_cancel_fresh_show(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    launcher.read_with(cx, |view, _| {
+        view.service
+            .index_discovered_apps(&[DiscoveredApp {
+                app_id: "notes".into(),
+                name: "Notes".into(),
+                localized_name: None,
+                path: "/Applications/Notes.app".into(),
+                icon: None,
+            }])
+            .unwrap();
+    });
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.deactivate_window();
+    assert!(!launcher.read_with(cx, |view, _| view.is_visible()));
+
+    // Reopen and simulate a stale `false` deactivation callback from the previous
+    // hide's `orderOut` arriving before `finish_native_show` drains.
+    cx.update(|window, app| {
+        launcher.update(app, |view, cx| {
+            crate::show_launcher_window(view, window, cx);
+            view.reconcile_activation(false, window, cx);
+            assert!(view.is_visible());
+        });
+    });
+    cx.run_until_parked();
+    assert!(launcher.read_with(cx, |view, _| view.is_visible()));
+
+    // Even after `finish_native_show` settles, a stale `false` GPUI callback must
+    // yield to live native state when the OS window is currently key & visible.
+    cx.update(|window, app| {
+        launcher.update(app, |view, cx| {
+            view.test_native_active = Some(true);
+            view.reconcile_activation(false, window, cx);
+            view.test_native_active = None;
+            assert!(view.is_visible());
+        });
+    });
+    cx.simulate_input("Notes");
+    settle_query(cx);
+    launcher.read_with(cx, |view, _| {
+        assert!(view.is_visible());
+        assert_eq!(view.state.items.len(), 1);
+        assert_eq!(view.state.items[0].title, "Notes");
+    });
+}
+
+#[gpui::test]
+fn delayed_activation_after_completion_and_queued_space_switch_stay_hidden(
+    cx: &mut TestAppContext,
+) {
+    let (launcher, cx) = setup(cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.deactivate_window();
+    assert!(!launcher.read_with(cx, |view, _| view.is_visible()));
+
+    // Case 1: GPUI macOS queues `activate_callback(true)` from inside deferred
+    // `makeKeyAndOrderFront`, so it can arrive AFTER `finish_native_show` ran.
+    let seq = cx.update(|window, app| {
+        launcher.update(app, |view, cx| {
+            view.on_window_shown(window, cx);
+            let seq = view.begin_native_show();
+            view.on_window_hidden(cx);
+            crate::hide_native_window(window, cx);
+            view.finish_native_show(seq, window, cx);
+            // Delayed `true` arrives after `finish_native_show` but before the
+            // extra foreground drain clears `discard_stale_activation`.
+            view.reconcile_activation(true, window, cx);
+            assert!(!view.is_visible());
+            seq
+        })
+    });
+    let _ = seq;
+    cx.run_until_parked();
+    assert!(!launcher.read_with(cx, |view, _| view.is_visible()));
+
+    // Case 2: Even after suppression drains, a stale `true` callback is ignored
+    // when live native OS state reports the window is already ordered out.
+    cx.update(|window, app| {
+        launcher.update(app, |view, cx| {
+            view.test_native_active = Some(false);
+            view.reconcile_activation(true, window, cx);
+            view.test_native_active = None;
+            assert!(!view.is_visible());
+        });
+    });
+
+    // Case 3: A queued Space-switch / app-resign notification must block
+    // reactivation and MUST NOT be erased by a late `true` callback.
+    cx.update(|window, app| {
+        launcher.update(app, |view, cx| {
+            view.native_blur.trigger_for_test();
+            view.reconcile_activation(true, window, cx);
+            assert!(!view.is_visible());
+            assert!(view.native_blur.is_pending());
+        });
+    });
+    cx.run_until_parked();
+    launcher.read_with(cx, |view, _| {
+        assert!(!view.is_visible());
+        assert!(!view.native_blur.is_pending());
+    });
+
+    // Once the blur task has drained, a subsequent genuine native reactivation
+    // must recover visibility instead of remaining blocked by a latched flag.
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    assert!(launcher.read_with(cx, |view, _| view.is_visible()));
+}
