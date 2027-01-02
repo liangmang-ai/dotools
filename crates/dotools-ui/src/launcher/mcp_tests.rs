@@ -192,6 +192,9 @@ fn check_mcp_controls(cx: &mut TestAppContext) {
             ),
             binary_path: String::new(),
             state: McpClientInstallState::Configured,
+            directory_present: true,
+            client_found: true,
+            preflight: dotools_core::McpConfigPreflight::Ready,
             needs_identity_slot: false,
             snippet: String::new(),
         }];
@@ -318,6 +321,26 @@ fn check_mcp_controls(cx: &mut TestAppContext) {
             .any(|node| node["label"] == label && node["description"] == description)
     );
 
+    launcher.update(cx, |view, cx| {
+        let client = &mut view.mcp.clients[0];
+        client.state = McpClientInstallState::NotDetected;
+        client.client_found = false;
+        client.needs_identity_slot = false;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("mcp-install-0").is_none());
+    assert!(cx.debug_bounds("mcp-copy-0").is_some());
+    assert!(cx.debug_bounds("mcp-manual").is_some());
+    launcher.update(cx, |view, cx| {
+        let client = &mut view.mcp.clients[0];
+        client.client_found = true;
+        client.preflight = dotools_core::McpConfigPreflight::UnsafePath;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("mcp-install-0").is_none());
+    assert!(cx.debug_bounds("mcp-preflight-0").is_some());
     cx.simulate_event(ScrollEvent {
         position: viewport.center(),
         delta: ScrollDelta::Pixels(point(px(0.), px(-5000.))),

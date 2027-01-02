@@ -1287,3 +1287,56 @@ async fn silent_read_only_command_still_reports_timeout() {
     let ((), result) = tokio::join!(serve, ping);
     assert_eq!(result.unwrap_err().code, ErrorCode::Timeout);
 }
+
+#[test]
+fn guidance_schedule_errors_include_the_field_limits_and_safe_examples() {
+    let args = json!({"title":"private-value","schedule":{"kind":"weekdays","hour":26,"minute":0,"timezone":"UTC"}});
+    let error =
+        crate::tools::route("create_reminder", args.as_object().unwrap().clone()).unwrap_err();
+    assert!(
+        error.message.contains("schedule.hour") && error.message.contains("23"),
+        "{error:?}"
+    );
+    for (schedule, path, example) in [
+        (
+            ScheduleSpec::Absolute {
+                fire_at: chrono::Utc::now() - chrono::Duration::days(1),
+                timezone: "UTC".into(),
+            },
+            "schedule.fire_at",
+            "future",
+        ),
+        (
+            ScheduleSpec::Daily {
+                hour: 8,
+                minute: 0,
+                timezone: "private-value".into(),
+                follow_current_timezone: false,
+            },
+            "schedule.timezone",
+            "Asia/Shanghai",
+        ),
+    ] {
+        let error = schedule.validate(chrono::Utc::now()).unwrap_err();
+        assert!(
+            error.message.contains(path) && error.message.contains(example),
+            "{error:?}"
+        );
+        assert!(!json!(error).to_string().contains("private-value"));
+    }
+}
+
+#[test]
+fn guidance_uses_configured_identity_mode_not_the_self_reported_name() {
+    use rmcp::ServerHandler;
+    let root = Root::new();
+    let mut host = root.client();
+    let info = McpServer::new(host.clone())
+        .get_info()
+        .instructions
+        .unwrap();
+    assert!(info.contains("temporary identity") && info.contains("--identity-slot"));
+    host.use_identity_slot(&Uuid::new_v4().to_string()).unwrap();
+    let info = McpServer::new(host).get_info().instructions.unwrap();
+    assert!(info.contains("persistent identity") && !info.contains("temporary identity"));
+}

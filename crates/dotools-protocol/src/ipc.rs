@@ -505,6 +505,29 @@ pub struct TestPluginResult {
     pub warnings: Vec<String>,
 }
 
+/// Count-only information about a terminal workflow handover. No step IDs,
+/// prompts, arguments or other author-supplied text are included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoverProgress {
+    /// One-based position. None if no step was started (e.g. queue timeout).
+    pub step: Option<usize>,
+    pub remaining_steps: usize,
+    pub can_resume: bool,
+}
+
+impl HandoverProgress {
+    pub fn guidance(self) -> String {
+        let place = self.step.map_or_else(
+            || "before the first step".to_string(),
+            |step| format!("at step {step}"),
+        );
+        format!(
+            "Manual handover {place}. {} later steps did not run. This run cannot resume. Review the workflow in DoTools → Shortcuts → History and complete the task manually. Starting again repeats earlier steps.",
+            self.remaining_steps
+        )
+    }
+}
+
 /// Host task health, independent of whether the feature is enabled by policy.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackgroundTaskStatus {
@@ -848,6 +871,8 @@ pub enum IpcPayload {
         result: TestPluginResult,
     },
     RunResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handover: Option<HandoverProgress>,
         operation_id: String,
         outcome: ExecutionOutcome,
         message: String,

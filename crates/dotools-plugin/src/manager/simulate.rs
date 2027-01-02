@@ -139,6 +139,18 @@ impl PluginManager {
             Err(e) => issue(&mut result, e),
             Ok(report) => {
                 result.preflight.simulated = true;
+                if report.outcome == ExecutionOutcome::HandoverRequired {
+                    let n = report.steps.len();
+                    let total = m.workflow.as_ref().map_or(1, |flow| flow.steps.len());
+                    result.warnings.push(
+                        dotools_protocol::HandoverProgress {
+                            step: (n > 0).then_some(n),
+                            remaining_steps: total.saturating_sub(n),
+                            can_resume: false,
+                        }
+                        .guidance(),
+                    );
+                }
                 for (idx, (step, action)) in report.steps.into_iter().zip(actions(&m)).enumerate() {
                     let required_permissions = derive_action_permissions(action);
                     let mut warnings = Vec::new();

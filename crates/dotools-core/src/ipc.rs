@@ -717,8 +717,17 @@ pub(crate) fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) ->
             }
         }
         IpcPayload::RunResult {
-            message, outcome, ..
-        } => *message = format!("Workflow outcome: {outcome:?}"),
+            message,
+            outcome,
+            handover,
+            ..
+        } => {
+            // Always replace the private local message, including on a retry.
+            *message = handover.map_or_else(
+                || format!("Workflow outcome: {outcome:?}"),
+                |progress| progress.guidance(),
+            );
+        }
         IpcPayload::Logs { lines } => {
             for line in lines {
                 if let Some(end) = [" msg=", " error="]
@@ -1265,6 +1274,40 @@ mod tests {
             panic!()
         };
         drop(before);
+        // A fresh temporary proxy with the same label must not inherit data.
+        let mut separate = f.connect_as(25);
+        let greeting = JsonRpcRequest::hello(
+            "other",
+            HelloRequest {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                supported_versions: None,
+                client_name: "codex".into(),
+                credential: Some(dotools_protocol::SessionCredential([2; 32])),
+                client_version: "test".into(),
+                pid: 25,
+            },
+        );
+        let IpcResult::Hello(second) = exchange(&mut separate, greeting).await.unwrap() else {
+            panic!()
+        };
+        assert_ne!(second.assigned_client_id, owner.assigned_client_id);
+        let IpcResult::Payload(page) = exchange(
+            &mut separate,
+            JsonRpcRequest::command(
+                meta(),
+                IpcCommand::ListReminders {
+                    limit: None,
+                    offset: 0,
+                    include_inactive: false,
+                },
+            ),
+        )
+        .await
+        .unwrap() else {
+            panic!()
+        };
+        assert!(matches!(*page,IpcPayload::Reminders{ref reminders,..} if reminders.is_empty()));
+        drop(separate);
         let mut after = f.connect_as(24);
         let IpcResult::Hello(reconnected) =
             exchange(&mut after, hello("codex", 24, IPC_PROTOCOL_VERSION))
@@ -1905,6 +1948,58 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn guidance_handover_returns_only_public_progress_and_warns_about_unrun_steps() {
+        let f = Fixture::new();
+        let workflow = json!({
+            "schema_version":1,"api_version":1,"id":"handover-demo","name":"demo","version":"1","kind":"workflow","runtime":"declarative",
+            "triggers":[{"type":"keyword","keywords":["handover-demo"]}],
+            "workflow":{"steps":[
+                {"id":"first","action":{"type":"prompt_handover","message":"private message 1"}},
+                {"id":"second","action":{"type":"prompt_handover","message":"private message 2"}}
+            ]}
+        });
+        let test = f
+            .command(
+                "owner",
+                IpcCommand::TestPlugin {
+                    target: dotools_protocol::TestPluginTarget::CandidateJson {
+                        manifest_json: workflow.to_string(),
+                    },
+                    mock_input: None,
+                },
+            )
+            .await
+            .unwrap();
+        f.command(
+            "owner",
+            IpcCommand::CreatePlugin {
+                manifest_json: workflow.to_string(),
+                as_draft: false,
+            },
+        )
+        .await
+        .unwrap();
+        let result = f
+            .command(
+                "owner",
+                IpcCommand::RunPlugin {
+                    plugin_id: "handover-demo".into(),
+                    input: None,
+                },
+            )
+            .await
+            .unwrap();
+        let data = json!(result);
+        assert!(!data.to_string().contains("private message"));
+        assert_eq!(data["handover"]["step"], 1);
+        assert_eq!(data["handover"]["remaining_steps"], 1);
+        assert_eq!(data["handover"]["can_resume"], false);
+        assert!(data["message"].as_str().unwrap().contains("DoTools"));
+        assert!(json!(test).to_string().contains("cannot resume"));
+        assert!(!json!(test).to_string().contains("private message"));
     }
 
     #[tokio::test]

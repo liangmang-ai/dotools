@@ -147,11 +147,17 @@ impl Request<'_> {
         plugin_id: String,
         input: Option<String>,
     ) -> DomainResult<IpcPayload> {
-        let (operation_id, outcome, message) = self
+        let (operation_id, outcome, message, handover) = self
             .service
-            .run_plugin_by_id(self.client, &plugin_id, input.as_deref().unwrap_or(""))
+            .run_plugin(
+                self.client,
+                &plugin_id,
+                input.as_deref().unwrap_or(""),
+                None,
+            )
             .await?;
         Ok(IpcPayload::RunResult {
+            handover,
             operation_id,
             outcome,
             message,
