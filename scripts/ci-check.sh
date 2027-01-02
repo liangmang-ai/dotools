@@ -116,10 +116,24 @@ for crate in "tokio" "rquickjs" "rquickjs-sys" "nucleo-matcher" "gpui" "taffy" "
         exit 1
     }
 done
-for marker in "Fabrice Bellard" "Tokio Contributors" "Mozilla Public License" "quickjs/LICENSE" "2018 Visly Inc." "2026 Taffy Authors" "2021 Nugine"; do
+for marker in "Fabrice Bellard" "Tokio Contributors" "Mozilla Public License" "quickjs/LICENSE" "2018 Visly Inc." "2026 Taffy Authors" "2021 Nugine" "Copyright 2026 Mads Marquart"; do
     grep -q "$marker" "$notices_tmp" || {
         echo "Missing required notice text marker '${marker}' in generated THIRD_PARTY_NOTICES.txt" >&2
         exit 1
     }
 done
-echo "Third-party notice generation OK (strict 3-target 100% coverage)"
+"$python" - <<'PY'
+import importlib.util
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("gen", "scripts/generate-third-party-notices.py")
+gen = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gen)
+
+overview = Path("scripts/third_party_licenses/objc2-d7d2fa23ce-LICENSE.md.txt").read_text(encoding="utf-8")
+full_mit = Path("scripts/third_party_licenses/objc2-ee9a7ada21-LICENSE-MIT.txt").read_text(encoding="utf-8")
+assert not gen.has_substantive_license_terms(overview), "overview-only LICENSE.md must be rejected"
+assert gen.has_substantive_license_terms(full_mit), "full MIT license text must be accepted"
+print("Overview-only license rejection regression check OK")
+PY
+echo "Third-party notice generation OK (strict host 100% substantive coverage)"

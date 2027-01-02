@@ -114,6 +114,32 @@ def target_normal_deps(manifest_path: str, targets: list[str]) -> set[tuple[str,
     return needed
 
 
+def has_substantive_license_terms(text: str) -> bool:
+    """Reject overview-only or link-only files (e.g. a Markdown index pointing to URLs)."""
+    lower = " ".join(text.lower().split())
+    if "permission is hereby granted" in lower:
+        return True
+    if "permission to use, copy, modify" in lower:
+        return True
+    if "redistribution and use in source and binary forms" in lower:
+        return True
+    if "terms and conditions for use, reproduction, and distribution" in lower:
+        return True
+    if "mozilla public license" in lower and "covered software" in lower:
+        return True
+    if "boost software license" in lower and "free of charge" in lower:
+        return True
+    if "provided 'as-is'" in lower or 'provided "as-is"' in lower or "provided “as-is”" in lower:
+        return True
+    if "this is free and unencumbered software released into the public domain" in lower:
+        return True
+    if "cc0 1.0 universal" in lower and "statement of purpose" in lower:
+        return True
+    if "creative commons" in lower and "public domain dedication" in lower:
+        return True
+    return False
+
+
 def detect_host_target() -> str:
     proc = subprocess.run(["rustc", "-vV"], capture_output=True, encoding="utf-8", check=True)
     for line in proc.stdout.splitlines():
@@ -205,6 +231,7 @@ def main() -> int:
                     notice_files.append((f"supplemental:{entry['label']}", candidate))
 
         refs: list[tuple[str, str]] = []
+        substantive = False
         for rel_name, nf in notice_files:
             try:
                 content = nf.read_text(encoding="utf-8", errors="replace").strip()
@@ -212,6 +239,8 @@ def main() -> int:
                 continue
             if not content:
                 continue
+            if has_substantive_license_terms(content):
+                substantive = True
             digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
             if digest not in text_pool:
                 ref_id = f"NOTICE-{len(text_pool) + 1:03d}"
@@ -224,6 +253,8 @@ def main() -> int:
         repo = pkg.get("repository") or pkg.get("homepage") or ""
         authors = ", ".join(pkg.get("authors") or [])
         if refs:
+            if not substantive and (name, version) in strict_deps:
+                strict_missing.append(f"{name}@{version} ({lic}) [overview-only, no full license terms]")
             ref_summary = ", ".join(f"{rname}=[{rid}]" for rname, rid in refs)
         else:
             metadata_only_count += 1
