@@ -14,6 +14,7 @@ pub enum ErrorCode {
     RevisionConflict,
     IdempotencyConflict,
     PermissionDenied,
+    CredentialUnavailable,
     ApprovalRequired,
     DraftExpired,
     DraftRevoked,
@@ -63,6 +64,7 @@ jsonrpc_codes! {
     RevisionConflict => -32010,
     IdempotencyConflict => -32011,
     PermissionDenied => -32020,
+    CredentialUnavailable => -32028,
     ApprovalRequired => -32021,
     DraftExpired => -32022,
     DraftRevoked => -32023,
@@ -220,6 +222,9 @@ impl DomainError {
             }
             ValidationFailed | DuplicateKey | InvalidUtf8 | DepthExceeded | PayloadTooLarge => {
                 "Check issues against get_plugin_schema, fix the indicated fields or paths and run test_plugin."
+            }
+            CredentialUnavailable => {
+                "Unlock macOS Keychain or Windows Credential Manager. Verify DoTools before allowing access, then restart the AI client. No host action ran."
             }
             PermissionDenied | PluginLocked | BuiltinProtected | ApprovalRequired => {
                 "Check read-only mode, client permissions and the plugin lock in Settings."

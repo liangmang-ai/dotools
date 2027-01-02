@@ -12,7 +12,7 @@ pub mod service;
 pub use builtins::{eval_arithmetic, evaluate_instant_builtins};
 pub use dotools_platform::{
     McpClientInstallState, McpClientStatus, McpClientTarget, McpInstallOutcome,
-    mcp_setup::MCP_MOVE_TO_APPLICATIONS,
+    mcp_setup::{MCP_MOVE_TO_APPLICATIONS, identity::check as check_mcp_identity_ui},
 };
 pub use dotools_plugin::ShortcutChange;
 pub use dotools_storage::{ClipboardPreview, McpClientAccess};
