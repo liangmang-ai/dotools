@@ -156,6 +156,7 @@ pub struct Storage {
     paths: DataPaths,
     conn: Arc<Mutex<Connection>>,
     skipped_records: Arc<std::sync::atomic::AtomicBool>,
+    skipped_reminders: Arc<std::sync::atomic::AtomicBool>,
     clipboard_quota_epoch: Arc<AtomicU64>,
 }
 
@@ -213,6 +214,7 @@ impl Storage {
             paths,
             conn: Arc::new(Mutex::new(conn)),
             skipped_records: Arc::default(),
+            skipped_reminders: Arc::default(),
             clipboard_quota_epoch: Arc::default(),
         })
     }
@@ -224,8 +226,12 @@ impl Storage {
 
     /// Whether any display query skipped corrupt rows since opening this database.
     pub fn skipped_records(&self) -> bool {
-        self.skipped_records
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.skipped_records.load(Ordering::Relaxed) || self.skipped_reminders()
+    }
+
+    /// Whether any reminder reads isolated malformed data since opening this database.
+    pub fn skipped_reminders(&self) -> bool {
+        self.skipped_reminders.load(Ordering::Relaxed)
     }
 
     /// Locally discard an unreadable, unprotected row, retaining the ID and revisions.
@@ -420,7 +426,7 @@ impl Storage {
     /// Lists enabled definitions, optionally including inactive reminders.
     pub fn list_reminders(&self, include_inactive: bool) -> DomainResult<Vec<ReminderDefinition>> {
         let conn = self.lock_conn()?;
-        reminders::list_reminders(&conn, include_inactive)
+        reminders::list_reminders_checked(&conn, include_inactive, &self.skipped_reminders)
     }
 
     /// Lists delivery attempts in scheduled order for one reminder or all reminders.
@@ -429,7 +435,7 @@ impl Storage {
         reminder_id: Option<&str>,
     ) -> DomainResult<Vec<ReminderOccurrence>> {
         let conn = self.lock_conn()?;
-        reminders::list_occurrences(&conn, reminder_id)
+        reminders::list_occurrences_checked(&conn, reminder_id, &self.skipped_reminders)
     }
 
     /// Reports remaining overdue work and the first future delivery for enabled revisions.
@@ -438,7 +444,7 @@ impl Storage {
         after: DateTime<Utc>,
     ) -> DomainResult<(bool, Option<DateTime<Utc>>)> {
         let conn = self.lock_conn()?;
-        reminders::reminder_deadline(&conn, after)
+        reminders::reminder_deadline(&conn, after, &self.skipped_reminders)
     }
 
     /// Reads due attempts for active revisions without claiming them.
@@ -448,7 +454,7 @@ impl Storage {
         now: DateTime<Utc>,
     ) -> DomainResult<Vec<ReminderOccurrence>> {
         let conn = self.lock_conn()?;
-        reminders::list_due_occurrences(&conn, now)
+        reminders::list_due_occurrences_checked(&conn, now, &self.skipped_reminders)
     }
 
     /// Cancels the matching revision and pending deliveries as the local user.
@@ -1353,6 +1359,8 @@ mod tests {
         drop(store);
         let store = Storage::open(&db_dir).unwrap();
         let defs = store.list_reminders(true).unwrap();
+        assert!(store.skipped_records());
+        assert_eq!(store.list_due_occurrences(now).unwrap().len(), 1);
         assert!(defs.iter().any(|r| r.id == "valid"));
         assert!(
             defs.iter()
@@ -1370,6 +1378,7 @@ mod tests {
         let (def, _) = store.claim_next_due_occurrence(now).unwrap().unwrap();
         assert_eq!(def.id, "valid");
         assert!(store.claim_next_due_occurrence(now).unwrap().is_none());
+        assert_eq!(store.reminder_deadline(now).unwrap(), (false, None));
     }
 
     #[test]

@@ -7,6 +7,7 @@ use dotools_protocol::{
     ReminderDefinitionStatus, ReminderOccurrence, ScheduleSpec,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Preserve invalid legacy data for inspection without repeatedly claiming it.
 pub(crate) fn quarantine_invalid_times(conn: &mut Connection) -> DomainResult<()> {
@@ -42,6 +43,14 @@ pub(crate) fn quarantine_invalid_times(conn: &mut Connection) -> DomainResult<()
 // Isolate malformed field values, but never mask SQL, I/O or transaction failures.
 fn readable<T>(row: rusqlite::Result<T>) -> DomainResult<Option<T>> {
     crate::storage_error::readable(row, "reminders")
+}
+
+fn tracked<T>(row: rusqlite::Result<T>, skipped: &AtomicBool) -> DomainResult<Option<T>> {
+    let record = readable(row)?;
+    if record.is_none() {
+        skipped.store(true, Ordering::Relaxed);
+    }
+    Ok(record)
 }
 
 /// Atomically checks idempotency, inserts reminder + initial occurrence, and records the idempotency cache.
@@ -248,6 +257,14 @@ pub fn list_reminders(
     conn: &Connection,
     include_inactive: bool,
 ) -> DomainResult<Vec<ReminderDefinition>> {
+    list_reminders_checked(conn, include_inactive, &AtomicBool::new(false))
+}
+
+pub(crate) fn list_reminders_checked(
+    conn: &Connection,
+    include_inactive: bool,
+    skipped: &AtomicBool,
+) -> DomainResult<Vec<ReminderDefinition>> {
     let mut stmt = conn
         .prepare(
             "SELECT id, title, body, schedule_json, status, missed_policy,
@@ -258,7 +275,9 @@ pub fn list_reminders(
     let rows = stmt.query_map([], row_to_reminder).map_err(storage_err)?;
     let mut out = Vec::new();
     for r in rows {
-        let Some(def) = readable(r)? else { continue };
+        let Some(def) = tracked(r, skipped)? else {
+            continue;
+        };
         if !include_inactive && def.status != ReminderDefinitionStatus::Enabled {
             continue;
         }
@@ -271,6 +290,14 @@ pub fn list_reminders(
 pub fn list_occurrences(
     conn: &Connection,
     reminder_id: Option<&str>,
+) -> DomainResult<Vec<ReminderOccurrence>> {
+    list_occurrences_checked(conn, reminder_id, &AtomicBool::new(false))
+}
+
+pub(crate) fn list_occurrences_checked(
+    conn: &Connection,
+    reminder_id: Option<&str>,
+    skipped: &AtomicBool,
 ) -> DomainResult<Vec<ReminderOccurrence>> {
     let mut out = Vec::new();
     if let Some(rid) = reminder_id {
@@ -285,7 +312,7 @@ pub fn list_occurrences(
             .query_map(params![rid], row_to_occurrence)
             .map_err(storage_err)?
         {
-            out.extend(readable(r)?);
+            out.extend(tracked(r, skipped)?);
         }
     } else {
         let mut stmt = conn
@@ -296,7 +323,7 @@ pub fn list_occurrences(
             )
             .map_err(storage_err)?;
         for r in stmt.query_map([], row_to_occurrence).map_err(storage_err)? {
-            out.extend(readable(r)?);
+            out.extend(tracked(r, skipped)?);
         }
     }
     Ok(out)
@@ -814,27 +841,29 @@ pub(crate) fn finalize_occurrence_and_schedule_next(
 pub(crate) fn reminder_deadline(
     conn: &Connection,
     after: DateTime<Utc>,
+    skipped: &AtomicBool,
 ) -> DomainResult<(bool, Option<DateTime<Utc>>)> {
     // Use the indexed millisecond column for ordering, then the original
     // timestamp to avoid a tight retry in the final fraction of a millisecond.
     let mut stmt = conn
         .prepare(
-            r#"SELECT o.scheduled_for
+            r#"SELECT o.occurrence_id, o.reminder_id, o.definition_revision, o.scheduled_for,
+                    o.status, o.permission_status, o.os_notification_id, o.error_message, o.updated_at, o.daily_retry,
+                    r.id, r.title, r.body, r.schedule_json, r.status, r.missed_policy,
+                    r.on_click_action_json, r.revision, r.created_by_client, r.created_at, r.updated_at
         FROM reminder_occurrences o JOIN reminders r
           ON r.id = o.reminder_id AND r.revision = o.definition_revision
         WHERE r.status = '"enabled"' AND o.status IN ('"pending_schedule"', '"scheduled"')
           AND o.scheduled_for_ms IS NOT NULL ORDER BY o.scheduled_for_ms ASC"#,
         )
         .map_err(storage_err)?;
-    let times = stmt
-        .query_map([], |r| {
-            let time: String = r.get(0)?;
-            parse_ts_strict(&time).map_err(|e| decode_sql_err(0, e))
-        })
-        .map_err(storage_err)?;
+    let times = stmt.query_map([], scheduled_row).map_err(storage_err)?;
     let mut overdue = false;
     for row in times {
-        let Some(time) = readable(row)? else { continue };
+        let Some(occ) = tracked(row, skipped)? else {
+            continue;
+        };
+        let time = occ.scheduled_for;
         if time > after {
             return Ok((overdue, Some(time)));
         }
@@ -848,13 +877,23 @@ pub fn list_due_occurrences(
     conn: &Connection,
     now: DateTime<Utc>,
 ) -> DomainResult<Vec<ReminderOccurrence>> {
+    list_due_occurrences_checked(conn, now, &AtomicBool::new(false))
+}
+
+pub(crate) fn list_due_occurrences_checked(
+    conn: &Connection,
+    now: DateTime<Utc>,
+    skipped: &AtomicBool,
+) -> DomainResult<Vec<ReminderOccurrence>> {
     let enabled_s = serde_json::to_string(&ReminderDefinitionStatus::Enabled).map_err(ser_err)?;
     let scheduled_s = serde_json::to_string(&OccurrenceStatus::Scheduled).map_err(ser_err)?;
     let pending_s = serde_json::to_string(&OccurrenceStatus::PendingSchedule).map_err(ser_err)?;
     let mut stmt = conn
         .prepare(
             "SELECT o.occurrence_id, o.reminder_id, o.definition_revision, o.scheduled_for,
-                    o.status, o.permission_status, o.os_notification_id, o.error_message, o.updated_at, o.daily_retry
+                    o.status, o.permission_status, o.os_notification_id, o.error_message, o.updated_at, o.daily_retry,
+                    r.id, r.title, r.body, r.schedule_json, r.status, r.missed_policy,
+                    r.on_click_action_json, r.revision, r.created_by_client, r.created_at, r.updated_at
              FROM reminder_occurrences o
              INNER JOIN reminders r ON r.id = o.reminder_id
              WHERE r.status = ?1
@@ -867,12 +906,12 @@ pub fn list_due_occurrences(
     let rows = stmt
         .query_map(
             params![enabled_s, scheduled_s, pending_s, now.timestamp_millis()],
-            row_to_occurrence,
+            scheduled_row,
         )
         .map_err(storage_err)?;
     let mut out = Vec::new();
     for row in rows {
-        if let Some(occ) = readable(row)?
+        if let Some(occ) = tracked(row, skipped)?
             && occ.scheduled_for <= now
         {
             out.push(occ);
@@ -882,27 +921,39 @@ pub fn list_due_occurrences(
 }
 
 fn row_to_reminder(r: &rusqlite::Row<'_>) -> rusqlite::Result<ReminderDefinition> {
-    let sched_s: String = r.get(3)?;
-    let status_s: String = r.get(4)?;
-    let missed_s: String = r.get(5)?;
-    let click_s: Option<String> = r.get(6)?;
-    let created_s: String = r.get(9)?;
-    let updated_s: String = r.get(10)?;
+    reminder_at(r, 0)
+}
+
+// The deadline and claim queries must agree on which rows are usable. Decode
+// both sides of the join before deciding to wake or request notification access.
+fn scheduled_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReminderOccurrence> {
+    let occ = row_to_occurrence(row)?;
+    reminder_at(row, 10)?;
+    Ok(occ)
+}
+
+fn reminder_at(r: &rusqlite::Row<'_>, base: usize) -> rusqlite::Result<ReminderDefinition> {
+    let sched_s: String = r.get(base + 3)?;
+    let status_s: String = r.get(base + 4)?;
+    let missed_s: String = r.get(base + 5)?;
+    let click_s: Option<String> = r.get(base + 6)?;
+    let created_s: String = r.get(base + 9)?;
+    let updated_s: String = r.get(base + 10)?;
     Ok(ReminderDefinition {
-        id: r.get(0)?,
-        title: r.get(1)?,
-        body: r.get(2)?,
-        schedule: serde_json::from_str(&sched_s).map_err(|e| decode_sql_err(3, e))?,
-        status: serde_json::from_str(&status_s).map_err(|e| decode_sql_err(4, e))?,
-        missed_policy: serde_json::from_str(&missed_s).map_err(|e| decode_sql_err(5, e))?,
+        id: r.get(base)?,
+        title: r.get(base + 1)?,
+        body: r.get(base + 2)?,
+        schedule: serde_json::from_str(&sched_s).map_err(|e| decode_sql_err(base + 3, e))?,
+        status: serde_json::from_str(&status_s).map_err(|e| decode_sql_err(base + 4, e))?,
+        missed_policy: serde_json::from_str(&missed_s).map_err(|e| decode_sql_err(base + 5, e))?,
         on_click_action: click_s
             .map(|s| serde_json::from_str(&s))
             .transpose()
-            .map_err(|e| decode_sql_err(6, e))?,
-        revision: r.get::<_, i64>(7)? as u64,
-        created_by_client: r.get(8)?,
-        created_at: parse_ts_strict(&created_s).map_err(|e| decode_sql_err(9, e))?,
-        updated_at: parse_ts_strict(&updated_s).map_err(|e| decode_sql_err(10, e))?,
+            .map_err(|e| decode_sql_err(base + 6, e))?,
+        revision: r.get::<_, i64>(base + 7)? as u64,
+        created_by_client: r.get(base + 8)?,
+        created_at: parse_ts_strict(&created_s).map_err(|e| decode_sql_err(base + 9, e))?,
+        updated_at: parse_ts_strict(&updated_s).map_err(|e| decode_sql_err(base + 10, e))?,
     })
 }
 
