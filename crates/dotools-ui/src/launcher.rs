@@ -97,7 +97,6 @@ pub struct LauncherWindow {
     pending_icon_paths: HashMap<String, u64>,
     pin_busy_ids: HashSet<dotools_protocol::ItemId>,
     theme_pref_writing: bool,
-    #[allow(dead_code)]
     last_applied_height: f32,
     #[cfg(test)]
     test_icon_loader: Option<icons::TestIconLoader>,
@@ -621,8 +620,11 @@ impl LauncherWindow {
         {
             cx.stop_propagation();
             let idx = (digit as u8 - b'0') as usize;
-            if self.state.quick_select(idx).is_some() {
-                self.activate_visible_selection(cx);
+            if let Some(item) = self.state.quick_select(idx).cloned() {
+                // The digit explicitly identifies the target even if an open
+                // drawer or action panel has reduced the available viewport.
+                self.reveal_selected_item(cx);
+                self.activate_item(item, cx);
             }
             return;
         }
@@ -652,13 +654,10 @@ impl Render for LauncherWindow {
         }
         self.update_search_feedback(cx);
         window.focus(&self.focus_handle(cx), cx);
-        #[cfg(not(test))]
-        {
-            let desired = self.desired_window_height(self.is_home_grid_active(cx));
-            if (desired - self.last_applied_height).abs() >= 1.0 {
-                self.last_applied_height = desired;
-                window.resize(gpui::size(px(720.0), px(desired)));
-            }
+        let desired = self.desired_window_height(self.is_home_grid_active(cx));
+        if (desired - self.last_applied_height).abs() >= 1.0 {
+            self.last_applied_height = desired;
+            window.resize(gpui::size(px(720.0), px(desired)));
         }
 
         let show_nav_drawer = self.nav_menu_open || self.state.view != LauncherView::Search;

@@ -12,6 +12,11 @@ use gpui::{
 use std::sync::Arc;
 use std::time::Instant;
 
+// Keep rendering and adaptive sizing in lockstep, including rows with subtitles.
+const RESULT_HEIGHT: f32 = 40.0;
+const RESULT_GAP: f32 = 2.0;
+const RESULT_PADDING: f32 = 6.0;
+
 impl LauncherWindow {
     /// Returns true when the launcher is displaying the empty-state home grid.
     /// Uses `committed_text()` so uncommitted IME preedit never splits Home cards from `state.items`.
@@ -267,6 +272,11 @@ impl LauncherWindow {
         if self.state.view != LauncherView::Search || self.pending_removal.is_some() {
             return 480.0;
         }
+        // The previous query is cleared immediately to prevent stale actions.
+        // Retain its geometry until the matching results or error arrive.
+        if self.queries.pending {
+            return self.last_applied_height;
+        }
         let chrome: f32 = 58.0
             + if self.nav_menu_open { 40.0 } else { 0.0 }
             + if self.new_shortcut.is_some() {
@@ -309,7 +319,7 @@ impl LauncherWindow {
             let body = if rows == 0 {
                 68.0
             } else {
-                16.0 + rows as f32 * 48.0
+                2.0 * RESULT_PADDING + rows as f32 * RESULT_HEIGHT + (rows - 1) as f32 * RESULT_GAP
             };
             (chrome + body).clamp(160.0, 480.0)
         }
@@ -713,8 +723,8 @@ impl LauncherWindow {
                 .min_h_0()
                 .overflow_y_scroll()
                 .px(px(10.0))
-                .py(px(8.0))
-                .gap(px(4.0));
+                .py(px(RESULT_PADDING))
+                .gap(px(RESULT_GAP));
 
             if self.state.items.is_empty() {
                 scroll = scroll.child(
@@ -753,6 +763,7 @@ impl LauncherWindow {
                             div()
                                 .truncate()
                                 .text_sm()
+                                .line_height(px(18.0))
                                 .text_color(rgb(if item.stale {
                                     self.theme.secondary
                                 } else {
@@ -765,6 +776,7 @@ impl LauncherWindow {
                             div()
                                 .truncate()
                                 .text_xs()
+                                .line_height(px(16.0))
                                 .text_color(rgb(self.theme.secondary))
                                 .child(subtitle.clone()),
                         );
@@ -809,7 +821,7 @@ impl LauncherWindow {
                             .justify_between()
                             .gap(px(10.0))
                             .px(px(10.0))
-                            .py(px(7.0))
+                            .h(px(RESULT_HEIGHT))
                             .rounded(px(8.0))
                             .cursor_pointer()
                             .bg(rgb(if selected {

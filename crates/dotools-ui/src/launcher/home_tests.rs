@@ -1070,3 +1070,79 @@ async fn actions_panel_press_across_index_refresh_never_mutates_replacement_item
         2
     );
 }
+
+// GPUI TestWindow::resize updates the native bounds without firing the
+// platform resize callback. Feed those exact bounds back to the layout.
+fn apply_requested_size(cx: &mut VisualTestContext) -> gpui::Size<gpui::Pixels> {
+    let requested = cx.update(|window, _| window.bounds().size);
+    cx.simulate_resize(requested);
+    cx.run_until_parked();
+    requested
+}
+
+#[gpui::test]
+fn typing_retains_height_until_results_settle_and_fits_the_last_row(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    seed_recent_apps(&launcher, cx, 9);
+    let mut settled = apply_requested_size(cx);
+    assert!(settled.height < px(480.));
+    for part in ["A", "p", "p", "0", "2"] {
+        cx.simulate_input(part);
+        assert_eq!(apply_requested_size(cx), settled, "pending {part}");
+        settle_query(cx);
+        settled = apply_requested_size(cx);
+        let first = cx.debug_bounds("search-row-0").unwrap();
+        let last = cx
+            .debug_bounds(if part == "2" {
+                "search-row-0"
+            } else {
+                "search-row-8"
+            })
+            .unwrap();
+        let scroll = cx.debug_bounds("search-scroll").unwrap();
+        assert!(
+            first.is_contained_within(&scroll),
+            "{first:?} vs {scroll:?}"
+        );
+        assert!(last.is_contained_within(&scroll), "{last:?} vs {scroll:?}");
+        assert!(scroll.bottom() <= settled.height);
+    }
+    assert!(settled.height < px(200.));
+}
+
+#[gpui::test]
+fn adaptive_search_fits_two_subtitled_results_below_the_height_cap(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    seed_recent_apps(&launcher, cx, 2);
+    cx.simulate_input("App0");
+    settle_query(cx);
+    let size = apply_requested_size(cx);
+    assert!(size.height < px(200.));
+    let scroll = cx.debug_bounds("search-scroll").unwrap();
+    let last = cx.debug_bounds("search-row-1").unwrap();
+    assert!(last.is_contained_within(&scroll), "{last:?} vs {scroll:?}");
+    assert!(scroll.bottom() <= size.height);
+}
+
+#[gpui::test]
+fn quick_launch_last_of_nine_subtitled_results_on_first_keypress(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    seed_recent_apps(&launcher, cx, 9);
+    cx.simulate_input("App");
+    settle_query(cx);
+    apply_requested_size(cx);
+    let last = launcher.read_with(cx, |view, _| {
+        let item = &view.state.items[8];
+        assert!(!super::search::search_subtitle(item).is_empty());
+        item.title.clone()
+    });
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-9"
+    } else {
+        "ctrl-9"
+    });
+    wait_for(&launcher, cx, |view| !view.is_visible());
+    launcher.read_with(cx, |view, _| {
+        assert!(view.state.status_message.as_ref().unwrap().contains(&last));
+    });
+}

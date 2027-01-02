@@ -45,7 +45,15 @@ fn keyboard_selection_and_actions_stay_visible_without_footer(cx: &mut TestAppCo
     cx.simulate_keystrokes("escape down");
     let first = cx.debug_bounds("search-row-0").unwrap();
     assert!(first.top() >= cx.debug_bounds("search-scroll").unwrap().top());
+    // All nine results fit the normal search window. Restrict its viewport
+    // before testing the reveal-first guard for manual scrolling.
+    cx.simulate_resize(gpui::size(px(720.), px(260.)));
+    cx.run_until_parked();
     scroll_to_end(cx, "search-scroll");
+    assert!(
+        cx.debug_bounds("search-row-0").unwrap().top()
+            < cx.debug_bounds("search-scroll").unwrap().top()
+    );
     cx.simulate_keystrokes("enter");
     assert!(view.read_with(cx, |view, _| view.is_visible()));
     assert!(
