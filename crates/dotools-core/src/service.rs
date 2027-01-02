@@ -29,6 +29,7 @@ mod dispatch;
 mod indexing;
 mod launcher;
 mod notifications;
+mod workers;
 
 /// Host build version reported during IPC negotiation and in diagnostics.
 pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -127,6 +128,8 @@ pub struct AppService {
     clipboard_capture: Mutex<clipboard::Capture>,
     pub(crate) ipc_online: AtomicBool,
     index_degraded: AtomicBool,
+    reminder_worker: workers::Health,
+    clipboard_worker: workers::Health,
     mcp_read_only: AtomicBool,
     launcher_requests: watch::Sender<()>,
     index_changes: watch::Sender<u64>,
@@ -239,6 +242,8 @@ impl AppService {
             clipboard_capture: Mutex::new(capture),
             ipc_online: AtomicBool::new(false),
             index_degraded: AtomicBool::new(false),
+            reminder_worker: workers::Health::default(),
+            clipboard_worker: workers::Health::default(),
             mcp_read_only: AtomicBool::new(persisted_read_only),
             launcher_requests: watch::channel(()).0,
             index_changes: watch::channel(0).0,
@@ -974,6 +979,8 @@ impl AppService {
         let hotkey_registered = self.hotkey_registered.read().map(|b| *b).unwrap_or(false);
 
         Ok(DiagnosticReport {
+            reminder_worker: self.reminder_worker.status(),
+            clipboard_worker: self.clipboard_worker.status(),
             storage_degraded: self.storage.skipped_records()
                 || self.index_degraded.load(Ordering::Relaxed)
                 || plugin_query_failed,

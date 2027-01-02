@@ -42,20 +42,24 @@ impl ReminderService {
     /// Attaches a notification backend and recovers interrupted reminders.
     /// Recovery performs synchronous storage operations.
     pub fn new(storage: Storage, notifier: Arc<dyn NotificationBackend>) -> Self {
-        if let Err(error) = storage.recover_schedules(|def, anchor| {
-            daily_successor(def, anchor, NotificationPermissionStatus::NotDetermined)
-        }) {
-            tracing::warn!("reminder recovery failed: {error}");
-        }
         let service = Self {
             storage,
             notifier,
             last_zone: Mutex::new(None),
         };
+        service.recover_schedules();
         if let Err(error) = service.retime_daily_schedules(Utc::now(), None) {
             tracing::warn!("initial daily schedule reconciliation failed: {error}");
         }
         service
+    }
+
+    pub(crate) fn recover_schedules(&self) {
+        if let Err(error) = self.storage.recover_schedules(|def, anchor| {
+            daily_successor(def, anchor, NotificationPermissionStatus::NotDetermined)
+        }) {
+            tracing::warn!("reminder recovery failed: {error}");
+        }
     }
 
     /// Reads the operating system's current notification permission.

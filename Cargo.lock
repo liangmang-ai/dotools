@@ -1506,7 +1506,6 @@ dependencies = [
 name = "dotools"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "clap",
  "dirs 6.0.0",
  "dotools-cli",

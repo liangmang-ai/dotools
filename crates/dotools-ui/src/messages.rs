@@ -31,6 +31,10 @@ macro_rules! messages {
 labels! {
     startup_title => "DoTools 启动失败", "DoTools could not start";
     headless_host => "请先退出无界面宿主，再打开桌面版。", "Quit the headless host before opening the desktop app.";
+    running => "运行中", "Running";
+    worker_inactive => "未运行", "Inactive";
+    scheduler => "提醒调度", "Reminder scheduler";
+    monitor => "剪贴板监控任务", "Clipboard monitor";
     edit_paused => "提醒已暂停 · 请填写新的触发时间，保存后将重新启用", "Paused · Enter a new time and save to resume.";
     check_delivery => "结果未知，请确认是否已收到提醒", "Delivery unknown. Check whether the reminder arrived.";
     search => "搜索", "Search";
@@ -410,6 +414,8 @@ messages! {
     lock_error(path, error) => "无法锁定数据目录 {path}，请检查访问权限。{error}", "Cannot lock {path}. Check folder permissions. {error}";
     profile_setup_error(path, error) => "无法初始化 DoTools 数据目录 {path}。{error}", "Cannot initialize the DoTools data folder {path}. {error}";
     ipc_error(error) => "无法启动本地 IPC 服务。{error}", "Cannot start the local IPC service. {error}";
+    resumed_task(count) => "已恢复运行 · 中断 {count} 次", "Running again · Interruptions {count}";
+    retrying_task(count) => "正在重试 · 中断 {count} 次", "Retrying · Interruptions {count}";
     invalid_schedule(cycle) => "{cycle} · 已暂停，原定时间无效。请编辑时间以恢复，或删除提醒。", "{cycle} · Paused. Edit the invalid time to resume, or delete this reminder.";
     launched(title) => "已启动 {title}", "Launched {title}";
     opened(title) => "已打开 {title}", "Opened {title}";

@@ -28,7 +28,6 @@ dotools-mcp = { workspace = true }
 dotools-ui = { workspace = true }
 dotools-cli = { workspace = true }
 clap = { workspace = true }
-chrono = { workspace = true }
 dirs = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

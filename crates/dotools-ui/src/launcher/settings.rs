@@ -1,6 +1,15 @@
 use super::*;
 use crate::i18n::{self, Language};
 
+fn task_status(status: dotools_protocol::BackgroundTaskStatus) -> String {
+    match (status.running, status.interruptions) {
+        (true, 0) => crate::messages::running().into(),
+        (false, 0) => crate::messages::worker_inactive().into(),
+        (true, count) => crate::messages::resumed_task(count),
+        (false, count) => crate::messages::retrying_task(count),
+    }
+}
+
 fn run_summary(op: &dotools_protocol::OperationRecord) -> String {
     let mut line = format!(
         "{}  {}  {:?}",
@@ -376,6 +385,8 @@ impl LauncherWindow {
                 );
             }
             let rows = [
+                (crate::messages::scheduler(), task_status(d.reminder_worker)),
+                (crate::messages::monitor(), task_status(d.clipboard_worker)),
                 (
                     crate::messages::version_platform(),
                     format!("v{} ({}/{})", d.version, d.os, d.arch),
