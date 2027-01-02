@@ -35,7 +35,7 @@ impl gpui::Global for Fixture {}
 
 pub(super) fn setup(cx: &mut TestAppContext) -> (Entity<LauncherWindow>, &mut VisualTestContext) {
     let profile = tempfile::tempdir().unwrap();
-    // Keep all GPUI task wakeups on the deterministic scheduler's thread.
+    // GPUI's deterministic test scheduler requires wakeups on its own thread.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -66,7 +66,7 @@ pub(super) fn setup(cx: &mut TestAppContext) -> (Entity<LauncherWindow>, &mut Vi
 }
 
 #[gpui::test]
-fn keyboard_navigation_activates_the_selected_result_and_edits_the_query(cx: &mut TestAppContext) {
+fn keyboard_navigation_activates_the_selected_result_and_hides(cx: &mut TestAppContext) {
     let (launcher, cx) = setup(cx);
     launcher.read_with(cx, |view, _| {
         view.service
@@ -94,20 +94,41 @@ fn keyboard_navigation_activates_the_selected_result_and_edits_the_query(cx: &mu
     cx.simulate_keystrokes("down tab");
     launcher.read_with(cx, |view, _| assert!(view.state.actions_panel_open));
     cx.simulate_keystrokes("escape enter");
-    cx.read(|app| {
-        app.global::<Fixture>()
-            .runtime
-            .block_on(tokio::task::yield_now())
-    });
-    cx.run_until_parked();
+    wait_for(&launcher, cx, |view| !view.is_visible());
     launcher.read_with(cx, |view, cx| {
         assert_eq!(view.search_input.read(cx).text(), "note");
         let launches = &cx.global::<Fixture>().launches;
-        assert_eq!(
-            launches.recv_timeout(Duration::from_secs(3)).unwrap(),
-            selected
-        );
+        assert_eq!(launches.try_recv().unwrap(), selected);
     });
+}
+
+pub(super) fn wait_for(
+    launcher: &Entity<LauncherWindow>,
+    cx: &mut VisualTestContext,
+    done: impl Fn(&LauncherWindow) -> bool,
+) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        cx.read(|app| {
+            app.global::<Fixture>()
+                .runtime
+                .block_on(tokio::task::yield_now())
+        });
+        cx.run_until_parked();
+        if launcher.read_with(cx, |view, _| done(view)) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "launcher did not settle"
+        );
+    }
+}
+
+#[gpui::test]
+fn backspace_then_escape_clears_the_query_before_hiding(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    cx.simulate_input("note");
     cx.simulate_keystrokes("backspace");
     launcher.read_with(cx, |view, cx| {
         assert_eq!(view.search_input.read(cx).text(), "not")
@@ -118,4 +139,78 @@ fn keyboard_navigation_activates_the_selected_result_and_edits_the_query(cx: &mu
     });
     cx.simulate_keystrokes("escape");
     launcher.read_with(cx, |view, _| assert!(!view.is_visible()));
+}
+
+#[gpui::test]
+fn blur_hides_the_window_except_during_composition_or_when_pinned(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.deactivate_window();
+    assert!(!launcher.read_with(cx, |view, _| view.is_visible()));
+    cx.update(|window, cx| {
+        window.activate_window();
+        launcher.update(cx, |view, cx| view.on_window_shown(window, cx));
+    });
+    cx.run_until_parked();
+    let pin = cx.debug_bounds("pin-window").unwrap().center();
+    cx.simulate_click(pin, Default::default());
+    cx.deactivate_window();
+    assert!(launcher.read_with(cx, |view, _| view.is_visible()));
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.simulate_click(pin, Default::default());
+    launcher.update(cx, |view, cx| {
+        view.search_input.update(cx, |input, _| {
+            input
+                .buffer
+                .replace_and_mark_text_in_utf16_range(None, "ni", None);
+        });
+    });
+    cx.deactivate_window();
+    assert!(launcher.read_with(cx, |view, _| view.is_visible()));
+}
+
+#[gpui::test]
+fn pinned_success_and_failed_activation_keep_the_window_open(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    launcher.read_with(cx, |view, _| {
+        view.service
+            .index_discovered_apps(&[DiscoveredApp {
+                app_id: "editor".into(),
+                name: "Editor".into(),
+                localized_name: None,
+                path: "Editor".into(),
+                icon: None,
+            }])
+            .unwrap();
+    });
+    cx.simulate_input("edit");
+    let pin = cx.debug_bounds("pin-window").unwrap().center();
+    cx.simulate_click(pin, Default::default());
+    cx.simulate_keystrokes("enter");
+    wait_for(&launcher, cx, |view| {
+        view.state
+            .status_message
+            .as_deref()
+            .is_some_and(|s| s.starts_with("Launched"))
+    });
+    assert!(launcher.read_with(cx, |view, _| view.is_visible()));
+
+    cx.simulate_click(pin, Default::default());
+    launcher.update(cx, |view, _| {
+        assert!(!view.window_pinned);
+        view.state.items[0].primary_action = dotools_protocol::ActionSpec::RunPlugin {
+            plugin_id: "missing".into(),
+            input: None,
+        };
+    });
+    cx.simulate_keystrokes("enter");
+    wait_for(&launcher, cx, |view| {
+        view.state
+            .status_message
+            .as_deref()
+            .is_some_and(|s| s.starts_with("执行失败"))
+    });
+    assert!(launcher.read_with(cx, |view, _| view.is_visible()));
 }

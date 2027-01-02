@@ -36,6 +36,9 @@ pub struct LauncherWindow {
     tokio: TokioHandle,
     search_input: Entity<SearchInputView>,
     _input_sub: Subscription,
+    _activation_sub: Subscription,
+    window_pinned: bool,
+    activation_epoch: u64,
     state: LauncherState,
     trim_task: Option<gpui::Task<()>>,
     clipboard_items: Vec<ClipboardEntry>,
@@ -78,6 +81,11 @@ impl LauncherWindow {
         let input_focus = search_input.read(cx).focus_handle(cx);
         window.focus(&input_focus, cx);
 
+        let activation_sub = cx.observe_window_activation(window, |view, window, cx| {
+            if !window.is_window_active() {
+                view.auto_hide(window, cx);
+            }
+        });
         let mut changes = service.subscribe_approval_changes_ui();
         let approval_watcher = cx.spawn(async move |this, cx| {
             while changes.changed().await.is_ok() {
@@ -107,6 +115,9 @@ impl LauncherWindow {
             tokio,
             search_input,
             _input_sub: input_sub,
+            _activation_sub: activation_sub,
+            window_pinned: false,
+            activation_epoch: 0,
             state: LauncherState::default(),
             trim_task: None,
             clipboard_items: Vec::new(),
@@ -154,7 +165,15 @@ impl LauncherWindow {
         cx.notify();
     }
 
+    fn auto_hide(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.is_visible() && !self.window_pinned && !self.search_input.read(cx).is_composing() {
+            self.on_window_hidden(cx);
+            crate::hide_native_window(window, cx);
+        }
+    }
+
     pub fn on_window_hidden(&mut self, cx: &mut Context<Self>) {
+        self.activation_epoch = self.activation_epoch.wrapping_add(1);
         self.state.on_hide(Instant::now());
         // Arm one timer per hide, including Escape. Showing the window drops
         // the task and cancels it. Long-hidden windows need no periodic wakeup.
@@ -180,6 +199,7 @@ impl LauncherWindow {
     }
 
     fn on_query_updated(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.activation_epoch = self.activation_epoch.wrapping_add(1);
         self.state.on_query_changed();
         match self.state.view {
             LauncherView::Search => self.refresh_search(query),
@@ -615,6 +635,7 @@ impl LauncherWindow {
     }
 
     pub fn switch_view(&mut self, view: LauncherView, cx: &mut Context<Self>) {
+        self.activation_epoch = self.activation_epoch.wrapping_add(1);
         self.state.view = view;
         self.state.actions_panel_open = false;
         match view {
@@ -640,25 +661,33 @@ impl LauncherWindow {
 
     /// Non-blocking item activation off GPUI UI thread (fixes P1-04).
     fn activate_item(&mut self, item: SearchItem, cx: &mut Context<Self>) {
+        // A late completion must not dismiss a new query or a reopened window.
+        self.activation_epoch = self.activation_epoch.wrapping_add(1);
+        let epoch = self.activation_epoch;
         let input = self.search_input.read(cx).text().to_string();
         let svc = self.service.clone();
         self.state.status_message = Some(format!("正在执行 {}…", item.title));
         cx.notify();
 
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let input_clone = input.clone();
         self.tokio.spawn(async move {
-            let res = svc.activate_ui_item(&item, &input_clone, false).await;
+            let res = svc.activate_ui_item(&item, &input, false).await;
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
             if let Ok(result) = rx.await {
-                let _ = this.update(cx, |this, cx| {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if this.activation_epoch != epoch {
+                        return;
+                    }
                     match result {
                         Ok(res) => {
                             this.state.status_message = Some(res.message);
                             let q = this.search_input.read(cx).text().to_string();
                             this.refresh_search(&q);
+                            if res.outcome == dotools_protocol::ExecutionOutcome::Succeeded {
+                                this.auto_hide(window, cx);
+                            }
                         }
                         Err(e) => {
                             this.state.status_message = Some(format!("执行失败: {}", e.message));
@@ -2083,7 +2112,37 @@ impl Render for LauncherWindow {
                             .child("DT"),
                     )
                     .child(self.search_input.clone())
-                    .children(safe_badge),
+                    .children(safe_badge)
+                    .child(
+                        div()
+                            .id("pin-window")
+                            .debug_selector(|| "pin-window".into())
+                            .flex_shrink_0()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(if self.window_pinned {
+                                rgb(0x93c5fd)
+                            } else {
+                                rgb(0x9ca3af)
+                            })
+                            .bg(if self.window_pinned {
+                                rgb(0x263145)
+                            } else {
+                                rgb(0x1f2430)
+                            })
+                            .child(if self.window_pinned {
+                                "取消固定"
+                            } else {
+                                "固定窗口"
+                            })
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.window_pinned = !view.window_pinned;
+                                cx.notify();
+                            })),
+                    ),
             )
             .child(self.render_nav_tabs(cx))
             .child(match self.state.view {
