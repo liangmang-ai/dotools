@@ -495,7 +495,9 @@ fn run_host(
     let index_task = index_dirs.map(|mut index_dirs| {
         let svc = service.clone();
         let rx = shutdown_rx.clone();
-        index_dirs.extend(dirs::desktop_dir());
+        if let Some(desktop) = dirs::desktop_dir() {
+            index_dirs.insert(0, desktop);
+        }
         rt.spawn_blocking(move || svc.monitor_indexes(index_dirs, rx))
     });
 

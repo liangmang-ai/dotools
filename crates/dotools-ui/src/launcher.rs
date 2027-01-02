@@ -115,6 +115,7 @@ pub struct LauncherWindow {
     login_state: LoginState,
     login_prompt: bool,
     diagnostics: Option<DiagnosticReport>,
+    file_index_roots: Vec<(std::path::PathBuf, usize, bool)>,
     recent_runs: Vec<String>,
     audit_entries: Vec<String>,
 }
@@ -246,6 +247,7 @@ impl LauncherWindow {
             login_state: LoginState::Unavailable("登录项不可用"),
             login_prompt: false,
             diagnostics: None,
+            file_index_roots: Vec::new(),
             recent_runs: Vec::new(),
             audit_entries: Vec::new(),
         };
@@ -379,6 +381,7 @@ impl LauncherWindow {
             self.mcp.clients.clear();
             self.mcp.grants.clear();
             self.diagnostics = None;
+            self.file_index_roots.clear();
             self.recent_runs.clear();
             self.audit_entries.clear();
             cx.notify();

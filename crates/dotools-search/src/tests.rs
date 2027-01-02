@@ -712,3 +712,73 @@ fn s04_scan_to_search_uses_display_name_and_original_stem() {
     }
     assert!(apps.iter().all(|app| app.localized_name.is_some()));
 }
+
+#[test]
+fn roots_share_one_budget_and_reuse_spare_slots_after_rescans() {
+    let dir = Temp::new();
+    for i in 0..12 {
+        dir.file(&format!("Code/code{i}.rs"));
+        dir.file(&format!("Desktop/report{i}.md"));
+    }
+    dir.file("Desktop/node_modules/ignored");
+    dir.file("Code/target/ignored");
+    let code = dir.0.join("Code");
+    let desktop = dir.0.join("Desktop");
+    let mut index = SearchIndex::new(IndexConfig {
+        max_indexed_files: 5,
+        ..Default::default()
+    });
+    index.scan_directory(&desktop).unwrap();
+    index.scan_directory(&code).unwrap();
+    assert_eq!(index.indexed_files(), 5);
+    assert_eq!(index.search("report", 10).len(), 3);
+    assert_eq!(index.search("code", 10).len(), 2);
+    assert!(index.search("ignored", 10).is_empty());
+    for i in 1..12 {
+        fs::remove_file(code.join(format!("code{i}.rs"))).unwrap();
+    }
+    index.rescan_subtree(&code).unwrap();
+    assert_eq!(index.search("report", 10).len(), 4);
+    assert_eq!(index.search("code", 10).len(), 1);
+    let added = dir.file("Code/code-new.rs");
+    index
+        .compensate(
+            &code,
+            &notify::Event::new(notify::EventKind::Any).add_path(added),
+        )
+        .unwrap();
+    assert_eq!(index.search("report", 10).len(), 3);
+    assert_eq!(index.search("code", 10).len(), 2);
+}
+
+#[test]
+fn monitored_roots_report_coverage_and_do_not_reserve_slots_for_small_folders() {
+    let dir = Temp::new();
+    for i in 0..12 {
+        dir.file(&format!("Code/code{i}.rs"));
+        dir.file(&format!("Desktop/report{i}.md"));
+    }
+    dir.file("Desktop/node_modules/ignored");
+    dir.file("Code/target/ignored");
+    dir.file("Tiny/only.txt");
+    let paths = ["Desktop", "Code", "Tiny", "Missing"].map(|name| dir.0.join(name));
+    let mut index = SearchIndex::new(IndexConfig {
+        max_indexed_files: 8,
+        ..Default::default()
+    });
+    index.scan_directories(&paths).unwrap();
+    assert_eq!(
+        index.file_index_roots(),
+        [
+            (paths[0].clone(), 4, true),
+            (paths[1].clone(), 3, true),
+            (paths[2].clone(), 1, false),
+            (paths[3].clone(), 0, false)
+        ]
+    );
+    assert!(index.search("ignored", 10).is_empty());
+    index.scan_directories(&paths[2..]).unwrap();
+    assert_eq!(index.indexed_files(), 1);
+    assert!(!index.file_index_truncated());
+    assert!(index.search("code", 10).is_empty());
+}

@@ -83,7 +83,7 @@ pub struct ScanReport {
 #[derive(Clone, Default)]
 pub(crate) struct FileIndex {
     pub config: IndexConfig,
-    roots: HashSet<PathBuf>,
+    roots: Vec<PathBuf>,
     truncated_roots: HashSet<PathBuf>,
     pub hot: Arc<HashMap<PathBuf, (Terms, bool)>>,
     pub cold: Option<Arc<DiskIndex>>,
@@ -147,7 +147,84 @@ impl FileIndex {
         self.config.excluded(path)
     }
 
+    // Divide the budget in registration order (desktop first). A small
+    // root passes spare slots to the next one. Revisit only truncated roots
+    // when a later root leaves room, keeping the open-reader count bounded.
+    fn rebalance(
+        &mut self,
+        roots: Vec<PathBuf>,
+        requested: Option<&Path>,
+    ) -> io::Result<ScanReport> {
+        let mut next = Self::new(self.config.clone());
+        let mut remaining = self.config.max_indexed_files;
+        let mut reports = HashMap::<&Path, ScanReport>::new();
+        let mut active: Vec<_> = roots.iter().map(PathBuf::as_path).collect();
+        while !active.is_empty() {
+            let mut pending = Vec::new();
+            for (index, root) in active.iter().copied().enumerate() {
+                let previous = reports.get(root).map_or(0, |r| r.indexed);
+                let share = remaining.div_ceil(active.len() - index);
+                let report = match next.scan_limited(root, root, previous + share) {
+                    Ok(report) => report,
+                    // Missing or inaccessible optional roots must not prevent
+                    // publishing the desktop and other available directories.
+                    Err(err)
+                        if Some(root) != requested
+                            && matches!(
+                                err.kind(),
+                                io::ErrorKind::PermissionDenied
+                                    | io::ErrorKind::NotFound
+                                    | io::ErrorKind::NotADirectory
+                            ) =>
+                    {
+                        tracing::warn!("index root unavailable: {err}");
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
+                remaining = remaining + previous - report.indexed;
+                if report.truncated {
+                    pending.push(root);
+                }
+                reports.insert(root, report);
+            }
+            if remaining == 0 {
+                break;
+            }
+            // Compensate roots that lost a slot to rounding in the last pass.
+            pending.sort_by_key(|root| reports[*root].indexed);
+            active = pending;
+        }
+        let report = requested
+            .and_then(|path| reports.remove(path))
+            .unwrap_or_default();
+        next.roots = roots;
+        *self = next;
+        Ok(report)
+    }
+
     fn scan(&mut self, root: &Path, subtree: &Path) -> io::Result<ScanReport> {
+        let mut roots = self.roots.clone();
+        if !roots.iter().any(|dir| dir == root) {
+            roots.push(root.to_owned());
+        }
+        if roots.len() > 1 && !self.truncated_roots.is_empty() {
+            return self.rebalance(roots, Some(root));
+        }
+        let report = self.scan_limited(root, subtree, self.config.max_indexed_files)?;
+        if roots.len() > 1 && report.truncated {
+            return self.rebalance(roots, Some(root));
+        }
+        self.roots = roots;
+        Ok(report)
+    }
+
+    fn scan_limited(
+        &mut self,
+        root: &Path,
+        subtree: &Path,
+        limit: usize,
+    ) -> io::Result<ScanReport> {
         let relative = subtree
             .strip_prefix(root)
             .map_err(|_| io::ErrorKind::InvalidInput)?;
@@ -194,7 +271,11 @@ impl FileIndex {
             }
         }
         let retained = self.hot.keys().filter(|p| !p.starts_with(subtree)).count();
-        let slots = self.config.max_indexed_files.saturating_sub(retained);
+        let slots = self
+            .config
+            .max_indexed_files
+            .saturating_sub(retained)
+            .min(limit);
         let mut fresh = HashMap::new();
         if skip {
             report.skipped += 1;
@@ -368,6 +449,39 @@ impl SearchIndex {
         !self.files.truncated_roots.is_empty()
     }
 
+    /// Replace the monitored local roots in priority order.
+    pub fn scan_directories(&mut self, roots: &[PathBuf]) -> io::Result<()> {
+        if roots
+            .iter()
+            .any(|root| !root.is_absolute() || root.components().any(|c| c == Component::ParentDir))
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.files.rebalance(roots.to_vec(), None)?;
+        Ok(())
+    }
+
+    /// Memory-resident entries and truncation per root for local diagnostics.
+    pub fn file_index_roots(&self) -> Vec<(PathBuf, usize, bool)> {
+        self.files
+            .roots
+            .iter()
+            .map(|root| {
+                let count = self
+                    .files
+                    .hot
+                    .keys()
+                    .filter(|path| path.starts_with(root))
+                    .count();
+                (
+                    root.clone(),
+                    count,
+                    self.files.truncated_roots.contains(root),
+                )
+            })
+            .collect()
+    }
+
     pub fn scan_directory(&mut self, root: impl AsRef<Path>) -> io::Result<ScanReport> {
         self.scan_volume(root, VolumeKind::Local)
     }
@@ -391,9 +505,7 @@ impl SearchIndex {
         if root.components().any(|c| c == Component::ParentDir) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let report = self.files.scan(&root, &root)?;
-        self.files.roots.insert(root);
-        Ok(report)
+        self.files.scan(&root, &root)
     }
 
     /// Replace just this subtree, removing disappeared files and preserving
@@ -439,7 +551,7 @@ impl SearchIndex {
                 dirs.insert(affected.to_owned());
             }
         }
-        if event.need_rescan() || (!dirs.is_empty() && self.files.truncated_roots.contains(&root)) {
+        if event.need_rescan() || (!dirs.is_empty() && !self.files.truncated_roots.is_empty()) {
             return Ok(vec![self.files.scan(&root, &root)?]);
         }
         let mut dirs: Vec<_> = dirs.into_iter().collect();

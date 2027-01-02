@@ -12,6 +12,7 @@ impl LauncherWindow {
                     d,
                     svc.recent_plugin_runs_ui()?,
                     svc.recent_audit_entries_ui()?,
+                    svc.file_index_roots_ui(),
                 ))
             });
             let _ = tx.send(res);
@@ -23,7 +24,8 @@ impl LauncherWindow {
                         return;
                     }
                     match result {
-                        Ok((rep, runs, entries)) => {
+                        Ok((rep, runs, entries, roots)) => {
+                            this.file_index_roots = roots;
                             this.diagnostics = Some(rep);
                             this.recent_runs = runs;
                             this.audit_entries = entries;
@@ -352,6 +354,27 @@ impl LauncherWindow {
                                 .child(k),
                         )
                         .child(div().text_xs().text_color(rgb(self.theme.primary)).child(v)),
+                );
+            }
+            for (root, count, truncated) in &self.file_index_roots {
+                let suffix = if *truncated {
+                    " · 索引已截断"
+                } else {
+                    ""
+                };
+                let path = single_line(&root.to_string_lossy());
+                container = container.child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(10.))
+                        .py(px(4.))
+                        .text_xs()
+                        .text_color(rgb(self.theme.secondary))
+                        .child(div().flex_1().min_w_0().truncate().child(path))
+                        .child(div().flex_shrink_0().child(format!("{count} 项{suffix}"))),
                 );
             }
             container = container.child(div().text_sm().child("最近 20 次指令运行"));
