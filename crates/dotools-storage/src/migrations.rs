@@ -16,9 +16,14 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (7, MIGRATION_V7),
     (8, MIGRATION_V8),
     (9, MIGRATION_V9),
+    (10, MIGRATION_V10),
 ];
 /// Most recent schema version understood by this build.
 pub const LATEST_DB_VERSION: i64 = MIGRATIONS.len() as i64;
+
+// Preserve damaged records and their revisions outside normal listings. Their
+// IDs remain reserved so a different author cannot inherit old snapshots.
+const MIGRATION_V10: &str = "ALTER TABLE plugins ADD COLUMN discarded INTEGER NOT NULL DEFAULT 0;";
 
 // Bound the exception to an exact deletion, even on profiles over the new quota.
 const MIGRATION_V9: &str = "ALTER TABLE plugin_revisions ADD COLUMN restore_ceiling INTEGER;";

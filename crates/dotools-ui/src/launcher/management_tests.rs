@@ -438,3 +438,22 @@ async fn list_and_manage_ai_workflows_and_default_kind_plugins(cx: &mut TestAppC
         assert_eq!(current().kind, kind);
     }
 }
+
+#[gpui::test]
+fn damaged_shortcut_requires_explicit_local_confirmation(cx: &mut TestAppContext) {
+    let (view, cx) = start(cx);
+    let storage = super::window_tests::fixture_storage(cx);
+    let db = rusqlite::Connection::open(&storage.paths().db_path).unwrap();
+    db.execute("UPDATE plugins SET status='broken'", [])
+        .unwrap();
+    click(cx, "manage-trash");
+    click(cx, "manage-trash");
+    click(cx, "discard-0");
+    click(cx, "manage-back");
+    click(cx, "discard-0");
+    let service = view.read_with(cx, |v, _| v.service.clone());
+    assert_eq!(service.unreadable_shortcuts_ui().unwrap().len(), 1);
+    confirm(&view, cx);
+    assert!(service.unreadable_shortcuts_ui().unwrap().is_empty());
+    assert!(cx.debug_bounds("discard-0").is_none());
+}

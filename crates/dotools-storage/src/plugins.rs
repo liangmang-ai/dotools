@@ -218,6 +218,19 @@ pub fn activate_plugin(
         return Ok((cached, Some(cached_json)));
     }
 
+    if tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM plugins WHERE id=?1 AND discarded<>0)",
+            params![plan.manifest.id],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(storage_err)?
+    {
+        return Err(DomainError::new(
+            ErrorCode::PluginLocked,
+            "Discarded ID is reserved",
+        ));
+    }
     // 2. Require expected_revision on updates to prevent stale overwrites.
     let existing: Option<(u64, u64, String, i64, String)> = tx
         .query_row(
@@ -466,7 +479,7 @@ pub fn get_plugin(conn: &Connection, plugin_id: &str) -> DomainResult<Option<Plu
                 content_hash, approved_permissions_json, created_by_client, created_at, updated_at,
                 COALESCE((SELECT COALESCE(modified_by_ai, source_client_id != 'host_ui') FROM plugin_revisions
                   WHERE plugin_id=plugins.id AND revision=plugins.active_revision), 0)
-         FROM plugins WHERE id = ?1",
+         FROM plugins WHERE id = ?1 AND discarded=0",
         params![plugin_id],
         row_to_plugin_record,
     )
@@ -492,22 +505,10 @@ pub(crate) fn list_plugins_with_mode(
     keyword: Option<&str>,
     skipped: Option<&std::sync::atomic::AtomicBool>,
 ) -> DomainResult<Vec<PluginRecord>> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, name, kind, runtime, origin, status, locked, active_revision,
-                    content_hash, approved_permissions_json, created_by_client, created_at, updated_at,
-                COALESCE((SELECT COALESCE(modified_by_ai, source_client_id != 'host_ui') FROM plugin_revisions
-                  WHERE plugin_id=plugins.id AND revision=plugins.active_revision), 0)
-             FROM plugins ORDER BY updated_at DESC",
-        )
-        .map_err(storage_err)?;
-    let rows = stmt
-        .query_map([], row_to_plugin_record)
-        .map_err(storage_err)?;
+    let inventory = inventory(conn, skipped)?;
     let kw_lower = keyword.map(|k| k.to_ascii_lowercase());
     let mut out = Vec::new();
-    for r in crate::storage_error::display_rows(rows, "plugins", skipped) {
-        let rec = r?;
+    for rec in inventory.records {
         if let Some(rt) = runtime
             && rec.runtime != rt
         {
@@ -529,6 +530,102 @@ pub(crate) fn list_plugins_with_mode(
         out.push(rec);
     }
     Ok(out)
+}
+
+/// Readable plugin rows (including trash) and the IDs of isolated rows.
+#[derive(Default)]
+pub struct PluginInventory {
+    /// Successfully decoded records, newest first.
+    pub records: Vec<PluginRecord>,
+    /// Never use these IDs to authorize access or execute a plugin.
+    pub unreadable: Vec<String>,
+    missing_ids: usize,
+}
+
+impl PluginInventory {
+    /// An undecodable record always consumes one slot, regardless of origin.
+    pub fn occupied_slots(&self) -> usize {
+        self.unreadable.len()
+            + self.missing_ids
+            + self
+                .records
+                .iter()
+                .filter(|r| {
+                    r.origin == PluginOrigin::AiCreated && r.status != PluginStatus::Deleted
+                })
+                .count()
+    }
+}
+
+pub(crate) fn inventory(
+    conn: &Connection,
+    skipped: Option<&std::sync::atomic::AtomicBool>,
+) -> DomainResult<PluginInventory> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, name, kind, runtime, origin, status, locked, active_revision,
+                    content_hash, approved_permissions_json, created_by_client, created_at, updated_at,
+                COALESCE((SELECT COALESCE(modified_by_ai, source_client_id != 'host_ui') FROM plugin_revisions
+                  WHERE plugin_id=plugins.id AND revision=plugins.active_revision), 0)
+             FROM plugins WHERE discarded=0 ORDER BY updated_at DESC",
+        )
+        .map_err(storage_err)?;
+    let mut rows = stmt.query([]).map_err(storage_err)?;
+    let mut result = PluginInventory::default();
+    while let Some(row) = rows.next().map_err(storage_err)? {
+        let value = row_to_plugin_record(row);
+        if let Some(flag) = skipped {
+            match crate::storage_error::readable(value, "plugins")? {
+                Some(record) => result.records.push(record),
+                None => {
+                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(id) =
+                        crate::storage_error::readable(row.get::<_, String>(0), "plugins")?
+                    {
+                        result.unreadable.push(id);
+                    } else {
+                        result.missing_ids += 1;
+                    }
+                }
+            }
+        } else {
+            result.records.push(value.map_err(storage_err)?);
+        }
+    }
+    Ok(result)
+}
+
+pub(crate) fn discard_unreadable(conn: &mut Connection, id: &str) -> DomainResult<()> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage_err)?;
+    // Recheck inside the write transaction. Never discard on SQL/I/O errors,
+    // or if the item has been repaired, protected or already discarded.
+    let skipped = std::sync::atomic::AtomicBool::new(false);
+    if !inventory(&tx, Some(&skipped))?
+        .unreadable
+        .iter()
+        .any(|s| s == id)
+    {
+        return Err(DomainError::new(
+            ErrorCode::RevisionConflict,
+            "The damaged item has changed",
+        ));
+    }
+    let changed = tx
+        .execute(
+            "UPDATE plugins SET discarded=1 WHERE id=?1 AND locked=0 AND origin IN (?2, ?3)",
+            params![
+                id,
+                serde_json::to_string(&PluginOrigin::UserManual).map_err(ser_err)?,
+                serde_json::to_string(&PluginOrigin::AiCreated).map_err(ser_err)?
+            ],
+        )
+        .map_err(storage_err)?;
+    if changed != 1 {
+        return Err(DomainError::new(ErrorCode::PluginLocked, "Protected item"));
+    }
+    tx.commit().map_err(storage_err)
 }
 
 /// Looks up a single stored revision, even when it is no longer active.
@@ -640,17 +737,8 @@ pub fn update_plugin_status_cas(
     }
     let ceiling: Option<i64> =
         if new_status == PluginStatus::Deleted && current.origin == PluginOrigin::AiCreated {
-            Some(
-                tx.query_row(
-                    "SELECT COUNT(*) FROM plugins WHERE origin=?1 AND status<>?2",
-                    params![
-                        serde_json::to_string(&PluginOrigin::AiCreated).map_err(ser_err)?,
-                        serde_json::to_string(&PluginStatus::Deleted).map_err(ser_err)?
-                    ],
-                    |r| r.get(0),
-                )
-                .map_err(storage_err)?,
-            )
+            let skipped = std::sync::atomic::AtomicBool::new(false);
+            Some(inventory(&tx, Some(&skipped))?.occupied_slots() as i64)
         } else {
             None
         };

@@ -18,6 +18,7 @@ const PAGE_SIZE: u64 = 10;
 #[derive(Default)]
 pub(super) struct ShortcutManager {
     rows: Vec<PluginRecord>,
+    unreadable: Vec<String>,
     issues: std::collections::HashMap<String, String>,
     app_conflicts: std::collections::HashMap<String, String>,
     trash: bool,
@@ -111,9 +112,14 @@ impl Editor {
     }
 }
 
+#[derive(Clone)]
+enum LocalChange {
+    Shortcut(Box<(PluginRecord, ShortcutChange)>),
+    Discard(String),
+}
+
 struct Review {
-    row: PluginRecord,
-    change: ShortcutChange,
+    change: LocalChange,
     title: String,
     details: String,
 }
@@ -172,6 +178,7 @@ impl LauncherWindow {
     pub(super) fn refresh_shortcuts(&mut self) {
         self.shortcuts.issues.clear();
         self.shortcuts.app_conflicts.clear();
+        self.shortcuts.unreadable.clear();
         match self.service.list_shortcuts_ui(self.shortcuts.trash) {
             Ok(records) => {
                 for record in &records {
@@ -194,6 +201,15 @@ impl LauncherWindow {
                     }
                 }
                 self.shortcuts.rows = records;
+                if !self.shortcuts.trash {
+                    match self.service.unreadable_shortcuts_ui() {
+                        Ok(ids) => self.shortcuts.unreadable = ids,
+                        Err(err) => {
+                            self.state.status_message =
+                                Some(crate::messages::load_error(crate::labels::error(&err)))
+                        }
+                    }
+                }
             }
             Err(e) => {
                 self.shortcuts.rows.clear();
@@ -287,8 +303,7 @@ impl LauncherWindow {
             describe(Some(&before), candidate),
         );
         Ok(Review {
-            row,
-            change,
+            change: LocalChange::Shortcut(Box::new((row, change))),
             title,
             details,
         })
@@ -302,14 +317,19 @@ impl LauncherWindow {
             return;
         };
         self.button_focus = None;
-        let row = review.row.clone();
         let change = review.change.clone();
         self.shortcuts.busy = true;
         cx.notify();
         let svc = self.service.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio.spawn(async move {
-            let task = tokio::task::spawn_blocking(move || svc.manage_shortcut_ui(&row, change));
+            let task = tokio::task::spawn_blocking(move || match change {
+                LocalChange::Shortcut(data) => {
+                    let (row, change) = *data;
+                    svc.manage_shortcut_ui(&row, change).map(Some)
+                }
+                LocalChange::Discard(id) => svc.discard_shortcut_ui(&id).map(|_| None),
+            });
             if let Ok(result) = task.await {
                 let _ = tx.send(result);
             }
@@ -320,7 +340,7 @@ impl LauncherWindow {
                 this.shortcuts.busy = false;
                 this.shortcuts.review = None;
                 match result {
-                    Ok(Ok(record)) => {
+                    Ok(Ok(Some(record))) => {
                         this.shortcuts.editor = None;
                         this.shortcuts.history = None;
                         this.state.status_message = Some(crate::messages::updated(
@@ -330,6 +350,9 @@ impl LauncherWindow {
                         if this.state.view == LauncherView::Search {
                             this.reload_tab_data(cx);
                         }
+                    }
+                    Ok(Ok(None)) => {
+                        this.state.status_message = Some(crate::messages::deleted().into());
                     }
                     Ok(Err(e)) => {
                         this.state.status_message =
@@ -381,8 +404,11 @@ impl LauncherWindow {
             })
         };
         if let Some(review) = &self.shortcuts.review {
-            let action = match review.change {
-                ShortcutChange::Delete => crate::messages::confirm_delete(),
+            let action = match &review.change {
+                LocalChange::Discard(_) => crate::messages::confirm_delete(),
+                LocalChange::Shortcut(data) if matches!(data.1, ShortcutChange::Delete) => {
+                    crate::messages::confirm_delete()
+                }
                 _ => crate::messages::confirm(),
             };
             let controls = if self.shortcuts.busy {
@@ -532,6 +558,31 @@ impl LauncherWindow {
         let filter = self.search_input.read(cx).text().trim().to_lowercase();
         let mut list = scroll("shortcut-list").track_scroll(&self.shortcut_focus.scroll);
         let mut count = 0;
+        for id in &self.shortcuts.unreadable {
+            if !id.to_lowercase().contains(&filter) {
+                continue;
+            }
+            let id = id.clone();
+            list = list.child(
+                bar()
+                    .track_focus(&self.shortcut_focus.row(count, cx))
+                    .child(label(crate::messages::unreadable_shortcut(quote(&id))))
+                    .child(button(
+                        format!("discard-{count}"),
+                        crate::messages::delete(),
+                        cx,
+                        move |this, cx| {
+                            this.shortcuts.review = Some(Review {
+                                title: crate::messages::unreadable_shortcut(quote(&id)),
+                                details: crate::messages::discard_hint().into(),
+                                change: LocalChange::Discard(id.clone()),
+                            });
+                            this.update_manager(cx);
+                        },
+                    )),
+            );
+            count += 1;
+        }
         for record in &self.shortcuts.rows {
             if !record.name.to_lowercase().contains(&filter)
                 && !record.id.to_lowercase().contains(&filter)

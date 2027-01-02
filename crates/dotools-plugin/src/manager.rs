@@ -296,7 +296,7 @@ impl PluginManager {
 
     fn plugin_conflicts(&self, m: &PluginManifest) -> DomainResult<Vec<String>> {
         let mut bindings = self.reserved.clone();
-        for record in self.list_plugins(None, None, None)? {
+        for record in self.store.plugin_inventory()?.records {
             if record.id != m.id && record.status != PluginStatus::Deleted {
                 match self.current_manifest(&record) {
                     Ok(manifest) => bindings.add(&manifest),
@@ -716,12 +716,7 @@ impl PluginManager {
     }
 
     fn check_capacity_with_ceiling(&self, limit: usize) -> DomainResult<()> {
-        let at_capacity = self
-            .list_plugins(None, None, None)?
-            .into_iter()
-            .filter(|r| r.origin == PluginOrigin::AiCreated && r.status != PluginStatus::Deleted)
-            .nth(limit - 1)
-            .is_some();
+        let at_capacity = self.store.plugin_inventory()?.occupied_slots() >= limit;
         if at_capacity {
             return Err(DomainError::new(
                 ErrorCode::QuotaExceeded,
