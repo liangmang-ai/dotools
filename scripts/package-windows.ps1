@@ -65,6 +65,8 @@ License & Third-Party Notices:
 "@
 Set-Content -Path (Join-Path $StageDir "README.txt") -Value $ReadmeText -Encoding utf8
 
+& $Python (Join-Path $PSScriptRoot "smoke-package.py") (Join-Path $StageDir "dotools.exe")
+if ($LASTEXITCODE -ne 0) { throw "Staged package smoke test failed." }
 $ZipPath = Join-Path $OutDir "dotools-${Version}-windows-${Arch}.zip"
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
 Compress-Archive -Path "$StageDir\*" -DestinationPath $ZipPath -CompressionLevel Optimal

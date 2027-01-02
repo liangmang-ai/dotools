@@ -40,6 +40,14 @@ struct Cli {
     #[arg(long)]
     headless: bool,
 
+    /// Skip application discovery and file indexing, including the system desktop.
+    #[arg(long, conflicts_with = "index_dirs")]
+    no_index: bool,
+
+    /// Stop a supervised headless host cleanly when its parent's input pipe closes.
+    #[arg(long, requires = "headless")]
+    exit_on_stdin_close: bool,
+
     /// Index this directory in addition to the desktop. Repeat for multiple directories.
     #[arg(long = "index-dir", value_name = "PATH")]
     index_dirs: Vec<PathBuf>,
@@ -142,6 +150,22 @@ fn accepts_multiple_index_directories_for_the_host() {
         cli.index_dirs,
         [PathBuf::from("documents"), PathBuf::from("project files")]
     );
+}
+
+#[test]
+fn supervised_host_options_are_opt_in() {
+    let defaults = Cli::try_parse_from(["dotools", "--headless"]).unwrap();
+    assert!(!defaults.no_index && !defaults.exit_on_stdin_close);
+    assert!(Cli::try_parse_from(["dotools", "--exit-on-stdin-close"]).is_err());
+    assert!(Cli::try_parse_from(["dotools", "--no-index", "--index-dir", "."]).is_err());
+    let cli = Cli::try_parse_from([
+        "dotools",
+        "--headless",
+        "--no-index",
+        "--exit-on-stdin-close",
+    ])
+    .unwrap();
+    assert!(cli.no_index && cli.exit_on_stdin_close);
 }
 
 fn resolve_data_dir(cli_dir: Option<PathBuf>) -> PathBuf {
@@ -322,7 +346,8 @@ fn main() -> ExitCode {
             cli.safe_mode,
             cli.headless,
             cli.hidden,
-            cli.index_dirs,
+            (!cli.no_index).then_some(cli.index_dirs),
+            cli.exit_on_stdin_close,
         ),
     }
 }
@@ -333,7 +358,8 @@ fn run_host(
     safe_mode: bool,
     headless: bool,
     start_hidden: bool,
-    mut index_dirs: Vec<PathBuf>,
+    index_dirs: Option<Vec<PathBuf>>,
+    exit_on_stdin_close: bool,
 ) -> ExitCode {
     let _instance_lock = match SingleInstanceLock::try_acquire(&data_dir) {
         Ok(lock) => lock,
@@ -379,12 +405,12 @@ fn run_host(
     };
 
     // Background OS application + common user directory Tier-1 indexing (never blocks startup/UI)
-    let index_task = {
+    let index_task = index_dirs.map(|mut index_dirs| {
         let svc = service.clone();
         let rx = shutdown_rx.clone();
         index_dirs.extend(dirs::desktop_dir());
         rt.spawn_blocking(move || svc.monitor_indexes(index_dirs, rx))
-    };
+    });
 
     // Clipboard access can block on another app. Never delay reminder delivery.
     let clipboard_task = rt.spawn(service.clone().monitor_clipboard(shutdown_rx.clone()));
@@ -410,8 +436,20 @@ fn run_host(
             "DoTools headless host running (data_dir={})",
             data_dir.display()
         );
-        let _ = rt.block_on(tokio::signal::ctrl_c());
-        ExitCode::SUCCESS
+        if exit_on_stdin_close {
+            // The Tokio worker pool still serves IPC. Avoid a blocked Tokio
+            // stdin task that could delay runtime shutdown after EOF.
+            match std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink()) {
+                Ok(_) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("headless supervisor input failed: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        } else {
+            let _ = rt.block_on(tokio::signal::ctrl_c());
+            ExitCode::SUCCESS
+        }
     } else {
         let handle = rt.handle().clone();
         match dotools_ui::run_gui(service, handle, start_hidden) {
@@ -430,7 +468,9 @@ fn run_host(
             let _ = ipc_task.await;
             let _ = bg_task.await;
             let _ = clipboard_task.await;
-            let _ = index_task.await;
+            if let Some(task) = index_task {
+                let _ = task.await;
+            }
         })
         .await;
     });

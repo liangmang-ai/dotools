@@ -37,6 +37,9 @@ pub async fn serve_local_ipc(
         reminder_creates: Mutex::new(()),
     });
     let slots = Arc::new(Semaphore::new(CONNECTION_LIMIT));
+    // Cancelling the listener must also disconnect its clients. Reap finished
+    // sessions as new peers arrive so a long-running host stays bounded.
+    let mut sessions = tokio::task::JoinSet::new();
     loop {
         let (stream, peer) = match listener.accept().await {
             // A failed credential check rejects this peer, not the listener.
@@ -46,7 +49,12 @@ pub async fn serve_local_ipc(
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             continue;
         };
-        tokio::spawn(handle_connection(
+        while let Some(result) = sessions.try_join_next() {
+            if let Err(error) = result {
+                tracing::warn!("IPC session task failed: {error}");
+            }
+        }
+        sessions.spawn(handle_connection(
             host.clone(),
             stream,
             peer,
@@ -718,8 +726,8 @@ mod tests {
             },
         )
     }
-    async fn exchange(
-        io: &mut BufReader<DuplexStream>,
+    async fn exchange<T: AsyncRead + AsyncWrite + Unpin>(
+        io: &mut BufReader<T>,
         req: JsonRpcRequest,
     ) -> DomainResult<IpcResult> {
         write_jsonrpc_request(io.get_mut(), &req).await.unwrap();
@@ -733,6 +741,52 @@ mod tests {
                 Err(error.data)
             }
         }
+    }
+
+    #[tokio::test]
+    async fn real_listener_rejects_bad_hello_serves_concurrent_peers_and_restarts() {
+        use dotools_platform::transport::connect_local_ipc;
+        use tokio::io::AsyncReadExt;
+        let fixture = Fixture::new();
+        let service = &fixture.0.service;
+        let root = &service.storage.paths().root;
+        let hello = || hello("real-client", std::process::id(), IPC_PROTOCOL_VERSION);
+        timeout(Duration::from_secs(10), async {
+            for _ in 0..2 {
+                let listener = LocalIpcListener::bind(root).unwrap();
+                let server = tokio::spawn(serve_local_ipc(service.clone(), listener));
+                let connect = || async { BufReader::new(connect_local_ipc(root).await.unwrap()) };
+                let ping = || JsonRpcRequest::command(meta(), IpcCommand::Ping);
+                assert_eq!(
+                    exchange(&mut connect().await, ping())
+                        .await
+                        .unwrap_err()
+                        .code,
+                    ErrorCode::ProtocolMismatch
+                );
+                let mut first = connect().await;
+                let result = exchange(&mut first, hello()).await.unwrap();
+                assert!(matches!(result, IpcResult::Hello(_)));
+                // A connected but idle client must not block another session.
+                let mut second = connect().await;
+                assert_eq!(exchange(&mut second, hello()).await.unwrap(), result);
+                for io in [&mut first, &mut second] {
+                    let IpcResult::Payload(payload) = exchange(io, ping()).await.unwrap() else {
+                        panic!()
+                    };
+                    assert!(matches!(*payload, IpcPayload::Pong { .. }));
+                }
+                drop(second);
+                server.abort();
+                assert!(server.await.unwrap_err().is_cancelled());
+                // No stale connection may keep the old host alive after shutdown.
+                let closed = timeout(Duration::from_secs(1), first.read_u8()).await;
+                assert!(matches!(closed, Ok(Err(_))), "{closed:?}");
+                drop(first);
+            }
+        })
+        .await
+        .expect("IPC lifecycle timed out");
     }
 
     #[tokio::test]
