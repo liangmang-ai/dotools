@@ -3,10 +3,9 @@ use crate::reminders::ReminderService;
 use chrono::Utc;
 use dotools_platform::{
     ClipboardBackend, DiscoveredApp, McpClientStatus, McpClientTarget, McpInstallOutcome,
-    NoopPlatformSearch, NotificationBackend, OsClipboardBackend, OsNotificationBackend,
-    OsPlatformActions, PlatformActions, PlatformSearch, detect_all_clients,
-    discover_installed_apps, install_client_config, resolve_custom_profile_data_dir,
-    resolve_dotools_binary, uninstall_client_config,
+    NotificationBackend, OsClipboardBackend, OsNotificationBackend, OsPlatformActions,
+    PlatformActions, detect_all_clients, discover_installed_apps, install_client_config,
+    resolve_custom_profile_data_dir, resolve_dotools_binary, uninstall_client_config,
 };
 use dotools_plugin::{PlatformActionSink, PluginManager, TriggerBindings, WorkflowExecutor};
 use dotools_protocol::{
@@ -15,7 +14,7 @@ use dotools_protocol::{
     OperationStatus, PinnedItem, PlatformTarget, PluginManifest, PluginRecord, PluginStatus,
     SearchItem,
 };
-use dotools_search::{IndexConfig, SearchIndex, SearchSession};
+use dotools_search::{IndexConfig, SearchIndex};
 use dotools_storage::{PluginStore, Storage};
 use std::collections::HashMap;
 use std::path::Path;
@@ -123,7 +122,6 @@ pub struct AppService {
     pub(crate) search_index: Arc<RwLock<SearchIndex>>,
     file_scanner: Mutex<()>,
     pub(crate) platform_actions: Arc<dyn PlatformActions>,
-    pub(crate) platform_search: Arc<dyn PlatformSearch>,
     pub(crate) notifier: Arc<dyn NotificationBackend>,
     pub(crate) clipboard: Arc<dyn ClipboardBackend>,
     clipboard_capture: Mutex<clipboard::Capture>,
@@ -170,7 +168,6 @@ impl AppService {
             storage,
             safe_mode,
             Arc::new(OsPlatformActions),
-            Arc::new(NoopPlatformSearch),
             Arc::new(OsNotificationBackend),
             Arc::new(OsClipboardBackend),
         )
@@ -183,7 +180,6 @@ impl AppService {
         storage: Storage,
         safe_mode: bool,
         platform_actions: Arc<dyn PlatformActions>,
-        platform_search: Arc<dyn PlatformSearch>,
         notifier: Arc<dyn NotificationBackend>,
         clipboard: Arc<dyn ClipboardBackend>,
     ) -> DomainResult<Arc<Self>> {
@@ -237,7 +233,6 @@ impl AppService {
             search_index,
             file_scanner: Mutex::new(()),
             platform_actions,
-            platform_search,
             notifier,
             clipboard,
             clipboard_capture: Mutex::new(capture),
@@ -364,12 +359,6 @@ impl AppService {
         if let Ok(mut flag) = self.hotkey_registered.write() {
             *flag = ok;
         }
-    }
-
-    /// M2 backend integration hook. The shipping launcher uses search_local
-    /// and does not enable OS search providers or a persistent disk cache.
-    pub fn new_search_session(&self) -> SearchSession {
-        SearchSession::new(self.platform_search.clone())
     }
 
     /// Synchronous Tier-1 search combining built-in instant calculators/DevTools with indexed results.

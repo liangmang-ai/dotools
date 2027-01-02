@@ -1654,7 +1654,6 @@ dependencies = [
  "notify",
  "nucleo-matcher",
  "pinyin",
- "tokio",
  "tracing",
  "unicode-normalization",
 ]

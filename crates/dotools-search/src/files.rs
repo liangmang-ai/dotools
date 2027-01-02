@@ -1,28 +1,15 @@
-use crate::{
-    SearchIndex,
-    index::file_item,
-    matching::{Query, Terms},
-};
-use dotools_protocol::SearchItem;
+use crate::{SearchIndex, matching::Terms};
 use std::{
-    cmp::Reverse,
-    collections::{BinaryHeap, HashMap, HashSet, VecDeque},
-    fs::{self, File},
-    io::{self, BufRead, BufReader, BufWriter, Write},
+    collections::{HashMap, HashSet, VecDeque},
+    fs, io,
     path::{Component, Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
 };
 
 #[derive(Clone)]
 pub struct IndexConfig {
     pub max_indexed_files: usize,
     pub excluded_dirs: HashSet<String>,
-    /// Host-private cache directory. Without it, stop at the memory budget
-    /// and let platform search supply the long tail.
-    pub disk_cache_dir: Option<PathBuf>,
     pub allow_network: bool,
     pub allow_removable: bool,
     pub allow_cloud: bool,
@@ -53,7 +40,6 @@ impl Default for IndexConfig {
             .into_iter()
             .map(str::to_owned)
             .collect(),
-            disk_cache_dir: None,
             allow_network: false,
             allow_removable: false,
             allow_cloud: false,
@@ -73,7 +59,6 @@ pub enum VolumeKind {
 #[derive(Default, Debug)]
 pub struct ScanReport {
     pub indexed: usize,
-    pub spilled: usize,
     pub skipped: usize,
     /// Distinguish an explicitly filtered root from an empty directory.
     pub root_skipped: bool,
@@ -82,11 +67,10 @@ pub struct ScanReport {
 
 #[derive(Clone, Default)]
 pub(crate) struct FileIndex {
-    pub config: IndexConfig,
+    config: IndexConfig,
     roots: Vec<PathBuf>,
     truncated_roots: HashSet<PathBuf>,
     pub hot: Arc<HashMap<PathBuf, (Terms, bool)>>,
-    pub cold: Option<Arc<DiskIndex>>,
 }
 
 /// Drain the current level before descending. Rotate after each entry so
@@ -136,7 +120,7 @@ impl BreadthFirst {
 }
 
 impl FileIndex {
-    pub fn new(config: IndexConfig) -> Self {
+    pub(crate) fn new(config: IndexConfig) -> Self {
         Self {
             config,
             ..Self::default()
@@ -144,7 +128,9 @@ impl FileIndex {
     }
 
     fn excluded(&self, path: &Path) -> bool {
-        self.config.excluded(path)
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| self.config.excluded_dirs.contains(&name.to_lowercase()))
     }
 
     // Divide the budget in registration order (desktop first). A small
@@ -256,20 +242,6 @@ impl FileIndex {
             cursor.push(part);
         }
         let mut report = ScanReport::default();
-        let mut disk = self
-            .config
-            .disk_cache_dir
-            .as_deref()
-            .map(DiskIndex::create)
-            .transpose()?;
-        if let (Some(old), Some((_, output))) = (&self.cold, &mut disk) {
-            for path in old.paths()? {
-                let (path, is_dir) = path?;
-                if !path.starts_with(subtree) {
-                    write_path(output, &path, is_dir)?;
-                }
-            }
-        }
         let retained = self.hot.keys().filter(|p| !p.starts_with(subtree)).count();
         let slots = self
             .config
@@ -329,19 +301,11 @@ impl FileIndex {
                         fresh.insert(path, (terms, meta.is_dir()));
                     } else {
                         report.truncated = true;
-                        let Some((_, output)) = &mut disk else { break };
-                        write_path(output, &path, meta.is_dir())?;
-                        report.spilled += 1;
+                        break;
                     }
                 }
             }
         }
-        let cold = if let Some((index, mut output)) = disk {
-            output.flush()?;
-            Some(Arc::new(index))
-        } else {
-            None
-        };
         report.indexed = fresh.len();
         if retained == 0 {
             self.hot = Arc::new(fresh);
@@ -350,7 +314,6 @@ impl FileIndex {
             hot.retain(|p, _| !p.starts_with(subtree));
             hot.extend(fresh);
         }
-        self.cold = cold;
         if report.truncated {
             self.truncated_roots.insert(root.to_owned());
         } else if root == subtree {
@@ -358,7 +321,6 @@ impl FileIndex {
         }
         tracing::debug!(
             indexed = report.indexed,
-            spilled = report.spilled,
             skipped = report.skipped,
             "file scan finished"
         );
@@ -366,19 +328,7 @@ impl FileIndex {
     }
 }
 
-impl IndexConfig {
-    pub(crate) fn excluded(&self, path: &Path) -> bool {
-        self.disk_cache_dir
-            .as_ref()
-            .is_some_and(|p| path.starts_with(p))
-            || path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|name| self.excluded_dirs.contains(&name.to_lowercase()))
-    }
-}
-
-pub(crate) fn package(path: &Path) -> bool {
+fn package(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| {
@@ -400,7 +350,7 @@ pub(crate) fn package(path: &Path) -> bool {
         })
 }
 
-pub(crate) fn dotfile(path: &Path) -> bool {
+fn dotfile(path: &Path) -> bool {
     path.file_name()
         .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
 }
@@ -570,81 +520,4 @@ impl SearchIndex {
         }
         Ok(reports)
     }
-}
-
-// Each generation is immutable while an async query holds an Arc. The cache
-// contains NUL-separated UTF-8 paths prefixed by their kind (D/F).
-pub(crate) struct DiskIndex(PathBuf);
-
-impl Drop for DiskIndex {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
-impl DiskIndex {
-    fn create(dir: &Path) -> io::Result<(Self, BufWriter<File>)> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        fs::create_dir_all(dir)?;
-        loop {
-            let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = dir.join(format!("search-{}-{seq}.idx", std::process::id()));
-            let mut options = File::options();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            match options.open(&path) {
-                Ok(file) => return Ok((Self(path), BufWriter::new(file))),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
-    fn paths(&self) -> io::Result<impl Iterator<Item = io::Result<(PathBuf, bool)>>> {
-        Ok(BufReader::new(File::open(&self.0)?).split(0).map(|bytes| {
-            let path = String::from_utf8(bytes?).map_err(|_| io::ErrorKind::InvalidData)?;
-            match path.as_bytes().first() {
-                Some(kind @ (b'D' | b'F')) => Ok((PathBuf::from(&path[1..]), *kind == b'D')),
-                _ => Err(io::ErrorKind::InvalidData.into()),
-            }
-        }))
-    }
-
-    pub fn search(
-        &self,
-        text: &str,
-        limit: usize,
-        cancelled: &std::sync::atomic::AtomicBool,
-    ) -> io::Result<Vec<SearchItem>> {
-        let mut query = Query::new(text);
-        let mut best = BinaryHeap::new();
-        for path in self.paths()? {
-            if cancelled.load(Ordering::Relaxed) {
-                break;
-            }
-            let (path, is_dir) = path?;
-            let terms = Terms::new(&path.file_name().unwrap_or_default().to_string_lossy());
-            if let Some(score) = query.score(&terms) {
-                best.push((Reverse(score), path, is_dir));
-                if best.len() > limit {
-                    best.pop();
-                }
-            }
-        }
-        Ok(best
-            .into_sorted_vec()
-            .into_iter()
-            .map(|(_, p, is_dir)| file_item(&p, is_dir))
-            .collect())
-    }
-}
-
-fn write_path(output: &mut BufWriter<File>, path: &Path, is_dir: bool) -> io::Result<()> {
-    output.write_all(if is_dir { b"D" } else { b"F" })?;
-    output.write_all(path.as_os_str().as_encoded_bytes())?;
-    output.write_all(&[0])
 }

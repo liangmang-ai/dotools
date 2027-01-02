@@ -315,7 +315,7 @@ pub struct ReminderMutation<'a> {
 /// Changes the current definition and replaces its pending occurrence atomically.
 /// The builder runs inside the write transaction and receives the previous fire
 /// time for text-only edits when available. A stale revision fails with `RevisionConflict`.
-pub fn update_reminder_cas_with_occurrence(
+pub(crate) fn update_reminder_cas_with_occurrence(
     conn: &mut Connection,
     change: ReminderMutation<'_>,
     title: Option<String>,
@@ -454,32 +454,8 @@ pub fn update_reminder_cas_with_occurrence(
     Ok((current, new_occ))
 }
 
-/// Updates a reminder with CAS and invalidates stale pending occurrences from prior revisions.
-pub fn update_reminder_cas(
-    conn: &mut Connection,
-    reminder_id: &str,
-    expected_revision: u64,
-    title: Option<String>,
-    body: Option<String>,
-    schedule: Option<ScheduleSpec>,
-) -> DomainResult<ReminderDefinition> {
-    let (def, _) = update_reminder_cas_with_occurrence(
-        conn,
-        ReminderMutation {
-            id: reminder_id,
-            expected_revision,
-            actor: "host_ui",
-        },
-        title,
-        body,
-        schedule,
-        |_, _| Ok(None),
-    )?;
-    Ok(def)
-}
-
 /// Marks a one-shot reminder definition as Completed after its occurrence finishes.
-pub fn complete_reminder_if_revision(
+fn complete_reminder_if_revision(
     conn: &Connection,
     reminder_id: &str,
     expected_revision: u64,
@@ -770,7 +746,7 @@ pub(crate) fn retime_pending_reminders(
 }
 
 /// Commit the receipt together with a retry or the terminal one-shot status.
-pub fn finalize_occurrence_and_schedule_next(
+pub(crate) fn finalize_occurrence_and_schedule_next(
     conn: &mut Connection,
     occ: &ReminderOccurrence,
     next_occ: Option<&ReminderOccurrence>,

@@ -64,14 +64,6 @@ pub enum EscOutcome {
     HideWindow,
 }
 
-/// Result of pressing `Enter` respecting IME composition lock (PRD §3.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EnterOutcome {
-    IgnoredWhileComposing,
-    ActivateSelected,
-    SubmitForm,
-}
-
 /// UTF-8 / UTF-16 text buffer with full IME preedit (`marked_range`) support.
 /// Designed so both GPUI `EntityInputHandler` and headless unit tests share identical logic.
 #[derive(Debug, Clone, Default)]
@@ -522,16 +514,6 @@ impl LauncherState {
 
     pub fn selected_item(&self) -> Option<&SearchItem> {
         self.items.get(self.selected_index)
-    }
-
-    pub fn handle_enter(&self) -> EnterOutcome {
-        if self.ime.is_composing() {
-            return EnterOutcome::IgnoredWhileComposing;
-        }
-        match self.view {
-            LauncherView::QuickShortcutForm => EnterOutcome::SubmitForm,
-            _ => EnterOutcome::ActivateSelected,
-        }
     }
 
     /// 5-layer Esc dismiss behavior (PRD §3.2).

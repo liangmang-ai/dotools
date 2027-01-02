@@ -142,8 +142,8 @@ impl Entry {
     }
 }
 
-pub(crate) type Rank = (u8, i64);
-pub(crate) type Ranked = (Rank, SearchItem);
+type Rank = (u8, i64);
+type Ranked = (Rank, SearchItem);
 
 impl SearchIndex {
     pub fn new(config: IndexConfig) -> Self {
@@ -433,10 +433,6 @@ impl SearchIndex {
             .collect()
     }
 
-    pub(crate) fn ranked(&self, text: &str, limit: usize) -> Vec<Ranked> {
-        self.ranked_filtered(text, limit, true, |_| true)
-    }
-
     fn ranked_filtered(
         &self,
         text: &str,
@@ -504,7 +500,7 @@ impl SearchIndex {
     }
 }
 
-pub(crate) fn sort_rows(rows: &mut [Ranked]) {
+fn sort_rows(rows: &mut [Ranked]) {
     let is_path = |row: &SearchItem| matches!(row.kind, ItemKind::File | ItemKind::Directory);
     rows.sort_unstable_by(|(ar, a), (br, b)| {
         br.cmp(ar)
@@ -514,7 +510,7 @@ pub(crate) fn sort_rows(rows: &mut [Ranked]) {
     });
 }
 
-pub(crate) fn dedup(rows: &mut Vec<Ranked>) {
+fn dedup(rows: &mut Vec<Ranked>) {
     let mut ids = HashSet::new();
     let mut targets = HashSet::new();
     rows.retain(|(_, item)| ids.insert(item.id.clone()) && targets.insert(item.target.clone()));
@@ -524,7 +520,7 @@ fn private(kind: ItemKind) -> bool {
     matches!(kind, ItemKind::Clipboard | ItemKind::Reminder)
 }
 
-pub(crate) fn file_target(item: &SearchItem) -> Option<&Path> {
+fn file_target(item: &SearchItem) -> Option<&Path> {
     match &item.target {
         ItemTarget::File { path } | ItemTarget::Directory { path } => Some(Path::new(path)),
         _ => None,

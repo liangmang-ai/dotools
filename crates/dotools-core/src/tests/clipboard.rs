@@ -1,6 +1,4 @@
-use super::{
-    AppService, NoopPlatformSearch, Storage, TestActions, TestClipboard, TestNotifier, make_service,
-};
+use super::{AppService, Storage, TestActions, TestClipboard, TestNotifier, make_service};
 use dotools_platform::{ClipboardBackend, ForegroundWindowIdentity, PasteOutcome};
 use dotools_protocol::DomainResult;
 use std::sync::Arc;
@@ -96,7 +94,6 @@ fn reopen(root: &std::path::Path, clipboard: Arc<dyn ClipboardBackend>) -> Arc<A
         Storage::open(root).unwrap(),
         false,
         Arc::new(TestActions::default()),
-        Arc::new(NoopPlatformSearch),
         Arc::new(TestNotifier::default()),
         clipboard,
     )

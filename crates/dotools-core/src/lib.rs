@@ -33,8 +33,8 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use dotools_platform::{
-        ClipboardBackend, ForegroundWindowIdentity, NoopPlatformSearch, NotificationBackend,
-        NotificationReceipt, PasteOutcome, PlatformActions,
+        ClipboardBackend, ForegroundWindowIdentity, NotificationBackend, NotificationReceipt,
+        PasteOutcome, PlatformActions,
     };
     use dotools_protocol::{
         DomainResult, ErrorCode, IpcCommand, IpcPayload, NotificationPermissionStatus,
@@ -181,7 +181,6 @@ mod tests {
             storage,
             safe_mode,
             actions.clone(),
-            Arc::new(NoopPlatformSearch),
             notifier.clone(),
             clipboard,
         )
@@ -651,7 +650,6 @@ mod tests {
             Storage::open(&dir).unwrap(),
             false,
             actions,
-            Arc::new(NoopPlatformSearch),
             notifier.clone(),
             Arc::new(TestClipboard::default()),
         )
@@ -1126,7 +1124,6 @@ mod tests {
             storage,
             false,
             Arc::new(TestActions::default()),
-            Arc::new(NoopPlatformSearch),
             Arc::new(TestNotifier::default()),
             Arc::new(TestClipboard::default()),
         )
@@ -1210,7 +1207,6 @@ mod tests {
             Storage::open(&root).unwrap(),
             false,
             Arc::new(TestActions::default()),
-            Arc::new(NoopPlatformSearch),
             Arc::new(TestNotifier::default()),
             Arc::new(TestClipboard::default()),
         )
@@ -1229,7 +1225,6 @@ mod tests {
             Storage::open(&root).unwrap(),
             false,
             Arc::new(TestActions::default()),
-            Arc::new(NoopPlatformSearch),
             Arc::new(TestNotifier::default()),
             Arc::new(TestClipboard::default()),
         )

@@ -5,7 +5,6 @@ fn start(storage: Storage) -> Arc<AppService> {
         storage,
         false,
         Arc::new(TestActions::default()),
-        Arc::new(NoopPlatformSearch),
         Arc::new(TestNotifier::default()),
         Arc::new(TestClipboard::default()),
     )
