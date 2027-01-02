@@ -68,6 +68,128 @@ async fn once(
 }
 
 #[tokio::test]
+async fn deleting_private_data_scrubs_active_database_wal_and_replays() {
+    let service = ReminderService::new(database(), Arc::new(Notifier::default()));
+    let secret = format!("private-{}", Uuid::new_v4());
+    let text = format!("clipboard-{}", Uuid::new_v4());
+    let policy = dotools_protocol::ClipboardPolicy {
+        enabled: true,
+        ..Default::default()
+    };
+    let create = || {
+        service.create_reminder_idempotent(
+            Some("client".into()),
+            Some("retry"),
+            Some("hash"),
+            secret.clone(),
+            Some(secret.clone()),
+            ScheduleSpec::RelativeSeconds { delay_seconds: 60 },
+            None,
+        )
+    };
+    let (def, _, _) = create().await.unwrap();
+    service
+        .storage
+        .record_text_clipboard(&policy, &text, None)
+        .unwrap();
+    let path = service.storage.paths().db_path.clone();
+    service.storage.clear_clipboard(true).unwrap();
+    service.delete_reminder(&def.id, 1).unwrap();
+    let (replayed, _, _) = create().await.unwrap();
+    assert_eq!(replayed.status, ReminderDefinitionStatus::Cancelled);
+    assert_eq!(replayed.body, None);
+    assert_eq!(service.storage.list_reminders(true).unwrap().len(), 1);
+    let wal = path.with_extension("db-wal");
+    for file in [path, wal] {
+        if file.exists() {
+            let bytes = std::fs::read(file).unwrap();
+            for value in [&secret, &text] {
+                assert!(
+                    !bytes
+                        .windows(value.len())
+                        .any(|window| window == value.as_bytes())
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn reminder_text_limits_apply_on_create_and_update() {
+    let (service, id, _) = once([]).await;
+    let create = |title, body| {
+        service.create_reminder(
+            None,
+            title,
+            body,
+            ScheduleSpec::RelativeSeconds { delay_seconds: 60 },
+            None,
+        )
+    };
+    assert!(
+        create("提".repeat(200), Some("x".repeat(4096)))
+            .await
+            .is_ok()
+    );
+    assert!(create("提".repeat(201), None).await.is_err());
+    assert!(create("ok".into(), Some("提".repeat(1366))).await.is_err());
+    for (title, body) in [
+        (Some("x".repeat(201)), None),
+        (None, Some("x".repeat(4097))),
+    ] {
+        assert!(
+            service
+                .update_reminder(&id, 1, title, body, None)
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(
+        service.storage.get_reminder(&id).unwrap().unwrap().revision,
+        1
+    );
+}
+
+#[tokio::test]
+async fn metadata_edits_never_rearm_a_claimed_one_shot() {
+    let (service, id, due) = once([]).await;
+    let (edited, pending, _) = service
+        .update_reminder(&id, 1, Some("edit".into()), None, None)
+        .await
+        .unwrap();
+    assert_eq!(pending.unwrap().scheduled_for, due);
+    assert!(
+        service
+            .storage
+            .claim_and_reschedule(due, |_, _| Ok(None))
+            .unwrap()
+            .is_some()
+    );
+    let path = service.storage.paths().root.clone();
+    for active in [
+        service,
+        ReminderService::new(Storage::open(path).unwrap(), Arc::new(Notifier::default())),
+    ] {
+        let error = active
+            .update_reminder(&id, edited.revision, None, Some("body".into()), None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::RevisionConflict);
+        assert_eq!(
+            active.storage.get_reminder(&id).unwrap().unwrap().revision,
+            edited.revision
+        );
+        assert_eq!(
+            active
+                .reconcile_due(due + Duration::minutes(20))
+                .await
+                .unwrap(),
+            0
+        );
+    }
+}
+
+#[tokio::test]
 async fn one_shot_retries_failures_with_backoff_across_restart() {
     let (service, id, now) = once([OccurrenceStatus::Failed]).await;
     assert_eq!(service.reconcile_due(now).await.unwrap(), 1);

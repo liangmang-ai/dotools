@@ -1,9 +1,9 @@
 use super::{AppService, LauncherView, LauncherWindow, LifecycleTier};
 use dotools_platform::{
     ClipboardBackend, DiscoveredApp, ForegroundWindowIdentity, NoopPlatformSearch,
-    OsNotificationBackend, PlatformActions,
+    NotificationBackend, NotificationReceipt, PlatformActions,
 };
-use dotools_protocol::DomainResult;
+use dotools_protocol::{DomainResult, NotificationPermissionStatus};
 use dotools_storage::Storage;
 use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
 use std::sync::{Arc, Mutex, mpsc};
@@ -32,6 +32,26 @@ impl ClipboardBackend for MemoryClipboard {
             app_name: "Notes".into(),
             bundle_id: None,
         })
+    }
+}
+
+// GPUI polls fixture futures outside Tokio. Do not query the machine's permission
+// settings or issue real notifications when testing list layout and refresh.
+struct TestNotifications;
+
+#[async_trait::async_trait]
+impl NotificationBackend for TestNotifications {
+    async fn permission_status(&self) -> NotificationPermissionStatus {
+        NotificationPermissionStatus::NotDetermined
+    }
+
+    async fn send_now(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+    ) -> DomainResult<NotificationReceipt> {
+        panic!("unexpected system notification")
     }
 }
 
@@ -73,7 +93,7 @@ pub(super) fn setup(cx: &mut TestAppContext) -> (Entity<LauncherWindow>, &mut Vi
         false,
         Arc::new(LaunchRecorder(tx)),
         Arc::new(NoopPlatformSearch),
-        Arc::new(OsNotificationBackend),
+        Arc::new(TestNotifications),
         Arc::new(MemoryClipboard::default()),
     )
     .unwrap();

@@ -1,7 +1,9 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod shutdown;
+
 use clap::{Parser, Subcommand, ValueEnum};
-use dotools_core::{AppService, ipc::serve_local_ipc};
+use dotools_core::{AppService, ipc::supervise_local_ipc};
 use dotools_mcp::{AutoWakeConfig, HostClient, run_stdio_server};
 use dotools_platform::{
     McpClientTarget, SingleInstanceLock, default_data_dir, detect_all_clients,
@@ -234,8 +236,10 @@ fn main() -> ExitCode {
     {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("failed to start async runtime: {e}");
-            return ExitCode::FAILURE;
+            return startup_failure(
+                cli.command.is_none() && !cli.headless && !cli.hidden,
+                format!("无法启动异步运行时：{e}"),
+            );
         }
     };
 
@@ -352,6 +356,14 @@ fn main() -> ExitCode {
     }
 }
 
+fn startup_failure(show_dialog: bool, details: String) -> ExitCode {
+    eprintln!("{details}");
+    if show_dialog {
+        dotools_platform::show_startup_error(&details);
+    }
+    ExitCode::FAILURE
+}
+
 fn run_host(
     rt: tokio::runtime::Runtime,
     data_dir: PathBuf,
@@ -361,29 +373,41 @@ fn run_host(
     index_dirs: Option<Vec<PathBuf>>,
     exit_on_stdin_close: bool,
 ) -> ExitCode {
-    let _instance_lock = match SingleInstanceLock::try_acquire(&data_dir) {
-        Ok(lock) => lock,
+    let interactive = !headless && !start_hidden;
+    let failure = |details| startup_failure(interactive, details);
+    let _instance_lock = match SingleInstanceLock::try_acquire_or_running(&data_dir) {
+        Ok(Some(lock)) => lock,
+        Ok(None) if interactive => {
+            return match rt.block_on(dotools_core::ipc::request_running_launcher(&data_dir)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => failure(format!("无法打开已运行的 DoTools 窗口：{e}")),
+            };
+        }
+        Ok(None) => return failure("DoTools host is already running".into()),
         Err(e) => {
-            eprintln!("DoTools host already running or lock failed: {e}");
-            return ExitCode::FAILURE;
+            return failure(format!(
+                "无法锁定数据目录 {}，请检查访问权限。{e}",
+                data_dir.display()
+            ));
         }
     };
 
     let service: Arc<AppService> = match AppService::open_default(&data_dir, safe_mode) {
         Ok(svc) => svc,
         Err(e) => {
-            eprintln!("Failed to initialize DoTools host: {e}");
-            return ExitCode::FAILURE;
+            return failure(format!(
+                "无法初始化 DoTools 数据目录 {}。{e}",
+                data_dir.display()
+            ));
         }
     };
+
+    let launcher_requests = (!headless).then(|| service.subscribe_launcher_requests());
 
     // P1-09: Bind local IPC listener BEFORE starting background workers so failed bind exits cleanly.
     let listener = match rt.block_on(async { LocalIpcListener::bind(&data_dir) }) {
         Ok(l) => l,
-        Err(e) => {
-            eprintln!("Failed to bind local IPC listener: {e}");
-            return ExitCode::FAILURE;
-        }
+        Err(e) => return failure(format!("无法启动本地 IPC 服务。{e}")),
     };
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -394,11 +418,7 @@ fn run_host(
         let mut rx = shutdown_rx.clone();
         rt.spawn(async move {
             tokio::select! {
-                res = serve_local_ipc(svc, listener) => {
-                    if let Err(e) = res {
-                        tracing::error!("local IPC server exited with error: {e}");
-                    }
-                }
+                _ = supervise_local_ipc(svc, listener) => {}
                 _ = rx.changed() => {}
             }
         })
@@ -431,31 +451,21 @@ fn run_host(
         })
     };
 
-    let exit_code = if headless {
+    let exit_code = if let Some(requests) = launcher_requests {
+        let handle = rt.handle().clone();
+        match dotools_ui::run_gui(service, handle, start_hidden, requests) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => failure(format!("无法启动 DoTools 窗口。{e}")),
+        }
+    } else {
         tracing::info!(
             "DoTools headless host running (data_dir={})",
             data_dir.display()
         );
-        if exit_on_stdin_close {
-            // The Tokio worker pool still serves IPC. Avoid a blocked Tokio
-            // stdin task that could delay runtime shutdown after EOF.
-            match std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink()) {
-                Ok(_) => ExitCode::SUCCESS,
-                Err(err) => {
-                    eprintln!("headless supervisor input failed: {err}");
-                    ExitCode::FAILURE
-                }
-            }
-        } else {
-            let _ = rt.block_on(tokio::signal::ctrl_c());
-            ExitCode::SUCCESS
-        }
-    } else {
-        let handle = rt.handle().clone();
-        match dotools_ui::run_gui(service, handle, start_hidden) {
+        match rt.block_on(shutdown::wait_for_request(exit_on_stdin_close)) {
             Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("GPUI launcher exited with error: {e}");
+            Err(error) => {
+                eprintln!("headless shutdown signal failed: {error}");
                 ExitCode::FAILURE
             }
         }
@@ -463,16 +473,13 @@ fn run_host(
 
     // P1-09: Gracefully stop background workers & IPC before releasing SingleInstanceLock
     let _ = shutdown_tx.send(true);
-    rt.block_on(async {
-        let _ = tokio::time::timeout(Duration::from_secs(2), async {
-            let _ = ipc_task.await;
-            let _ = bg_task.await;
-            let _ = clipboard_task.await;
+    shutdown::drain(rt, Duration::from_secs(2), async {
+        let index = async {
             if let Some(task) = index_task {
                 let _ = task.await;
             }
-        })
-        .await;
+        };
+        let _ = tokio::join!(ipc_task, bg_task, clipboard_task, index);
     });
 
     exit_code

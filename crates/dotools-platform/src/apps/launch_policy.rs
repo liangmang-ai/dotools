@@ -134,6 +134,12 @@ pub fn validate_document_path(path: &str) -> DomainResult<()> {
 /// Resolve a host-discovered target, rejecting implicit shortcut arguments
 /// and command interpreters before preview, approval and dispatch.
 pub fn plugin_launch_path(path: &str) -> DomainResult<String> {
+    // Package IDs may point to an interpreter and cannot be checked as
+    // executable paths. Only the native launcher can activate these targets.
+    #[cfg(windows)]
+    if path.starts_with(super::store_apps::PREFIX) {
+        return Err(denied());
+    }
     #[cfg(windows)]
     let path = if path.to_ascii_lowercase().ends_with(".lnk") {
         shortcut_executable(path).ok_or_else(denied)?
@@ -232,7 +238,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("dt-test-{}.lnk", uuid::Uuid::new_v4()));
         let write = |arg: &str| {
             // SAFETY: the apartment and paths outlive the shell link. The test
-            // only writes metadata into its own unique file, it never launches it.
+            // creates a unique fixture pointing at the test executable itself.
             unsafe {
                 let link: IShellLinkW =
                     CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
@@ -252,8 +258,18 @@ mod tests {
             icon: None,
         };
         assert_eq!(app.plugin_target().unwrap(), exe.to_string_lossy());
+        let args = vec!["--list".to_owned(), "argument with spaces".to_owned()];
+        let mut command = super::super::windows_app_command(source, &args).unwrap();
+        assert_eq!(command.get_program(), exe);
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["--list", "argument with spaces"]
+        );
+        // Run only this test binary's listing mode, without executing tests.
+        assert!(command.output().unwrap().status.success());
         write("extra");
         assert!(app.plugin_target().is_err());
+        assert!(super::super::launch_app_native(source, &args).is_err());
         write("");
         app.app_id = super::super::link_id(source, "another target");
         assert!(app.plugin_target().is_err());

@@ -1018,15 +1018,10 @@ pub fn cleanup_orphan_snapshots(conn: &Connection, paths: &DataPaths) -> DomainR
                 continue;
             };
             if !referenced.contains(&(plugin_dir_name.to_string(), rev_num)) {
-                fs::remove_dir_all(&r_path).map_err(|e| {
-                    DomainError::new(
-                        ErrorCode::StorageError,
-                        format!(
-                            "failed removing orphan snapshot `{}`: {e}",
-                            r_path.display()
-                        ),
-                    )
-                })?;
+                if let Err(error) = fs::remove_dir_all(&r_path) {
+                    tracing::warn!(revision = rev_num, %error, "orphan snapshot cleanup deferred until next startup");
+                    continue;
+                }
                 removed += 1;
             }
         }

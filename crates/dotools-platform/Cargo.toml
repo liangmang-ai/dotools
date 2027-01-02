@@ -12,17 +12,25 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 toml_edit = "0.25"
 arboard = { workspace = true }
-notify-rust = { workspace = true }
 open = { workspace = true }
 dirs = { workspace = true }
 chrono = { workspace = true }
 
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+notify-rust = { workspace = true }
+
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+objc2-user-notifications = { version = "0.3.2", default-features = false, features = ["std", "block2", "UNUserNotificationCenter", "UNNotificationRequest", "UNNotificationContent", "UNNotificationTrigger", "UNNotificationSettings"] }
+uuid = { workspace = true }
+core-foundation = "0.10"
+core-graphics = "0.24"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSFileManager", "NSString", "NSBundle"] }
 objc2 = "0.6.5"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "NSPasteboard", "NSWorkspace", "NSRunningApplication"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "NSPasteboard", "NSWorkspace", "NSRunningApplication", "NSApplication", "NSResponder", "NSAlert"] }
 
 [target.'cfg(windows)'.dependencies]
+winreg = "0.56"
 interprocess = { workspace = true }
 widestring = "1"
 windows = { version = "0.62", features = ["Win32_System_Com","Win32_Storage_FileSystem","Win32_UI_Shell"] }

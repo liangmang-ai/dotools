@@ -87,6 +87,18 @@ pub struct Storage {
     conn: Arc<Mutex<Connection>>,
 }
 
+/// Run only after a committed explicit deletion. A reader can hold a snapshot
+/// across the commit. Do not report a failed mutation and invite a duplicate.
+fn checkpoint_after_delete(conn: &Connection) {
+    match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+        row.get::<_, i64>(0)
+    }) {
+        Ok(0) => {}
+        Ok(_) => tracing::warn!("WAL truncation deferred while another reader is active"),
+        Err(error) => tracing::warn!("WAL truncation after deletion failed: {error}"),
+    }
+}
+
 impl Storage {
     pub fn open(root_dir: impl AsRef<Path>) -> DomainResult<Self> {
         let paths = DataPaths::from_root(root_dir);
@@ -687,6 +699,30 @@ mod tests {
     fn temp_storage() -> Storage {
         let dir = std::env::temp_dir().join(format!("dotools-storage-test-{}", Uuid::new_v4()));
         Storage::open(dir).expect("open temp storage")
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_orphan_is_retried_without_blocking_startup() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let db = temp_storage();
+        let root = db.paths().root.clone();
+        let path = db.paths().revision_file("orphan", 1);
+        drop(db);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let locked = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let db = Storage::open(&root).unwrap();
+        assert!(db.list_reminders(true).unwrap().is_empty());
+        drop(db);
+        drop(locked);
+        drop(Storage::open(&root).unwrap());
+        assert!(!path.exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn shortcut_manifest(url: &str) -> dotools_protocol::PluginManifest {

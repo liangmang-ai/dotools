@@ -11,7 +11,14 @@ use dotools_protocol::{
     Permission, PluginManifest, PluginRecord, PreferenceType, ReminderDefinition, RequestMeta,
     sha256_hex,
 };
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite, BufReader},
     sync::{Mutex, OwnedSemaphorePermit, Semaphore},
@@ -28,10 +35,70 @@ struct Host {
     reminder_creates: Mutex<()>,
 }
 
+const RETRY_DELAY: Duration = Duration::from_millis(100);
+
+async fn back_off(delay: &mut Duration) {
+    tokio::time::sleep(*delay).await;
+    *delay = (*delay * 2).min(Duration::from_secs(3));
+}
+
+async fn accept_ready<T, F: Future<Output = DomainResult<T>>>(
+    online: &AtomicBool,
+    mut accept: impl FnMut() -> F,
+) -> DomainResult<T> {
+    let mut delay = RETRY_DELAY;
+    loop {
+        match accept().await {
+            Err(e) if e.code == ErrorCode::PermissionDenied => continue,
+            Err(e) => {
+                online.store(false, Ordering::Relaxed);
+                if e.code == ErrorCode::HostNotRunning {
+                    return Err(e);
+                }
+                tracing::warn!("IPC accept failed, retrying in {delay:?}: {e}");
+                back_off(&mut delay).await;
+            }
+            Ok(connection) => {
+                online.store(true, Ordering::Relaxed);
+                return Ok(connection);
+            }
+        }
+    }
+}
+
+/// Own the task so shutdown cancels both the active server and any rebind loop.
+pub async fn supervise_local_ipc(service: Arc<AppService>, listener: LocalIpcListener) {
+    let mut server = tokio::task::JoinSet::new();
+    server.spawn(serve_local_ipc(service.clone(), listener));
+    restart_on_exit(service, server).await;
+}
+
+async fn restart_on_exit(
+    service: Arc<AppService>,
+    mut server: tokio::task::JoinSet<DomainResult<()>>,
+) {
+    while let Some(result) = server.join_next().await {
+        service.ipc_online.store(false, Ordering::Relaxed);
+        tracing::error!("IPC listener stopped, restarting: {result:?}");
+        let mut delay = RETRY_DELAY;
+        loop {
+            back_off(&mut delay).await;
+            match LocalIpcListener::bind(&service.storage.paths().root) {
+                Ok(listener) => {
+                    server.spawn(serve_local_ipc(service.clone(), listener));
+                    break;
+                }
+                Err(error) => tracing::warn!("cannot rebind local IPC: {error}"),
+            }
+        }
+    }
+}
+
 pub async fn serve_local_ipc(
     service: Arc<AppService>,
     listener: LocalIpcListener,
 ) -> DomainResult<()> {
+    service.ipc_online.store(true, Ordering::Relaxed);
     let host = Arc::new(Host {
         service,
         reminder_creates: Mutex::new(()),
@@ -41,11 +108,7 @@ pub async fn serve_local_ipc(
     // sessions as new peers arrive so a long-running host stays bounded.
     let mut sessions = tokio::task::JoinSet::new();
     loop {
-        let (stream, peer) = match listener.accept().await {
-            // A failed credential check rejects this peer, not the listener.
-            Err(e) if e.code == ErrorCode::PermissionDenied => continue,
-            result => result?,
-        };
+        let (stream, peer) = accept_ready(&host.service.ipc_online, || listener.accept()).await?;
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             continue;
         };
@@ -132,6 +195,42 @@ async fn write_frame(
     .map_err(|_| DomainError::new(ErrorCode::Timeout, "IPC write timed out"))?
 }
 
+/// The first process can hold the lock while it is still opening the database.
+pub async fn request_running_launcher(root: &std::path::Path) -> DomainResult<()> {
+    timeout(Duration::from_secs(4), async {
+        let mut stream = loop {
+            match dotools_platform::transport::connect_local_ipc(root).await {
+                Ok(stream) => break stream,
+                Err(error) if error.code == ErrorCode::HostNotRunning => {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        let request = JsonRpcRequest::show_launcher("reopen");
+        dotools_platform::write_jsonrpc_request(&mut stream, &request).await?;
+        match dotools_platform::read_jsonrpc_response(&mut BufReader::new(stream)).await? {
+            JsonRpcResponse::Ok { id, result, .. }
+                if id == request.id && matches!(*result, IpcResult::LauncherRequested) =>
+            {
+                Ok(())
+            }
+            JsonRpcResponse::Err { id, error, .. } if id == request.id => Err(error.data),
+            _ => Err(DomainError::new(
+                ErrorCode::ProtocolMismatch,
+                "DoTools 未确认唤窗请求。请重启已运行的 DoTools。",
+            )),
+        }
+    })
+    .await
+    .map_err(|_| {
+        DomainError::new(
+            ErrorCode::Timeout,
+            "DoTools 已在运行，但唤窗请求超时。请从托盘打开或重启 DoTools。",
+        )
+    })?
+}
+
 async fn handle_connection(
     host: Arc<Host>,
     stream: impl AsyncRead + AsyncWrite + Unpin,
@@ -144,6 +243,22 @@ async fn handle_connection(
         return Ok(());
     };
     let id = first.id.clone();
+    // A local OS-verified peer may raise the launcher. This one-shot request
+    // neither creates a client record nor opens a command session.
+    if let IpcParams::ShowLauncher { pid } = &first.params {
+        let response = if peer.peer_pid.is_some_and(|actual| actual != *pid) {
+            JsonRpcResponse::err(
+                id,
+                DomainError::new(ErrorCode::PermissionDenied, "launcher PID mismatch"),
+            )
+        } else {
+            match host.service.request_launcher() {
+                Ok(()) => JsonRpcResponse::ok(id, IpcResult::LauncherRequested),
+                Err(error) => JsonRpcResponse::err(id, error),
+            }
+        };
+        return write_frame(&mut w, response).await;
+    }
     let (hello, label) = match identify(&peer, first, host.service.safe_mode) {
         Ok(hello) => hello,
         Err(e) => return write_frame(&mut w, JsonRpcResponse::err(id, e)).await,
@@ -655,6 +770,7 @@ pub(crate) fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) ->
             }
             if !grants.allow_search_files {
                 report.indexed_files = 0;
+                report.file_index_truncated = false;
             }
         }
         _ => (),
@@ -741,6 +857,90 @@ mod tests {
                 Err(error.data)
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_accept_failures_back_off_without_losing_the_listener() {
+        let start = Instant::now();
+        let mut attempts = [
+            Err(DomainError::new(
+                ErrorCode::PermissionDenied,
+                "rejected peer",
+            )),
+            Err(DomainError::new(
+                ErrorCode::Internal,
+                "temporary resource pressure",
+            )),
+            Err(DomainError::new(
+                ErrorCode::Internal,
+                "temporary resource pressure",
+            )),
+            Ok(42),
+        ]
+        .into_iter();
+        let online = AtomicBool::new(true);
+        let stream = accept_ready(&online, || std::future::ready(attempts.next().unwrap()))
+            .await
+            .unwrap();
+        assert!(online.load(Ordering::Relaxed));
+        assert_eq!(stream, 42);
+        assert_eq!(start.elapsed(), Duration::from_millis(300));
+    }
+
+    #[tokio::test]
+    async fn supervisor_rebinds_after_an_unrecoverable_listener_failure() {
+        let fixture = Fixture::new();
+        let service = fixture.0.service.clone();
+        let mut server = tokio::task::JoinSet::new();
+        server.spawn(async {
+            Err(DomainError::new(
+                ErrorCode::HostNotRunning,
+                "invalid listener",
+            ))
+        });
+        let supervisor = tokio::spawn(restart_on_exit(service.clone(), server));
+        timeout(Duration::from_secs(5), async {
+            while !service.ipc_online.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let stream =
+                dotools_platform::transport::connect_local_ipc(&service.storage.paths().root)
+                    .await
+                    .unwrap();
+            let reply = exchange(
+                &mut BufReader::new(stream),
+                hello("reconnected", std::process::id(), IPC_PROTOCOL_VERSION),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(reply, IpcResult::Hello(_)));
+        })
+        .await
+        .unwrap();
+        supervisor.abort();
+        assert!(supervisor.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn native_reopen_distinguishes_headless_from_running_gui() {
+        let f = Fixture::new();
+        let mut request = JsonRpcRequest::show_launcher("reopen");
+        request.params = IpcParams::ShowLauncher { pid: 24 };
+        let error = exchange(&mut f.connect(), request).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        let service = &f.0.service;
+        let root = &service.storage.paths().root;
+        let listener = LocalIpcListener::bind(root).unwrap();
+        let server = tokio::spawn(serve_local_ipc(service.clone(), listener));
+        let error = request_running_launcher(root).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::PlatformUnsupported);
+        let mut show = service.subscribe_launcher_requests();
+        request_running_launcher(root).await.unwrap();
+        assert!(show.has_changed().unwrap());
+        show.borrow_and_update();
+        assert!(service.storage.list_mcp_clients().unwrap().is_empty());
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 
     #[tokio::test]
@@ -887,6 +1087,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unsupported_notification_links_have_no_side_effects() {
+        let f = Fixture::new();
+        let link = Some("https://example.org".to_string());
+        for cmd in [
+            IpcCommand::CreateReminder {
+                title: "tea".into(),
+                body: None,
+                on_click_url: link.clone(),
+                schedule: ScheduleSpec::RelativeSeconds { delay_seconds: 1 },
+            },
+            IpcCommand::SendNotification {
+                title: "tea".into(),
+                body: "hot".into(),
+                on_click_url: link,
+            },
+        ] {
+            assert_eq!(
+                f.command("owner", cmd).await.unwrap_err().code,
+                ErrorCode::PlatformUnsupported
+            );
+        }
+        assert!(f.0.service.storage.list_reminders(true).unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn reminder_replays_are_private_and_concurrent_retries_create_once() {
         let f = Fixture::new();
         let create = || {
@@ -899,7 +1124,7 @@ mod tests {
                 IpcCommand::CreateReminder {
                     title: "tea".into(),
                     body: Some("private".into()),
-                    on_click_url: Some("https://example.com/private".into()),
+                    on_click_url: None,
                     schedule: ScheduleSpec::RelativeSeconds { delay_seconds: 60 },
                 },
                 slot(),
@@ -940,6 +1165,8 @@ mod tests {
             .command(
                 "owner",
                 IpcCommand::ListReminders {
+                    limit: None,
+                    offset: 0,
                     include_inactive: false,
                 },
             )
@@ -1231,6 +1458,42 @@ mod tests {
                 project(&mut payload, &grants).unwrap_err().code,
                 ErrorCode::PermissionDenied
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn hidden_file_matches_never_consume_the_approved_application_limit() {
+        let f = Fixture::new();
+        let svc = &f.0.service;
+        let dir = svc.storage.paths().root.join("documents");
+        std::fs::create_dir(&dir).unwrap();
+        for n in 0..125 {
+            std::fs::write(dir.join(format!("Report {n}.pdf")), []).unwrap();
+        }
+        svc.scan_user_directory(&dir).unwrap();
+        svc.index_discovered_apps(&[DiscoveredApp {
+            app_id: "app:report".into(),
+            name: "Create Report".into(),
+            localized_name: None,
+            path: "/private/Report.app".into(),
+            icon: None,
+        }])
+        .unwrap();
+        let search = || IpcCommand::SearchItems {
+            query: "report".into(),
+            limit: Some(1),
+        };
+        for history in [false, true] {
+            let mut grants = ClientPrivacyGrants::conservative_default("client");
+            grants.allow_history_read = history;
+            svc.set_client_grants_ui(&grants).unwrap();
+            let IpcPayload::SearchResults { items } = f.command("client", search()).await.unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].title, "Create Report");
+            assert!(items[0].source_hint.is_none());
         }
     }
 

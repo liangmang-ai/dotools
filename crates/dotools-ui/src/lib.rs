@@ -5,7 +5,7 @@ pub mod state;
 pub mod tray;
 
 use dotools_core::AppService;
-use dotools_protocol::DomainResult;
+use dotools_protocol::{DomainError, DomainResult, ErrorCode};
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use gpui::{AppContext, Bounds, Global, WindowBounds, WindowKind, WindowOptions, px, size};
 use launcher::LauncherWindow;
@@ -115,8 +115,19 @@ pub fn run_gui(
     service: Arc<AppService>,
     tokio: TokioHandle,
     start_hidden: bool,
+    mut launcher_requests: tokio::sync::watch::Receiver<()>,
 ) -> DomainResult<()> {
-    gpui_platform::application().run(move |cx| {
+    let failure = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let startup_error = failure.clone();
+    let app = gpui_platform::application();
+    #[cfg(target_os = "macos")]
+    {
+        let reopen = service.clone();
+        app.on_reopen(move |_| {
+            let _ = reopen.request_launcher();
+        });
+    }
+    app.run(move |cx| {
         // P0-04: Initialize tray & global hotkey AFTER GPUI event loop starts and store in App global
         let configured = service
             .storage
@@ -133,7 +144,10 @@ pub fn run_gui(
         ) {
             Ok(events) => events,
             Err(error) => {
-                tracing::error!("cannot start shell event thread: {error}");
+                startup_error.replace(Some(DomainError::new(
+                    ErrorCode::Internal,
+                    format!("无法启动托盘事件线程：{error}"),
+                )));
                 cx.quit();
                 return;
             }
@@ -160,10 +174,16 @@ pub fn run_gui(
         });
 
         cx.spawn(async move |cx| {
-            let Ok(window_handle) = open_task.await else {
-                tracing::error!("failed to open GPUI launcher window; quitting GUI host");
-                cx.update(|cx| cx.quit());
-                return;
+            let window_handle = match open_task.await {
+                Ok(handle) => handle,
+                Err(error) => {
+                    startup_error.replace(Some(DomainError::new(
+                        ErrorCode::Internal,
+                        format!("无法创建启动器窗口：{error}"),
+                    )));
+                    cx.update(|cx| cx.quit());
+                    return;
+                }
             };
             if start_hidden {
                 cx.update(|cx| {
@@ -174,7 +194,10 @@ pub fn run_gui(
                 });
             }
 
-            while let Some(event) = shell_events.events.recv().await {
+            while let Some(event) = tokio::select! {
+                event = shell_events.events.recv() => event,
+                result = launcher_requests.changed() => result.ok().map(|_| ShellEvent::Open(None)),
+            } {
                 if event == ShellEvent::Quit {
                     cx.update(|cx| cx.quit());
                     return;
@@ -192,7 +215,7 @@ pub fn run_gui(
             cx.activate(true);
         }
     });
-    Ok(())
+    failure.take().map_or(Ok(()), Err)
 }
 
 fn handle_launcher_event(

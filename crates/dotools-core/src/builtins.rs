@@ -1,5 +1,8 @@
-use chrono::{DateTime, Local, TimeZone, Utc};
+use chrono::{DateTime, Local, Utc};
 use dotools_protocol::{ActionSpec, ItemId, ItemKind, ItemTarget, SearchItem};
+use num_bigint::BigInt;
+use num_rational::BigRational;
+use num_traits::{Signed, ToPrimitive, Zero};
 use uuid::Uuid;
 
 /// Evaluates lightweight built-in instant utilities directly in the search bar (zero latency).
@@ -15,9 +18,9 @@ pub fn evaluate_instant_builtins(query: &str) -> Vec<SearchItem> {
         .strip_prefix('=')
         .map(str::trim)
         .or_else(|| looks_like_math(trimmed).then_some(trimmed))
-        && let Some(val) = eval_arithmetic(expr)
+        && let Some(val) = eval_exact(expr)
+        && let Some((formatted, approximate)) = format_number(&val)
     {
-        let formatted = format_number(val);
         items.push(SearchItem {
             id: ItemId::new(format!("calc:{formatted}")),
             kind: ItemKind::Calculator,
@@ -25,10 +28,14 @@ pub fn evaluate_instant_builtins(query: &str) -> Vec<SearchItem> {
                 command_id: "calculator".into(),
             },
             title: formatted.clone(),
-            subtitle: Some(format!("= {expr} (Enter to copy)")),
+            subtitle: Some(if approximate {
+                format!("近似值 · {expr}（回车复制）")
+            } else {
+                format!("= {expr} (Enter to copy)")
+            }),
             source_hint: Some("Calculator".into()),
             icon: Some("🧮".into()),
-            badge: Some("Calc".into()),
+            badge: Some(if approximate { "≈" } else { "Calc" }.into()),
             pinned: false,
             stale: false,
             primary_action: ActionSpec::ClipboardSet { text: formatted },
@@ -82,23 +89,27 @@ pub fn evaluate_instant_builtins(query: &str) -> Vec<SearchItem> {
             secondary_actions: Vec::new(),
         });
     } else if let Some(ts_str) = trimmed.strip_prefix("ts ").map(str::trim).or_else(|| {
-        (trimmed.len() == 10 && trimmed.chars().all(|c| c.is_ascii_digit())).then_some(trimmed)
-    }) && let Ok(secs) = ts_str.parse::<i64>()
-        && let Some(dt) = DateTime::<Utc>::from_timestamp(secs, 0)
+        (matches!(trimmed.len(), 10 | 13) && trimmed.chars().all(|c| c.is_ascii_digit()))
+            .then_some(trimmed)
+    }) && let Ok(raw) = ts_str.parse::<i64>()
+        && let Some(dt) = if ts_str.trim_start_matches(['-', '+']).len() == 13 {
+            DateTime::<Utc>::from_timestamp_millis(raw)
+        } else {
+            DateTime::<Utc>::from_timestamp(raw, 0)
+        }
     {
-        let local_str = Local
-            .timestamp_opt(secs, 0)
-            .single()
-            .map(|d| d.format("%Y-%m-%d %H:%M:%S %Z").to_string())
-            .unwrap_or_else(|| dt.to_rfc3339());
+        let local_str = dt
+            .with_timezone(&Local)
+            .format("%Y-%m-%d %H:%M:%S%.f %Z")
+            .to_string();
         items.push(SearchItem {
-            id: ItemId::new(format!("builtin:ts:{secs}")),
+            id: ItemId::new(format!("builtin:ts:{raw}")),
             kind: ItemKind::BuiltinCommand,
             target: ItemTarget::Builtin {
                 command_id: "timestamp".into(),
             },
             title: local_str.clone(),
-            subtitle: Some(format!("Unix {secs} → UTC {}", dt.to_rfc3339())),
+            subtitle: Some(format!("Unix {raw} → UTC {}", dt.to_rfc3339())),
             source_hint: Some("Timestamp".into()),
             icon: Some("🕒".into()),
             badge: Some("Time".into()),
@@ -113,29 +124,93 @@ pub fn evaluate_instant_builtins(query: &str) -> Vec<SearchItem> {
 }
 
 fn looks_like_math(s: &str) -> bool {
-    let has_op = s.contains('+') || s.contains('-') || s.contains('*') || s.contains('/');
+    if s.len() > 256 || !s.contains(['+', '-', '*', '/']) {
+        return false;
+    }
+    // Dates and phone numbers are common filename queries. An explicit '='
+    // always allows arithmetic, even for these ambiguous shapes.
+    let digits = |word: &str| !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit());
+    if let [year, month, day] = s.split(['-', '/']).collect::<Vec<_>>().as_slice()
+        && year.len() == 4
+        && (1..=2).contains(&month.len())
+        && (1..=2).contains(&day.len())
+        && [year, month, day].iter().all(|part| digits(part))
+    {
+        return false;
+    }
+    let phone = s.strip_prefix('+').unwrap_or(s);
+    let groups: Vec<_> = phone.split(['-', ' ']).collect();
+    if (groups.len() >= 2 || s.starts_with('+'))
+        && (9..=15).contains(&groups.iter().map(|g| g.len()).sum::<usize>())
+        && groups.iter().all(|group| digits(group))
+        && (groups[0].len() <= 4 || s.starts_with('+'))
+    {
+        return false;
+    }
     let has_digit = s.chars().any(|c| c.is_ascii_digit());
-    has_op
-        && has_digit
+    has_digit
         && s.chars().all(|c| {
             c.is_ascii_digit() || matches!(c, '+' | '-' | '*' | '/' | '(' | ')' | '.' | ' ')
         })
 }
 
-fn format_number(v: f64) -> String {
-    if (v.fract()).abs() < 1e-10 && v.abs() < 1e15 {
-        format!("{}", v.round() as i64)
-    } else {
-        let s = format!("{v:.6}");
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
+fn format_number(value: &BigRational) -> Option<(String, bool)> {
+    if value.is_integer() {
+        return Some((value.to_integer().to_string(), false));
     }
+    // A reduced fraction has a terminating decimal iff its denominator
+    // contains only factors of 2 and 5. Keep every digit in that case.
+    let mut denominator = value.denom().clone();
+    let mut places = 0;
+    for factor in [2u8, 5u8] {
+        let mut count = 0;
+        while (&denominator % factor).is_zero() {
+            denominator /= factor;
+            count += 1;
+        }
+        places = places.max(count);
+    }
+    if denominator != BigInt::from(1) {
+        let rounded = value.to_f64()?;
+        let text = if rounded.abs() < 1e-6 || rounded.abs() >= 1e16 {
+            format!("{rounded:e}")
+        } else {
+            rounded.to_string()
+        };
+        return Some((text, true));
+    }
+    let scaled = value.numer().abs() * BigInt::from(10).pow(places) / value.denom();
+    let sign = if value.is_negative() { "-" } else { "" };
+    let mut digits = scaled.to_string();
+    let point = digits.len() as i32 - places as i32;
+    let text = if point <= -6 {
+        if digits.len() > 1 {
+            digits.insert(1, '.');
+        }
+        format!("{sign}{digits}e{}", point - 1)
+    } else if point <= 0 {
+        format!("{sign}0.{}{digits}", "0".repeat((-point) as usize))
+    } else {
+        digits.insert(point as usize, '.');
+        format!("{sign}{digits}")
+    };
+    Some((text, false))
 }
 
 const MAX_EXPR_DEPTH: usize = 64;
 
-/// Safe recursive-descent arithmetic evaluator (+, -, *, /, parentheses, unary minus)
-/// with explicit recursion depth budget (P1-11).
+/// The f64 API rejects integers it cannot represent. The launcher formats the
+/// exact result directly and is not subject to this conversion limit.
 pub fn eval_arithmetic(input: &str) -> Option<f64> {
+    let exact = eval_exact(input)?;
+    let value = exact.to_f64()?;
+    if !value.is_finite() || (exact.is_integer() && BigRational::from_float(value)? != exact) {
+        return None;
+    }
+    Some(value)
+}
+
+fn eval_exact(input: &str) -> Option<BigRational> {
     if input.len() > 256 {
         return None;
     }
@@ -143,11 +218,7 @@ pub fn eval_arithmetic(input: &str) -> Option<f64> {
     let mut pos = 0usize;
     let val = parse_expr(bytes, &mut pos, 0)?;
     skip_ws(bytes, &mut pos);
-    if pos == bytes.len() && val.is_finite() {
-        Some(val)
-    } else {
-        None
-    }
+    (pos == bytes.len()).then_some(val)
 }
 
 fn skip_ws(b: &[u8], pos: &mut usize) {
@@ -156,11 +227,11 @@ fn skip_ws(b: &[u8], pos: &mut usize) {
     }
 }
 
-fn parse_expr(b: &[u8], pos: &mut usize, depth: usize) -> Option<f64> {
-    if depth >= MAX_EXPR_DEPTH {
+fn parse_expr(b: &[u8], pos: &mut usize, depth: usize) -> Option<BigRational> {
+    if depth > MAX_EXPR_DEPTH {
         return None;
     }
-    let mut acc = parse_term(b, pos, depth + 1)?;
+    let mut acc = parse_term(b, pos, depth)?;
     loop {
         skip_ws(b, pos);
         if *pos >= b.len() {
@@ -169,11 +240,11 @@ fn parse_expr(b: &[u8], pos: &mut usize, depth: usize) -> Option<f64> {
         match b[*pos] {
             b'+' => {
                 *pos += 1;
-                acc += parse_term(b, pos, depth + 1)?;
+                acc += parse_term(b, pos, depth)?;
             }
             b'-' => {
                 *pos += 1;
-                acc -= parse_term(b, pos, depth + 1)?;
+                acc -= parse_term(b, pos, depth)?;
             }
             _ => break,
         }
@@ -181,11 +252,8 @@ fn parse_expr(b: &[u8], pos: &mut usize, depth: usize) -> Option<f64> {
     Some(acc)
 }
 
-fn parse_term(b: &[u8], pos: &mut usize, depth: usize) -> Option<f64> {
-    if depth >= MAX_EXPR_DEPTH {
-        return None;
-    }
-    let mut acc = parse_factor(b, pos, depth + 1)?;
+fn parse_term(b: &[u8], pos: &mut usize, depth: usize) -> Option<BigRational> {
+    let mut acc = parse_factor(b, pos, depth)?;
     loop {
         skip_ws(b, pos);
         if *pos >= b.len() {
@@ -194,12 +262,12 @@ fn parse_term(b: &[u8], pos: &mut usize, depth: usize) -> Option<f64> {
         match b[*pos] {
             b'*' => {
                 *pos += 1;
-                acc *= parse_factor(b, pos, depth + 1)?;
+                acc *= parse_factor(b, pos, depth)?;
             }
             b'/' => {
                 *pos += 1;
-                let rhs = parse_factor(b, pos, depth + 1)?;
-                if rhs == 0.0 {
+                let rhs = parse_factor(b, pos, depth)?;
+                if rhs.is_zero() {
                     return None;
                 }
                 acc /= rhs;
@@ -210,17 +278,21 @@ fn parse_term(b: &[u8], pos: &mut usize, depth: usize) -> Option<f64> {
     Some(acc)
 }
 
-fn parse_factor(b: &[u8], pos: &mut usize, depth: usize) -> Option<f64> {
-    if depth >= MAX_EXPR_DEPTH {
-        return None;
-    }
+fn parse_factor(b: &[u8], pos: &mut usize, depth: usize) -> Option<BigRational> {
     skip_ws(b, pos);
+    let mut negative = false;
+    while b.get(*pos) == Some(&b'-') {
+        negative = !negative;
+        *pos += 1;
+        skip_ws(b, pos);
+    }
+    let value = parse_atom(b, pos, depth)?;
+    Some(if negative { -value } else { value })
+}
+
+fn parse_atom(b: &[u8], pos: &mut usize, depth: usize) -> Option<BigRational> {
     if *pos >= b.len() {
         return None;
-    }
-    if b[*pos] == b'-' {
-        *pos += 1;
-        return Some(-parse_factor(b, pos, depth + 1)?);
     }
     if b[*pos] == b'(' {
         *pos += 1;
@@ -247,5 +319,74 @@ fn parse_factor(b: &[u8], pos: &mut usize, depth: usize) -> Option<f64> {
     if *pos == start {
         return None;
     }
-    std::str::from_utf8(&b[start..*pos]).ok()?.parse().ok()
+    let token = std::str::from_utf8(&b[start..*pos]).ok()?;
+    let places = token
+        .split_once('.')
+        .map_or(0, |(_, decimals)| decimals.len());
+    let digits = token.replace('.', "").parse::<BigInt>().ok()?;
+    Some(BigRational::new(
+        digits,
+        BigInt::from(10).pow(places as u32),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates_phones_milliseconds_and_parenthesis_depth_are_not_misread() {
+        for q in [
+            "2026-12-31",
+            "2026/1/2",
+            "010-12345678",
+            "138-1234-5678",
+            "+86 13812345678",
+        ] {
+            assert!(evaluate_instant_builtins(q).is_empty(), "{q}");
+        }
+        assert_eq!(evaluate_instant_builtins("=2026-12-31")[0].title, "1983");
+        assert_eq!(evaluate_instant_builtins("10-3")[0].title, "7");
+        for q in ["ts 1700000000123", "1700000000123"] {
+            let hit = &evaluate_instant_builtins(q)[0];
+            assert!(
+                hit.subtitle
+                    .as_deref()
+                    .unwrap()
+                    .contains("2023-11-14T22:13:20.123")
+            );
+            assert!(hit.title.contains(".123"));
+        }
+        for depth in [21, 64, 65] {
+            let expr = format!("{}--1{}", "(".repeat(depth), ")".repeat(depth));
+            assert_eq!(
+                eval_arithmetic(&expr),
+                (depth <= MAX_EXPR_DEPTH).then_some(1.0)
+            );
+        }
+    }
+
+    #[test]
+    fn display_and_clipboard_keep_large_integers_and_tiny_decimal_results() {
+        for (expr, expected) in [
+            ("9007199254740993+0", "9007199254740993"),
+            ("9007199254740993-9007199254740992", "1"),
+            ("0.1+0.2", "0.3"),
+            ("-0.0000001-0", "-1e-7"),
+            ("1/1000000", "0.000001"),
+            ("-0.0-0", "0"),
+        ] {
+            let item = &evaluate_instant_builtins(expr)[0];
+            assert_eq!(item.title, expected);
+            assert!(
+                matches!(&item.primary_action, ActionSpec::ClipboardSet { text } if text == expected)
+            );
+        }
+        let tiny = &evaluate_instant_builtins("1/3000000")[0];
+        assert_eq!(tiny.title.parse::<f64>().unwrap(), 1.0 / 3_000_000.0);
+        assert!(tiny.title.ends_with("e-7"));
+        assert!(tiny.subtitle.as_deref().unwrap().contains("近似"));
+        assert_eq!(eval_arithmetic("9007199254740993+0"), None);
+        assert_eq!(eval_arithmetic("1/0"), None);
+    }
 }

@@ -6,7 +6,7 @@ use crate::{
 use dotools_protocol::SearchItem;
 use std::{
     cmp::Reverse,
-    collections::{BinaryHeap, HashMap, HashSet},
+    collections::{BinaryHeap, HashMap, HashSet, VecDeque},
     fs::{self, File},
     io::{self, BufRead, BufReader, BufWriter, Write},
     path::{Component, Path, PathBuf},
@@ -35,6 +35,8 @@ impl Default for IndexConfig {
             excluded_dirs: [
                 ".git",
                 "node_modules",
+                "venv",
+                "pods",
                 "target",
                 "dist",
                 "build",
@@ -80,8 +82,55 @@ pub struct ScanReport {
 pub(crate) struct FileIndex {
     pub config: IndexConfig,
     roots: HashSet<PathBuf>,
+    truncated_roots: HashSet<PathBuf>,
     pub hot: Arc<HashMap<PathBuf, (Terms, bool)>>,
     pub cold: Option<Arc<DiskIndex>>,
+}
+
+/// Drain the current level before descending. Rotate after each entry so
+/// siblings share slots without reserving unused capacity for small folders.
+/// Keep only a bounded number of directory handles open at a time.
+#[derive(Default)]
+struct BreadthFirst {
+    pending: VecDeque<PathBuf>,
+    children: VecDeque<PathBuf>,
+    readers: VecDeque<fs::ReadDir>,
+}
+
+impl BreadthFirst {
+    fn next(&mut self, report: &mut ScanReport) -> Option<PathBuf> {
+        loop {
+            if self.pending.is_empty() && self.readers.is_empty() {
+                std::mem::swap(&mut self.pending, &mut self.children);
+            }
+            while self.readers.len() < 32 {
+                let Some(dir) = self.pending.pop_front() else {
+                    break;
+                };
+                // A queued folder may have been replaced by a link.
+                if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && !ignored(&dir, &m))
+                    && let Ok(entries) = fs::read_dir(&dir)
+                {
+                    self.readers.push_back(entries);
+                } else {
+                    report.skipped += 1;
+                }
+            }
+            let Some(mut entries) = self.readers.pop_front() else {
+                if self.children.is_empty() {
+                    return None;
+                }
+                continue;
+            };
+            if let Some(entry) = entries.next() {
+                self.readers.push_back(entries);
+                match entry {
+                    Ok(entry) => return Some(entry.path()),
+                    Err(_) => report.skipped += 1,
+                }
+            }
+        }
+    }
 }
 
 impl FileIndex {
@@ -151,25 +200,9 @@ impl FileIndex {
             // Include the subtree itself on watcher refreshes. Otherwise
             // updating a child would remove its parent from the index.
             let mut first = Some(subtree.to_owned());
-            let mut stack: Vec<fs::ReadDir> = Vec::new();
-            loop {
-                let path = if let Some(path) = first.take() {
-                    path
-                } else if let Some(dir) = stack.last_mut() {
-                    match dir.next() {
-                        Some(Ok(entry)) => entry.path(),
-                        Some(Err(_)) => {
-                            report.skipped += 1;
-                            continue;
-                        }
-                        None => {
-                            stack.pop();
-                            continue;
-                        }
-                    }
-                } else {
-                    break;
-                };
+            let mut queue = BreadthFirst::default();
+            let max_depth = root.components().count() + 96;
+            while let Some(path) = first.take().or_else(|| queue.next(&mut report)) {
                 let meta = match fs::symlink_metadata(&path) {
                     Ok(meta) => meta,
                     Err(e) if path == subtree && e.kind() != io::ErrorKind::NotFound => {
@@ -189,15 +222,15 @@ impl FileIndex {
                 }
                 let bundle = meta.is_dir() && package(&path);
                 if meta.is_dir() {
-                    if self.excluded(&path) || stack.len() >= 96 {
+                    if self.excluded(&path) || path.components().count() >= max_depth {
                         report.skipped += 1;
                         continue;
                     }
                     if !bundle {
-                        match fs::read_dir(&path) {
-                            Ok(children) => stack.push(children),
-                            Err(e) if path == subtree => return Err(e),
-                            Err(_) => report.skipped += 1,
+                        if path == subtree {
+                            queue.readers.push_back(fs::read_dir(&path)?);
+                        } else {
+                            queue.children.push_back(path.clone());
                         }
                     }
                 } else if path == root {
@@ -232,6 +265,11 @@ impl FileIndex {
             hot.extend(fresh);
         }
         self.cold = cold;
+        if report.truncated {
+            self.truncated_roots.insert(root.to_owned());
+        } else if root == subtree {
+            self.truncated_roots.remove(root);
+        }
         tracing::debug!(
             indexed = report.indexed,
             spilled = report.spilled,
@@ -319,6 +357,10 @@ impl SearchIndex {
         self.files.hot.len()
     }
 
+    pub fn file_index_truncated(&self) -> bool {
+        !self.files.truncated_roots.is_empty()
+    }
+
     pub fn scan_directory(&mut self, root: impl AsRef<Path>) -> io::Result<ScanReport> {
         self.scan_volume(root, VolumeKind::Local)
     }
@@ -359,7 +401,12 @@ impl SearchIndex {
             .min_by_key(|root| root.components().count())
             .cloned()
             .ok_or(io::ErrorKind::PermissionDenied)?;
-        self.files.scan(&root, &directory)
+        // Reallocate freed slots fairly when a truncated root changes.
+        if self.files.truncated_roots.contains(&root) {
+            self.files.scan(&root, &root)
+        } else {
+            self.files.scan(&root, &directory)
+        }
     }
 
     /// Feed debounced watcher events from a background task, including both
@@ -385,8 +432,8 @@ impl SearchIndex {
                 dirs.insert(affected.to_owned());
             }
         }
-        if dirs.is_empty() && event.need_rescan() {
-            dirs.insert(root);
+        if event.need_rescan() || (!dirs.is_empty() && self.files.truncated_roots.contains(&root)) {
+            return Ok(vec![self.files.scan(&root, &root)?]);
         }
         let mut dirs: Vec<_> = dirs.into_iter().collect();
         dirs.sort();

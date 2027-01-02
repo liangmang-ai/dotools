@@ -47,6 +47,7 @@ const MIGRATION_V1: &str = include_str!("migrations/001_initial.sql");
 pub fn configure_connection(conn: &Connection) -> DomainResult<()> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
+         PRAGMA secure_delete = ON;
          PRAGMA foreign_keys = ON;
          PRAGMA synchronous = NORMAL;
          PRAGMA busy_timeout = 5000;",

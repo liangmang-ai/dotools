@@ -1544,6 +1544,9 @@ dependencies = [
  "dotools-storage",
  "jiff 1.2.0",
  "notify",
+ "num-bigint",
+ "num-rational",
+ "num-traits",
  "serde",
  "serde_json",
  "tokio",
@@ -1574,7 +1577,10 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "async-trait",
+ "block2 0.6.2",
  "chrono",
+ "core-foundation",
+ "core-graphics",
  "dirs 6.0.0",
  "dotools-protocol",
  "interprocess",
@@ -1582,6 +1588,7 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "objc2-user-notifications",
  "open",
  "serde",
  "serde_json",
@@ -1591,6 +1598,7 @@ dependencies = [
  "widestring",
  "windows 0.62.2",
  "windows-sys 0.61.2",
+ "winreg",
 ]
 
 [[package]]
@@ -1661,6 +1669,7 @@ dependencies = [
 name = "dotools-ui"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "chrono",
  "crossbeam-channel",
  "dotools-core",

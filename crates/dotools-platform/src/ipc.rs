@@ -43,6 +43,12 @@ fn releasing_host_lock_does_not_wait_for_inherited_descriptors() {
 
 impl SingleInstanceLock {
     pub fn try_acquire(data_root: &Path) -> DomainResult<Self> {
+        Self::try_acquire_or_running(data_root)?
+            .ok_or_else(|| DomainError::new(ErrorCode::Internal, "DoTools host is already running"))
+    }
+
+    /// Only lock contention returns None. I/O failures must be reported as such.
+    pub fn try_acquire_or_running(data_root: &Path) -> DomainResult<Option<Self>> {
         let run_dir = data_root.join("run");
         fs::create_dir_all(&run_dir).map_err(|e| {
             DomainError::new(
@@ -84,12 +90,16 @@ impl SingleInstanceLock {
                 )
             })?;
 
-        file.try_lock().map_err(|e| {
-            DomainError::new(
-                ErrorCode::Internal,
-                format!("failed acquiring host single-instance lock: {e}"),
-            )
-        })?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(fs::TryLockError::Error(error)) => {
+                return Err(DomainError::new(
+                    ErrorCode::StorageError,
+                    format!("failed acquiring host single-instance lock: {error}"),
+                ));
+            }
+        }
 
         file.set_len(0).map_err(|e| {
             DomainError::new(
@@ -110,10 +120,10 @@ impl SingleInstanceLock {
             )
         })?;
 
-        Ok(Self {
+        Ok(Some(Self {
             lock_path,
             _file: file,
-        })
+        }))
     }
 
     pub fn lock_path(&self) -> &Path {
@@ -121,25 +131,73 @@ impl SingleInstanceLock {
     }
 }
 
-/// Computes the private per-user local IPC endpoint path.
-/// On Unix, if `<data_root>/run/host.sock` exceeds the conservative 96-byte `SUN_LEN` budget,
-/// deterministically falls back to a verified 0700 per-UID runtime directory under `/tmp`.
+/// Prefer the profile's own socket. Long Unix paths need a short, user-owned
+/// runtime directory shared by the GUI host and the MCP proxy.
 pub fn ipc_socket_path(data_root: &Path) -> PathBuf {
     let preferred = data_root.join("run").join("host.sock");
     #[cfg(unix)]
-    {
-        if preferred.as_os_str().len() <= 96 {
-            return preferred;
+    if preferred.as_os_str().len() > 96 {
+        let candidates = [
+            std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+            Some(std::env::temp_dir()),
+            dirs::home_dir(),
+        ];
+        if let Some(path) = short_socket_path(data_root, candidates.into_iter().flatten()) {
+            return path;
         }
-        let hash = dotools_protocol::sha256_hex(data_root.to_string_lossy().as_bytes());
-        let uid = unsafe { transport::libc_geteuid() };
-        let short_dir = PathBuf::from(format!("/tmp/dt-{uid}"));
-        short_dir.join(format!("h-{}.sock", &hash[..12]))
+        // Fail closed on systems without a suitable directory. Never create or
+        // trust a predictable per-UID directory under a shared writable parent.
     }
-    #[cfg(not(unix))]
-    {
-        preferred
-    }
+    preferred
+}
+
+#[cfg(unix)]
+fn short_socket_path(data_root: &Path, bases: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = unsafe { transport::libc_geteuid() };
+    let hash = dotools_protocol::sha256_hex(data_root.as_os_str().as_encoded_bytes());
+    bases
+        .filter(|base| {
+            base.is_absolute()
+                && fs::symlink_metadata(base).is_ok_and(|meta| {
+                    meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0
+                })
+        })
+        .map(|base| {
+            base.join(".dotools-ipc")
+                .join(format!("{}.sock", &hash[..16]))
+        })
+        .find(|path| path.as_os_str().len() <= 96)
+}
+
+#[cfg(unix)]
+#[test]
+fn long_socket_path_skips_shared_writable_and_symlinked_bases() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = std::env::temp_dir().join(format!(
+        "dt-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..6]
+    ));
+    // Keep the fixture short even on macOS with its long private TMPDIR.
+    let root = if root.as_os_str().len() + 38 > 96 {
+        PathBuf::from("/tmp").join(format!("dt-test-{}", uuid::Uuid::new_v4()))
+    } else {
+        root
+    };
+    fs::create_dir(&root).unwrap();
+    let shared = root.join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+    let link = root.join("link");
+    symlink(&root, &link).unwrap();
+    let path = short_socket_path(
+        &root.join("x".repeat(100)),
+        [shared, link, root.clone()].into_iter(),
+    )
+    .unwrap();
+    assert!(path.starts_with(root.join(".dotools-ipc")));
+    assert!(path.as_os_str().len() <= 96);
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// Authenticated peer metadata derived from OS credentials (never self-reported by client).
@@ -356,6 +414,45 @@ fn trim_newline(buf: &[u8]) -> &[u8] {
     &buf[..end]
 }
 
+fn accept_error(error: std::io::Error) -> DomainError {
+    use std::io::ErrorKind;
+    // Keep a healthy endpoint through process or system resource exhaustion.
+    // Invalid handles and non-listening sockets require a fresh bind.
+    #[cfg(unix)]
+    let invalid_handle = error.raw_os_error() == Some(9); // EBADF on macOS
+    #[cfg(windows)]
+    let invalid_handle =
+        error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE as i32);
+    let code = if invalid_handle
+        || matches!(
+            error.kind(),
+            ErrorKind::InvalidInput | ErrorKind::NotConnected | ErrorKind::Unsupported
+        ) {
+        ErrorCode::HostNotRunning
+    } else {
+        ErrorCode::Internal
+    };
+    DomainError::new(code, format!("IPC accept failed: {error}"))
+}
+
+#[test]
+fn only_a_broken_listener_requires_rebinding() {
+    use std::io::ErrorKind;
+    assert_eq!(
+        accept_error(ErrorKind::ConnectionAborted.into()).code,
+        ErrorCode::Internal
+    );
+    assert_eq!(
+        accept_error(ErrorKind::NotConnected.into()).code,
+        ErrorCode::HostNotRunning
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        accept_error(std::io::Error::from_raw_os_error(24)).code,
+        ErrorCode::Internal
+    ); // EMFILE
+}
+
 #[cfg(unix)]
 pub mod transport {
     use super::*;
@@ -468,9 +565,7 @@ pub mod transport {
         }
 
         pub async fn accept(&self) -> DomainResult<(UnixStream, VerifiedPeerIdentity)> {
-            let (stream, _) = self.listener.accept().await.map_err(|e| {
-                DomainError::new(ErrorCode::Internal, format!("UDS accept failed: {e}"))
-            })?;
+            let (stream, _) = self.listener.accept().await.map_err(accept_error)?;
             let peer = verify_unix_peer(&stream)?;
             Ok((stream, peer))
         }
@@ -619,9 +714,7 @@ pub mod transport {
         }
 
         pub async fn accept(&self) -> DomainResult<(Stream, VerifiedPeerIdentity)> {
-            let stream = self.listener.accept().await.map_err(|e| {
-                DomainError::new(ErrorCode::Internal, format!("IPC accept failed: {e}"))
-            })?;
+            let stream = self.listener.accept().await.map_err(accept_error)?;
             let peer = verify_peer(&stream, &self.owner_sid)?;
             Ok((stream, peer))
         }

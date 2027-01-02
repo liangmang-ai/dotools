@@ -10,6 +10,22 @@ use jiff::tz::TimeZone;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
+fn validate_text(title: Option<&str>, body: Option<&str>) -> DomainResult<()> {
+    if title.is_some_and(|s| s.trim().is_empty() || s.chars().count() > 200) {
+        return Err(DomainError::new(
+            ErrorCode::ValidationFailed,
+            "reminder title must contain 1–200 characters",
+        ));
+    }
+    if body.is_some_and(|s| s.len() > 4096) {
+        return Err(DomainError::new(
+            ErrorCode::ValidationFailed,
+            "reminder body exceeds 4096 UTF-8 bytes",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -74,30 +90,17 @@ impl ReminderService {
         }
 
         let now = Utc::now();
-        if title.trim().is_empty() {
-            return Err(DomainError::new(
-                ErrorCode::ValidationFailed,
-                "reminder title cannot be empty",
-            ));
-        }
+        validate_text(Some(&title), body.as_deref())?;
         schedule.validate(now)?;
         let next_fire = compute_next_fire_time(&schedule, now)?;
         let perm = self.notifier.permission_status().await;
 
-        let on_click_action = if let Some(u) = on_click_url {
-            let parsed = url::Url::parse(&u).map_err(|e| {
-                DomainError::new(ErrorCode::ValidationFailed, format!("invalid URL: {e}"))
-            })?;
-            if parsed.scheme() != "https" {
-                return Err(DomainError::new(
-                    ErrorCode::PermissionDenied,
-                    "reminder on_click_url only allows https:// URLs",
-                ));
-            }
-            Some(ActionSpec::OpenUrl { url: u })
-        } else {
-            None
-        };
+        if on_click_url.is_some() {
+            return Err(DomainError::new(
+                ErrorCode::PlatformUnsupported,
+                "reminder on_click_url is unavailable",
+            ));
+        }
 
         let def = ReminderDefinition {
             id: Uuid::new_v4().to_string(),
@@ -106,7 +109,7 @@ impl ReminderService {
             schedule,
             status: ReminderDefinitionStatus::Enabled,
             missed_policy: MissedPolicy::DeliverOnWake,
-            on_click_action,
+            on_click_action: None,
             revision: 1,
             created_by_client: actor_client_id.clone(),
             created_at: now,
@@ -216,6 +219,8 @@ impl ReminderService {
     )> {
         let perm = self.notifier.permission_status().await;
         let now = Utc::now();
+        validate_text(title.as_deref(), body.as_deref())?;
+        let reschedule = schedule.is_some();
         let (updated, occ) = self.storage.update_reminder_cas_with_occurrence(
             reminder_id,
             expected_revision,
@@ -225,7 +230,13 @@ impl ReminderService {
             |updated_def, preserved_fire_at| {
                 let next_fire = match preserved_fire_at {
                     Some(ts) => ts,
-                    None => compute_next_fire_time(&updated_def.schedule, now)?,
+                    None if reschedule => compute_next_fire_time(&updated_def.schedule, now)?,
+                    // A claimed delivery may be in flight or have an unknown
+                    // outcome after restart. A text edit cannot replay it.
+                    None => return Err(DomainError::new(
+                        ErrorCode::RevisionConflict,
+                        "no pending occurrence to edit; refresh the reminder or explicitly reschedule",
+                    )),
                 };
                 Ok(Some(ReminderOccurrence {
                     occurrence_id: Uuid::new_v4().to_string(),

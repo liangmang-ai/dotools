@@ -66,6 +66,24 @@ fn s04_chinese_pinyin_initials_resolve_distinct_launch_targets() {
 }
 
 #[test]
+fn common_polyphones_resolve_in_compound_titles_and_umlaut_input_variants() {
+    for (name, queries) in [
+        ("重庆", ["chongqing", "cq", "重庆"]),
+        ("网易云音乐", ["yinyue", "wyyyy", "wangyiyunyinyue"]),
+        ("招商银行", ["yinhang", "zsyh", "zhaoshangyinhang"]),
+        ("会计", ["kuaiji", "kj", "会计"]),
+        ("长城", ["changcheng", "cc", "长城"]),
+        ("绿色", ["lvse", "luse", "lüse"]),
+    ] {
+        let mut index = SearchIndex::default();
+        index.upsert(file_item(Path::new(name), false), &[]);
+        for q in queries {
+            assert_eq!(index.search(q, 3).len(), 1, "{name} {q}");
+        }
+    }
+}
+
+#[test]
 fn multiword_queries_require_every_word_across_chinese_pinyin_and_initials() {
     let mut index = SearchIndex::default();
     index.upsert(file_item(Path::new("项目预算明细.xlsx"), false), &[]);
@@ -133,6 +151,69 @@ fn only_manual_keyword_triggers_can_outrank_exact_application_names() {
             };
             assert_eq!(index.search(q, 1)[0].kind, expected, "{origin:?} {q}");
             assert_eq!(index.search_without_history(q, 1)[0].kind, expected);
+        }
+    }
+}
+
+#[test]
+fn tied_files_cannot_displace_application_and_command_titles() {
+    let root = Temp::new();
+    for i in 0..12 {
+        root.file(&format!("Report {i}.pdf"));
+    }
+    let mut index = SearchIndex::default();
+    index.scan_directory(&root.0).unwrap();
+    index.index_app(&DiscoveredApp {
+        name: "Report Manager".into(),
+        localized_name: None,
+        ..app("/apps/report")
+    });
+    let mut shortcut = parse_strict_plugin_str(r#"{
+        "schema_version":1,"api_version":1,"version":"1","id":"a-report","name":"Report Analytics",
+        "runtime":"declarative","kind":"shortcut","triggers":[{"type":"keyword","keywords":["analytics"]}],
+        "action":{"type":"open_url","url":"https://example.com"},
+        "permissions":[{"kind":"open_url","schemes":["https"]}]}"#).unwrap();
+    index.index_plugin(&shortcut);
+    shortcut.id = "z-report".into();
+    shortcut.name = "Report Log".into();
+    index.index_plugin(&shortcut);
+    for hits in [
+        index.search("report", 9),
+        index.search_without_history("report", 9),
+    ] {
+        assert_eq!(hits[0].title, "Report Log");
+        assert_eq!(hits[1].title, "Report Manager");
+        assert_eq!(hits[2].title, "Report Analytics");
+        assert!(hits[3..].iter().all(|item| item.kind == ItemKind::File));
+    }
+    // Stronger file matches must still win.
+    root.file("Report");
+    index.scan_directory(&root.0).unwrap();
+    assert_eq!(index.search("report", 1)[0].kind, ItemKind::File);
+}
+
+#[test]
+fn longest_prefix_supplies_only_its_argument_even_when_empty() {
+    let mut index = SearchIndex::default();
+    let shortcut = parse_strict_plugin_str(r#"{
+        "schema_version":1,"api_version":1,"version":"1","id":"lookup","name":"Lookup",
+        "runtime":"declarative","kind":"shortcut","triggers":[{"type":"prefix","keywords":["gh","my","my search"]}],
+        "action":{"type":"open_url","url":"https://example.com"},
+        "permissions":[{"kind":"open_url","schemes":["https"]}]}"#).unwrap();
+    index.index_plugin(&shortcut);
+    for (q, expected) in [
+        ("gh", ""),
+        ("GH  ", ""),
+        ("my search", ""),
+        ("MY Search Rust", "Rust"),
+        ("my\tsearch　Rust 中文", "Rust 中文"),
+        ("my searching", "searching"),
+    ] {
+        for hits in [index.search(q, 1), index.search_without_history(q, 1)] {
+            assert!(
+                matches!(&hits[0].primary_action, ActionSpec::RunPlugin { input: Some(s), .. } if s == expected),
+                "{q}"
+            );
         }
     }
 }
@@ -359,6 +440,33 @@ fn folders_packages_and_hidden_entries_survive_rescans() {
             assert!(index.search(q, 10).is_empty(), "{q}");
         }
     }
+}
+
+#[test]
+fn a_large_subdirectory_cannot_consume_the_desktop_or_all_sibling_slots() {
+    let root = Temp::new();
+    for n in 0..50 {
+        root.file(&format!("a_large/bulk{n}.pdf"));
+    }
+    root.file("b_small/receipt.txt");
+    root.file("z_desktop.txt");
+    root.file("venv/ignored1");
+    root.file("Pods/ignored2");
+    let mut index = SearchIndex::new(IndexConfig {
+        max_indexed_files: 5,
+        ..Default::default()
+    });
+    let report = index.scan_directory(&root.0).unwrap();
+    assert_eq!(report.indexed, 5);
+    assert!(report.truncated && index.file_index_truncated());
+    for q in ["desktop", "receipt", "bulk"] {
+        assert_eq!(index.search(q, 5).len(), 1, "{q}");
+    }
+    fs::remove_dir_all(root.0.join("a_large")).unwrap();
+    index.rescan_subtree(root.0.join("a_large")).unwrap();
+    assert!(!index.file_index_truncated());
+    assert_eq!(index.indexed_files(), 3);
+    assert!(index.search("ignored", 5).is_empty());
 }
 
 #[test]

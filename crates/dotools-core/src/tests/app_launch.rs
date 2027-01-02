@@ -122,6 +122,36 @@ fn application_refresh_replaces_removed_apps_but_keeps_files() {
     assert_eq!(service.search_local("Budget", 10).unwrap().len(), 1);
 }
 
+#[tokio::test]
+async fn diagnostics_show_truncation_only_to_clients_with_file_access() {
+    let (service, _, _) = make_service(false);
+    let dir = service.storage.paths().root.join("docs");
+    std::fs::create_dir(&dir).unwrap();
+    for name in ["one", "two"] {
+        std::fs::write(dir.join(name), []).unwrap();
+    }
+    *service.search_index.write().unwrap() =
+        dotools_search::SearchIndex::new(dotools_search::IndexConfig {
+            max_indexed_files: 1,
+            ..Default::default()
+        });
+    service.scan_user_directory(&dir).unwrap();
+    let report = service.diagnostics_report().await.unwrap();
+    assert!(report.file_index_truncated);
+    assert_eq!(report.indexed_files, 1);
+    let mut payload = IpcPayload::Diagnostics { report };
+    crate::ipc::project(
+        &mut payload,
+        &dotools_protocol::ClientPrivacyGrants::conservative_default("client"),
+    )
+    .unwrap();
+    let IpcPayload::Diagnostics { report } = payload else {
+        unreachable!()
+    };
+    assert!(!report.file_index_truncated);
+    assert_eq!(report.indexed_files, 0);
+}
+
 #[test]
 fn unknown_app_never_reaches_the_approval_queue() {
     let (service, _, _) = make_service(false);

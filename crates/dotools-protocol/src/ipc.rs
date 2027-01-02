@@ -84,6 +84,18 @@ pub struct JsonRpcRequest {
 }
 
 impl JsonRpcRequest {
+    /// One-shot native control message, never advertised as an MCP tool.
+    pub fn show_launcher(id: impl Into<String>) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION.to_string(),
+            id: id.into(),
+            method: "show_launcher".into(),
+            params: IpcParams::ShowLauncher {
+                pid: std::process::id(),
+            },
+        }
+    }
+
     pub fn hello(id: impl Into<String>, req: HelloRequest) -> Self {
         Self {
             jsonrpc: JSONRPC_VERSION.to_string(),
@@ -108,6 +120,9 @@ impl JsonRpcRequest {
 #[serde(untagged)]
 pub enum IpcParams {
     Hello(HelloRequest),
+    ShowLauncher {
+        pid: u32,
+    },
     Command {
         meta: RequestMeta,
         command: IpcCommand,
@@ -198,6 +213,14 @@ pub fn parse_jsonrpc_request(bytes: &[u8]) -> DomainResult<JsonRpcRequest> {
         )
     })?;
     match &req.params {
+        IpcParams::ShowLauncher { pid } => {
+            if req.method != "show_launcher" || req.id.trim().is_empty() || *pid == 0 {
+                return Err(DomainError::new(
+                    ErrorCode::ValidationFailed,
+                    "invalid native launcher request",
+                ));
+            }
+        }
         IpcParams::Hello(_) => {
             if req.method != "hello" {
                 return Err(DomainError::new(
@@ -282,6 +305,7 @@ pub fn parse_jsonrpc_response(bytes: &[u8]) -> DomainResult<JsonRpcResponse> {
 #[serde(tag = "frame", rename_all = "snake_case")]
 pub enum IpcResult {
     Hello(HelloReply),
+    LauncherRequested,
     Payload(Box<IpcPayload>),
 }
 
@@ -400,9 +424,13 @@ pub struct DiagnosticReport {
     pub arch: String,
     pub safe_mode: bool,
     pub hotkey_registered: bool,
+    #[serde(default)]
+    pub ipc_online: bool,
     pub notification_permission: NotificationPermissionStatus,
     pub indexed_apps: usize,
     pub indexed_files: usize,
+    #[serde(default)]
+    pub file_index_truncated: bool,
     pub active_plugins: usize,
     pub pending_approvals: usize,
     pub active_reminders: usize,
@@ -494,6 +522,10 @@ pub enum IpcCommand {
     ListReminders {
         #[serde(default)]
         include_inactive: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+        #[serde(default)]
+        offset: usize,
     },
     CreateReminder {
         title: String,
@@ -664,6 +696,8 @@ pub enum IpcPayload {
     Reminders {
         reminders: Vec<ReminderDefinition>,
         occurrences: Vec<ReminderOccurrence>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_offset: Option<usize>,
         permission_status: NotificationPermissionStatus,
     },
     ReminderMutated {

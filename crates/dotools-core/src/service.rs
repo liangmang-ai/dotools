@@ -103,7 +103,9 @@ pub struct AppService {
     pub notifier: Arc<dyn NotificationBackend>,
     pub clipboard: Arc<dyn ClipboardBackend>,
     clipboard_capture: Mutex<clipboard::Capture>,
+    pub(crate) ipc_online: AtomicBool,
     mcp_read_only: AtomicBool,
+    launcher_requests: watch::Sender<()>,
     active_cancellations: Mutex<HashMap<String, watch::Sender<bool>>>,
     plugin_logs: Mutex<HashMap<String, Vec<String>>>,
     hotkey_registered: RwLock<bool>,
@@ -111,6 +113,20 @@ pub struct AppService {
 }
 
 impl AppService {
+    /// Subscribe before binding IPC so requests during GUI startup are retained.
+    pub fn subscribe_launcher_requests(&self) -> watch::Receiver<()> {
+        self.launcher_requests.subscribe()
+    }
+
+    pub fn request_launcher(&self) -> DomainResult<()> {
+        self.launcher_requests.send(()).map_err(|_| {
+            DomainError::new(
+                ErrorCode::PlatformUnsupported,
+                "DoTools 正以无界面模式运行。请先退出无界面宿主，再打开桌面版。",
+            )
+        })
+    }
+
     pub fn open_default(data_root: impl AsRef<Path>, safe_mode: bool) -> DomainResult<Arc<Self>> {
         let storage = Storage::open(data_root)?;
         Self::with_backends(
@@ -188,7 +204,9 @@ impl AppService {
             notifier,
             clipboard,
             clipboard_capture: Mutex::new(capture),
+            ipc_online: AtomicBool::new(false),
             mcp_read_only: AtomicBool::new(persisted_read_only),
+            launcher_requests: watch::channel(()).0,
             active_cancellations: Mutex::new(HashMap::new()),
             plugin_logs: Mutex::new(HashMap::new()),
             hotkey_registered: RwLock::new(false),
@@ -310,10 +328,21 @@ impl AppService {
         limit: usize,
         include_history: bool,
     ) -> DomainResult<Vec<SearchItem>> {
+        self.search_filtered(query, limit, include_history, |_| true)
+    }
+
+    fn search_filtered(
+        &self,
+        query: &str,
+        limit: usize,
+        include_history: bool,
+        allow: impl Fn(ItemKind) -> bool,
+    ) -> DomainResult<Vec<SearchItem>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
         let mut results = evaluate_instant_builtins(query);
+        results.retain(|item| allow(item.kind));
         results.truncate(limit);
         let idx = self
             .search_index
@@ -321,11 +350,7 @@ impl AppService {
             .map_err(|_| DomainError::new(ErrorCode::Internal, "search index lock poisoned"))?;
         let remaining = limit.saturating_sub(results.len());
         if remaining > 0 {
-            if include_history {
-                results.extend(idx.search(query, remaining));
-            } else {
-                results.extend(idx.search_without_history(query, remaining));
-            }
+            results.extend(idx.search_filtered(query, remaining, include_history, allow));
         }
         Ok(results)
     }
@@ -1011,7 +1036,11 @@ impl AppService {
                 }
                 Ok(IpcPayload::Operation { operation: updated })
             }
-            IpcCommand::ListReminders { include_inactive } => {
+            IpcCommand::ListReminders {
+                include_inactive,
+                limit,
+                offset,
+            } => {
                 if !grants.allow_reminders_summary_read {
                     return Err(DomainError::new(
                         ErrorCode::PermissionDenied,
@@ -1027,13 +1056,51 @@ impl AppService {
                     for r in &mut reminders {
                         r.body = None;
                     }
-                    let allowed_ids: std::collections::HashSet<&str> =
-                        reminders.iter().map(|r| r.id.as_str()).collect();
-                    occurrences.retain(|o| allowed_ids.contains(o.reminder_id.as_str()));
                 }
+                // Filter first so page size and next_offset do not reveal
+                // other clients' reminders. Bound escaped JSON and history.
+                let limit = limit.unwrap_or(50);
+                if !(1..=50).contains(&limit) {
+                    return Err(DomainError::new(
+                        ErrorCode::ValidationFailed,
+                        "reminder limit must be 1–50",
+                    ));
+                }
+                let end = offset.saturating_add(limit);
+                let next_offset = (end < reminders.len()).then_some(end);
+                let mut reminders: Vec<_> =
+                    reminders.into_iter().skip(offset).take(limit).collect();
+                for reminder in &mut reminders {
+                    // Oversized records from earlier versions remain reachable
+                    // by ID for editing or deletion.
+                    let title_end = reminder.title.char_indices().nth(200).map(|(pos, _)| pos);
+                    if let Some(pos) = title_end {
+                        reminder.title.truncate(pos);
+                    }
+                    if let Some(body) = &mut reminder.body {
+                        body.truncate(body.floor_char_boundary(4096));
+                    }
+                }
+                let mut counts: HashMap<_, _> = reminders
+                    .iter()
+                    .map(|r| (r.id.as_str(), (r.revision, 0usize)))
+                    .collect();
+                occurrences.reverse();
+                occurrences.retain_mut(|o| {
+                    o.error_message = None;
+                    counts
+                        .get_mut(o.reminder_id.as_str())
+                        .filter(|(revision, _)| *revision == o.definition_revision)
+                        .is_some_and(|(_, count)| {
+                            *count += 1;
+                            *count <= 8
+                        })
+                });
+                occurrences.reverse();
                 Ok(IpcPayload::Reminders {
                     reminders,
                     occurrences,
+                    next_offset,
                     permission_status,
                 })
             }
@@ -1164,16 +1231,11 @@ impl AppService {
                         "notification title cannot be empty",
                     ));
                 }
-                if let Some(ref u) = on_click_url {
-                    let parsed = url::Url::parse(u).map_err(|e| {
-                        DomainError::new(ErrorCode::ValidationFailed, format!("invalid URL: {e}"))
-                    })?;
-                    if parsed.scheme() != "https" {
-                        return Err(DomainError::new(
-                            ErrorCode::PermissionDenied,
-                            "notification on_click_url only allows https:// URLs",
-                        ));
-                    }
+                if on_click_url.is_some() {
+                    return Err(DomainError::new(
+                        ErrorCode::PlatformUnsupported,
+                        "notification on_click_url is unavailable",
+                    ));
                 }
                 let receipt = self
                     .notifier
@@ -1192,25 +1254,19 @@ impl AppService {
                         "empty search returns recent history which requires `allow_history_read` grant",
                     ));
                 }
-                let req_limit = limit.unwrap_or(20);
-                // P0-07 & P1-07: Isolate history/pin weights at recall & ranking time AND over-fetch before filtering
-                let raw = self.search_local_with_history(
+                let items = self.search_filtered(
                     &query,
-                    req_limit.saturating_mul(4).max(100),
+                    limit.unwrap_or(20),
                     grants.allow_history_read,
-                )?;
-                let filtered = raw
-                    .into_iter()
-                    .filter(|item| match item.kind {
+                    |kind| match kind {
                         ItemKind::Application => grants.allow_search_apps,
                         ItemKind::File | ItemKind::Directory => grants.allow_search_files,
                         ItemKind::Clipboard => grants.allow_clipboard_read,
                         ItemKind::Reminder => grants.allow_reminders_summary_read,
                         _ => true,
-                    })
-                    .take(req_limit)
-                    .collect();
-                Ok(IpcPayload::SearchResults { items: filtered })
+                    },
+                )?;
+                Ok(IpcPayload::SearchResults { items })
             }
             IpcCommand::ListRecentHistory { limit } => {
                 if !grants.allow_history_read {
@@ -1298,11 +1354,11 @@ impl AppService {
         let active_reminders = self.storage.list_reminders(false)?.len();
         let connected_mcp_clients = self.storage.list_mcp_clients()?;
         let notification_permission = self.notifier.permission_status().await;
-        let indexed_files = self
+        let (indexed_files, file_index_truncated) = self
             .search_index
             .read()
-            .map(|i| i.indexed_files())
-            .unwrap_or(0);
+            .map(|i| (i.indexed_files(), i.file_index_truncated()))
+            .unwrap_or_default();
         let indexed_apps = self.indexed_apps_count.read().map(|c| *c).unwrap_or(0);
         let hotkey_registered = self.hotkey_registered.read().map(|b| *b).unwrap_or(false);
 
@@ -1312,9 +1368,11 @@ impl AppService {
             arch: std::env::consts::ARCH.to_string(),
             safe_mode: self.safe_mode,
             hotkey_registered,
+            ipc_online: self.ipc_online.load(Ordering::Relaxed),
             notification_permission,
             indexed_apps,
             indexed_files,
+            file_index_truncated,
             active_plugins,
             pending_approvals,
             active_reminders,

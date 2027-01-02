@@ -135,7 +135,12 @@ impl AppService {
 
         let period = Duration::from_secs(300);
         let mut prune = interval_at(Instant::now() + period, period);
-        let mut poll = interval(Duration::from_millis(1500));
+        // AppKit checks changeCount without reading pasteboard contents.
+        let mut poll = interval(Duration::from_millis(if cfg!(target_os = "macos") {
+            300
+        } else {
+            1500
+        }));
         prune.set_missed_tick_behavior(MissedTickBehavior::Skip);
         poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
         while !*shutdown.borrow() {
@@ -146,6 +151,9 @@ impl AppService {
                 _ = poll.tick() => false,
             };
             let svc = self.clone();
+            if !sweep && svc.capture().is_ok_and(|state| !state.active()) {
+                continue;
+            }
             let result = tokio::task::spawn_blocking(move || {
                 if sweep {
                     svc.prune_expired_clipboard_now().map(|_| ())
@@ -178,11 +186,13 @@ impl AppService {
         if count.is_some() && count == last_count {
             return Ok(None);
         }
-        let (source_app, text) = if self.clipboard.has_sensitive_exclusion_marker() {
-            (None, None)
+        let (source_app, text, switched) = if self.clipboard.has_sensitive_exclusion_marker() {
+            (None, None, false)
         } else {
             let app = self.clipboard.capture_foreground_window();
-            (app, self.clipboard.read_text()?)
+            let text = self.clipboard.read_text()?;
+            let switched = app != self.clipboard.capture_foreground_window();
+            (app, text, switched)
         };
         let stamp = if let Some(n) = count {
             if self.clipboard.change_count()? != Some(n) {
@@ -199,7 +209,10 @@ impl AppService {
         if state.epoch != epoch || state.seen.as_ref() == Some(&stamp) {
             return Ok(None);
         }
-        if state.seen.replace(stamp).is_none() {
+        let previous = state.seen.replace(stamp);
+        // Consume an ambiguous generation without storing it. Retrying it
+        // later would incorrectly attribute it to the newly focused app.
+        if previous.is_none() || switched {
             return Ok(None);
         }
         let Some(text) = text else {
@@ -214,7 +227,16 @@ impl AppService {
         {
             return Ok(None);
         }
-        self.storage
-            .record_text_clipboard(&state.policy, &text, source_app.map(|app| app.app_name))
+        let result = self.storage.record_text_clipboard(
+            &state.policy,
+            &text,
+            source_app.map(|app| app.app_name),
+        );
+        // A single-item limit is permanent for this copy. Disk pressure and
+        // failed commits must leave this generation eligible for another poll.
+        if result.is_err() && text.len() as u64 <= state.policy.max_single_item_bytes {
+            state.seen = previous;
+        }
+        result
     }
 }

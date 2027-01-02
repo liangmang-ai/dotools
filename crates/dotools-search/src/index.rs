@@ -87,12 +87,7 @@ impl Entry {
                 0,
             ));
         }
-        if self.prefixes.iter().any(|key| {
-            query
-                .text
-                .strip_prefix(key)
-                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
-        }) {
+        if self.prefix_input(&query.text).is_some() {
             return Some((2, 0));
         }
         let mut best = query.score(&self.title);
@@ -102,16 +97,30 @@ impl Entry {
         Some((1, best?))
     }
 
+    // Match whole words in the original query so case folding cannot change
+    // slice offsets. The longest matching prefix leaves the shortest suffix.
+    fn prefix_input<'a>(&self, query: &'a str) -> Option<&'a str> {
+        self.prefixes
+            .iter()
+            .filter(|key| !key.is_empty())
+            .filter_map(|key| {
+                let mut rest = query.trim();
+                for part in key.split_whitespace() {
+                    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                    if rest[..end].to_lowercase() != part {
+                        return None;
+                    }
+                    rest = rest[end..].trim_start();
+                }
+                Some(rest)
+            })
+            .min_by_key(|s| s.len())
+    }
+
     fn render_without_history(&self, query: &str) -> SearchItem {
-        let mut item = self.item.clone();
+        let mut item = self.render(query);
         item.pinned = false;
         item.stale = false;
-        if let ActionSpec::RunPlugin { input, .. } = &mut item.primary_action
-            && let Some((key, rest)) = query.trim().split_once(char::is_whitespace)
-            && self.prefixes.contains(&key.to_lowercase())
-        {
-            *input = Some(rest.trim_start().to_owned());
-        }
         item
     }
 
@@ -120,10 +129,9 @@ impl Entry {
         item.pinned = self.pin_order.is_some();
         item.stale |= self.history.is_some_and(|(_, _, stale)| stale);
         if let ActionSpec::RunPlugin { input, .. } = &mut item.primary_action
-            && let Some((key, rest)) = query.trim().split_once(char::is_whitespace)
-            && self.prefixes.contains(&key.to_lowercase())
+            && let Some(rest) = self.prefix_input(query)
         {
-            *input = Some(rest.trim_start().to_owned());
+            *input = Some(rest.to_owned());
         }
         item
     }
@@ -384,54 +392,41 @@ impl SearchIndex {
     }
 
     pub fn search(&self, text: &str, limit: usize) -> Vec<SearchItem> {
-        self.ranked(text, limit)
-            .into_iter()
-            .map(|(_, item)| item)
-            .collect()
+        self.search_filtered(text, limit, true, |_| true)
     }
 
     /// Searches ONLY registered catalog entries and indexed files WITHOUT using history
     /// frecency or pin weights (P0-07: zero history leakage for unauthorized MCP clients).
     pub fn search_without_history(&self, text: &str, limit: usize) -> Vec<SearchItem> {
-        if limit == 0 || text.trim().is_empty() {
-            return Vec::new();
-        }
-        let mut query = Query::new(text);
-        let mut rows = Vec::new();
-        let mut paths = HashSet::new();
-        for entry in self.catalog.values() {
-            if let Some(rank) = entry.rank_without_history(&mut query) {
-                if let Some(path) = file_target(&entry.item) {
-                    paths.insert(path);
-                }
-                rows.push((rank, entry.render_without_history(text)));
-            }
-        }
-        let mut files = Vec::new();
-        for (path, (terms, is_dir)) in self.files.hot.iter() {
-            if let Some(score) = query.score(terms)
-                && !paths.contains(path.as_path())
-            {
-                files.push((Reverse(score), path, *is_dir));
-            }
-        }
-        if files.len() > limit {
-            files.select_nth_unstable(limit);
-            files.truncate(limit);
-        }
-        rows.extend(
-            files
-                .into_iter()
-                .map(|(Reverse(score), path, is_dir)| ((1, score), file_item(path, is_dir))),
-        );
-        sort_rows(&mut rows);
-        dedup(&mut rows);
-        rows.truncate(limit);
-        rows.into_iter().map(|(_, item)| item).collect()
+        self.search_filtered(text, limit, false, |_| true)
+    }
+
+    /// Exclude unavailable kinds before scoring, deduplication and top-K selection.
+    pub fn search_filtered(
+        &self,
+        text: &str,
+        limit: usize,
+        history: bool,
+        allow: impl Fn(ItemKind) -> bool,
+    ) -> Vec<SearchItem> {
+        self.ranked_filtered(text, limit, history, allow)
+            .into_iter()
+            .map(|(_, item)| item)
+            .collect()
     }
 
     pub(crate) fn ranked(&self, text: &str, limit: usize) -> Vec<Ranked> {
-        if limit == 0 {
+        self.ranked_filtered(text, limit, true, |_| true)
+    }
+
+    fn ranked_filtered(
+        &self,
+        text: &str,
+        limit: usize,
+        history: bool,
+        allow: impl Fn(ItemKind) -> bool,
+    ) -> Vec<Ranked> {
+        if limit == 0 || (!history && text.trim().is_empty()) {
             return Vec::new();
         }
         let mut query = Query::new(text);
@@ -439,17 +434,35 @@ impl SearchIndex {
         let mut rows = Vec::new();
         let mut paths = HashSet::new();
         for entry in self.catalog.values() {
-            if let Some(rank) = entry.rank(&mut query, now) {
+            if !allow(entry.item.kind) {
+                continue;
+            }
+            let rank = if history {
+                entry.rank(&mut query, now)
+            } else {
+                entry.rank_without_history(&mut query)
+            };
+            if let Some(rank) = rank {
                 if let Some(path) = file_target(&entry.item) {
                     paths.insert(path);
                 }
-                rows.push((rank, entry.render(text)));
+                let item = if history {
+                    entry.render(text)
+                } else {
+                    entry.render_without_history(text)
+                };
+                rows.push((rank, item));
             }
         }
-        if !query.text.is_empty() {
+        let include_files = allow(ItemKind::File);
+        let include_dirs = allow(ItemKind::Directory);
+        if !query.text.is_empty() && (include_files || include_dirs) {
             // Rank borrowed filenames, then allocate UI models for only the top K.
             let mut files = Vec::new();
             for (path, (terms, is_dir)) in self.files.hot.iter() {
+                if (*is_dir && !include_dirs) || (!is_dir && !include_files) {
+                    continue;
+                }
                 if let Some(score) = query.score(terms)
                     && !paths.contains(path.as_path())
                 {
@@ -474,7 +487,13 @@ impl SearchIndex {
 }
 
 pub(crate) fn sort_rows(rows: &mut [Ranked]) {
-    rows.sort_unstable_by(|(ar, a), (br, b)| br.cmp(ar).then_with(|| a.id.0.cmp(&b.id.0)));
+    let is_path = |row: &SearchItem| matches!(row.kind, ItemKind::File | ItemKind::Directory);
+    rows.sort_unstable_by(|(ar, a), (br, b)| {
+        br.cmp(ar)
+            .then_with(|| is_path(a).cmp(&is_path(b)))
+            .then_with(|| a.title.chars().count().cmp(&b.title.chars().count()))
+            .then_with(|| a.id.0.cmp(&b.id.0))
+    });
 }
 
 pub(crate) fn dedup(rows: &mut Vec<Ranked>) {

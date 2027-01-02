@@ -19,6 +19,24 @@ use tokio::{
 use uuid::Uuid;
 
 #[test]
+fn unsupported_notification_links_are_never_advertised_or_forwarded() {
+    for name in ["create_reminder", "send_notification"] {
+        let tool = crate::tools::TOOLS
+            .iter()
+            .find(|tool| tool.name == name)
+            .unwrap();
+        assert!(
+            tool.input_schema["properties"]
+                .get("on_click_url")
+                .is_none()
+        );
+        let args = json!({"title":"hello", "body":"world", "on_click_url":"https://example.org"});
+        let err = crate::tools::route(name, args.as_object().unwrap().clone()).unwrap_err();
+        assert_eq!(err.code, ErrorCode::PlatformUnsupported);
+    }
+}
+
+#[test]
 fn daily_tools_advertise_and_honor_named_timezone_by_default() {
     for tool in crate::tools::TOOLS
         .iter()
@@ -455,10 +473,13 @@ fn cases() -> Vec<(&'static str, Value)> {
         ("get_operation", json!({"operation_id":"o1"})),
         ("list_pending_operations", json!({})),
         ("cancel_operation", json!({"operation_id":"o1"})),
-        ("list_reminders", json!({"include_inactive":true})),
+        (
+            "list_reminders",
+            json!({"include_inactive":true,"offset":10,"limit":5}),
+        ),
         (
             "create_reminder",
-            json!({"title":"tea","body":"break","schedule":{"kind":"relative_seconds","delay_seconds":20},"on_click_url":"https://example.com/"}),
+            json!({"title":"tea","body":"break","schedule":{"kind":"relative_seconds","delay_seconds":20}}),
         ),
         (
             "create_reminder",
@@ -472,10 +493,7 @@ fn cases() -> Vec<(&'static str, Value)> {
             "delete_reminder",
             json!({"reminder_id":"r1","expected_revision":10}),
         ),
-        (
-            "send_notification",
-            json!({"title":"tea","body":"time","on_click_url":"https://example.com/"}),
-        ),
+        ("send_notification", json!({"title":"tea","body":"time"})),
         ("search_items", json!({"query":"xj","limit":3})),
         ("clipboard_read", json!({"limit":2})),
         ("clipboard_write", json!({"text":"中文\nnew line"})),
@@ -660,9 +678,12 @@ async fn all_resources_forward_and_history_denial_is_structured() {
         (
             "dotools://reminders/active",
             IpcCommand::ListReminders {
+                limit: None,
+                offset: 0,
                 include_inactive: false,
             },
             IpcPayload::Reminders {
+                next_offset: None,
                 reminders: vec![],
                 occurrences: vec![],
                 permission_status: NotificationPermissionStatus::Denied,

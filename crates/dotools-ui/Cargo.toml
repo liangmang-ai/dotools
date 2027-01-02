@@ -29,6 +29,7 @@ raw-window-handle = "0.6"
 windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
+async-trait = { workspace = true }
 dotools-platform = { workspace = true }
 dotools-storage = { workspace = true }
 gpui = { workspace = true, features = ["test-support"] }

@@ -7,6 +7,8 @@ pub use launch_policy::{plugin_launch_path, validate_document_path};
 #[cfg(any(target_os = "macos", test))]
 mod mac_apps;
 #[cfg(windows)]
+mod store_apps;
+#[cfg(windows)]
 mod win_apps;
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -17,9 +19,7 @@ pub(crate) fn is_app_running(path: &str) -> DomainResult<bool> {
     }
     #[cfg(target_os = "macos")]
     {
-        Ok(objc2::rc::autoreleasepool(|_| {
-            mac_apps::find(path).is_some()
-        }))
+        Ok(objc2::rc::autoreleasepool(|_| mac_apps::has_window(path)))
     }
 }
 
@@ -45,8 +45,7 @@ impl crate::RunningAppControl for crate::OsPlatformActions {
         {
             // The workflow passes the catalog-resolved executable. Windows
             // applications may enforce their own single-instance policy.
-            std::process::Command::new(path)
-                .args(args)
+            windows_app_command(path, args)?
                 .spawn()
                 .map(|_| ())
                 .map_err(|e| {
@@ -243,7 +242,13 @@ fn discover_windows_apps() -> Vec<DiscoveredApp> {
                 .join("Programs"),
         );
     }
-    discover_apps_in(&dirs_to_scan)
+    let mut apps = discover_apps_in(&dirs_to_scan);
+    // AppsFolder can be unavailable on a headless host. Preserve the
+    // traditional Start menu results if the Shell namespace cannot be read.
+    if let Ok(packaged) = store_apps::discover() {
+        apps.extend(packaged);
+    }
+    apps
 }
 
 #[cfg(target_os = "windows")]
@@ -277,11 +282,17 @@ fn scan_windows_start_menu(
                 .and_then(|s| s.to_str())
                 .unwrap_or("App")
                 .to_string();
+            let localized_name = localized_name(&path);
+            if store_apps::auxiliary(&name)
+                || localized_name.as_deref().is_some_and(store_apps::auxiliary)
+            {
+                continue;
+            }
             let app_id = discovery_id(&path_str);
             out.push(DiscoveredApp {
                 app_id,
                 name,
-                localized_name: localized_name(&path),
+                localized_name,
                 path: path_str,
                 icon: None,
             });
@@ -314,6 +325,20 @@ pub fn open_path_native(path: &str) -> DomainResult<()> {
     })
 }
 
+#[cfg(windows)]
+fn windows_app_command(path: &str, args: &[String]) -> DomainResult<std::process::Command> {
+    // Workflow targets have already passed the catalog and argument grant
+    // checks. Direct native calls can still supply a raw shortcut. Reuse the
+    // same resolver, which rejects shell interpreters and embedded arguments.
+    let mut command = if path.to_ascii_lowercase().ends_with(".lnk") {
+        std::process::Command::new(plugin_launch_path(path)?)
+    } else {
+        std::process::Command::new(path)
+    };
+    command.args(args);
+    Ok(command)
+}
+
 pub fn launch_app_native(app_id_or_path: &str, args: &[String]) -> DomainResult<()> {
     #[cfg(target_os = "macos")]
     {
@@ -343,6 +368,9 @@ pub fn launch_app_native(app_id_or_path: &str, args: &[String]) -> DomainResult<
 
     #[cfg(target_os = "windows")]
     {
+        if let Some(id) = app_id_or_path.strip_prefix(store_apps::PREFIX) {
+            return store_apps::activate(id, args);
+        }
         if args.is_empty() {
             open::that_detached(app_id_or_path).map_err(|e| {
                 DomainError::new(
@@ -351,8 +379,7 @@ pub fn launch_app_native(app_id_or_path: &str, args: &[String]) -> DomainResult<
                 )
             })
         } else {
-            std::process::Command::new(app_id_or_path)
-                .args(args)
+            windows_app_command(app_id_or_path, args)?
                 .spawn()
                 .map(|_| ())
                 .map_err(|e| {
@@ -384,26 +411,11 @@ pub fn is_window_or_app_running(app_or_title: &str) -> DomainResult<bool> {
     }
     #[cfg(target_os = "macos")]
     {
-        Ok(objc2::rc::autoreleasepool(|_| {
-            mac_apps::find(needle).is_some()
-        }))
+        Ok(objc2::rc::autoreleasepool(|_| mac_apps::has_window(needle)))
     }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-
-        let output = std::process::Command::new("tasklist")
-            .creation_flags(CREATE_NO_WINDOW)
-            .arg("/FO")
-            .arg("CSV")
-            .arg("/NH")
-            .output()
-            .map_err(|e| {
-                DomainError::new(ErrorCode::Internal, format!("tasklist check failed: {e}"))
-            })?;
-        let text = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
-        Ok(text.contains(&needle.to_ascii_lowercase()))
+        win_apps::has_window(needle)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
