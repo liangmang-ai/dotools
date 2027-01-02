@@ -782,3 +782,36 @@ fn monitored_roots_report_coverage_and_do_not_reserve_slots_for_small_folders() 
     assert!(!index.file_index_truncated());
     assert!(index.search("code", 10).is_empty());
 }
+
+#[test]
+fn continuous_phrases_rank_above_ordered_and_reversed_terms() {
+    for (query, phrase, ordered, reversed) in [
+        (
+            "meeting notes",
+            "meeting notes 2024-01.md",
+            "meeting draft notes.md",
+            "notes for meeting.md",
+        ),
+        (
+            "iphone照片",
+            "iphone照片合集.zip",
+            "iphone 本地照片.zip",
+            "照片 iphone.zip",
+        ),
+        ("c盘", "C盘清理.txt", "C 本地磁盘.txt", "盘点c.txt"),
+        (
+            "new project",
+            "my new project notes.md",
+            "new big project.md",
+            "project new.md",
+        ),
+    ] {
+        let mut index = SearchIndex::default();
+        for title in [reversed, ordered, phrase] {
+            index.upsert(file_item(Path::new(title), false), &[]);
+        }
+        let hits = index.search(query, 3);
+        let names: Vec<_> = hits.iter().map(|item| item.title.as_str()).collect();
+        assert_eq!(names, [phrase, ordered, reversed], "{query}");
+    }
+}

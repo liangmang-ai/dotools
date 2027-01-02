@@ -132,6 +132,7 @@ impl Terms {
 pub(crate) struct Query {
     pub text: String,
     words: Vec<(Utf32String, Option<Utf32String>)>,
+    phrase: Option<Utf32String>,
     matcher: Matcher,
 }
 
@@ -142,7 +143,8 @@ impl Query {
         // can switch between Han and phonetic forms even without spaces.
         let mut words = Vec::new();
         let push_word = |word: &str| (Utf32String::from(word), unaccented(word));
-        for word in normalized(text).split_whitespace() {
+        let normalized_query = normalized(text);
+        for word in normalized_query.split_whitespace() {
             let mut start = 0;
             let mut previous = ' ';
             for (i, current) in word.char_indices() {
@@ -161,6 +163,13 @@ impl Query {
         matcher.config.prefer_prefix = true;
         Self {
             text: text.to_lowercase(),
+            phrase: (words.len() > 1).then(|| {
+                normalized_query
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .into()
+            }),
             words,
             matcher,
         }
@@ -170,14 +179,33 @@ impl Query {
         if self.words.is_empty() {
             return None;
         }
-        self.words.iter().try_fold(0, |sum, (word, folded)| {
+        let score = self.words.iter().try_fold(0, |sum, (word, folded)| {
             let score =
                 Self::score_word(&mut self.matcher, terms, word.slice(..)).or_else(|| {
                     Self::score_word(&mut self.matcher, terms, folded.as_ref()?.slice(..))
                         .map(|score| score - 80)
                 })?;
             Some(sum + score)
-        })
+        })?;
+        Some(score + self.phrase_bonus(terms))
+    }
+
+    // Retain mixed-script and fuzzy matches, but favor a contiguous literal
+    // over separated words, then words in order over a reversed title. Both
+    // steps exceed the 40-point advantage of an individual prefix match.
+    fn phrase_bonus(&self, terms: &Terms) -> i64 {
+        let Some(phrase) = &self.phrase else { return 0 };
+        if literal_position(terms.title.slice(..), phrase.slice(..)).is_some() {
+            return 160;
+        }
+        let mut cursor = 0;
+        for (word, _) in &self.words {
+            let Some(pos) = literal_position(terms.title.slice(cursor..), word.slice(..)) else {
+                return 0;
+            };
+            cursor += pos + word.len();
+        }
+        80
     }
 
     fn score_word(matcher: &mut Matcher, terms: &Terms, needle: Utf32Str<'_>) -> Option<i64> {
@@ -199,17 +227,21 @@ impl Query {
     }
 }
 
-fn literal(haystack: Utf32Str<'_>, needle: Utf32Str<'_>) -> Option<i64> {
-    let pos = match (haystack, needle) {
-        (Utf32Str::Ascii(h), Utf32Str::Ascii(n)) => h.windows(n.len()).position(|s| s == n)?,
-        (Utf32Str::Unicode(h), Utf32Str::Unicode(n)) => h.windows(n.len()).position(|s| s == n)?,
+fn literal_position(haystack: Utf32Str<'_>, needle: Utf32Str<'_>) -> Option<usize> {
+    match (haystack, needle) {
+        (Utf32Str::Ascii(h), Utf32Str::Ascii(n)) => h.windows(n.len()).position(|s| s == n),
+        (Utf32Str::Unicode(h), Utf32Str::Unicode(n)) => h.windows(n.len()).position(|s| s == n),
         (Utf32Str::Unicode(h), Utf32Str::Ascii(n)) => h
             .windows(n.len())
-            .position(|s| s.iter().copied().eq(n.iter().copied().map(char::from)))?,
+            .position(|s| s.iter().copied().eq(n.iter().copied().map(char::from))),
         (Utf32Str::Ascii(h), Utf32Str::Unicode(n)) => h
             .windows(n.len())
-            .position(|s| s.iter().copied().map(char::from).eq(n.iter().copied()))?,
-    };
+            .position(|s| s.iter().copied().map(char::from).eq(n.iter().copied())),
+    }
+}
+
+fn literal(haystack: Utf32Str<'_>, needle: Utf32Str<'_>) -> Option<i64> {
+    let pos = literal_position(haystack, needle)?;
     let bonus = if needle.len() == haystack.len() {
         240
     } else if pos == 0 {
