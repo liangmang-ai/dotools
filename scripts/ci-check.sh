@@ -11,6 +11,17 @@ if grep -E '^dotools-(core|storage)([[:space:]]|$)' <<<"$tree" >&2; then
 fi
 echo "MCP dependency boundary OK"
 
+# Use the source scan. The metadata mode overlooks Windows build.rs imports
+# (embed-resource and image) when inspecting target-specific build dependencies.
+if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+    cargo install --locked --version '=0.10.1' cargo-machete
+    cargo machete
+elif command -v cargo-machete >/dev/null; then
+    cargo machete
+else
+    echo "Skipping local unused dependency check. Install cargo-machete 0.10.1 to enable it." >&2
+fi
+
 python=python3
 if ! command -v "$python" >/dev/null; then python=python; fi
 "$python" -m unittest scripts/test_readme_matrix.py scripts/test_workspace.py scripts/test_sbom.py scripts/test_community.py

@@ -21,7 +21,6 @@ toml_edit = "0.25"
 arboard = { workspace = true }
 open = { workspace = true }
 dirs = { workspace = true }
-chrono = { workspace = true }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 notify-rust = { workspace = true }

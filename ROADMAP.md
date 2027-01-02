@@ -9,6 +9,7 @@
 - Dual-platform CI (with `cargo-deny`), automated release packaging with complete `THIRD_PARTY_NOTICES.txt`, and reproducible benchmark suite
 
 ## M2 (v0.2.0 — Next)
+- [ ] Migrate direct `chrono` dependencies to `jiff` (#113). Preserve RFC 3339 IPC and SQLite timestamps, fractional precision and DST behavior. Test existing profiles, check remaining transitive users with `cargo tree -i chrono` and remove the `RUSTSEC-2026-0543` exception once the dependency graph is clear.
 - End-to-end L2 JS bundle installation (`dotools plugin install`) with code-level approval diff preview, immutable JS entry snapshots, interactive GPUI `ViewSpec` rendering (List/Detail/Form) & worker pooling
 - Native OS scheduled notification registration & interactive click-action callbacks (macOS `UNUserNotificationCenter` / Windows Toast)
 - Tier-2 OS search bridges (macOS Spotlight `MDQuery` / Windows Search Indexer)

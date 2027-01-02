@@ -21,9 +21,7 @@ path = "src/worker.rs"
 
 [dependencies]
 dotools-protocol = { workspace = true }
-dotools-storage = { workspace = true }
 dotools-platform = { workspace = true }
-dotools-search = { workspace = true }
 dotools-plugin = { workspace = true }
 dotools-core = { workspace = true }
 dotools-mcp = { workspace = true }

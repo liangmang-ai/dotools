@@ -2,8 +2,9 @@
 version = 2
 yanked = "warn"
 ignore = [
-    # Unmaintained (non-CVE) transitive dependency pulled by rmcp 3.17.1 and gpui 0.3.0 (via schemars).
-    # DoTools already uses jiff for IANA TZDB/DST reminders; full chrono migration is tracked for M2.
+    # chrono is a direct dependency for public timestamps, persisted records
+    # and parsing, as well as a transitive dependency. This exception covers
+    # only the unmaintained notice. See the M2 chrono migration in ROADMAP.md.
     "RUSTSEC-2026-0543",
 ]
 
