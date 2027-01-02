@@ -362,9 +362,16 @@ impl AppService {
 
     /// Discovers installed applications synchronously and indexes their launch targets.
     pub fn scan_os_apps(&self) -> DomainResult<usize> {
+        self.refresh_os_apps(discover_installed_apps)
+    }
+
+    fn refresh_os_apps(
+        &self,
+        discover: impl FnOnce() -> Vec<DiscoveredApp>,
+    ) -> DomainResult<usize> {
         #[cfg(debug_assertions)]
         let started = std::time::Instant::now();
-        let apps = discover_installed_apps();
+        let apps = discover();
         #[cfg(debug_assertions)]
         let discovery_us = started.elapsed().as_micros() as u64;
         let _changed = self.publish_apps(&apps)?;

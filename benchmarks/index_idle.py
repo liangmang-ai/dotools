@@ -29,7 +29,7 @@ class IoCounters(ctypes.Structure):
     )]
 
 
-def read_bytes(child, api, read_io):
+def process_counters(child, api, read_io, read_times):
     if child.poll() is not None:
         raise RuntimeError(f"test host exited early with code {child.returncode}")
     handle = api.open(0x1000, False, child.pid)  # limited query rights
@@ -39,7 +39,12 @@ def read_bytes(child, api, read_io):
         counters = IoCounters()
         if not read_io(handle, ctypes.byref(counters)):
             raise ctypes.WinError(ctypes.get_last_error())
-        return counters.read_bytes
+        # GetProcessTimes returns creation, exit, kernel and user FILETIME values
+        # in 100 ns units. The latter two accumulate CPU time for all threads.
+        stamps = [ctypes.c_ulonglong() for _ in range(4)]
+        if not read_times(handle, *(ctypes.byref(t) for t in stamps)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return counters.read_bytes, (stamps[2].value + stamps[3].value) / 10_000_000
     finally:
         api.close(handle)
 
@@ -75,7 +80,10 @@ def refreshes(log):
 
 def measure(binary, seconds):
     api = WindowsProcesses()
-    read_io = bind(ctypes.WinDLL("kernel32", use_last_error=True),
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    read_times = bind(kernel, "GetProcessTimes", ctypes.c_int32, ctypes.c_void_p,
+                      *([ctypes.POINTER(ctypes.c_ulonglong)] * 4))
+    read_io = bind(kernel,
                    "GetProcessIoCounters", ctypes.c_int32,
                    ctypes.c_void_p, ctypes.POINTER(IoCounters))
     with tempfile.TemporaryDirectory(prefix="dotools-idle-") as directory, ExitStack() as cleanup:
@@ -91,12 +99,15 @@ def measure(binary, seconds):
             cleanup.callback(stop, child, mode)
             children.append(child)
 
-        print("elapsed_seconds,default_read_bytes,no_index_read_bytes", flush=True)
+        print(f"# logical_processors={os.cpu_count()}", flush=True)
+        print("elapsed_seconds,default_read_bytes,no_index_read_bytes,"
+              "default_cpu_seconds,no_index_cpu_seconds", flush=True)
         start = time.monotonic()
         for tick in range(0, seconds + 1, 2):
             time.sleep(max(0, start + tick - time.monotonic()))
-            values = [read_bytes(child, api, read_io) for child in children]
-            print(f"{time.monotonic() - start:.3f}", *values, sep=",", flush=True)
+            values = [process_counters(child, api, read_io, read_times) for child in children]
+            print(f"{time.monotonic() - start:.3f}", *(v[0] for v in values),
+                  *(v[1] for v in values), sep=",", flush=True)
 
 
 if __name__ == "__main__":

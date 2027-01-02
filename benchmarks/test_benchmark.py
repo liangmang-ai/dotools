@@ -37,7 +37,14 @@ class ProcessMetricsTests(unittest.TestCase):
             pointer._obj.read_bytes = 12345
             return True
 
-        self.assertEqual(index_idle.read_bytes(child, api, read_io), 12345)
+        def read_times(handle, created, exited, kernel, user):
+            self.assertEqual(handle, 42)
+            kernel._obj.value = 2_500_000
+            user._obj.value = 5_000_000
+            return True
+
+        self.assertEqual(index_idle.process_counters(child, api, read_io, read_times),
+                         (12345, 0.75))
         api.open.assert_called_once_with(0x1000, False, 123)
         api.close.assert_called_once_with(42)
 

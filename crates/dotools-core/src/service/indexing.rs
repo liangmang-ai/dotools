@@ -3,11 +3,17 @@ use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watche
 use std::{
     io,
     path::PathBuf,
-    sync::mpsc::{self, RecvTimeoutError},
     time::{Duration, Instant},
 };
 
-const APP_REFRESH: Duration = Duration::from_secs(60);
+use tokio::{
+    sync::mpsc,
+    time::{Instant as Deadline, sleep_until},
+};
+
+// Recover from dropped events and missing roots. Packaged applications do
+// not reliably produce Start menu events, so periodically reconcile those too.
+const APP_REFRESH: Duration = Duration::from_secs(10 * 60);
 const FILE_REFRESH: Duration = Duration::from_secs(300);
 const DEBOUNCE: Duration = Duration::from_millis(200);
 
@@ -42,7 +48,7 @@ fn roots(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 
 fn watch_files(
     roots: &[PathBuf],
-    tx: mpsc::SyncSender<notify::Result<Event>>,
+    tx: mpsc::Sender<notify::Result<Event>>,
     overflow: Arc<AtomicBool>,
 ) -> notify::Result<RecommendedWatcher> {
     let mut watcher = RecommendedWatcher::new(
@@ -66,6 +72,29 @@ fn watch_files(
     for root in roots {
         if let Err(err) = watcher.watch(root, RecursiveMode::Recursive) {
             tracing::warn!("directory watch unavailable, using periodic scan: {err}");
+        }
+    }
+    Ok(watcher)
+}
+
+fn watch_applications(
+    paths: &[PathBuf],
+    tx: mpsc::Sender<()>,
+) -> notify::Result<RecommendedWatcher> {
+    let mut watcher = RecommendedWatcher::new(
+        move |event: notify::Result<Event>| {
+            if event.is_ok_and(|e| !e.need_rescan() && matches!(e.kind, EventKind::Access(_))) {
+                return;
+            }
+            // One outstanding notification covers an arbitrary burst: the next
+            // scan enumerates the whole source, not only the last event's path.
+            let _ = tx.try_send(());
+        },
+        Config::default().with_follow_symlinks(false),
+    )?;
+    for root in paths {
+        if root.is_dir() && watcher.watch(root, RecursiveMode::Recursive).is_err() {
+            tracing::warn!("application watcher unavailable, using periodic discovery");
         }
     }
     Ok(watcher)
@@ -138,28 +167,62 @@ impl AppService {
     /// Run on the host's blocking pool. Re-register periodically to recover
     /// roots that were unavailable, deleted or replaced during a prior scan.
     pub fn monitor_indexes(&self, paths: Vec<PathBuf>, shutdown: watch::Receiver<bool>) {
-        self.monitor(roots(paths), shutdown, || self.scan_os_apps())
+        let mut discovery = dotools_platform::apps::AppDiscovery::default();
+        let apps = roots(dotools_platform::apps::application_directories());
+        let future = self.monitor(roots(paths), apps, shutdown, |full| {
+            self.refresh_os_apps(|| discovery.scan(full))
+        });
+        // This method runs on a blocking worker. Use the host's existing
+        // timer driver, or a local driver for standalone callers.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.block_on(future);
+        } else if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+        {
+            runtime.block_on(future);
+        } else {
+            tracing::error!("could not start index monitor");
+        }
     }
 
-    fn monitor(
+    async fn monitor(
         &self,
         roots: Vec<PathBuf>,
-        shutdown: watch::Receiver<bool>,
-        scan_apps: impl Fn() -> DomainResult<usize>,
+        app_roots: Vec<PathBuf>,
+        mut shutdown: watch::Receiver<bool>,
+        mut scan_apps: impl FnMut(bool) -> DomainResult<usize>,
     ) {
-        let (tx, rx) = mpsc::sync_channel(128);
+        let (tx, mut rx) = mpsc::channel(128);
+        let (app_tx, mut app_rx) = mpsc::channel(1);
         let overflow = Arc::new(AtomicBool::new(false));
         let mut _watcher = None;
-        let mut next_apps = Instant::now();
+        let mut _app_watcher = None;
+        let mut next_apps = Deadline::now();
         let mut next_files = next_apps;
+        let mut app_change = None;
         while !*shutdown.borrow() && !shutdown.has_changed().unwrap_or(true) {
-            if Instant::now() >= next_apps {
-                if let Err(err) = scan_apps() {
+            let full = Deadline::now() >= next_apps;
+            if full || app_change.is_some_and(|deadline| Deadline::now() >= deadline) {
+                if full && !app_roots.is_empty() {
+                    _app_watcher = watch_applications(&app_roots, app_tx.clone())
+                        .map_err(|_| {
+                            tracing::warn!(
+                                "application watcher unavailable, using periodic discovery"
+                            )
+                        })
+                        .ok();
+                }
+                app_change = None;
+                let _ = app_rx.try_recv();
+                if let Err(err) = scan_apps(full) {
                     tracing::warn!("OS app scan failed: {err}");
                 }
-                next_apps = Instant::now() + APP_REFRESH;
+                if full {
+                    next_apps = Deadline::now() + APP_REFRESH;
+                }
             }
-            if Instant::now() >= next_files {
+            if Deadline::now() >= next_files {
                 _watcher = watch_files(&roots, tx.clone(), overflow.clone())
                     .map_err(|err| {
                         tracing::warn!("file watcher unavailable, using periodic scan: {err}");
@@ -168,10 +231,21 @@ impl AppService {
                 if let Err(err) = self.update_files(|index| index.scan_directories(&roots)) {
                     tracing::warn!("directory scan failed: {err}");
                 }
-                next_files = Instant::now() + FILE_REFRESH;
+                next_files = Deadline::now() + FILE_REFRESH;
             }
-            let Ok(mut change) = rx.recv_timeout(DEBOUNCE) else {
-                continue;
+            let next = next_apps
+                .min(next_files)
+                .min(app_change.unwrap_or(next_apps));
+            let mut change = tokio::select! {
+                biased;
+                _ = shutdown.changed() => return,
+                _ = sleep_until(next) => continue,
+                Some(()) = app_rx.recv(), if app_change.is_none() => {
+                    // Bound installation bursts without extending the fallback deadline.
+                    app_change = Some(Deadline::now() + DEBOUNCE);
+                    continue;
+                }
+                Some(change) = rx.recv() => change,
             };
             let mut batch = Event::new(EventKind::Any);
             let mut rescan = false;
@@ -186,11 +260,12 @@ impl AppService {
                 if batch.paths.len() >= 256 || start.elapsed() >= Duration::from_secs(1) {
                     break;
                 }
-                match rx.recv_timeout(DEBOUNCE) {
-                    Ok(next) => change = next,
-                    Err(RecvTimeoutError::Timeout) => break,
-                    Err(RecvTimeoutError::Disconnected) => return,
-                }
+                change = tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => return,
+                    _ = tokio::time::sleep(DEBOUNCE) => break,
+                    Some(next) = rx.recv() => next,
+                };
             }
             rescan |= overflow.swap(false, Ordering::AcqRel);
             // Some backends report canonical paths for aliased watch roots.
@@ -379,6 +454,94 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn idle_monitor_waits_for_deadlines_and_shutdown_wakes_it_immediately() {
+        use std::cell::Cell;
+        let dir = tempfile::tempdir().unwrap();
+        let service = AppService::open_default(dir.path(), true).unwrap();
+        let (stop, rx) = watch::channel(false);
+        let scans = Cell::new(0);
+        let monitor = service.monitor(Vec::new(), Vec::new(), rx, |full| {
+            assert!(full);
+            scans.set(scans.get() + 1);
+            Ok(0)
+        });
+        let check = async {
+            tokio::time::sleep(Duration::from_secs(301)).await;
+            assert_eq!(
+                scans.get(),
+                1,
+                "a quiet desktop should not re-enumerate every minute"
+            );
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            assert_eq!(scans.get(), 2, "reconcile missed events and Store apps");
+            stop.send(true).unwrap();
+            Deadline::now()
+        };
+        let (_, sent) = tokio::join!(monitor, check);
+        assert_eq!(sent.elapsed(), Duration::ZERO);
+    }
+
+    #[test]
+    fn application_directory_events_refresh_search_without_polling_or_store_enumeration() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = AppService::open_default(dir.path().join("profile"), true).unwrap();
+        let apps = dir.path().join("applications");
+        fs::create_dir(&apps).unwrap();
+        let item = apps.join("WatchSample.app");
+        let (stop, rx) = watch::channel(false);
+        let (reported, events) = std::sync::mpsc::channel();
+        let worker = service.clone();
+        let target = item.clone();
+        let task = thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            runtime.block_on(worker.monitor(Vec::new(), vec![apps], rx, |full| {
+                let snapshot = if target.is_dir() {
+                    vec![DiscoveredApp {
+                        app_id: "app:watch-sample".into(),
+                        name: "WatchSample".into(),
+                        localized_name: None,
+                        path: target.to_string_lossy().into_owned(),
+                        icon: None,
+                    }]
+                } else {
+                    Vec::new()
+                };
+                worker.publish_apps(&snapshot)?;
+                reported.send((full, snapshot.len())).unwrap();
+                Ok(snapshot.len())
+            }));
+        });
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(8)).unwrap(),
+            (true, 0)
+        );
+        fs::create_dir(&item).unwrap();
+        let wait_for = |expected| {
+            let start = Instant::now();
+            loop {
+                let remaining = Duration::from_secs(8).saturating_sub(start.elapsed());
+                let (full, count) = events.recv_timeout(remaining).unwrap();
+                assert!(!full, "directory events should not enumerate Store apps");
+                if count == expected {
+                    break;
+                }
+            }
+            assert_eq!(
+                service.search_local("WatchSample", 1).unwrap().len(),
+                expected
+            );
+        };
+        wait_for(1);
+        fs::remove_dir(&item).unwrap();
+        wait_for(0);
+        stop.send(true).unwrap();
+        task.join().unwrap();
+    }
+
     #[test]
     fn native_watcher_tracks_create_rename_and_delete_in_extra_root() {
         let dir = std::env::temp_dir().join(format!("dotools-watcher-{}", Uuid::new_v4()));
@@ -397,7 +560,13 @@ mod tests {
         assert_eq!(paths.len(), 2);
         let (stop, rx) = watch::channel(false);
         let worker = service.clone();
-        let task = thread::spawn(move || worker.monitor(paths, rx, || Ok(0)));
+        let task = thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+                .block_on(worker.monitor(paths, Vec::new(), rx, |_| Ok(0)))
+        });
         let wait_for = |name: &str, present: bool| {
             let start = Instant::now();
             while service.search_local(name, 1).unwrap().is_empty() == present {

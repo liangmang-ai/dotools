@@ -157,37 +157,122 @@ impl DiscoveredApp {
 
 /// Discovers installed desktop applications on macOS and Windows.
 pub fn discover_installed_apps() -> Vec<DiscoveredApp> {
+    AppDiscovery::default().scan(true)
+}
+
+/// Directory-backed sources used by both discovery and filesystem watchers.
+pub fn application_directories() -> Vec<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        discover_macos_apps()
+        let mut roots = vec![
+            PathBuf::from("/Applications"),
+            PathBuf::from("/System/Applications"),
+            PathBuf::from("/System/Applications/Utilities"),
+        ];
+        if let Some(home) = dirs::home_dir() {
+            roots.push(home.join("Applications"));
+        }
+        roots
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(windows)]
     {
-        discover_windows_apps()
+        ["ProgramData", "APPDATA"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .filter(|path| !path.is_empty())
+            .map(|dir| {
+                PathBuf::from(dir)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Start Menu")
+                    .join("Programs")
+            })
+            .collect()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         Vec::new()
     }
 }
 
-#[cfg(target_os = "macos")]
-fn discover_macos_apps() -> Vec<DiscoveredApp> {
-    let mut dirs_to_scan = vec![
-        PathBuf::from("/Applications"),
-        PathBuf::from("/System/Applications"),
-        PathBuf::from("/System/Applications/Utilities"),
-    ];
-    if let Some(home) = dirs::home_dir() {
-        dirs_to_scan.push(home.join("Applications"));
-    }
+/// State owned by one background monitor. Never cache a launch target or
+/// permission decision. Only display names may be reused across directory events.
+#[derive(Default)]
+pub struct AppDiscovery {
+    #[cfg(any(windows, target_os = "macos"))]
+    names: DisplayNames,
+    #[cfg(windows)]
+    packaged: Vec<DiscoveredApp>,
+}
 
-    discover_apps_in(&dirs_to_scan)
+impl AppDiscovery {
+    /// Recheck package enumeration and localization on startup and periodic
+    /// reconciliation. Directory changes reuse the latest Store snapshot.
+    pub fn scan(&mut self, full: bool) -> Vec<DiscoveredApp> {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            if full {
+                self.names = DisplayNames::default();
+            }
+            let apps = scan_directories(&application_directories(), &mut self.names);
+            #[cfg(windows)]
+            {
+                if full && let Ok(packaged) = store_apps::discover() {
+                    self.packaged = packaged;
+                }
+                let mut apps = apps;
+                apps.extend(self.packaged.iter().cloned());
+                apps
+            }
+            #[cfg(target_os = "macos")]
+            {
+                apps
+            }
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let _ = full;
+            Vec::new()
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+#[derive(Default)]
+struct DisplayNames {
+    names: std::collections::HashMap<PathBuf, (std::time::SystemTime, u64, Option<String>)>,
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+impl DisplayNames {
+    fn lookup(
+        &mut self,
+        path: &Path,
+        resolve: impl FnOnce(&Path) -> Option<String>,
+    ) -> Option<String> {
+        let Ok(meta) = path.metadata() else {
+            return resolve(path);
+        };
+        let Ok(modified) = meta.modified() else {
+            return resolve(path);
+        };
+        if let Some((mtime, len, value)) = self.names.get(path)
+            && *mtime == modified
+            && *len == meta.len()
+        {
+            return value.clone();
+        }
+        let value = resolve(path);
+        self.names
+            .insert(path.to_owned(), (modified, meta.len(), value.clone()));
+        value
+    }
 }
 
 #[cfg(target_os = "macos")]
 fn scan_macos_dir(
     dir: &Path,
+    names: &mut DisplayNames,
     depth: usize,
     seen: &mut std::collections::HashSet<String>,
     out: &mut Vec<DiscoveredApp>,
@@ -214,49 +299,20 @@ fn scan_macos_dir(
             out.push(DiscoveredApp {
                 app_id,
                 name,
-                localized_name: localized_name(&path),
+                localized_name: names.lookup(&path, localized_name),
                 path: path_str,
                 icon: None,
             });
         } else if path.is_dir() && !path.is_symlink() {
-            scan_macos_dir(&path, depth + 1, seen, out);
+            scan_macos_dir(&path, names, depth + 1, seen, out);
         }
     }
 }
 
 #[cfg(target_os = "windows")]
-fn discover_windows_apps() -> Vec<DiscoveredApp> {
-    let mut dirs_to_scan = Vec::new();
-    if let Ok(program_data) = std::env::var("ProgramData") {
-        dirs_to_scan.push(
-            PathBuf::from(program_data)
-                .join("Microsoft")
-                .join("Windows")
-                .join("Start Menu")
-                .join("Programs"),
-        );
-    }
-    if let Ok(app_data) = std::env::var("APPDATA") {
-        dirs_to_scan.push(
-            PathBuf::from(app_data)
-                .join("Microsoft")
-                .join("Windows")
-                .join("Start Menu")
-                .join("Programs"),
-        );
-    }
-    let mut apps = discover_apps_in(&dirs_to_scan);
-    // AppsFolder can be unavailable on a headless host. Preserve the
-    // traditional Start menu results if the Shell namespace cannot be read.
-    if let Ok(packaged) = store_apps::discover() {
-        apps.extend(packaged);
-    }
-    apps
-}
-
-#[cfg(target_os = "windows")]
 fn scan_windows_start_menu(
     dir: &Path,
+    names: &mut DisplayNames,
     depth: usize,
     seen: &mut std::collections::HashSet<String>,
     out: &mut Vec<DiscoveredApp>,
@@ -270,7 +326,7 @@ fn scan_windows_start_menu(
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            scan_windows_start_menu(&path, depth + 1, seen, out);
+            scan_windows_start_menu(&path, names, depth + 1, seen, out);
         } else if path
             .extension()
             .and_then(|e| e.to_str())
@@ -285,7 +341,7 @@ fn scan_windows_start_menu(
                 .and_then(|s| s.to_str())
                 .unwrap_or("App")
                 .to_string();
-            let localized_name = localized_name(&path);
+            let localized_name = names.lookup(&path, localized_name);
             if store_apps::auxiliary(&name)
                 || localized_name.as_deref().is_some_and(store_apps::auxiliary)
             {
@@ -428,16 +484,24 @@ pub fn is_window_or_app_running(app_or_title: &str) -> DomainResult<bool> {
 /// Discover applications inside specified platform application directories.
 #[cfg(any(target_os = "macos", windows))]
 pub fn discover_apps_in(roots: &[PathBuf]) -> Vec<DiscoveredApp> {
+    scan_directories(roots, &mut DisplayNames::default())
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn scan_directories(roots: &[PathBuf], names: &mut DisplayNames) -> Vec<DiscoveredApp> {
     #[cfg(windows)]
     let _com = ShellApartment::new();
     let mut apps = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for dir in roots {
         #[cfg(target_os = "macos")]
-        scan_macos_dir(dir, 0, &mut seen, &mut apps);
+        scan_macos_dir(dir, names, 0, &mut seen, &mut apps);
         #[cfg(windows)]
-        scan_windows_start_menu(dir, 0, &mut seen, &mut apps);
+        scan_windows_start_menu(dir, names, 0, &mut seen, &mut apps);
     }
+    names
+        .names
+        .retain(|path, _| seen.contains(path.to_string_lossy().as_ref()));
     apps
 }
 
@@ -505,4 +569,28 @@ fn display_stem(name: String, path: &Path) -> Option<String> {
         display = stem;
     }
     (!display.is_empty()).then(|| display.to_owned())
+}
+
+#[test]
+fn discovery_reuses_display_names_only_for_matching_path_and_metadata() {
+    let base = std::env::temp_dir().join(format!("app-names-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&base).unwrap();
+    let path = base.join("short.lnk");
+    std::fs::write(&path, b"original").unwrap();
+    let mut names = DisplayNames::default();
+    assert_eq!(
+        names.lookup(&path, |_| Some("first".into())).as_deref(),
+        Some("first")
+    );
+    assert_eq!(
+        names.lookup(&path, |_| panic!("uncached")).as_deref(),
+        Some("first")
+    );
+    std::fs::write(&path, b"updated").unwrap();
+    assert_eq!(
+        names.lookup(&path, |_| Some("second".into())).as_deref(),
+        Some("second")
+    );
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(base).unwrap();
 }
