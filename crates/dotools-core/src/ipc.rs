@@ -447,7 +447,7 @@ fn project_target(
 }
 
 /// Final IPC projection also applies to cached mutations and nested DTOs.
-fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) -> DomainResult<()> {
+pub(crate) fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) -> DomainResult<()> {
     // Permission may have been revoked while an asynchronous command ran.
     let authorized = match payload {
         IpcPayload::History { .. } | IpcPayload::Pinned { .. } => grants.allow_history_read,

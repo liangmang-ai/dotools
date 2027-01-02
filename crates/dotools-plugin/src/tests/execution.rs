@@ -483,8 +483,20 @@ async fn notify_dry_run_warns_that_os_permission_and_delivery_are_unchecked() {
 async fn w01_platform_adapter_orders_two_launches_waits_for_readiness_then_hands_over() {
     let h = host();
     let desktop = Arc::new(Desktop::default());
+    let apps = crate::AppCatalog::default();
+    apps.replace(
+        &["Running", "Editor", "Browser"].map(|name| dotools_platform::DiscoveredApp {
+            app_id: name.into(),
+            name: name.into(),
+            path: name.into(),
+            localized_name: None,
+            icon: None,
+        }),
+    )
+    .unwrap();
     let sink = Arc::new(
         PlatformActionSink::new(desktop.clone(), desktop.clone(), desktop.clone())
+            .with_app_catalog(apps)
             .with_running_app_control(desktop.clone()),
     );
     let m = workflow(vec![

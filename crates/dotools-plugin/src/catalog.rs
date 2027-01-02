@@ -1,0 +1,57 @@
+use dotools_platform::DiscoveredApp;
+use dotools_protocol::{ActionSpec, DomainError, DomainResult, ErrorCode, PluginManifest};
+use std::{
+    collections::HashMap,
+    sync::{Arc, RwLock},
+};
+
+/// The host supplies a complete snapshot. A manifest can refer to a key, but
+/// cannot supply its own mapping, even after approval.
+#[derive(Clone, Default)]
+pub struct AppCatalog(Arc<RwLock<HashMap<String, DiscoveredApp>>>);
+
+impl AppCatalog {
+    pub fn replace(&self, apps: &[DiscoveredApp]) -> DomainResult<()> {
+        let mut entries = HashMap::new();
+        for app in apps {
+            if app.app_id.is_empty()
+                || app.path.is_empty()
+                || entries.insert(app.app_id.clone(), app.clone()).is_some()
+            {
+                return Err(DomainError::new(
+                    ErrorCode::ValidationFailed,
+                    "duplicate or invalid discovered application",
+                ));
+            }
+        }
+        *self.0.write().map_err(|_| unavailable())? = entries;
+        Ok(())
+    }
+
+    pub fn lookup(&self, id: &str) -> DomainResult<DiscoveredApp> {
+        self.0
+            .read()
+            .map_err(|_| unavailable())?
+            .get(id)
+            .cloned()
+            .ok_or_else(|| {
+                DomainError::new(
+                    ErrorCode::NotFound,
+                    "unknown application ID, search for the installed app again",
+                )
+            })
+    }
+
+    pub(crate) fn validate(&self, manifest: &PluginManifest) -> DomainResult<()> {
+        for action in crate::policy::actions(manifest) {
+            if let ActionSpec::LaunchApp { app_id, .. } = action {
+                self.lookup(app_id)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn unavailable() -> DomainError {
+    DomainError::new(ErrorCode::Internal, "application catalog unavailable")
+}

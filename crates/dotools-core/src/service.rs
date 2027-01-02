@@ -180,11 +180,14 @@ impl AppService {
         }
         let capture = clipboard::Capture::restore(&storage, clipboard.as_ref())?;
 
-        let sink = Arc::new(PlatformActionSink::new(
-            platform_actions.clone(),
-            notifier.clone(),
-            clipboard.clone(),
-        ));
+        let sink = Arc::new(
+            PlatformActionSink::new(
+                platform_actions.clone(),
+                notifier.clone(),
+                clipboard.clone(),
+            )
+            .with_app_catalog(plugins.app_catalog().clone()),
+        );
         let platform_target = PlatformTarget::current().unwrap_or(PlatformTarget::Macos);
         let executor = WorkflowExecutor::new(sink, platform_target);
         let reminders = ReminderService::new(storage.clone(), notifier.clone());
@@ -277,6 +280,7 @@ impl AppService {
 
     /// Indexes discovered OS applications into Tier-1 search index (run off UI thread).
     pub fn index_discovered_apps(&self, apps: &[DiscoveredApp]) -> DomainResult<usize> {
+        self.plugins.app_catalog().replace(apps)?;
         let mut idx = self
             .search_index
             .write()

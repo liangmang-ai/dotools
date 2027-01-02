@@ -13,6 +13,13 @@ pub struct DiscoveredApp {
     pub icon: Option<String>,
 }
 
+#[cfg(any(target_os = "macos", windows))]
+fn discovery_id(path: &str) -> String {
+    // Two shortcuts with the same name may launch entirely different targets.
+    // IDs must also work for clients without permission to see file paths.
+    format!("app:{}", dotools_protocol::sha256_hex(path.as_bytes()))
+}
+
 /// Discovers installed desktop applications on macOS and Windows.
 pub fn discover_installed_apps() -> Vec<DiscoveredApp> {
     #[cfg(target_os = "macos")]
@@ -68,7 +75,7 @@ fn scan_macos_dir(
                 .and_then(|s| s.to_str())
                 .unwrap_or("App")
                 .to_string();
-            let app_id = format!("app:{}", name.to_ascii_lowercase().replace(' ', "-"));
+            let app_id = discovery_id(&path_str);
             out.push(DiscoveredApp {
                 app_id,
                 name,
@@ -137,7 +144,7 @@ fn scan_windows_start_menu(
                 .and_then(|s| s.to_str())
                 .unwrap_or("App")
                 .to_string();
-            let app_id = format!("app:{}", name.to_ascii_lowercase().replace(' ', "-"));
+            let app_id = discovery_id(&path_str);
             out.push(DiscoveredApp {
                 app_id,
                 name,

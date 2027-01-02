@@ -55,6 +55,9 @@ impl PluginManager {
             }
         };
         detect(&mut result, &m);
+        if let Err(error) = self.apps.validate(&m) {
+            issue(&mut result, error);
+        }
         if let Err(error) =
             allowed(&m).and_then(|_| canonical_manifest_json_and_hash(&m).map(|_| ()))
         {

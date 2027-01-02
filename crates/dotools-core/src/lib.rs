@@ -14,6 +14,7 @@ pub const CRATE_NAME: &str = "dotools-core";
 
 #[cfg(test)]
 mod tests {
+    mod app_launch;
     mod clipboard;
 
     use super::*;
@@ -33,6 +34,7 @@ mod tests {
     #[derive(Default)]
     struct TestActions {
         opened_urls: Mutex<Vec<String>>,
+        launched: Mutex<Vec<String>>,
     }
 
     impl PlatformActions for TestActions {
@@ -43,11 +45,12 @@ mod tests {
         fn open_path(&self, _path: &str) -> DomainResult<()> {
             Ok(())
         }
-        fn launch_app(&self, _app_id: &str, _args: &[String]) -> DomainResult<()> {
+        fn launch_app(&self, app_id: &str, _args: &[String]) -> DomainResult<()> {
+            self.launched.lock().unwrap().push(app_id.into());
             Ok(())
         }
         fn is_window_running(&self, _app_or_title: &str) -> DomainResult<bool> {
-            Ok(true)
+            Ok(false)
         }
     }
 
