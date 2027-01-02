@@ -1298,3 +1298,48 @@ fn duplicate_home_files_show_folders_and_paths_on_hover_and_keyboard(cx: &mut Te
     assert!(cx.debug_bounds("home-path-0").is_some());
     assert!(cx.debug_bounds("home-path-1").is_none());
 }
+
+#[gpui::test]
+fn action_panel_keyboard_controls_never_launch_the_app(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    seed_recent_apps(&launcher, cx, 5);
+    let storage = fixture_storage(cx);
+    let first = launcher.read_with(cx, |view, _| view.state.items[0].clone());
+    cx.simulate_keystrokes("tab enter");
+    assert_no_launches(cx);
+    assert_eq!(storage.list_pinned_items().unwrap()[0].item_id, first.id);
+    assert!(cx.debug_bounds("search-actions").is_none());
+    cx.simulate_keystrokes("tab tab escape");
+    assert_no_launches(cx);
+    assert_eq!(storage.list_recent_history(10).unwrap().len(), 5);
+    cx.simulate_keystrokes("tab down enter");
+    assert_no_launches(cx);
+    assert!(
+        !storage
+            .list_recent_history(10)
+            .unwrap()
+            .iter()
+            .any(|item| item.item_id == first.id)
+    );
+    assert_eq!(storage.list_pinned_items().unwrap()[0].item_id, first.id);
+    cx.simulate_input(&first.title);
+    settle_query(cx);
+    cx.simulate_keystrokes("tab right shift-tab enter");
+    assert_no_launches(cx);
+    assert!(storage.list_pinned_items().unwrap().is_empty());
+    cx.simulate_keystrokes("escape");
+    settle_query(cx);
+    cx.simulate_keystrokes("tab tab enter");
+    assert_no_launches(cx);
+    assert_eq!(storage.list_recent_history(10).unwrap().len(), 3);
+
+    let next = storage.list_recent_history(10).unwrap().remove(0);
+    cx.simulate_input(&next.title);
+    settle_query(cx);
+    right_click(cx, "search-row-0");
+    assert!(cx.debug_bounds("item-context-menu").is_some());
+    cx.simulate_keystrokes("tab enter");
+    assert_no_launches(cx);
+    assert!(cx.debug_bounds("item-context-menu").is_none());
+    assert_eq!(storage.list_recent_history(10).unwrap().len(), 2);
+}

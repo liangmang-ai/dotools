@@ -207,6 +207,14 @@ impl LauncherWindow {
                             Some(format!("{action}失败 · {}", labels::error(&error)));
                     }
                 }
+                if view.state.actions_panel_open
+                    && view
+                        .state
+                        .selected_item()
+                        .is_none_or(|item| Some(&item.id) != view.state.locked_item_id.as_ref())
+                {
+                    view.state.actions_panel_open = false;
+                }
                 // New results have not been laid out yet. Resolve directly from
                 // this request, never from a previous frame's scroll bounds.
                 if succeeded

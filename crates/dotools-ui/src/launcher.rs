@@ -88,6 +88,7 @@ pub struct LauncherWindow {
     home_scroll: gpui::ScrollHandle,
     hovered_home: Option<usize>,
     nav_menu_open: bool,
+    item_action: home_grid::ItemAction,
     item_menu: Option<(gpui::Point<gpui::Pixels>, SearchItem)>,
     search_feedback: Option<(String, gpui::Task<()>)>,
     icon_cache: icons::IconMemoryCache,
@@ -219,6 +220,7 @@ impl LauncherWindow {
             home_scroll: gpui::ScrollHandle::new(),
             hovered_home: None,
             nav_menu_open: false,
+            item_action: Default::default(),
             item_menu: None,
             search_feedback: None,
             icon_cache: icons::IconMemoryCache::default(),
@@ -617,6 +619,8 @@ impl LauncherWindow {
                 self.state.actions_panel_open = false;
                 self.state.status_message = Some("即时结果可按回车复制，无法置顶".into());
             } else {
+                self.item_action = Default::default();
+                self.state.locked_item_id = self.state.selected_item().map(|item| item.id.clone());
                 self.state.toggle_actions_panel();
             }
             self.reveal_selected_item(cx);
@@ -693,6 +697,10 @@ impl Render for LauncherWindow {
             .when(self.active_input().is_none(), |root| {
                 root.track_focus(&self.page_focus)
             })
+            .when(
+                self.state.actions_panel_open || self.item_menu.is_some(),
+                |root| root.capture_key_down(cx.listener(Self::on_item_action_key)),
+            )
             .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
             .flex()

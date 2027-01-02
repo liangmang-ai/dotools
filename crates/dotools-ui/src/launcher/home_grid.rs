@@ -17,6 +17,13 @@ const RESULT_HEIGHT: f32 = 40.0;
 const RESULT_GAP: f32 = 2.0;
 const RESULT_PADDING: f32 = 6.0;
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ItemAction {
+    #[default]
+    TogglePin,
+    RemoveRecent,
+}
+
 impl LauncherWindow {
     /// Returns true when the launcher is displaying the empty-state home grid.
     /// Uses `committed_text()` so uncommitted IME preedit never splits Home cards from `state.items`.
@@ -908,7 +915,57 @@ impl LauncherWindow {
         self.state.locked_home_pinned = self
             .is_home_grid_active(cx)
             .then(|| index >= self.visible_recent_count());
+        self.item_action = ItemAction::default();
         self.item_menu = Some((position, item.clone()));
+        cx.notify();
+    }
+
+    /// Capture arrow keys before the search editor can move its caret.
+    pub(super) fn on_item_action_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        _: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.search_input.read(cx).is_composing()
+            || (event.keystroke.key == "tab" && event.keystroke.modifiers.control)
+        {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "tab" | "left" | "right" | "up" | "down" => {
+                self.item_action = match self.item_action {
+                    ItemAction::TogglePin => ItemAction::RemoveRecent,
+                    ItemAction::RemoveRecent => ItemAction::TogglePin,
+                };
+            }
+            "enter" => {
+                if !event.is_held
+                    && !self.queries.pending
+                    && let Some(item) = self.state.selected_item().cloned()
+                    && self.state.locked_item_id.as_ref() == Some(&item.id)
+                {
+                    self.perform_item_action(self.item_action, item, cx);
+                }
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn perform_item_action(
+        &mut self,
+        action: ItemAction,
+        item: SearchItem,
+        cx: &mut Context<Self>,
+    ) {
+        self.item_menu = None;
+        self.state.actions_panel_open = false;
+        match action {
+            ItemAction::TogglePin => self.toggle_pin_item(item, cx),
+            ItemAction::RemoveRecent => self.remove_history_item(item, cx),
+        }
         cx.notify();
     }
 
@@ -924,14 +981,24 @@ impl LauncherWindow {
         } else {
             "固定到「已固定」"
         };
-        let pin_item = item.clone();
-        let remove_item = item.clone();
-        let action = |name: &'static str, label: &'static str| {
+        let action = |name: &'static str, label: &'static str, kind: ItemAction| {
+            let item = item.clone();
+            let selected = kind == self.item_action;
             div()
                 .id(gpui::SharedString::from(format!("{name}:{}", item.id.0)))
                 .role(gpui::Role::Button)
                 .aria_label(label)
+                .aria_selected(selected)
                 .debug_selector(move || name.into())
+                .border_2()
+                .border_color(rgb(if selected {
+                    self.theme.primary
+                } else {
+                    self.theme.panel
+                }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.perform_item_action(kind, item.clone(), cx);
+                }))
                 .px(px(8.0))
                 .py(px(3.0))
                 .rounded(px(5.0))
@@ -945,24 +1012,14 @@ impl LauncherWindow {
             .flex_shrink_0()
             .gap(px(6.0))
             .child(
-                action("act-pin", pin_label)
+                action("act-pin", pin_label, ItemAction::TogglePin)
                     .bg(rgb(crate::theme::BLUE))
-                    .text_color(rgb(crate::theme::ON_BUTTON))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.item_menu = None;
-                        this.toggle_pin_item(pin_item.clone(), cx);
-                        cx.notify();
-                    })),
+                    .text_color(rgb(crate::theme::ON_BUTTON)),
             )
             .child(
-                action("act-rm-hist", "移出最近使用")
+                action("act-rm-hist", "移出最近使用", ItemAction::RemoveRecent)
                     .bg(rgb(crate::theme::DANGER_BUTTON))
-                    .text_color(rgb(crate::theme::DANGER_TEXT))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.item_menu = None;
-                        this.remove_history_item(remove_item.clone(), cx);
-                        cx.notify();
-                    })),
+                    .text_color(rgb(crate::theme::DANGER_TEXT)),
             )
     }
 
