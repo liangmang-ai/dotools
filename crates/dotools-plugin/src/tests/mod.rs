@@ -271,6 +271,34 @@ fn a03_expiry_takeover_lock_origin_or_revocation_block_draft_edits_and_commit() 
     }
 }
 
+#[tokio::test]
+async fn expired_draft_cannot_be_previewed_or_committed_by_its_author() {
+    let h = host();
+    let mut staged = draft(h.manager.create_plugin(A, &low(), true).unwrap());
+    staged.expires_at = Utc::now() - Duration::seconds(1);
+    h.store.save_draft(&staged).unwrap();
+    let target = TestPluginTarget::Draft {
+        draft_id: staged.draft_id.clone(),
+    };
+    let error = h
+        .manager
+        .test_plugin(A.client_id, target, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::DraftExpired);
+    assert_eq!(
+        h.manager
+            .commit_draft(A, &staged.draft_id, staged.draft_revision)
+            .unwrap_err()
+            .code,
+        error.code
+    );
+    assert_eq!(
+        h.manager.get_plugin("repo").unwrap_err().code,
+        ErrorCode::NotFound
+    );
+}
+
 #[test]
 fn a03_increasing_risk_in_a_draft_does_not_publish_it() {
     let h = host();
