@@ -28,15 +28,15 @@ impl PlatformActions for LaunchRecorder {
 
 struct Fixture {
     launches: mpsc::Receiver<String>,
-    _runtime: tokio::runtime::Runtime,
+    runtime: tokio::runtime::Runtime,
     _profile: tempfile::TempDir,
 }
 impl gpui::Global for Fixture {}
 
 pub(super) fn setup(cx: &mut TestAppContext) -> (Entity<LauncherWindow>, &mut VisualTestContext) {
     let profile = tempfile::tempdir().unwrap();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
+    // Keep all GPUI task wakeups on the deterministic scheduler's thread.
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
@@ -53,7 +53,7 @@ pub(super) fn setup(cx: &mut TestAppContext) -> (Entity<LauncherWindow>, &mut Vi
     let handle = runtime.handle().clone();
     cx.set_global(Fixture {
         launches,
-        _runtime: runtime,
+        runtime,
         _profile: profile,
     });
     let window = cx.open_window(size(px(720.), px(480.)), |window, cx| {
@@ -94,6 +94,12 @@ fn keyboard_navigation_activates_the_selected_result_and_edits_the_query(cx: &mu
     cx.simulate_keystrokes("down tab");
     launcher.read_with(cx, |view, _| assert!(view.state.actions_panel_open));
     cx.simulate_keystrokes("escape enter");
+    cx.read(|app| {
+        app.global::<Fixture>()
+            .runtime
+            .block_on(tokio::task::yield_now())
+    });
+    cx.run_until_parked();
     launcher.read_with(cx, |view, cx| {
         assert_eq!(view.search_input.read(cx).text(), "note");
         let launches = &cx.global::<Fixture>().launches;
