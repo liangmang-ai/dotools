@@ -24,12 +24,11 @@ async fn worker_exits_even_without_quickjs_interrupts() {
     assert_eq!(status.unwrap().code(), Some(124));
 }
 
-#[tokio::test]
-async fn normal_frame_completes_before_watchdog() {
+async fn render(source: &str) -> serde_json::Value {
     let mut child = worker().spawn().unwrap();
     let request = serde_json::json!({
         "jsonrpc":"2.0", "id":"1", "method":"render",
-        "params":{"source": "function main(){return {view:'detail',title:'ok',body:'done'}}"}
+        "params":{"source":source}
     });
     let output = timeout(TIME_LIMIT + Duration::from_secs(1), async {
         let mut stdin = child.stdin.take().unwrap();
@@ -42,7 +41,25 @@ async fn normal_frame_completes_before_watchdog() {
     })
     .await
     .unwrap();
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "unexpected exit: {:?}",
+        output.status.code()
+    );
     let frame: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(frame["id"], "1");
+    frame
+}
+
+#[tokio::test]
+async fn normal_frame_completes_before_watchdog() {
+    let frame = render("function main(){return {view:'detail',title:'ok',body:'done'}}").await;
     assert_eq!(frame["result"]["body"], "done");
+}
+
+#[tokio::test]
+async fn bytecode_loop_reports_a_structured_timeout_before_watchdog() {
+    let frame = render("function main(){while(true){}}").await;
+    assert_eq!(frame["error"]["code"], -32051);
+    assert!(frame.get("result").is_none());
 }
