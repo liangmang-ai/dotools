@@ -99,3 +99,52 @@ async fn notification_receipt_errors_survive_storage_and_ipc_projection() {
         assert_eq!(operation.steps[0].error_code, Some(code));
     }
 }
+
+#[tokio::test]
+async fn plugin_notice_enforces_grants_and_audits_each_send_for_its_caller() {
+    let (service, _, notifier) = make_service(false);
+    install(&service);
+    let mut grants = service
+        .storage
+        .get_or_create_client_grants("client")
+        .unwrap();
+    grants.allow_reminders_write = false;
+    service.set_client_grants_ui(&grants).unwrap();
+    assert_eq!(
+        run(&service).await.unwrap_err().code,
+        ErrorCode::PermissionDenied
+    );
+    assert!(notifier.sent.lock().unwrap().is_empty());
+
+    grants.allow_reminders_write = true;
+    service.set_client_grants_ui(&grants).unwrap();
+    let IpcPayload::RunResult { outcome, .. } = run(&service).await.unwrap() else {
+        panic!("missing plugin execution result")
+    };
+    assert_eq!(outcome, ExecutionOutcome::Succeeded);
+    assert_eq!(notifier.sent.lock().unwrap().len(), 1);
+    let entries = service.recent_audit_entries_ui().unwrap();
+    assert!(entries[0].contains("notification_result  Submitted"));
+    assert!(entries[1].contains("send_notification"));
+    let actor_and_id = entries[0].lines().nth(1).unwrap();
+    assert!(actor_and_id.starts_with("client  "));
+    assert_eq!(entries[1].lines().nth(1), Some(actor_and_id));
+    assert!(!entries.join("").contains("Private"));
+}
+
+#[tokio::test]
+async fn revocation_while_checking_os_permission_prevents_submission() {
+    let (service, _, notifier) = make_service(false);
+    install(&service);
+    let storage = service.storage.clone();
+    *notifier.on_permission_check.lock().unwrap() = Some(Box::new(move || {
+        let mut grants = storage.get_or_create_client_grants("client").unwrap();
+        grants.allow_reminders_write = false;
+        storage.save_client_grants(&grants).unwrap();
+    }));
+    let IpcPayload::RunResult { outcome, .. } = run(&service).await.unwrap() else {
+        panic!("missing plugin execution result")
+    };
+    assert_eq!(outcome, ExecutionOutcome::Failed);
+    assert!(notifier.sent.lock().unwrap().is_empty());
+}

@@ -99,6 +99,7 @@ mod tests {
     #[derive(Default)]
     struct TestNotifier {
         permission: Mutex<Option<NotificationPermissionStatus>>,
+        on_permission_check: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         next_receipt: Mutex<Option<DomainResult<NotificationReceipt>>>,
         sent: Mutex<Vec<(String, String)>>,
     }
@@ -106,6 +107,9 @@ mod tests {
     #[async_trait]
     impl NotificationBackend for TestNotifier {
         async fn permission_status(&self) -> NotificationPermissionStatus {
+            if let Some(check) = self.on_permission_check.lock().unwrap().take() {
+                check();
+            }
             self.permission
                 .lock()
                 .unwrap()

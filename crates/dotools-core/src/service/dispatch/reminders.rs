@@ -1,9 +1,10 @@
 use super::Request;
+use crate::service::notifications::CallerNotifier;
+use dotools_platform::NotificationBackend;
 use dotools_protocol::{
     DomainError, DomainResult, ErrorCode, IpcPayload, ScheduleSpec, sha256_hex,
 };
 use std::collections::HashMap;
-use uuid::Uuid;
 
 impl Request<'_> {
     pub(super) async fn list_reminders(
@@ -211,25 +212,9 @@ impl Request<'_> {
                 "notification on_click_url is unavailable",
             ));
         }
-        let id = Uuid::new_v4().to_string();
-        self.service.storage.append_audit_log(
-            self.client,
-            "send_notification",
-            Some(&id),
-            &serde_json::json!({}),
-        )?;
-        let result = self
-            .service
-            .notifier
-            .send_now(&title, &body, on_click_url.as_deref())
-            .await;
-        let status = match &result {
-            Ok(receipt) => format!("{:?}", receipt.status),
-            Err(err) => format!("{:?}", err.code),
-        };
-        self.service
-            .audit_receipt(self.client, "notification_result", &id, &status);
-        let receipt = result?;
+        let receipt = CallerNotifier::new(self.service, self.client)
+            .send_now(&title, &body, None)
+            .await?;
         Ok(IpcPayload::NotificationSent {
             status: receipt.status,
             permission_status: receipt.permission_status,

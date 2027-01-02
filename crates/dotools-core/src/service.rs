@@ -30,6 +30,7 @@ mod clipboard;
 mod dispatch;
 mod indexing;
 mod launcher;
+mod notifications;
 
 /// Host build version reported during IPC negotiation and in diagnostics.
 pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -798,6 +799,14 @@ impl AppService {
             ));
         }
 
+        let notifier = notifications::CallerNotifier::new(self, actor_client_id);
+        if manifest
+            .permissions
+            .contains(&dotools_protocol::Permission::Notify)
+        {
+            notifier.authorize()?;
+        }
+
         let op_id = Uuid::new_v4().to_string();
         let now = Utc::now();
         // Register cancellation channel before persisting Running status so immediate cancel works.
@@ -827,7 +836,13 @@ impl AppService {
 
         let exec_res = self
             .executor
-            .execute(&manifest, &manifest.permissions, input, cancel_rx)
+            .execute_with_notifier(
+                &manifest,
+                &manifest.permissions,
+                input,
+                cancel_rx,
+                Some(&notifier),
+            )
             .await;
 
         if let Ok(mut map) = self.active_cancellations.lock() {

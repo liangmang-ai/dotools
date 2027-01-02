@@ -12,6 +12,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+async-trait = { workspace = true }
 dotools-protocol = { workspace = true }
 dotools-storage = { workspace = true }
 dotools-platform = { workspace = true }
@@ -32,5 +33,4 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
-async-trait = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
