@@ -193,7 +193,7 @@ pub fn run_gui(
                 });
             } else {
                 cx.update(|cx| {
-                    let _ = window_handle.update(cx, |_, win, _| center_launcher(win));
+                    let _ = window_handle.update(cx, |_, win, cx| center_launcher(win, cx));
                 });
             }
 
@@ -272,33 +272,29 @@ pub(crate) fn hide_native_window(window: &gpui::Window, cx: &mut gpui::App) {
     }
 }
 
-fn center_launcher(window: &gpui::Window) {
+fn center_launcher(window: &mut gpui::Window, cx: &mut gpui::App) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    match handle.as_raw() {
-        #[cfg(windows)]
-        RawWindowHandle::Win32(win) => position::center_window(win.hwnd.get() as *mut _),
-        #[cfg(target_os = "macos")]
-        RawWindowHandle::AppKit(app) => {
-            // SAFETY: this is the retained native content view of the live window.
-            // We borrow it on the main thread for the duration of this call only.
-            let view = unsafe { app.ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
-            position::center_window(view);
+    if let Ok(handle) = HasWindowHandle::window_handle(&*window) {
+        match handle.as_raw() {
+            #[cfg(windows)]
+            RawWindowHandle::Win32(win) => position::center_window(win.hwnd.get() as *mut _),
+            #[cfg(target_os = "macos")]
+            RawWindowHandle::AppKit(app) => {
+                // SAFETY: this is the retained native content view of the live window.
+                // We borrow it on the main thread for the duration of this call only.
+                let view = unsafe { app.ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
+                position::center_window(view);
+            }
+            _ => {}
         }
-        _ => {}
     }
+    // A synchronous native resize inside a GPUI window update cannot
+    // re-enter the same window to notify its bounds observer.
+    window.bounds_changed(cx);
 }
 
 /// Restores and activates the native launcher window on both macOS and Windows.
 pub(crate) fn show_native_window(window: &mut gpui::Window, cx: &mut gpui::App) {
-    #[cfg(test)]
-    if !cx.is_test() {
-        center_launcher(window);
-    }
-    #[cfg(not(test))]
-    center_launcher(window);
     #[cfg(windows)]
     {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -314,6 +310,13 @@ pub(crate) fn show_native_window(window: &mut gpui::Window, cx: &mut gpui::App) 
     }
     cx.activate(true);
     window.activate_window();
+    // GPUI for Windows enqueues restoration of its initial placement for
+    // a hidden window. Center after that task on the same foreground queue.
+    let handle = window.window_handle();
+    cx.spawn(async move |cx| {
+        let _ = cx.update_window(handle, |_, window, cx| center_launcher(window, cx));
+    })
+    .detach();
 }
 
 #[cfg(test)]

@@ -890,3 +890,26 @@ fn clipboard_filters_the_full_body_but_only_copies_by_current_id(cx: &mut TestAp
         assert!(v.state.status_message.as_ref().unwrap().contains("失败"))
     });
 }
+
+#[gpui::test]
+fn reveal_resyncs_layout_after_the_platform_restores_initial_bounds(cx: &mut TestAppContext) {
+    use gpui::{AppContext, px, size};
+    let (_view, cx) = setup(cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let desired = size(px(660.), px(440.));
+    cx.update(|window, app| {
+        // The Windows backend enqueues its initial placement on first activation.
+        // TestWindow::resize changes the native size without a callback, just
+        // like a synchronous SetWindowPos inside an existing window update.
+        let handle = window.window_handle();
+        app.spawn(async move |app| {
+            app.update_window(handle, |_, win, _| win.resize(desired))
+                .unwrap();
+        })
+        .detach();
+        crate::show_native_window(window, app);
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.update(|win, _| win.viewport_size()), desired);
+}
