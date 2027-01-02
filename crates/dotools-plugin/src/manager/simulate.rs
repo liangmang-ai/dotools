@@ -80,6 +80,19 @@ impl PluginManager {
             );
         }
         let platform = PlatformTarget::current().unwrap_or(m.platforms[0]);
+        let failure_branch = |index: usize| {
+            m.workflow
+                .as_ref()
+                .and_then(|wf| wf.steps.get(index))
+                .is_some_and(|step| matches!(step.when, Some(StepCondition::StepFailed { .. })))
+        };
+        const UNSIMULATED: &str = "step_failed branches are not simulated. Mock actions do not reproduce runtime failures.";
+        if m.workflow
+            .as_ref()
+            .is_some_and(|wf| (0..wf.steps.len()).any(failure_branch))
+        {
+            result.warnings.push(UNSIMULATED.into());
+        }
         let executor = WorkflowExecutor::new(Arc::new(MockActionSink), platform);
         let (_sender, cancel) = tokio::sync::watch::channel(false);
         match executor
@@ -88,13 +101,17 @@ impl PluginManager {
         {
             Err(e) => issue(&mut result, e),
             Ok(report) => {
-                for (step, action) in report.steps.into_iter().zip(actions(&m)) {
+                for (idx, (step, action)) in report.steps.into_iter().zip(actions(&m)).enumerate() {
                     let required_permissions = derive_action_permissions(action);
                     let mut warnings = Vec::new();
                     if required_permissions.iter().any(Permission::is_high_risk) {
                         warnings.push("Requires explicit authorization".into());
                     }
                     let simulated_effect = match step.result {
+                        StepResult::Skipped if failure_branch(idx) => {
+                            warnings.push(UNSIMULATED.into());
+                            "failure branch not simulated"
+                        }
                         StepResult::Skipped => "skipped by condition",
                         StepResult::Finished(ExecutionOutcome::HandoverRequired) => {
                             "would request manual handover"

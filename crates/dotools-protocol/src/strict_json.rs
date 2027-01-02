@@ -32,7 +32,7 @@ pub const PLUGIN_JSON_SCHEMA_2020_12: &str = r##"{
   "properties": {
     "schema_version": { "type": "integer", "const": 1 },
     "api_version": { "type": "integer", "const": 1 },
-    "id": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$" },
+    "id": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[a-z0-9](?:[.]?[a-z0-9_-])+$" },
     "name": { "type": "string", "minLength": 1, "maxLength": 120 },
     "version": { "type": "string", "minLength": 1, "maxLength": 32 },
     "description": { "type": "string", "maxLength": 512 },
@@ -881,6 +881,20 @@ pub fn is_unsafe_display_char(c: char) -> bool {
 pub fn validate_manifest(manifest: &PluginManifest) -> DomainResult<()> {
     let mut issues = Vec::new();
 
+    if !(2..=64).contains(&manifest.id.len())
+        || !manifest.id.as_bytes()[0].is_ascii_alphanumeric()
+        || manifest.id.contains("..")
+        || manifest.id.ends_with('.')
+        || !manifest.id.bytes().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-')
+        })
+    {
+        issues.push(ValidationIssue::new(
+            "/id", "unsafe_plugin_id", "plugin id cannot be used as a snapshot directory",
+            Some("Use 2–64 lowercase letters, digits, underscores, hyphens or single internal dots. Begin with a letter or digit.".into()),
+        ));
+    }
+
     if manifest.name.trim().is_empty()
         || manifest.name.chars().count() > 120
         || manifest.name.chars().any(is_unsafe_display_char)
@@ -1082,8 +1096,32 @@ pub fn validate_manifest(manifest: &PluginManifest) -> DomainResult<()> {
         }
 
         let mut seen_step_ids = HashSet::new();
+        let mut mandatory_delay = 0_u64;
+        let workflow_budget = wf.max_duration_ms.unwrap_or(MAX_WORKFLOW_DURATION_MS);
         for (idx, step) in wf.steps.iter().enumerate() {
             let base = format!("/workflow/steps/{idx}");
+            if let ActionSpec::Delay { duration_ms } = step.action {
+                // The executor checks the deadline before polling the action. A tie
+                // also times out. Do not add mutually exclusive branches together.
+                if duration_ms >= step.timeout_ms.unwrap_or(MAX_STEP_TIMEOUT_MS) {
+                    issues.push(ValidationIssue::new(
+                        format!("{base}/action/duration_ms"),
+                        "delay_exceeds_step_budget",
+                        "delay must leave time before the step deadline",
+                        Some("Reduce the delay or increase timeout_ms.".into()),
+                    ));
+                }
+                if step.when.is_none() {
+                    mandatory_delay = mandatory_delay.saturating_add(duration_ms);
+                } else if duration_ms >= workflow_budget {
+                    issues.push(ValidationIssue::new(
+                        format!("{base}/action/duration_ms"),
+                        "delay_exceeds_workflow_budget",
+                        "conditional delay must fit within the workflow deadline",
+                        None,
+                    ));
+                }
+            }
             if !seen_step_ids.insert(step.id.as_str()) {
                 issues.push(ValidationIssue::new(
                     format!("{base}/id"),
@@ -1149,6 +1187,14 @@ pub fn validate_manifest(manifest: &PluginManifest) -> DomainResult<()> {
                 &mut issues,
             );
         }
+        if mandatory_delay >= workflow_budget {
+            issues.push(ValidationIssue::new(
+                "/workflow/max_duration_ms",
+                "delay_exceeds_workflow_budget",
+                "unconditional delays must leave time before the workflow deadline",
+                Some("Reduce delays or increase max_duration_ms.".into()),
+            ));
+        }
     }
 
     if manifest.runtime == PluginRuntime::Stdio
@@ -1193,6 +1239,22 @@ fn validate_relative_path(path_ptr: &str, rel: &str, issues: &mut Vec<Validation
 }
 
 fn validate_safe_target_path(path_ptr: &str, path: &str, issues: &mut Vec<ValidationIssue>) {
+    // Manifest validation must work offline on either platform. The host still
+    // checks canonical paths and permission roots on the actual target OS.
+    let windows_drive =
+        matches!(path.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic());
+    let windows_unc = path.strip_prefix(r"\\").is_some_and(|rest| {
+        rest.split_once(['\\', '/'])
+            .is_some_and(|(server, share)| !server.is_empty() && !share.is_empty())
+    });
+    if !path.starts_with('/') && !windows_drive && !windows_unc {
+        issues.push(ValidationIssue::new(
+            path_ptr,
+            "absolute_path_required",
+            "open_path requires an absolute path. Home-directory expansion is unavailable.",
+            Some("Use a full path within an approved root.".into()),
+        ));
+    }
     if path.trim().is_empty() || path.contains('\0') || path.contains("..") {
         issues.push(ValidationIssue::new(
             path_ptr,
