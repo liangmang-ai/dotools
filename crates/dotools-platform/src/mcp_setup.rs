@@ -1023,6 +1023,80 @@ fn backup_path_for(target: &Path) -> PathBuf {
     target.with_file_name(format!("{fname}.dotools.bak"))
 }
 
+#[cfg(windows)]
+fn create_private_file_windows(path: &Path) -> std::io::Result<File> {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::os::windows::io::{FromRawHandle, RawHandle};
+    use std::ptr::{null, null_mut};
+    use widestring::U16CString;
+    use windows_sys::Win32::{
+        Foundation::{INVALID_HANDLE_VALUE, LocalFree},
+        Security::{
+            Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            },
+            PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+        },
+        Storage::FileSystem::{
+            CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_GENERIC_WRITE,
+        },
+    };
+
+    let owner_sid = crate::windows::process_user_sid(std::process::id())?;
+    let sddl = U16CString::from_str(format!("D:P(A;;FA;;;{owner_sid})"))
+        .map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "invalid owner SID"))?;
+    let path_w = U16CString::from_os_str(path)
+        .map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "temp path contains NUL"))?;
+
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            null_mut(),
+        )
+    };
+    if ok == 0 || sd.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    struct LocalFreeGuard(*mut c_void);
+    impl Drop for LocalFreeGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+    let _sd_guard = LocalFreeGuard(sd);
+
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+    let handle = unsafe {
+        CreateFileW(
+            path_w.as_ptr(),
+            FILE_GENERIC_WRITE,
+            0,
+            &sa,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    // `CreateFileW` transfers handle ownership; `File` closes it on drop.
+    Ok(unsafe { File::from_raw_handle(handle as RawHandle) })
+}
+
 fn create_unique_temp_file(
     parent: &Path,
     stem: &str,
@@ -1034,16 +1108,25 @@ fn create_unique_temp_file(
     for _ in 0..32 {
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(".{stem}.dotools.{pid}.{seq}.tmp"));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let mode = existing_perms.map(|p| p.mode() & 0o777).unwrap_or(0o600);
-            opts.mode(mode);
-            opts.custom_flags(libc_o_nofollow());
-        }
-        match opts.open(&candidate) {
+
+        #[cfg(windows)]
+        let open_res = create_private_file_windows(&candidate);
+
+        #[cfg(not(windows))]
+        let open_res = {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                let mode = existing_perms.map(|p| p.mode() & 0o777).unwrap_or(0o600);
+                opts.mode(mode);
+                opts.custom_flags(libc_o_nofollow());
+            }
+            opts.open(&candidate)
+        };
+
+        match open_res {
             Ok(file) => {
                 #[cfg(unix)]
                 {
@@ -1077,7 +1160,10 @@ fn replace_existing_file_preserving_acl(
 ) -> std::io::Result<()> {
     use std::ptr::null;
     use widestring::U16CString;
-    use windows_sys::Win32::Storage::FileSystem::{REPLACEFILE_WRITE_THROUGH, ReplaceFileW};
+    use windows_sys::Win32::{
+        Foundation::ERROR_UNABLE_TO_MOVE_REPLACEMENT_2,
+        Storage::FileSystem::{REPLACEFILE_WRITE_THROUGH, ReplaceFileW},
+    };
 
     let dest_w = U16CString::from_os_str(dest).map_err(|_| {
         std::io::Error::new(ErrorKind::InvalidInput, "destination path contains NUL")
@@ -1092,9 +1178,8 @@ fn replace_existing_file_preserving_acl(
         })
         .transpose()?;
     let bak_ptr = bak_w.as_ref().map_or(null(), |s| s.as_ptr());
-    // When `backup_path` is supplied, `ReplaceFileW` atomically moves the original `dest`
-    // (retaining its exact NTFS ACL/DACL/owner) to `backup_path` AND copies `dest`'s original
-    // security descriptor onto the replacing `tmp_path` in a single kernel operation.
+    // When `backup_path` is supplied, `ReplaceFileW` moves the original `dest` (keeping its
+    // existing NTFS DACL) to `backup_path` and copies `dest`'s DACL/attributes onto `tmp_path`.
     let ok = unsafe {
         ReplaceFileW(
             dest_w.as_ptr(),
@@ -1106,7 +1191,16 @@ fn replace_existing_file_preserving_acl(
         )
     };
     if ok == 0 {
-        Err(std::io::Error::last_os_error())
+        let err = std::io::Error::last_os_error();
+        // Error 1177 (`ERROR_UNABLE_TO_MOVE_REPLACEMENT_2`) means `dest` was already moved to
+        // `backup_path` while `tmp_path` could not be moved into `dest`. Restore `dest` from
+        // `backup_path` immediately so the active configuration is not left missing.
+        if err.raw_os_error() == Some(ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 as i32)
+            && let Some(bak) = backup_path
+        {
+            let _ = fs::rename(bak, dest);
+        }
+        Err(err)
     } else {
         Ok(())
     }
@@ -1567,6 +1661,21 @@ mod tests {
         .unwrap_err();
         assert_eq!(err_bak.code, ErrorCode::PermissionDenied);
         assert_eq!(fs::read_to_string(&victim).unwrap(), "keep-me");
+
+        // 4. `normalize_path_absolute` must NOT collapse `..` lexically across symlinks
+        let team_root = dir.join("team");
+        let team_proj = team_root.join("project");
+        fs::create_dir_all(&team_proj).unwrap();
+        let home_fake = dir.join("home_fake");
+        fs::create_dir_all(&home_fake).unwrap();
+        let link = home_fake.join("link");
+        symlink(&team_proj, &link).unwrap();
+        let resolved = crate::normalize_path_absolute(&link.join("..").join(".dotools"));
+        assert_eq!(
+            resolved,
+            fs::canonicalize(&team_root).unwrap().join(".dotools"),
+            "symlink/.. must resolve through symlink target, not lexical parent"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

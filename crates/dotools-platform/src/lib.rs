@@ -43,9 +43,9 @@ pub fn default_data_dir() -> PathBuf {
     unconfigured_default_data_dir()
 }
 
-/// Normalizes `path` into a stable absolute path by resolving relative paths against the current
-/// working directory, collapsing `.` / `..`, canonicalizing the deepest existing ancestor, and
-/// re-appending any not-yet-created suffix components.
+/// Normalizes `path` into a stable absolute path without lexically collapsing `..` across
+/// symlinks: resolves relative paths against cwd, canonicalizes the deepest existing prefix
+/// through the OS filesystem first, and only cleans `.` / `..` within the non-existent suffix.
 pub fn normalize_path_absolute(path: &Path) -> PathBuf {
     use std::path::Component;
     let abs = if path.is_absolute() {
@@ -56,38 +56,60 @@ pub fn normalize_path_absolute(path: &Path) -> PathBuf {
         path.to_path_buf()
     };
 
-    let mut clean = PathBuf::new();
+    // Strip trailing `.` components before walking upward, but NEVER collapse `..` before
+    // `canonicalize` resolves any preceding symlinked directory!
+    let mut probe = PathBuf::new();
     for comp in abs.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                clean.pop();
-            }
-            other => clean.push(other.as_os_str()),
+        if !matches!(comp, Component::CurDir) {
+            probe.push(comp.as_os_str());
         }
     }
 
-    let mut existing = clean.as_path();
-    let mut suffix: Vec<&std::ffi::OsStr> = Vec::new();
-    let mut base = loop {
+    let mut existing = probe.as_path();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let base = loop {
         match std::fs::canonicalize(existing) {
             Ok(canon) => break canon,
             Err(_) => {
-                if let Some(name) = existing.file_name() {
-                    suffix.push(name);
-                    if let Some(parent) = existing.parent() {
-                        existing = parent;
-                        continue;
+                // Pop the rightmost component; if it is `..`, walk up through its parent so
+                // an existing symlinked prefix is still canonicalized cleanly.
+                let Some(last) = existing.components().next_back() else {
+                    break existing.to_path_buf();
+                };
+                match last {
+                    Component::Normal(name) => {
+                        suffix.push(name.to_os_string());
+                        if let Some(parent) = existing.parent() {
+                            existing = parent;
+                            continue;
+                        }
+                        break existing.to_path_buf();
                     }
+                    Component::ParentDir => {
+                        // Do not pop through an unknown/non-existent parent without knowing if
+                        // the prefix is a symlink; keep walking via `parent()` if available.
+                        suffix.push(std::ffi::OsString::from(".."));
+                        if let Some(parent) = existing.parent() {
+                            existing = parent;
+                            continue;
+                        }
+                        break existing.to_path_buf();
+                    }
+                    _ => break existing.to_path_buf(),
                 }
-                break existing.to_path_buf();
             }
         }
     };
+
+    let mut out = base;
     for part in suffix.into_iter().rev() {
-        base.push(part);
+        if part == ".." {
+            out.pop();
+        } else {
+            out.push(part);
+        }
     }
-    base
+    out
 }
 
 /// If `active_data_dir` points to a non-default profile (via `--data-dir` or `DOTOOLS_DATA_DIR`),

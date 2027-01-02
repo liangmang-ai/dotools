@@ -47,6 +47,7 @@ pub struct LauncherWindow {
     mcp_grant_mutation_epoch: u64,
     mcp_grant_in_flight: usize,
     mcp_field_epochs: HashMap<(String, ClientGrantField), u64>,
+    mcp_busy_grant_fields: HashSet<(String, ClientGrantField)>,
     mcp_busy_targets: HashSet<McpClientTarget>,
     diagnostics: Option<DiagnosticReport>,
 }
@@ -94,6 +95,7 @@ impl LauncherWindow {
             mcp_grant_mutation_epoch: 0,
             mcp_grant_in_flight: 0,
             mcp_field_epochs: HashMap::new(),
+            mcp_busy_grant_fields: HashSet::new(),
             mcp_busy_targets: HashSet::new(),
             diagnostics: None,
         };
@@ -515,9 +517,14 @@ impl LauncherWindow {
         next_enabled: bool,
         cx: &mut Context<Self>,
     ) {
+        let key = (client_id.clone(), field);
+        // Serialize overlapping clicks on the exact same (client_id, field) so two SQLite writes
+        // to the same boolean cannot commit out of order, while sibling fields remain concurrent.
+        if !self.mcp_busy_grant_fields.insert(key.clone()) {
+            return;
+        }
         self.mcp_grant_in_flight += 1;
         self.mcp_grant_mutation_epoch = self.mcp_grant_mutation_epoch.wrapping_add(1);
-        let key = (client_id.clone(), field);
         let req_field_epoch = *self
             .mcp_field_epochs
             .entry(key.clone())
@@ -534,6 +541,7 @@ impl LauncherWindow {
         cx.spawn(async move |this, cx| {
             if let Ok(result) = rx.await {
                 let _ = this.update(cx, |this, cx| {
+                    this.mcp_busy_grant_fields.remove(&key);
                     this.mcp_grant_in_flight = this.mcp_grant_in_flight.saturating_sub(1);
                     this.mcp_grant_mutation_epoch = this.mcp_grant_mutation_epoch.wrapping_add(1);
                     if this.mcp_field_epochs.get(&key).copied() != Some(req_field_epoch) {
