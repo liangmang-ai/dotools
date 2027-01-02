@@ -13,6 +13,7 @@ pub enum LauncherView {
     Clipboard,
     Reminders,
     Approvals,
+    Mcp,
     Diagnostics,
     QuickShortcutForm,
 }

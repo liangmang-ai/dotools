@@ -1,6 +1,7 @@
 pub mod apps;
 pub mod clipboard;
 pub mod ipc;
+pub mod mcp_setup;
 pub mod notifications;
 pub mod search;
 #[cfg(target_os = "windows")]
@@ -15,11 +16,22 @@ pub use ipc::{
     SingleInstanceLock, VerifiedPeerIdentity, ipc_socket_path, read_jsonrpc_request,
     read_jsonrpc_response, transport, write_jsonrpc_request, write_jsonrpc_response,
 };
+pub use mcp_setup::{
+    McpClientInstallState, McpClientStatus, McpClientTarget, McpInstallOutcome, detect_all_clients,
+    install_client_config, render_snippet, resolve_dotools_binary, uninstall_client_config,
+};
 pub use notifications::{NotificationBackend, NotificationReceipt, OsNotificationBackend};
 pub use search::{NoopPlatformSearch, PlatformFileHit, PlatformSearch};
 
 use dotools_protocol::DomainResult;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Returns the built-in default DoTools data root (`~/.dotools`), ignoring `DOTOOLS_DATA_DIR`.
+pub fn unconfigured_default_data_dir() -> PathBuf {
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".dotools")
+}
 
 /// Returns the default per-user DoTools local data root (`~/.dotools` or `DOTOOLS_DATA_DIR`).
 pub fn default_data_dir() -> PathBuf {
@@ -28,9 +40,84 @@ pub fn default_data_dir() -> PathBuf {
     {
         return PathBuf::from(custom);
     }
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".dotools")
+    unconfigured_default_data_dir()
+}
+
+/// Normalizes `path` into a stable absolute path without lexically collapsing `..` across
+/// symlinks: resolves relative paths against cwd, canonicalizes the deepest existing prefix
+/// through the OS filesystem first, and only cleans `.` / `..` within the non-existent suffix.
+pub fn normalize_path_absolute(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    // Strip trailing `.` components before walking upward, but NEVER collapse `..` before
+    // `canonicalize` resolves any preceding symlinked directory!
+    let mut probe = PathBuf::new();
+    for comp in abs.components() {
+        if !matches!(comp, Component::CurDir) {
+            probe.push(comp.as_os_str());
+        }
+    }
+
+    let mut existing = probe.as_path();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let base = loop {
+        match std::fs::canonicalize(existing) {
+            Ok(canon) => break canon,
+            Err(_) => {
+                // Pop the rightmost component; if it is `..`, walk up through its parent so
+                // an existing symlinked prefix is still canonicalized cleanly.
+                let Some(last) = existing.components().next_back() else {
+                    break existing.to_path_buf();
+                };
+                match last {
+                    Component::Normal(name) => {
+                        suffix.push(name.to_os_string());
+                        if let Some(parent) = existing.parent() {
+                            existing = parent;
+                            continue;
+                        }
+                        break existing.to_path_buf();
+                    }
+                    Component::ParentDir => {
+                        // Do not pop through an unknown/non-existent parent without knowing if
+                        // the prefix is a symlink; keep walking via `parent()` if available.
+                        suffix.push(std::ffi::OsString::from(".."));
+                        if let Some(parent) = existing.parent() {
+                            existing = parent;
+                            continue;
+                        }
+                        break existing.to_path_buf();
+                    }
+                    _ => break existing.to_path_buf(),
+                }
+            }
+        }
+    };
+
+    let mut out = base;
+    for part in suffix.into_iter().rev() {
+        if part == ".." {
+            out.pop();
+        } else {
+            out.push(part);
+        }
+    }
+    out
+}
+
+/// If `active_data_dir` points to a non-default profile (via `--data-dir` or `DOTOOLS_DATA_DIR`),
+/// returns its resolved absolute path so generated MCP configs bind to that exact profile.
+pub fn resolve_custom_profile_data_dir(active_data_dir: &Path) -> Option<PathBuf> {
+    let abs_active = normalize_path_absolute(active_data_dir);
+    let abs_default = normalize_path_absolute(&unconfigured_default_data_dir());
+    (abs_active != abs_default).then_some(abs_active)
 }
 
 /// Platform action abstraction injected into `dotools-plugin` / `dotools-core` for testability.

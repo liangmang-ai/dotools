@@ -393,6 +393,60 @@ impl Storage {
         operations::list_mcp_clients(&conn)
     }
 
+    pub fn list_all_client_grants(&self) -> DomainResult<Vec<ClientPrivacyGrants>> {
+        let conn = self.lock_conn()?;
+        operations::list_all_client_grants(&conn)
+    }
+
+    pub fn get_host_setting(&self, key: &str) -> DomainResult<Option<String>> {
+        let conn = self.lock_conn()?;
+        operations::get_host_setting(&conn, key)
+    }
+
+    pub fn set_host_setting(&self, key: &str, value: &str) -> DomainResult<()> {
+        let conn = self.lock_conn()?;
+        operations::set_host_setting(&conn, key, value)
+    }
+
+    pub fn set_host_setting_with_audit(
+        &self,
+        key: &str,
+        value: &str,
+        actor_client_id: &str,
+        audit_action: &str,
+        audit_detail: &serde_json::Value,
+    ) -> DomainResult<()> {
+        let mut conn = self.lock_conn()?;
+        operations::set_host_setting_with_audit(
+            &mut conn,
+            key,
+            value,
+            actor_client_id,
+            audit_action,
+            audit_detail,
+        )
+    }
+
+    pub fn mutate_client_grants_with_audit<F>(
+        &self,
+        client_id: &str,
+        actor_client_id: &str,
+        audit_action: &str,
+        mutate: F,
+    ) -> DomainResult<ClientPrivacyGrants>
+    where
+        F: FnOnce(&mut ClientPrivacyGrants),
+    {
+        let mut conn = self.lock_conn()?;
+        operations::mutate_client_grants_with_audit(
+            &mut conn,
+            client_id,
+            actor_client_id,
+            audit_action,
+            mutate,
+        )
+    }
+
     pub fn append_audit_log(
         &self,
         actor_client_id: &str,

@@ -4,8 +4,11 @@ pub mod reminders;
 pub mod service;
 
 pub use builtins::{eval_arithmetic, evaluate_instant_builtins};
+pub use dotools_platform::{
+    McpClientInstallState, McpClientStatus, McpClientTarget, McpInstallOutcome,
+};
 pub use reminders::{ReminderService, compute_next_fire_time};
-pub use service::{AppService, HOST_VERSION};
+pub use service::{AppService, ClientGrantField, HOST_VERSION, McpWriteGuardStatus};
 
 pub const CRATE_NAME: &str = "dotools-core";
 
@@ -904,5 +907,153 @@ mod tests {
             !svc.storage.paths().candidate_file(&op_id).exists(),
             "cancelled approval candidate file must be removed immediately"
         );
+    }
+
+    #[tokio::test]
+    async fn global_mcp_read_only_guard_persists_and_blocks_mutations_while_allowing_reads() {
+        let root = std::env::temp_dir().join(format!("dotools-mcp-ro-{}", Uuid::new_v4()));
+        let storage = Storage::open(&root).unwrap();
+        let svc = AppService::with_backends(
+            storage,
+            false,
+            Arc::new(TestActions::default()),
+            Arc::new(NoopPlatformSearch),
+            Arc::new(TestNotifier::default()),
+            Arc::new(TestClipboard::default()),
+        )
+        .unwrap();
+
+        assert!(!svc.persisted_mcp_read_only());
+        let env_enforced = svc.mcp_write_guard().enforced_by_env;
+        let guard = svc.set_mcp_read_only_ui(true).unwrap();
+        assert!(guard.read_only);
+        assert!(svc.persisted_mcp_read_only());
+
+        // Mutating MCP commands (including CancelOperation) are blocked while global read-only is active
+        let err = svc
+            .dispatch_ipc_command(
+                "client-codex",
+                &RequestMeta {
+                    request_id: "ro-1".into(),
+                    idempotency_key: None,
+                    timeout_ms: None,
+                },
+                IpcCommand::CreateReminder {
+                    title: "Blocked".into(),
+                    body: None,
+                    schedule: ScheduleSpec::RelativeSeconds { delay_seconds: 60 },
+                    on_click_url: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+
+        let cancel_err = svc
+            .dispatch_ipc_command(
+                "client-codex",
+                &RequestMeta {
+                    request_id: "ro-cancel".into(),
+                    idempotency_key: None,
+                    timeout_ms: None,
+                },
+                IpcCommand::CancelOperation {
+                    operation_id: "op-any".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(cancel_err.code, ErrorCode::PermissionDenied);
+
+        // Read-only MCP commands continue working normally
+        let list = svc
+            .dispatch_ipc_command(
+                "client-codex",
+                &RequestMeta {
+                    request_id: "ro-2".into(),
+                    idempotency_key: None,
+                    timeout_ms: None,
+                },
+                IpcCommand::ListPlugins {
+                    runtime: None,
+                    status: None,
+                    keyword: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(list, IpcPayload::Plugins { .. }));
+
+        // Registered clients are visible via list_mcp_client_grants_ui and field-level atomic updates persist
+        let clients = svc.list_mcp_client_grants_ui().unwrap();
+        assert_eq!(clients.len(), 1);
+        assert_eq!(clients[0].client_id, "client-codex");
+        assert!(!clients[0].allow_history_read);
+        let updated = svc
+            .update_client_grant_field_ui("client-codex", ClientGrantField::HistoryRead, true)
+            .unwrap();
+        assert!(updated.allow_history_read);
+        assert!(!updated.allow_clipboard_read);
+
+        // Read-only flag and client grant survive host restart
+        drop(svc);
+        let reopened = AppService::with_backends(
+            Storage::open(&root).unwrap(),
+            false,
+            Arc::new(TestActions::default()),
+            Arc::new(NoopPlatformSearch),
+            Arc::new(TestNotifier::default()),
+            Arc::new(TestClipboard::default()),
+        )
+        .unwrap();
+        assert!(reopened.persisted_mcp_read_only());
+        assert!(reopened.mcp_write_guard().read_only);
+        let persisted_clients = reopened.list_mcp_client_grants_ui().unwrap();
+        assert!(persisted_clients[0].allow_history_read);
+
+        // Corrupt host_settings value fails closed on startup
+        reopened
+            .storage
+            .set_host_setting("mcp_read_only", "corrupt")
+            .unwrap();
+        let corrupt_err = AppService::with_backends(
+            Storage::open(&root).unwrap(),
+            false,
+            Arc::new(TestActions::default()),
+            Arc::new(NoopPlatformSearch),
+            Arc::new(TestNotifier::default()),
+            Arc::new(TestClipboard::default()),
+        )
+        .err()
+        .expect("corrupt host_settings must fail closed");
+        assert_eq!(corrupt_err.code, ErrorCode::StorageError);
+
+        // Disabling read-only persists `false` cleanly (and re-enables writes when env override is absent)
+        let after_disable = reopened.set_mcp_read_only_ui(false).unwrap();
+        assert!(!reopened.persisted_mcp_read_only());
+        assert_eq!(after_disable.read_only, env_enforced);
+        if !env_enforced {
+            let ok = reopened
+                .dispatch_ipc_command(
+                    "client-codex",
+                    &RequestMeta {
+                        request_id: "ro-3".into(),
+                        idempotency_key: Some("rem-ok".into()),
+                        timeout_ms: None,
+                    },
+                    IpcCommand::CreateReminder {
+                        title: "Allowed again".into(),
+                        body: None,
+                        schedule: ScheduleSpec::RelativeSeconds { delay_seconds: 60 },
+                        on_click_url: None,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(matches!(ok, IpcPayload::ReminderMutated { .. }));
+        }
+
+        drop(reopened);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

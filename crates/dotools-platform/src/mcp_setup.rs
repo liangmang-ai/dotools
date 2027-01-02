@@ -1,0 +1,1809 @@
+//! Cross-platform one-click MCP client discovery, snippet generation, and atomic config installer.
+//! Supports Codex, Claude Desktop, Cursor, and Claude Code on macOS and Windows.
+
+use dotools_protocol::{DomainError, DomainResult, ErrorCode, sha256_hex};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
+use toml_edit::{Array, DocumentMut, Item, Table, Value as TomlValue, value as toml_value};
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum McpClientTarget {
+    Codex,
+    ClaudeDesktop,
+    Cursor,
+    ClaudeCode,
+}
+
+impl McpClientTarget {
+    pub const ALL: [Self; 4] = [
+        Self::Codex,
+        Self::ClaudeDesktop,
+        Self::Cursor,
+        Self::ClaudeCode,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::ClaudeDesktop => "claude-desktop",
+            Self::Cursor => "cursor",
+            Self::ClaudeCode => "claude-code",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex",
+            Self::ClaudeDesktop => "Claude Desktop",
+            Self::Cursor => "Cursor",
+            Self::ClaudeCode => "Claude Code",
+        }
+    }
+
+    pub fn client_name(self) -> &'static str {
+        self.id()
+    }
+
+    pub fn is_toml(self) -> bool {
+        matches!(self, Self::Codex)
+    }
+
+    /// Resolves the canonical per-user config file path for the target AI client.
+    /// Honors `CODEX_HOME` for Codex when set and non-empty.
+    pub fn config_path(self) -> Option<PathBuf> {
+        let home = dirs::home_dir()?;
+        let config_dir = dirs::config_dir();
+        let codex_home = std::env::var_os("CODEX_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        Some(self.config_path_with_env(&home, config_dir.as_deref(), codex_home.as_deref()))
+    }
+
+    pub fn config_path_with_roots(self, home: &Path, config_dir: Option<&Path>) -> PathBuf {
+        self.config_path_with_env(home, config_dir, None)
+    }
+
+    pub fn config_path_with_env(
+        self,
+        home: &Path,
+        config_dir: Option<&Path>,
+        codex_home: Option<&Path>,
+    ) -> PathBuf {
+        match self {
+            Self::Codex => {
+                let root = codex_home
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| home.join(".codex"));
+                root.join("config.toml")
+            }
+            Self::ClaudeDesktop => {
+                let base = config_dir.map(Path::to_path_buf).unwrap_or_else(|| {
+                    if cfg!(target_os = "macos") {
+                        home.join("Library").join("Application Support")
+                    } else {
+                        home.join(".config")
+                    }
+                });
+                base.join("Claude").join("claude_desktop_config.json")
+            }
+            Self::Cursor => home.join(".cursor").join("mcp.json"),
+            Self::ClaudeCode => home.join(".claude.json"),
+        }
+    }
+
+    /// Returns the trusted base root above which OS-level symlinks (such as macOS `/var -> /private/var`)
+    /// are expected, and below which every path component must be free of symlinks/reparse points.
+    fn trusted_base_root(self) -> Option<PathBuf> {
+        let home = dirs::home_dir()?;
+        match self {
+            Self::Codex => {
+                if let Some(ch) = std::env::var_os("CODEX_HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                {
+                    ch.parent().map(Path::to_path_buf).or(Some(home))
+                } else {
+                    Some(home)
+                }
+            }
+            Self::ClaudeDesktop => dirs::config_dir().or_else(|| {
+                Some(if cfg!(target_os = "macos") {
+                    home.join("Library").join("Application Support")
+                } else {
+                    home.join(".config")
+                })
+            }),
+            Self::Cursor | Self::ClaudeCode => Some(home),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpClientInstallState {
+    /// Config file exists and already contains a valid `dotools` MCP server entry with `command`.
+    Configured,
+    /// Client directory or config file is present on disk, but `dotools` is not configured yet.
+    InstalledNotConfigured,
+    /// Neither config file nor parent client directory was detected.
+    NotDetected,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpClientStatus {
+    pub target: McpClientTarget,
+    pub display_name: String,
+    pub config_path: String,
+    pub binary_path: String,
+    pub state: McpClientInstallState,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpInstallOutcome {
+    pub target: McpClientTarget,
+    pub config_path: String,
+    pub binary_path: String,
+    pub backup_path: Option<String>,
+    pub dry_run: bool,
+    pub changed: bool,
+    pub installed: bool,
+    pub snippet: String,
+}
+
+/// Resolves the best path to the current `dotools` executable.
+pub fn resolve_dotools_binary() -> DomainResult<PathBuf> {
+    let exe = std::env::current_exe().map_err(|e| {
+        DomainError::new(
+            ErrorCode::Internal,
+            format!("unable to resolve current dotools executable path: {e}"),
+        )
+    })?;
+    Ok(fs::canonicalize(&exe).unwrap_or(exe))
+}
+
+/// Builds the CLI `args` list for a client's MCP server entry.
+/// When `custom_data_dir` is provided (i.e. a non-default profile), `--data-dir <path>` is
+/// prepended so the client always connects to the exact profile being configured.
+pub fn build_mcp_args(target: McpClientTarget, custom_data_dir: Option<&Path>) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(dir) = custom_data_dir {
+        let resolved = crate::normalize_path_absolute(dir);
+        let dir_str = resolved.to_string_lossy().into_owned();
+        if !dir_str.is_empty() {
+            args.push("--data-dir".to_string());
+            args.push(dir_str);
+        }
+    }
+    args.push("mcp".to_string());
+    args.push("--client-name".to_string());
+    args.push(target.client_name().to_string());
+    args.push("--auto-wake".to_string());
+    args
+}
+
+/// Renders the copy-pasteable TOML or JSON config snippet for a target AI client.
+pub fn render_snippet(
+    target: McpClientTarget,
+    binary_path: &Path,
+    custom_data_dir: Option<&Path>,
+) -> String {
+    let bin = binary_path.to_string_lossy().into_owned();
+    let args = build_mcp_args(target, custom_data_dir);
+    match target {
+        McpClientTarget::Codex => {
+            let mut doc = DocumentMut::new();
+            let mut mcp_servers = Table::new();
+            mcp_servers.set_implicit(true);
+            let mut dotools = Table::new();
+            dotools.insert("command", toml_value(bin));
+            dotools.insert("args", Item::Value(TomlValue::Array(make_toml_args(&args))));
+            mcp_servers.insert("dotools", Item::Table(dotools));
+            doc.insert("mcp_servers", Item::Table(mcp_servers));
+            doc.to_string()
+        }
+        McpClientTarget::ClaudeDesktop | McpClientTarget::Cursor => {
+            let obj = json!({
+                "mcpServers": {
+                    "dotools": {
+                        "command": bin,
+                        "args": args,
+                    }
+                }
+            });
+            serde_json::to_string_pretty(&obj).unwrap_or_default()
+        }
+        McpClientTarget::ClaudeCode => {
+            let obj = json!({
+                "mcpServers": {
+                    "dotools": {
+                        "type": "stdio",
+                        "command": bin,
+                        "args": args,
+                    }
+                }
+            });
+            serde_json::to_string_pretty(&obj).unwrap_or_default()
+        }
+    }
+}
+
+/// Inspects all supported AI clients on the local machine without modifying any files.
+pub fn detect_all_clients(
+    binary_path: &Path,
+    custom_data_dir: Option<&Path>,
+) -> Vec<McpClientStatus> {
+    McpClientTarget::ALL
+        .into_iter()
+        .filter_map(|target| {
+            let path = target.config_path()?;
+            Some(detect_client_at_path(
+                target,
+                &path,
+                binary_path,
+                custom_data_dir,
+            ))
+        })
+        .collect()
+}
+
+pub fn detect_client_at_path(
+    target: McpClientTarget,
+    config_path: &Path,
+    binary_path: &Path,
+    custom_data_dir: Option<&Path>,
+) -> McpClientStatus {
+    let state = inspect_install_state(target, config_path);
+    McpClientStatus {
+        target,
+        display_name: target.display_name().to_string(),
+        config_path: config_path.to_string_lossy().into_owned(),
+        binary_path: binary_path.to_string_lossy().into_owned(),
+        state,
+        snippet: render_snippet(target, binary_path, custom_data_dir),
+    }
+}
+
+fn inspect_install_state(target: McpClientTarget, config_path: &Path) -> McpClientInstallState {
+    if config_path.is_file() {
+        if let Ok(raw) = fs::read_to_string(config_path) {
+            let configured = if target.is_toml() {
+                has_dotools_entry_toml(&raw)
+            } else {
+                has_dotools_entry_json(&raw)
+            };
+            if configured {
+                return McpClientInstallState::Configured;
+            }
+        }
+        return McpClientInstallState::InstalledNotConfigured;
+    }
+
+    // For Claude Code (`~/.claude.json`), `~/.claude` directory indicates installation.
+    if target == McpClientTarget::ClaudeCode {
+        if let Some(parent) = config_path.parent()
+            && parent.join(".claude").is_dir()
+        {
+            return McpClientInstallState::InstalledNotConfigured;
+        }
+        return McpClientInstallState::NotDetected;
+    }
+
+    if config_path.parent().is_some_and(Path::is_dir) {
+        McpClientInstallState::InstalledNotConfigured
+    } else {
+        McpClientInstallState::NotDetected
+    }
+}
+
+fn has_dotools_entry_json(raw: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    val.get("mcpServers")
+        .and_then(Value::as_object)
+        .and_then(|servers| servers.get("dotools"))
+        .and_then(Value::as_object)
+        .and_then(|entry| entry.get("command"))
+        .and_then(Value::as_str)
+        .is_some_and(|cmd| !cmd.trim().is_empty())
+}
+
+fn has_dotools_entry_toml(raw: &str) -> bool {
+    let Ok(doc) = raw.parse::<DocumentMut>() else {
+        return false;
+    };
+    doc.get("mcp_servers")
+        .and_then(Item::as_table_like)
+        .and_then(|servers| servers.get("dotools"))
+        .and_then(Item::as_table_like)
+        .and_then(|entry| entry.get("command"))
+        .and_then(Item::as_str)
+        .is_some_and(|cmd| !cmd.trim().is_empty())
+}
+
+fn make_toml_args(args: &[String]) -> Array {
+    let mut arr = Array::new();
+    for a in args {
+        arr.push(a.as_str());
+    }
+    arr
+}
+
+fn detect_crlf(raw: &str) -> bool {
+    raw.contains("\r\n")
+}
+
+fn restore_line_endings(output: String, use_crlf: bool) -> String {
+    if !use_crlf {
+        return output;
+    }
+    output.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
+/// Syntax-aware TOML upsert for Codex `config.toml`:
+/// - Uses `toml_edit` to preserve comments, formatting, `[[skills.config]]` arrays,
+///   quoted keys containing `#`/`.`, multiline strings, and CRLF line endings.
+/// - Preserves user-managed security/config keys inside `[mcp_servers.dotools]`
+///   (e.g. `enabled`, `disabled_tools`, `[mcp_servers.dotools.env]`).
+/// - Handles dotted keys (`mcp_servers.dotools.command = "old"`) without creating duplicates.
+/// - Fails closed on invalid TOML or non-table `mcp_servers` / `mcp_servers.dotools`.
+fn upsert_codex_toml(
+    existing: &str,
+    binary_path: &Path,
+    custom_data_dir: Option<&Path>,
+) -> DomainResult<(String, bool)> {
+    let use_crlf = detect_crlf(existing);
+    let mut doc: DocumentMut = existing.parse().map_err(|e| {
+        DomainError::new(
+            ErrorCode::ValidationFailed,
+            format!("existing Codex config.toml is invalid TOML (refusing to overwrite): {e}"),
+        )
+    })?;
+
+    let bin = binary_path.to_string_lossy().into_owned();
+    let args = build_mcp_args(McpClientTarget::Codex, custom_data_dir);
+
+    if let Some(existing_servers) = doc.get("mcp_servers")
+        && !existing_servers.is_table_like()
+    {
+        return Err(DomainError::new(
+            ErrorCode::ValidationFailed,
+            "existing `mcp_servers` in Codex config.toml is not a TOML table",
+        ));
+    }
+    if doc.get("mcp_servers").is_none() {
+        let mut servers = Table::new();
+        servers.set_implicit(true);
+        doc.insert("mcp_servers", Item::Table(servers));
+    }
+
+    let servers = doc
+        .get_mut("mcp_servers")
+        .and_then(Item::as_table_like_mut)
+        .ok_or_else(|| {
+            DomainError::new(
+                ErrorCode::ValidationFailed,
+                "failed to access `mcp_servers` table in Codex config.toml",
+            )
+        })?;
+
+    if let Some(existing_dotools) = servers.get("dotools")
+        && !existing_dotools.is_table_like()
+    {
+        return Err(DomainError::new(
+            ErrorCode::ValidationFailed,
+            "existing `mcp_servers.dotools` in Codex config.toml is not a TOML table",
+        ));
+    }
+
+    if let Some(dotools_tbl) = servers.get_mut("dotools").and_then(Item::as_table_like_mut) {
+        if dotools_tbl.contains_key("url")
+            || dotools_tbl
+                .get("type")
+                .is_some_and(|v| v.as_str() != Some("stdio"))
+        {
+            return Err(DomainError::new(
+                ErrorCode::ValidationFailed,
+                "existing `[mcp_servers.dotools]` uses non-stdio transport (`url` / `type`); refusing to overwrite",
+            ));
+        }
+        // Update ONLY `command` and `args`, preserving all user-managed fields (`enabled`,
+        // `disabled_tools`, `[mcp_servers.dotools.env]`, comments, etc.).
+        dotools_tbl.insert("command", toml_value(bin));
+        dotools_tbl.insert("args", Item::Value(TomlValue::Array(make_toml_args(&args))));
+    } else {
+        let mut dotools = Table::new();
+        dotools.insert("command", toml_value(bin));
+        dotools.insert("args", Item::Value(TomlValue::Array(make_toml_args(&args))));
+        servers.insert("dotools", Item::Table(dotools));
+    }
+
+    let rendered = restore_line_endings(doc.to_string(), use_crlf);
+    // Validate the resulting document parses back cleanly before replacing on disk.
+    let _: DocumentMut = rendered.parse().map_err(|e| {
+        DomainError::new(
+            ErrorCode::Internal,
+            format!("generated Codex config.toml failed validation: {e}"),
+        )
+    })?;
+    let changed = rendered != existing;
+    Ok((rendered, changed))
+}
+
+/// Syntax-aware TOML removal of `mcp_servers.dotools` (including dotted keys and noncontiguous
+/// nested subtables like `[mcp_servers.dotools.env]`), preserving all other tables and comments.
+fn remove_codex_toml(existing: &str) -> DomainResult<(String, bool)> {
+    let use_crlf = detect_crlf(existing);
+    let mut doc: DocumentMut = existing.parse().map_err(|e| {
+        DomainError::new(
+            ErrorCode::ValidationFailed,
+            format!("existing Codex config.toml is invalid TOML (refusing to overwrite): {e}"),
+        )
+    })?;
+
+    let removed =
+        if let Some(servers) = doc.get_mut("mcp_servers").and_then(Item::as_table_like_mut) {
+            servers.remove("dotools").is_some()
+        } else {
+            false
+        };
+
+    if !removed {
+        return Ok((existing.to_string(), false));
+    }
+
+    let rendered = restore_line_endings(doc.to_string(), use_crlf);
+    let _: DocumentMut = rendered.parse().map_err(|e| {
+        DomainError::new(
+            ErrorCode::Internal,
+            format!("updated Codex config.toml failed validation: {e}"),
+        )
+    })?;
+    let changed = rendered != existing;
+    Ok((rendered, changed))
+}
+
+fn parse_json_root_strict(
+    existing: &str,
+    existed_on_disk: bool,
+) -> DomainResult<Map<String, Value>> {
+    if !existed_on_disk || existing.is_empty() {
+        return Ok(Map::new());
+    }
+    // Fail closed on non-empty whitespace-only or malformed JSON files.
+    let parsed: Value = serde_json::from_str(existing).map_err(|e| {
+        DomainError::new(
+            ErrorCode::ValidationFailed,
+            format!("existing JSON config is invalid (refusing to overwrite): {e}"),
+        )
+    })?;
+    match parsed {
+        Value::Object(map) => Ok(map),
+        _ => Err(DomainError::new(
+            ErrorCode::ValidationFailed,
+            "existing JSON config root must be a JSON object",
+        )),
+    }
+}
+
+fn upsert_json_config(
+    target: McpClientTarget,
+    existing: &str,
+    existed_on_disk: bool,
+    binary_path: &Path,
+    custom_data_dir: Option<&Path>,
+) -> DomainResult<(String, bool)> {
+    let use_crlf = detect_crlf(existing);
+    let mut root = parse_json_root_strict(existing, existed_on_disk)?;
+
+    let servers_val = root
+        .entry("mcpServers".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    let servers = servers_val.as_object_mut().ok_or_else(|| {
+        DomainError::new(
+            ErrorCode::ValidationFailed,
+            "existing `mcpServers` field is not a JSON object",
+        )
+    })?;
+
+    let entry_val = servers
+        .entry("dotools".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    let entry = entry_val.as_object_mut().ok_or_else(|| {
+        DomainError::new(
+            ErrorCode::ValidationFailed,
+            "existing `mcpServers.dotools` entry is not a JSON object",
+        )
+    })?;
+    if entry.contains_key("url")
+        || entry
+            .get("type")
+            .is_some_and(|v| v.as_str() != Some("stdio"))
+    {
+        return Err(DomainError::new(
+            ErrorCode::ValidationFailed,
+            "existing `mcpServers.dotools` uses non-stdio transport (`url` / `type`); refusing to overwrite",
+        ));
+    }
+
+    // Update ONLY DoTools transport fields while preserving user-managed fields (`env`, `disabled`, etc.).
+    let bin = binary_path.to_string_lossy().into_owned();
+    let args = build_mcp_args(target, custom_data_dir);
+    if target == McpClientTarget::ClaudeCode {
+        entry.insert("type".to_string(), Value::String("stdio".to_string()));
+    }
+    entry.insert("command".to_string(), Value::String(bin));
+    entry.insert(
+        "args".to_string(),
+        Value::Array(args.into_iter().map(Value::String).collect()),
+    );
+
+    let mut rendered = serde_json::to_string_pretty(&Value::Object(root)).map_err(|e| {
+        DomainError::new(
+            ErrorCode::Internal,
+            format!("failed to serialize MCP JSON config: {e}"),
+        )
+    })?;
+    rendered.push('\n');
+    let rendered = restore_line_endings(rendered, use_crlf);
+    let changed = rendered != existing;
+    Ok((rendered, changed))
+}
+
+fn remove_json_config(existing: &str, existed_on_disk: bool) -> DomainResult<(String, bool)> {
+    if !existed_on_disk || existing.is_empty() {
+        return Ok((existing.to_string(), false));
+    }
+    let use_crlf = detect_crlf(existing);
+    let mut root = parse_json_root_strict(existing, existed_on_disk)?;
+    let removed = root
+        .get_mut("mcpServers")
+        .and_then(Value::as_object_mut)
+        .is_some_and(|servers| servers.remove("dotools").is_some());
+    if !removed {
+        return Ok((existing.to_string(), false));
+    }
+    let mut rendered = serde_json::to_string_pretty(&Value::Object(root)).map_err(|e| {
+        DomainError::new(
+            ErrorCode::Internal,
+            format!("failed to serialize MCP JSON config: {e}"),
+        )
+    })?;
+    rendered.push('\n');
+    let rendered = restore_line_endings(rendered, use_crlf);
+    let changed = rendered != existing;
+    Ok((rendered, changed))
+}
+
+/// Atomically installs or updates DoTools MCP configuration for the target AI client.
+pub fn install_client_config(
+    target: McpClientTarget,
+    binary_path: &Path,
+    custom_data_dir: Option<&Path>,
+    dry_run: bool,
+) -> DomainResult<McpInstallOutcome> {
+    let config_path = target.config_path().ok_or_else(|| {
+        DomainError::new(
+            ErrorCode::StorageError,
+            format!(
+                "unable to resolve config path for {}",
+                target.display_name()
+            ),
+        )
+    })?;
+    let base_root = target.trusted_base_root();
+    install_client_config_at_path_with_root(
+        target,
+        &config_path,
+        base_root.as_deref(),
+        binary_path,
+        custom_data_dir,
+        dry_run,
+    )
+}
+
+pub fn install_client_config_at_path(
+    target: McpClientTarget,
+    config_path: &Path,
+    binary_path: &Path,
+    custom_data_dir: Option<&Path>,
+    dry_run: bool,
+) -> DomainResult<McpInstallOutcome> {
+    let base_root = config_path.parent().and_then(Path::parent);
+    install_client_config_at_path_with_root(
+        target,
+        config_path,
+        base_root,
+        binary_path,
+        custom_data_dir,
+        dry_run,
+    )
+}
+
+fn install_client_config_at_path_with_root(
+    target: McpClientTarget,
+    config_path: &Path,
+    trusted_base_root: Option<&Path>,
+    binary_path: &Path,
+    custom_data_dir: Option<&Path>,
+    dry_run: bool,
+) -> DomainResult<McpInstallOutcome> {
+    let _tx_lock = acquire_config_lock(config_path)?;
+    validate_safe_config_path(config_path, trusted_base_root)?;
+
+    let existed = reject_symlink_or_reparse(config_path)?.is_some();
+    if !existed {
+        let bak = backup_path_for(config_path);
+        if reject_symlink_or_reparse(&bak)?.is_some() {
+            return Err(DomainError::new(
+                ErrorCode::StorageError,
+                format!(
+                    "refusing to initialize empty config at {} while backup {} exists (restore backup first)",
+                    config_path.display(),
+                    bak.display()
+                ),
+            ));
+        }
+    }
+    let existing = if existed {
+        fs::read_to_string(config_path).map_err(|e| {
+            DomainError::new(
+                ErrorCode::StorageError,
+                format!("failed to read {}: {e}", config_path.display()),
+            )
+        })?
+    } else {
+        String::new()
+    };
+
+    let currently_installed = if existed {
+        if target.is_toml() {
+            has_dotools_entry_toml(&existing)
+        } else {
+            has_dotools_entry_json(&existing)
+        }
+    } else {
+        false
+    };
+
+    let (updated, changed) = if target.is_toml() {
+        upsert_codex_toml(&existing, binary_path, custom_data_dir)?
+    } else {
+        upsert_json_config(target, &existing, existed, binary_path, custom_data_dir)?
+    };
+
+    let snippet = render_snippet(target, binary_path, custom_data_dir);
+    if dry_run || !changed {
+        return Ok(McpInstallOutcome {
+            target,
+            config_path: config_path.to_string_lossy().into_owned(),
+            binary_path: binary_path.to_string_lossy().into_owned(),
+            backup_path: None,
+            dry_run,
+            changed,
+            installed: if dry_run { currently_installed } else { true },
+            snippet,
+        });
+    }
+
+    let backup_path = write_config_atomically(
+        config_path,
+        trusted_base_root,
+        existed,
+        existing.as_bytes(),
+        updated.as_bytes(),
+    )?;
+    Ok(McpInstallOutcome {
+        target,
+        config_path: config_path.to_string_lossy().into_owned(),
+        binary_path: binary_path.to_string_lossy().into_owned(),
+        backup_path: backup_path.map(|p| p.to_string_lossy().into_owned()),
+        dry_run: false,
+        changed: true,
+        installed: true,
+        snippet,
+    })
+}
+
+/// Atomically removes ONLY the `dotools` entry from the target AI client config.
+pub fn uninstall_client_config(
+    target: McpClientTarget,
+    binary_path: &Path,
+    custom_data_dir: Option<&Path>,
+    dry_run: bool,
+) -> DomainResult<McpInstallOutcome> {
+    let config_path = target.config_path().ok_or_else(|| {
+        DomainError::new(
+            ErrorCode::StorageError,
+            format!(
+                "unable to resolve config path for {}",
+                target.display_name()
+            ),
+        )
+    })?;
+    let base_root = target.trusted_base_root();
+    uninstall_client_config_at_path_with_root(
+        target,
+        &config_path,
+        base_root.as_deref(),
+        binary_path,
+        custom_data_dir,
+        dry_run,
+    )
+}
+
+pub fn uninstall_client_config_at_path(
+    target: McpClientTarget,
+    config_path: &Path,
+    binary_path: &Path,
+    custom_data_dir: Option<&Path>,
+    dry_run: bool,
+) -> DomainResult<McpInstallOutcome> {
+    let base_root = config_path.parent().and_then(Path::parent);
+    uninstall_client_config_at_path_with_root(
+        target,
+        config_path,
+        base_root,
+        binary_path,
+        custom_data_dir,
+        dry_run,
+    )
+}
+
+fn uninstall_client_config_at_path_with_root(
+    target: McpClientTarget,
+    config_path: &Path,
+    trusted_base_root: Option<&Path>,
+    binary_path: &Path,
+    custom_data_dir: Option<&Path>,
+    dry_run: bool,
+) -> DomainResult<McpInstallOutcome> {
+    let _tx_lock = acquire_config_lock(config_path)?;
+    validate_safe_config_path(config_path, trusted_base_root)?;
+
+    let snippet = render_snippet(target, binary_path, custom_data_dir);
+    if reject_symlink_or_reparse(config_path)?.is_none() {
+        return Ok(McpInstallOutcome {
+            target,
+            config_path: config_path.to_string_lossy().into_owned(),
+            binary_path: binary_path.to_string_lossy().into_owned(),
+            backup_path: None,
+            dry_run,
+            changed: false,
+            installed: false,
+            snippet,
+        });
+    }
+
+    let existing = fs::read_to_string(config_path).map_err(|e| {
+        DomainError::new(
+            ErrorCode::StorageError,
+            format!("failed to read {}: {e}", config_path.display()),
+        )
+    })?;
+
+    let currently_installed = if target.is_toml() {
+        has_dotools_entry_toml(&existing)
+    } else {
+        has_dotools_entry_json(&existing)
+    };
+
+    let (updated, changed) = if target.is_toml() {
+        remove_codex_toml(&existing)?
+    } else {
+        remove_json_config(&existing, true)?
+    };
+
+    if dry_run || !changed {
+        return Ok(McpInstallOutcome {
+            target,
+            config_path: config_path.to_string_lossy().into_owned(),
+            binary_path: binary_path.to_string_lossy().into_owned(),
+            backup_path: None,
+            dry_run,
+            changed,
+            installed: if dry_run { currently_installed } else { false },
+            snippet,
+        });
+    }
+
+    let backup_path = write_config_atomically(
+        config_path,
+        trusted_base_root,
+        true,
+        existing.as_bytes(),
+        updated.as_bytes(),
+    )?;
+    Ok(McpInstallOutcome {
+        target,
+        config_path: config_path.to_string_lossy().into_owned(),
+        binary_path: binary_path.to_string_lossy().into_owned(),
+        backup_path: backup_path.map(|p| p.to_string_lossy().into_owned()),
+        dry_run: false,
+        changed: true,
+        installed: false,
+        snippet,
+    })
+}
+
+/// Guards a single config path against both intra-process threads and separate processes.
+struct ConfigPathLock {
+    key: PathBuf,
+    _os_file: File,
+}
+
+impl Drop for ConfigPathLock {
+    fn drop(&mut self) {
+        let (lock, cvar) = in_process_locks();
+        if let Ok(mut held) = lock.lock() {
+            held.remove(&self.key);
+            cvar.notify_all();
+        }
+    }
+}
+
+fn in_process_locks() -> &'static (Mutex<HashSet<PathBuf>>, Condvar) {
+    static LOCKS: OnceLock<(Mutex<HashSet<PathBuf>>, Condvar)> = OnceLock::new();
+    LOCKS.get_or_init(|| (Mutex::new(HashSet::new()), Condvar::new()))
+}
+
+fn canonical_lock_key(path: &Path) -> PathBuf {
+    crate::normalize_path_absolute(path)
+}
+
+fn acquire_config_lock(config_path: &Path) -> DomainResult<ConfigPathLock> {
+    let key = canonical_lock_key(config_path);
+    let (lock, cvar) = in_process_locks();
+    let mut held = lock
+        .lock()
+        .map_err(|_| DomainError::new(ErrorCode::Internal, "config lock set poisoned"))?;
+    while !held.insert(key.clone()) {
+        held = cvar
+            .wait(held)
+            .map_err(|_| DomainError::new(ErrorCode::Internal, "config lock condvar poisoned"))?;
+    }
+    drop(held);
+
+    // Release the in-process lock key automatically if cross-process lock acquisition fails.
+    struct ReleaseOnErr(Option<PathBuf>);
+    impl Drop for ReleaseOnErr {
+        fn drop(&mut self) {
+            if let Some(k) = self.0.take() {
+                let (lock, cvar) = in_process_locks();
+                if let Ok(mut held) = lock.lock() {
+                    held.remove(&k);
+                    cvar.notify_all();
+                }
+            }
+        }
+    }
+    let mut guard = ReleaseOnErr(Some(key.clone()));
+
+    // Fail closed if the per-user cross-process lock cannot be acquired.
+    let lock_root = dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("dotools")
+        .join("mcp-locks");
+    fs::create_dir_all(&lock_root).map_err(|e| {
+        DomainError::new(
+            ErrorCode::StorageError,
+            format!(
+                "failed to create MCP config lock directory {}: {e}",
+                lock_root.display()
+            ),
+        )
+    })?;
+    reject_symlink_or_reparse(&lock_root)?;
+    let hash = sha256_hex(key.to_string_lossy().as_bytes());
+    let lock_path = lock_root.join(format!("{}.lock", &hash[..24]));
+    reject_symlink_or_reparse(&lock_path)?;
+
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        opts.custom_flags(libc_o_nofollow());
+    }
+    let file = opts.open(&lock_path).map_err(|e| {
+        DomainError::new(
+            ErrorCode::StorageError,
+            format!(
+                "failed to open MCP config lockfile {}: {e}",
+                lock_path.display()
+            ),
+        )
+    })?;
+    file.lock().map_err(|e| {
+        DomainError::new(
+            ErrorCode::StorageError,
+            format!(
+                "failed to acquire cross-process lock {}: {e}",
+                lock_path.display()
+            ),
+        )
+    })?;
+
+    guard.0 = None;
+    Ok(ConfigPathLock {
+        key,
+        _os_file: file,
+    })
+}
+
+#[cfg(unix)]
+fn libc_o_nofollow() -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        0x0100 // O_NOFOLLOW on macOS / BSD
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0x20000 // O_NOFOLLOW on Linux x86_64/aarch64
+    }
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+/// Rejects symlinks, Windows reparse points, and unreadable metadata (fail-closed).
+fn reject_symlink_or_reparse(path: &Path) -> DomainResult<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                return Err(DomainError::new(
+                    ErrorCode::PermissionDenied,
+                    format!(
+                        "refusing to operate on symbolic link / reparse point: {}",
+                        path.display()
+                    ),
+                ));
+            }
+            Ok(Some(meta))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(DomainError::new(
+            ErrorCode::PermissionDenied,
+            format!("unable to inspect metadata for {}: {e}", path.display()),
+        )),
+    }
+}
+
+/// Validates that the target config file, its backup path, and all path components below
+/// `trusted_base_root` (or the immediate parent if no base root is provided) are free of
+/// symlinks / Windows reparse points and `..` traversal components.
+fn validate_safe_config_path(target: &Path, trusted_base_root: Option<&Path>) -> DomainResult<()> {
+    if target
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(DomainError::new(
+            ErrorCode::PermissionDenied,
+            format!("refusing path with parent traversal: {}", target.display()),
+        ));
+    }
+
+    // Check every path component strictly below `trusted_base_root` (so OS root symlinks like
+    // macOS `/var -> /private/var` are allowed while symlinked `.codex` / `Claude` / `.cursor`
+    // directories are rejected).
+    if let Some(base) = trusted_base_root
+        && let Ok(rel) = target.strip_prefix(base)
+    {
+        let mut cur = base.to_path_buf();
+        for comp in rel.components() {
+            cur.push(comp);
+            reject_symlink_or_reparse(&cur)?;
+        }
+    } else {
+        if let Some(parent) = target.parent() {
+            reject_symlink_or_reparse(parent)?;
+        }
+        reject_symlink_or_reparse(target)?;
+    }
+
+    let backup = backup_path_for(target);
+    reject_symlink_or_reparse(&backup)?;
+    Ok(())
+}
+
+fn backup_path_for(target: &Path) -> PathBuf {
+    let fname = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
+    target.with_file_name(format!("{fname}.dotools.bak"))
+}
+
+#[cfg(windows)]
+fn create_private_file_windows(path: &Path) -> std::io::Result<File> {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::os::windows::io::{FromRawHandle, RawHandle};
+    use std::ptr::null_mut;
+    use widestring::U16CString;
+    use windows_sys::Win32::{
+        Foundation::{INVALID_HANDLE_VALUE, LocalFree},
+        Security::{
+            Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            },
+            PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+        },
+        Storage::FileSystem::{
+            CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_GENERIC_WRITE,
+        },
+    };
+
+    let owner_sid = crate::windows::process_user_sid(std::process::id())?;
+    let sddl = U16CString::from_str(format!("D:P(A;;FA;;;{owner_sid})"))
+        .map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "invalid owner SID"))?;
+    let path_w = U16CString::from_os_str(path)
+        .map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "temp path contains NUL"))?;
+
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            null_mut(),
+        )
+    };
+    if ok == 0 || sd.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    struct LocalFreeGuard(*mut c_void);
+    impl Drop for LocalFreeGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+    let _sd_guard = LocalFreeGuard(sd);
+
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+    let handle = unsafe {
+        CreateFileW(
+            path_w.as_ptr(),
+            FILE_GENERIC_WRITE,
+            0,
+            &sa,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    // `CreateFileW` transfers handle ownership; `File` closes it on drop.
+    Ok(unsafe { File::from_raw_handle(handle as RawHandle) })
+}
+
+fn create_unique_temp_file(
+    parent: &Path,
+    stem: &str,
+    existing_perms: Option<&fs::Permissions>,
+) -> DomainResult<(PathBuf, File)> {
+    #[cfg(not(unix))]
+    let _ = existing_perms;
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{stem}.dotools.{pid}.{seq}.tmp"));
+
+        #[cfg(windows)]
+        let open_res = create_private_file_windows(&candidate);
+
+        #[cfg(not(windows))]
+        let open_res = {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                let mode = existing_perms.map(|p| p.mode() & 0o777).unwrap_or(0o600);
+                opts.mode(mode);
+                opts.custom_flags(libc_o_nofollow());
+            }
+            opts.open(&candidate)
+        };
+
+        match open_res {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = existing_perms.map(|p| p.mode() & 0o777).unwrap_or(0o600);
+                    // Explicitly apply mode so process umask never weakens permissions.
+                    let _ = file.set_permissions(fs::Permissions::from_mode(mode));
+                }
+                return Ok((candidate, file));
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(DomainError::new(
+                    ErrorCode::StorageError,
+                    format!("failed to create temp file {}: {e}", candidate.display()),
+                ));
+            }
+        }
+    }
+    Err(DomainError::new(
+        ErrorCode::StorageError,
+        "failed to allocate unique temporary config filename",
+    ))
+}
+
+#[cfg(windows)]
+fn replace_existing_file_preserving_acl(
+    tmp_path: &Path,
+    dest: &Path,
+    backup_path: Option<&Path>,
+) -> std::io::Result<()> {
+    use std::ptr::null;
+    use widestring::U16CString;
+    use windows_sys::Win32::{
+        Foundation::ERROR_UNABLE_TO_MOVE_REPLACEMENT_2,
+        Storage::FileSystem::{REPLACEFILE_WRITE_THROUGH, ReplaceFileW},
+    };
+
+    let dest_w = U16CString::from_os_str(dest).map_err(|_| {
+        std::io::Error::new(ErrorKind::InvalidInput, "destination path contains NUL")
+    })?;
+    let tmp_w = U16CString::from_os_str(tmp_path)
+        .map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "temp path contains NUL"))?;
+    let bak_w = backup_path
+        .map(|p| {
+            U16CString::from_os_str(p).map_err(|_| {
+                std::io::Error::new(ErrorKind::InvalidInput, "backup path contains NUL")
+            })
+        })
+        .transpose()?;
+    let bak_ptr = bak_w.as_ref().map_or(null(), |s| s.as_ptr());
+    // When `backup_path` is supplied, `ReplaceFileW` moves the original `dest` (keeping its
+    // existing NTFS DACL) to `backup_path` and copies `dest`'s DACL/attributes onto `tmp_path`.
+    let ok = unsafe {
+        ReplaceFileW(
+            dest_w.as_ptr(),
+            tmp_w.as_ptr(),
+            bak_ptr,
+            REPLACEFILE_WRITE_THROUGH,
+            null(),
+            null(),
+        )
+    };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        // Error 1177 (`ERROR_UNABLE_TO_MOVE_REPLACEMENT_2`) means `dest` was already moved to
+        // `backup_path` while `tmp_path` could not be moved into `dest`. Retry restoring `dest`
+        // from `backup_path` on transient sharing violations, and explicitly surface the backup
+        // path if restoration still fails.
+        if err.raw_os_error() == Some(ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 as i32)
+            && let Some(bak) = backup_path
+        {
+            let mut last_restore_err = None;
+            for delay_ms in [0u64, 15, 30, 60, 120] {
+                if delay_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                match fs::rename(bak, dest) {
+                    Ok(()) => {
+                        last_restore_err = None;
+                        break;
+                    }
+                    Err(e) => last_restore_err = Some(e),
+                }
+            }
+            if let Some(restore_err) = last_restore_err {
+                return Err(std::io::Error::new(
+                    err.kind(),
+                    format!(
+                        "ReplaceFileW failed ({err}) and automatic rollback from backup {} to {} failed ({restore_err}); original config is preserved at {}",
+                        bak.display(),
+                        dest.display(),
+                        bak.display()
+                    ),
+                ));
+            }
+        }
+        Err(err)
+    } else {
+        Ok(())
+    }
+}
+
+fn write_and_replace_atomically(
+    dest: &Path,
+    dest_existed: bool,
+    windows_backup: Option<&Path>,
+    bytes: &[u8],
+    existing_perms: Option<&fs::Permissions>,
+) -> DomainResult<()> {
+    let parent = dest.parent().ok_or_else(|| {
+        DomainError::new(
+            ErrorCode::StorageError,
+            "config path has no parent directory",
+        )
+    })?;
+    let stem = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
+
+    let (tmp_path, mut tmp_file) = create_unique_temp_file(parent, stem, existing_perms)?;
+
+    let write_res = (|| -> std::io::Result<()> {
+        tmp_file.write_all(bytes)?;
+        tmp_file.sync_all()?;
+        Ok(())
+    })();
+    drop(tmp_file);
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(DomainError::new(
+            ErrorCode::StorageError,
+            format!("failed to write temp config {}: {e}", tmp_path.display()),
+        ));
+    }
+
+    // On Unix `rename(2)` atomically replaces `dest` with `tmp_path`'s preserved mode.
+    // On Windows, `ReplaceFileW` atomically replaces an existing `dest` while preserving its
+    // original NTFS ACL/DACL/owner on BOTH the updated file and its `.dotools.bak` backup.
+    #[cfg(windows)]
+    let replace_res = if dest_existed {
+        replace_existing_file_preserving_acl(&tmp_path, dest, windows_backup)
+    } else {
+        let _ = windows_backup;
+        fs::rename(&tmp_path, dest)
+    };
+    #[cfg(not(windows))]
+    let replace_res = {
+        let _ = (dest_existed, windows_backup);
+        fs::rename(&tmp_path, dest)
+    };
+
+    if let Err(e) = replace_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(DomainError::new(
+            ErrorCode::StorageError,
+            format!(
+                "failed to atomically replace {} with {}: {e}",
+                dest.display(),
+                tmp_path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Atomically writes `updated_bytes` to `target`:
+/// 1. Validates parent/target/backup are free of symlinks/reparse points.
+/// 2. Preserves existing file permissions (Unix mode or Windows NTFS ACL via `ReplaceFileW`).
+/// 3. If `target` existed (even 0 bytes), writes `.dotools.bak` preserving the original ACL/mode.
+/// 4. Atomically replaces `target` via a unique temp file + `sync_all` + atomic replacement.
+fn write_config_atomically(
+    target: &Path,
+    trusted_base_root: Option<&Path>,
+    existed: bool,
+    original_bytes: &[u8],
+    updated_bytes: &[u8],
+) -> DomainResult<Option<PathBuf>> {
+    validate_safe_config_path(target, trusted_base_root)?;
+
+    let parent = target.parent().ok_or_else(|| {
+        DomainError::new(
+            ErrorCode::StorageError,
+            "config path has no parent directory",
+        )
+    })?;
+    if reject_symlink_or_reparse(parent)?.is_none() {
+        fs::create_dir_all(parent).map_err(|e| {
+            DomainError::new(
+                ErrorCode::StorageError,
+                format!("failed to create directory {}: {e}", parent.display()),
+            )
+        })?;
+        // Re-validate newly created parent components are not symlinks.
+        validate_safe_config_path(target, trusted_base_root)?;
+    }
+
+    let existing_perms = reject_symlink_or_reparse(target)?.map(|m| m.permissions());
+    if let Some(ref perms) = existing_perms
+        && perms.readonly()
+    {
+        return Err(DomainError::new(
+            ErrorCode::PermissionDenied,
+            format!(
+                "refusing to overwrite read-only config: {}",
+                target.display()
+            ),
+        ));
+    }
+
+    #[cfg(windows)]
+    {
+        let _ = original_bytes;
+        let backup_path = if existed {
+            let bak = backup_path_for(target);
+            reject_symlink_or_reparse(&bak)?;
+            Some(bak)
+        } else {
+            None
+        };
+        write_and_replace_atomically(
+            target,
+            existed,
+            backup_path.as_deref(),
+            updated_bytes,
+            existing_perms.as_ref(),
+        )?;
+        Ok(backup_path)
+    }
+
+    #[cfg(not(windows))]
+    {
+        let backup_path = if existed {
+            let bak = backup_path_for(target);
+            let bak_existed = reject_symlink_or_reparse(&bak)?.is_some();
+            write_and_replace_atomically(
+                &bak,
+                bak_existed,
+                None,
+                original_bytes,
+                existing_perms.as_ref(),
+            )?;
+            Some(bak)
+        } else {
+            None
+        };
+
+        write_and_replace_atomically(
+            target,
+            existed,
+            None,
+            updated_bytes,
+            existing_perms.as_ref(),
+        )?;
+        Ok(backup_path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn codex_toml_preserves_arrays_comments_subtables_security_settings_and_crlf() {
+        let dir = std::env::temp_dir().join(format!("dotools-mcp-toml-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.toml");
+        let initial = concat!(
+            "model = \"gpt-5\"\r\n",
+            "\r\n",
+            "[projects.\"/Users/me/repo#1\"]\r\n",
+            "trust_level = \"trusted\"\r\n",
+            "\r\n",
+            "[mcp_servers.\"dotools.prod\"]\r\n",
+            "command = \"/usr/local/bin/other\"\r\n",
+            "\r\n",
+            "[mcp_servers.dotools]\r\n",
+            "command = \"/old/dotools\"\r\n",
+            "enabled = false\r\n",
+            "disabled_tools = [\"run_plugin\"]\r\n",
+            "\r\n",
+            "[[skills.config]]\r\n",
+            "path = \"/demo/SKILL.md\"\r\n",
+            "enabled = false\r\n",
+            "\r\n",
+            "[mcp_servers.dotools.env]\r\n",
+            "DOTOOLS_MCP_READ_ONLY = \"1\"\r\n",
+        );
+        fs::write(&cfg, initial).unwrap();
+
+        let bin = Path::new("/Applications/DoTools.app/Contents/MacOS/dotools");
+        let out = install_client_config_at_path_with_root(
+            McpClientTarget::Codex,
+            &cfg,
+            Some(&dir),
+            bin,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(out.changed);
+        assert!(out.installed);
+        assert!(out.backup_path.is_some());
+
+        let updated = fs::read_to_string(&cfg).unwrap();
+        assert!(
+            updated.contains("\r\n"),
+            "CRLF line endings must be preserved"
+        );
+        assert!(
+            updated.contains("[[skills.config]]"),
+            "array-of-tables must survive"
+        );
+        assert!(updated.contains("path = \"/demo/SKILL.md\""));
+        assert!(updated.contains("[projects.\"/Users/me/repo#1\"]"));
+        assert!(updated.contains("[mcp_servers.\"dotools.prod\"]"));
+        // User-managed security settings must be preserved on update!
+        assert!(updated.contains("enabled = false"));
+        assert!(updated.contains("disabled_tools = [\"run_plugin\"]"));
+        assert!(updated.contains("DOTOOLS_MCP_READ_ONLY = \"1\""));
+        assert!(updated.contains("/Applications/DoTools.app/Contents/MacOS/dotools"));
+
+        // Uninstall must remove BOTH [mcp_servers.dotools] AND noncontiguous [mcp_servers.dotools.env],
+        // while keeping [[skills.config]], [projects."...#1"], and [mcp_servers."dotools.prod"] intact!
+        let removed = uninstall_client_config_at_path_with_root(
+            McpClientTarget::Codex,
+            &cfg,
+            Some(&dir),
+            bin,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(removed.changed);
+        assert!(!removed.installed);
+        let after = fs::read_to_string(&cfg).unwrap();
+        assert!(!after.contains("DOTOOLS_MCP_READ_ONLY"));
+        assert!(after.contains("[[skills.config]]"));
+        assert!(after.contains("[projects.\"/Users/me/repo#1\"]"));
+        assert!(after.contains("[mcp_servers.\"dotools.prod\"]"));
+        assert_eq!(
+            detect_client_at_path(McpClientTarget::Codex, &cfg, bin, None).state,
+            McpClientInstallState::InstalledNotConfigured
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_dotted_keys_and_orphan_env_subtable_handled_cleanly() {
+        let dir = std::env::temp_dir().join(format!("dotools-mcp-dotted-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.toml");
+
+        // Dotted key input must update in place without duplicate table errors
+        fs::write(&cfg, "mcp_servers.dotools.command = \"old\"\n").unwrap();
+        let bin = Path::new("/opt/dotools");
+        let custom_dir = dir.join("custom-profile");
+        let out = install_client_config_at_path_with_root(
+            McpClientTarget::Codex,
+            &cfg,
+            Some(&dir),
+            bin,
+            Some(&custom_dir),
+            false,
+        )
+        .unwrap();
+        assert!(out.installed);
+        let content = fs::read_to_string(&cfg).unwrap();
+        let parsed: DocumentMut = content.parse().expect("must remain valid TOML");
+        let dotools = parsed["mcp_servers"]["dotools"].as_table_like().unwrap();
+        assert_eq!(
+            dotools.get("command").and_then(Item::as_str),
+            Some("/opt/dotools")
+        );
+        let args_arr: Vec<&str> = dotools
+            .get("args")
+            .and_then(Item::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        let expected_profile = crate::normalize_path_absolute(&custom_dir)
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(args_arr[0], "--data-dir");
+        assert_eq!(args_arr[1], expected_profile);
+
+        // Orphan env subtable alone (without command) must NOT be reported as Configured
+        fs::write(&cfg, "[mcp_servers.dotools.env]\nFOO = \"bar\"\n").unwrap();
+        assert_eq!(
+            detect_client_at_path(McpClientTarget::Codex, &cfg, bin, None).state,
+            McpClientInstallState::InstalledNotConfigured
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn json_clients_preserve_user_fields_and_fail_closed_on_invalid_json() {
+        let dir = std::env::temp_dir().join(format!("dotools-mcp-json-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("mcp.json");
+
+        // `dotools: null` must NOT be reported as Configured and must fail closed on install
+        fs::write(&cfg, r#"{"mcpServers":{"dotools":null}}"#).unwrap();
+        let bin = Path::new("/usr/local/bin/dotools");
+        assert_eq!(
+            detect_client_at_path(McpClientTarget::Cursor, &cfg, bin, None).state,
+            McpClientInstallState::InstalledNotConfigured
+        );
+        assert_eq!(
+            install_client_config_at_path_with_root(
+                McpClientTarget::Cursor,
+                &cfg,
+                Some(&dir),
+                bin,
+                None,
+                false,
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ValidationFailed
+        );
+
+        // Whitespace-only non-empty JSON must fail closed
+        fs::write(&cfg, "   \n  ").unwrap();
+        assert_eq!(
+            install_client_config_at_path_with_root(
+                McpClientTarget::Cursor,
+                &cfg,
+                Some(&dir),
+                bin,
+                None,
+                false,
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ValidationFailed
+        );
+
+        // Valid config with existing user env & custom fields must preserve them on update
+        fs::write(
+            &cfg,
+            r#"{
+  "theme": "dark",
+  "mcpServers": {
+    "other": { "command": "npx", "args": ["foo"] },
+    "dotools": {
+      "command": "/old/dotools",
+      "args": ["mcp"],
+      "env": { "DOTOOLS_MCP_READ_ONLY": "1" },
+      "disabled": true
+    }
+  }
+}"#,
+        )
+        .unwrap();
+
+        let res = install_client_config_at_path_with_root(
+            McpClientTarget::ClaudeCode,
+            &cfg,
+            Some(&dir),
+            bin,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(res.changed);
+        let parsed: Value = serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(parsed["theme"], "dark");
+        assert_eq!(parsed["mcpServers"]["other"]["command"], "npx");
+        assert_eq!(parsed["mcpServers"]["dotools"]["type"], "stdio");
+        assert_eq!(
+            parsed["mcpServers"]["dotools"]["command"],
+            "/usr/local/bin/dotools"
+        );
+        assert_eq!(
+            parsed["mcpServers"]["dotools"]["env"]["DOTOOLS_MCP_READ_ONLY"],
+            "1"
+        );
+        assert_eq!(parsed["mcpServers"]["dotools"]["disabled"], true);
+
+        // Dry run on nonexistent file reports installed = false and leaves disk untouched
+        let fresh = dir.join("fresh.json");
+        let dry = install_client_config_at_path_with_root(
+            McpClientTarget::Cursor,
+            &fresh,
+            Some(&dir),
+            bin,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(dry.changed);
+        assert!(!dry.installed);
+        assert!(!fresh.exists());
+
+        // Orphan backup without active config must fail closed rather than treating config as empty
+        let orphan_cfg = dir.join("orphan.json");
+        fs::write(backup_path_for(&orphan_cfg), r#"{"mcpServers":{}}"#).unwrap();
+        let orphan_err = install_client_config_at_path_with_root(
+            McpClientTarget::Cursor,
+            &orphan_cfg,
+            Some(&dir),
+            bin,
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(orphan_err.code, ErrorCode::StorageError);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_symlink_parent_backup_rejection_and_permission_preservation() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = std::env::temp_dir().join(format!("dotools-mcp-sec-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let bin = Path::new("/usr/local/bin/dotools");
+
+        // 1. Preserve 0600 permissions across atomic replacement
+        let priv_cfg = dir.join("claude.json");
+        fs::write(&priv_cfg, "{}").unwrap();
+        fs::set_permissions(&priv_cfg, fs::Permissions::from_mode(0o600)).unwrap();
+        install_client_config_at_path_with_root(
+            McpClientTarget::ClaudeCode,
+            &priv_cfg,
+            Some(&dir),
+            bin,
+            None,
+            false,
+        )
+        .unwrap();
+        let mode = fs::metadata(&priv_cfg).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "private 0600 config mode must be preserved");
+        let bak_mode = fs::metadata(backup_path_for(&priv_cfg))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(bak_mode, 0o600, "backup must preserve 0600 mode");
+
+        // 2. Reject symlinked parent directory
+        let real_sub = dir.join("real");
+        fs::create_dir_all(&real_sub).unwrap();
+        let link_sub = dir.join("link_dir");
+        symlink(&real_sub, &link_sub).unwrap();
+        let err_parent = install_client_config_at_path_with_root(
+            McpClientTarget::Cursor,
+            &link_sub.join("mcp.json"),
+            Some(&dir),
+            bin,
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err_parent.code, ErrorCode::PermissionDenied);
+
+        // 3. Reject symlinked .dotools.bak destination
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, "keep-me").unwrap();
+        let guarded = dir.join("guarded.json");
+        fs::write(&guarded, "{}").unwrap();
+        symlink(&victim, backup_path_for(&guarded)).unwrap();
+        let err_bak = install_client_config_at_path_with_root(
+            McpClientTarget::Cursor,
+            &guarded,
+            Some(&dir),
+            bin,
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err_bak.code, ErrorCode::PermissionDenied);
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep-me");
+
+        // 4. `normalize_path_absolute` must NOT collapse `..` lexically across symlinks
+        let team_root = dir.join("team");
+        let team_proj = team_root.join("project");
+        fs::create_dir_all(&team_proj).unwrap();
+        let home_fake = dir.join("home_fake");
+        fs::create_dir_all(&home_fake).unwrap();
+        let link = home_fake.join("link");
+        symlink(&team_proj, &link).unwrap();
+        let resolved = crate::normalize_path_absolute(&link.join("..").join(".dotools"));
+        assert_eq!(
+            resolved,
+            fs::canonicalize(&team_root).unwrap().join(".dotools"),
+            "symlink/.. must resolve through symlink target, not lexical parent"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_home_override_and_http_transport_conflict_and_relative_profile_paths() {
+        let home = Path::new("/Users/tester");
+        let custom = Path::new("/opt/my-codex");
+        assert_eq!(
+            McpClientTarget::Codex.config_path_with_env(home, None, Some(custom)),
+            PathBuf::from("/opt/my-codex/config.toml")
+        );
+
+        // Existing HTTP `url` or non-stdio `type` in Codex config must fail closed
+        let err = upsert_codex_toml(
+            "[mcp_servers.dotools]\nurl = \"https://example.invalid/mcp\"\n",
+            Path::new("/opt/dotools"),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationFailed);
+
+        let err_type = upsert_codex_toml(
+            "[mcp_servers.dotools]\ntype = \"http\"\n",
+            Path::new("/opt/dotools"),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err_type.code, ErrorCode::ValidationFailed);
+
+        // Existing HTTP `url` or non-string `type` in JSON config must also fail closed
+        let err_json = upsert_json_config(
+            McpClientTarget::ClaudeCode,
+            r#"{"mcpServers":{"dotools":{"type":"http","url":"https://example.invalid/mcp"}}}"#,
+            true,
+            Path::new("/opt/dotools"),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err_json.code, ErrorCode::ValidationFailed);
+
+        let err_json_num_type = upsert_json_config(
+            McpClientTarget::Cursor,
+            r#"{"mcpServers":{"dotools":{"type":123}}}"#,
+            true,
+            Path::new("/opt/dotools"),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err_json_num_type.code, ErrorCode::ValidationFailed);
+
+        // Relative custom_data_dir must be resolved to a clean absolute path without `/./`
+        let args = build_mcp_args(McpClientTarget::Codex, Some(Path::new("./rel-profile")));
+        assert_eq!(args[0], "--data-dir");
+        assert!(
+            Path::new(&args[1]).is_absolute() && !args[1].contains("/./"),
+            "generated --data-dir must be normalized absolute: {}",
+            args[1]
+        );
+
+        // Lock key must stay identical before and after parent directory creation
+        let root = std::env::temp_dir().join(format!("dotools-lockkey-{}", Uuid::new_v4()));
+        let nested = root.join("sub").join("mcp.json");
+        let before = canonical_lock_key(&nested);
+        fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        let after = canonical_lock_key(&nested);
+        assert_eq!(before, after);
+        let _ = fs::remove_dir_all(&root);
+    }
+}
