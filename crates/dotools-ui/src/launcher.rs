@@ -85,6 +85,9 @@ pub struct LauncherWindow {
     _activation_sub: Subscription,
     native_blur: blur::NativeBlur,
     activation_epoch: u64,
+    show_seq: u64,
+    pending_native_shows: usize,
+    discard_stale_activation: bool,
     view_generation: u64,
     activating: HashSet<dotools_protocol::ItemId>,
     state: LauncherState,
@@ -105,6 +108,8 @@ pub struct LauncherWindow {
     last_applied_height: f32,
     #[cfg(test)]
     test_icon_loader: Option<icons::TestIconLoader>,
+    #[cfg(test)]
+    test_native_active: Option<bool>,
     tab_inputs: HashMap<LauncherView, String>,
     shortcut_busy: bool,
     shortcuts: management::ShortcutManager,
@@ -144,9 +149,7 @@ impl LauncherWindow {
         window.focus(&input_focus, cx);
 
         let activation_sub = cx.observe_window_activation(window, |view, window, cx| {
-            if !window.is_window_active() {
-                view.auto_hide(window, cx);
-            }
+            view.reconcile_activation(window.is_window_active(), window, cx);
         });
         let window_appearance = window.appearance();
         let appearance_sub = cx.observe_window_appearance(window, |view, window, cx| {
@@ -195,8 +198,7 @@ impl LauncherWindow {
                     return;
                 }
                 let _ = handle.update(cx, |view, window, cx| {
-                    crate::show_native_window(window, cx);
-                    view.on_window_shown(window, cx);
+                    crate::show_launcher_window(view, window, cx);
                     view.switch_view(LauncherView::Settings, cx);
                 });
             });
@@ -221,6 +223,9 @@ impl LauncherWindow {
             _activation_sub: activation_sub,
             native_blur: blur::NativeBlur::new(window, cx),
             activation_epoch: 0,
+            show_seq: 0,
+            pending_native_shows: 0,
+            discard_stale_activation: false,
             view_generation: 0,
             activating: HashSet::new(),
             state: LauncherState::default(),
@@ -241,6 +246,8 @@ impl LauncherWindow {
             last_applied_height: 480.0,
             #[cfg(test)]
             test_icon_loader: Some(Arc::new(|_, _| None)),
+            #[cfg(test)]
+            test_native_active: None,
             tab_inputs: HashMap::new(),
             shortcut_busy: false,
             shortcuts: Default::default(),
@@ -310,8 +317,96 @@ impl LauncherWindow {
         }
     }
 
+    pub(crate) fn begin_native_show(&mut self) -> u64 {
+        self.show_seq = self.show_seq.wrapping_add(1);
+        self.pending_native_shows = self.pending_native_shows.saturating_add(1);
+        self.discard_stale_activation = false;
+        self.show_seq
+    }
+
+    pub(crate) fn finish_native_show(
+        &mut self,
+        seq: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_native_shows = self.pending_native_shows.saturating_sub(1);
+        if self.show_seq != seq {
+            return;
+        }
+        if self.is_visible() {
+            if self.pending_native_shows == 0 {
+                self.discard_stale_activation = false;
+            }
+            crate::center_launcher(window, cx);
+        } else {
+            crate::hide_native_window(window, cx);
+            // GPUI's macOS backend queues `activate_callback(true)` from inside
+            // its deferred `makeKeyAndOrderFront` task (one hop behind this task).
+            // Keep suppressing stale activations until one more foreground turn
+            // drains that callback.
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |view, _| {
+                    if view.show_seq == seq && view.pending_native_shows == 0 {
+                        view.discard_stale_activation = false;
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn live_native_active(&self, window: &Window) -> Option<bool> {
+        #[cfg(test)]
+        if let Some(active) = self.test_native_active {
+            return Some(active);
+        }
+        crate::native_window_is_active(window)
+    }
+
+    /// Reconciles GPUI's asynchronously delivered window activation callbacks
+    /// against live OS state, in-flight show/hide transitions, and pending
+    /// native blur / Space-switch events.
+    pub(super) fn reconcile_activation(
+        &mut self,
+        gpui_active: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let live_active = self.live_native_active(window).unwrap_or(gpui_active);
+        if live_active {
+            if !self.is_visible() {
+                if self.discard_stale_activation || self.native_blur.is_pending() {
+                    crate::hide_native_window(window, cx);
+                } else {
+                    self.show_state_on_activation(window, cx, false);
+                }
+            }
+        } else if self.is_visible() {
+            // A previous hide's `orderOut` / `ShowWindow(SW_HIDE)` delivers its
+            // deactivation callback asynchronously; ignore it while a newer
+            // show is still completing its native activation.
+            if self.pending_native_shows > 0 {
+                return;
+            }
+            self.auto_hide(window, cx);
+        }
+    }
+
     pub fn on_window_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.native_blur.reset();
+        self.show_state_on_activation(window, cx, true);
+    }
+
+    fn show_state_on_activation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        clear_native_blur: bool,
+    ) {
+        if clear_native_blur {
+            self.native_blur.reset();
+        }
+        self.discard_stale_activation = false;
         let was_visible = self.is_visible();
         self.trim_task = None;
         self.window_appearance = window.appearance();
@@ -351,6 +446,9 @@ impl LauncherWindow {
     }
 
     pub fn on_window_hidden(&mut self, cx: &mut Context<Self>) {
+        if self.pending_native_shows > 0 {
+            self.discard_stale_activation = true;
+        }
         if let Some(input) = self.active_input() {
             input.update(cx, |input, cx| input.cancel_composition(cx));
         }

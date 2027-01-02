@@ -324,8 +324,7 @@ fn handle_launcher_event(
         hide_native_window(win, cx);
         return;
     }
-    show_native_window(win, cx);
-    view.on_window_shown(win, cx);
+    show_launcher_window(view, win, cx);
     if let ShellEvent::Open(Some(target)) = event {
         view.switch_view(target, cx);
     }
@@ -334,6 +333,10 @@ fn handle_launcher_event(
 /// Hides the native launcher window on both macOS and Windows.
 /// `gpui_platform_windows 0.3.0`'s `Platform::hide()` is a no-op, so on Windows
 /// we hide the underlying HWND directly via Win32 `ShowWindow(hwnd, SW_HIDE)`.
+/// On macOS, `NSApplication::hide` alone can leave an `LSUIElement` floating
+/// panel visible on screen (especially after focus loss or Space switches), so
+/// we explicitly call `NSWindow::orderOut(None)` and only hide the app when it
+/// is still active so focus returns cleanly to the previous foreground app.
 pub(crate) fn hide_native_window(window: &gpui::Window, cx: &mut gpui::App) {
     #[cfg(windows)]
     {
@@ -350,7 +353,35 @@ pub(crate) fn hide_native_window(window: &gpui::Window, cx: &mut gpui::App) {
         }
         let _ = cx;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        // GPUI 0.3 TestPlatform::hide is unimplemented. Window tests still
+        // exercise the launcher lifecycle and key handling up to this OS call.
+        #[cfg(test)]
+        if cx.is_test() {
+            let _ = window;
+            return;
+        }
+        use objc2::MainThreadMarker;
+        use objc2_app_kit::{NSApplication, NSView};
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+        if let Ok(handle) = HasWindowHandle::window_handle(window)
+            && let RawWindowHandle::AppKit(app) = handle.as_raw()
+        {
+            // SAFETY: GPUI lends this live content view on the AppKit main thread.
+            let view = unsafe { app.ns_view.cast::<NSView>().as_ref() };
+            if let Some(panel) = view.window() {
+                panel.orderOut(None);
+            }
+        }
+        if MainThreadMarker::new()
+            .is_some_and(|mtm| NSApplication::sharedApplication(mtm).isActive())
+        {
+            cx.hide();
+        }
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = window;
         // GPUI 0.3 TestPlatform::hide is unimplemented. Window tests still
@@ -384,8 +415,64 @@ fn center_launcher(window: &mut gpui::Window, cx: &mut gpui::App) {
     window.bounds_changed(cx);
 }
 
+/// Queries the live OS-level visibility and key/foreground state directly from
+/// the native window handle, bypassing GPUI's asynchronously queued activation flag.
+pub(crate) fn native_window_is_active(window: &gpui::Window) -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::NSView;
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+        let RawWindowHandle::AppKit(app) = HasWindowHandle::window_handle(window).ok()?.as_raw()
+        else {
+            return None;
+        };
+        // SAFETY: GPUI lends this live content view on the AppKit main thread.
+        let view = unsafe { app.ns_view.cast::<NSView>().as_ref() };
+        let panel = view.window()?;
+        Some(panel.isVisible() && panel.isKeyWindow())
+    }
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindowVisible};
+
+        let RawWindowHandle::Win32(win32) = HasWindowHandle::window_handle(window).ok()?.as_raw()
+        else {
+            return None;
+        };
+        let hwnd = win32.hwnd.get() as HWND;
+        // SAFETY: GPUI lends the live HWND on its UI thread for read-only state queries.
+        Some(unsafe { IsWindowVisible(hwnd) != 0 && GetForegroundWindow() == hwnd })
+    }
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    {
+        let _ = window;
+        None
+    }
+}
+
+/// Shows the launcher window and tracks its asynchronous platform activation so
+/// an immediate hide (Esc, blur, or Space switch) cannot be undone by the
+/// deferred native `makeKeyAndOrderFront` / centering task.
+pub(crate) fn show_launcher_window(
+    view: &mut LauncherWindow,
+    window: &mut gpui::Window,
+    cx: &mut gpui::Context<LauncherWindow>,
+) {
+    view.on_window_shown(window, cx);
+    let seq = view.begin_native_show();
+    show_native_window_inner(window, Some(seq), cx);
+}
+
 /// Restores and activates the native launcher window on both macOS and Windows.
+#[cfg(test)]
 pub(crate) fn show_native_window(window: &mut gpui::Window, cx: &mut gpui::App) {
+    show_native_window_inner(window, None, cx);
+}
+
+fn show_native_window_inner(window: &mut gpui::Window, show_seq: Option<u64>, cx: &mut gpui::App) {
     #[cfg(windows)]
     {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -402,13 +489,27 @@ pub(crate) fn show_native_window(window: &mut gpui::Window, cx: &mut gpui::App) 
     }
     cx.activate(true);
     window.activate_window();
-    // GPUI for Windows enqueues restoration of its initial placement for
-    // a hidden window. Center after that task on the same foreground queue.
-    let handle = window.window_handle();
-    cx.spawn(async move |cx| {
-        let _ = cx.update_window(handle, |_, window, cx| center_launcher(window, cx));
-    })
-    .detach();
+    // Both GPUI's macOS `activate_window()` (which defers `makeKeyAndOrderFront`)
+    // and Windows's initial placement run on the foreground executor. Reconcile
+    // on the same queue: center only if still visible, or re-hide if an immediate
+    // blur/Esc/Space-switch hid the launcher before activation completed.
+    if let (Some(seq), Some(launcher)) = (
+        show_seq,
+        window.window_handle().downcast::<LauncherWindow>(),
+    ) {
+        cx.spawn(async move |cx| {
+            let _ = launcher.update(cx, |view, window, cx| {
+                view.finish_native_show(seq, window, cx);
+            });
+        })
+        .detach();
+    } else {
+        let handle = window.window_handle();
+        cx.spawn(async move |cx| {
+            let _ = cx.update_window(handle, |_, window, cx| center_launcher(window, cx));
+        })
+        .detach();
+    }
 }
 
 #[cfg(test)]

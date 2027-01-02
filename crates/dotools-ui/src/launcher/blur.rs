@@ -19,11 +19,18 @@ impl NativeBlur {
         #[cfg(target_os = "macos")]
         let observers = macos::install(window, pending.clone());
 
+        let task_sender = pending.clone();
         let task = cx.spawn_in(window, async move |view, cx| {
             while events.changed().await.is_ok() {
-                // Release the watch lock before hiding, which can itself
-                // synchronously deliver another native notification.
-                let hide = *events.borrow_and_update();
+                // Mark this version seen before atomically consuming the latched
+                // flag so a concurrent notification still wakes the next loop turn
+                // and `is_pending()` clears once this blur has been handled.
+                let _ = events.borrow_and_update();
+                let mut hide = false;
+                task_sender.send_if_modified(|latched| {
+                    hide = std::mem::replace(latched, false);
+                    false
+                });
                 if hide
                     && view
                         .update_in(cx, |view, window, cx| view.auto_hide(window, cx))
@@ -44,6 +51,16 @@ impl NativeBlur {
     /// A queued blur for the previous activation must not close a fresh launch.
     pub(super) fn reset(&self) {
         self.pending.send_replace(false);
+    }
+
+    /// Reports whether an asynchronous native blur or Space-switch hide is already queued.
+    pub(super) fn is_pending(&self) -> bool {
+        *self.pending.borrow()
+    }
+
+    #[cfg(test)]
+    pub(super) fn trigger_for_test(&self) {
+        self.pending.send_replace(true);
     }
 }
 
