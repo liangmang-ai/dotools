@@ -26,6 +26,8 @@ mod click_tests;
 mod editor_tests;
 #[cfg(all(test, debug_assertions))]
 mod management_tests;
+#[cfg(all(test, debug_assertions))]
+mod mcp_tests;
 
 const MAX_VISIBLE_SEARCH_ITEMS: usize = 9;
 const CLIPBOARD_PAGE_SIZE: usize = 30;
@@ -2201,6 +2203,7 @@ impl LauncherWindow {
                     .child(
                         div()
                             .id("mcp-refresh")
+                            .debug_selector(|| "mcp-refresh".into())
                             .px(px(7.0))
                             .py(px(2.0))
                             .rounded(px(4.0))
@@ -2267,6 +2270,7 @@ impl LauncherWindow {
                     pill_row = pill_row.child(
                         div()
                             .id(("mcp-grant", idx * 10 + p_idx))
+                            .debug_selector(|| format!("mcp-grant-{}-{field:?}", grant.client_id))
                             .px(px(7.0))
                             .py(px(2.0))
                             .rounded(px(4.0))
