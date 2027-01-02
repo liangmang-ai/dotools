@@ -220,7 +220,7 @@ fn screen_reader_sees_the_selected_result_and_settings_tab(cx: &mut TestAppConte
     assert!(nodes.iter().any(|n| n["role"] == "ListBoxOption"
         && n["selected"] == true
         && n["label"].as_str().unwrap().contains('3')));
-    // Opening the DT navigation menu exposes the TabList and active Search tab to screen readers.
+    // Opening the grid menu exposes the TabList and active Search tab to screen readers.
     let menu = cx.debug_bounds("nav-menu-toggle").unwrap().center();
     cx.simulate_click(menu, Default::default());
     let menu_nodes = accessibility_nodes(cx);
@@ -359,7 +359,7 @@ fn language_changes_live_across_views_and_survives_reload(cx: &mut TestAppContex
         );
     }
     let nodes = accessibility_nodes(cx);
-    for label in ["Launcher hotkey", "English", "Navigation and settings"] {
+    for label in ["Launcher hotkey", "English", "Sections"] {
         assert!(nodes.iter().any(|n| n["label"] == label), "{label}");
     }
     for tab in [
@@ -379,6 +379,13 @@ fn language_changes_live_across_views_and_survives_reload(cx: &mut TestAppContex
                     "untranslated accessibility label on {tab}: {label}"
                 );
             }
+        }
+        if tab == "tab-search" {
+            assert!(
+                nodes
+                    .iter()
+                    .any(|n| n["label"] == "Navigation and settings")
+            );
         }
         if tab == "tab-shortcut" {
             launcher.read_with(cx, |view, _| {

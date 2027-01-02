@@ -4,7 +4,7 @@
 
 /// Clipboard retention, quotas, previews and explicit deletion.
 pub mod clipboard;
-/// Launch history and pinned items with independent lifetimes.
+/// Recent successful launches.
 pub mod history;
 /// Schema upgrades and connection settings for the local database.
 pub mod migrations;
@@ -33,7 +33,7 @@ use chrono::{DateTime, Utc};
 use dotools_protocol::{
     ClientPrivacyGrants, ClipboardEntry, ClipboardPolicy, ClipboardStats, DomainError,
     DomainResult, DraftRecord, ErrorCode, HistoryEntry, ItemId, ItemKind, ItemTarget,
-    OperationRecord, PinnedItem, PluginRecord, PluginRevisionRecord, PluginRuntime, PluginStatus,
+    OperationRecord, PluginRecord, PluginRevisionRecord, PluginRuntime, PluginStatus,
     ReminderDefinition, ReminderOccurrence, ScheduleSpec,
 };
 use rusqlite::Connection;
@@ -573,7 +573,7 @@ impl Storage {
         clipboard::clipboard_stats(&conn, policy)
     }
 
-    // --- History & Pinned ---
+    // --- Launch history ---
 
     /// Records a successful activation and updates its usage count and recency.
     pub fn record_history_launch(
@@ -594,13 +594,7 @@ impl Storage {
         history::recent_for_display(&conn, limit, Some(&self.skipped_records))
     }
 
-    /// Removes one history entry and reports whether it existed. Pins are independent.
-    pub fn remove_history_entry(&self, item_id: &str) -> DomainResult<bool> {
-        let conn = self.lock_conn()?;
-        history::remove_history_entry(&conn, item_id)
-    }
-
-    /// Deletes launch history and returns the number removed, preserving pins.
+    /// Deletes launch history and returns the number removed.
     pub fn clear_history(&self) -> DomainResult<usize> {
         let conn = self.lock_conn()?;
         history::clear_history(&conn)
@@ -610,31 +604,6 @@ impl Storage {
     pub fn mark_history_stale(&self, item_id: &str, stale: bool) -> DomainResult<()> {
         let conn = self.lock_conn()?;
         history::mark_history_stale(&conn, item_id, stale)
-    }
-
-    /// Saves a pin and returns its persisted order and pin time.
-    pub fn pin_item(
-        &self,
-        item_id: &ItemId,
-        kind: ItemKind,
-        title: &str,
-        subtitle: Option<&str>,
-        target: &ItemTarget,
-    ) -> DomainResult<PinnedItem> {
-        let mut conn = self.lock_conn()?;
-        history::pin_item(&mut conn, item_id, kind, title, subtitle, target)
-    }
-
-    /// Removes a pin without touching the item's launch history.
-    pub fn unpin_item(&self, item_id: &str) -> DomainResult<()> {
-        let conn = self.lock_conn()?;
-        history::unpin_item(&conn, item_id)
-    }
-
-    /// Lists pinned targets in their stored display order.
-    pub fn list_pinned_items(&self) -> DomainResult<Vec<PinnedItem>> {
-        let conn = self.lock_conn()?;
-        history::pins_for_display(&conn, Some(&self.skipped_records))
     }
 
     // --- Privacy Grants & Audit ---
@@ -1437,7 +1406,7 @@ mod tests {
         assert_eq!(store.list_reminders(false).unwrap().len(), 1);
         assert_eq!(store.list_due_occurrences(now).unwrap().len(), 1);
 
-        // History & pinned stay independent
+        // Launch history cleanup does not affect reminders.
         let id = ItemId::new("app:wechat");
         let target = ItemTarget::Application {
             app_id: "com.tencent.xinWeChat".into(),
@@ -1446,12 +1415,9 @@ mod tests {
         store
             .record_history_launch(&id, ItemKind::Application, "WeChat", None, &target)
             .unwrap();
-        store
-            .pin_item(&id, ItemKind::Application, "WeChat", None, &target)
-            .unwrap();
-        store.clear_history().unwrap();
+        assert_eq!(store.list_recent_history(10).unwrap()[0].item_id, id);
+        assert_eq!(store.clear_history().unwrap(), 1);
         assert!(store.list_recent_history(10).unwrap().is_empty());
-        assert_eq!(store.list_pinned_items().unwrap().len(), 1);
 
         // cancelling reminder must exclude old due occurrences
         let count = |action: &str, client: &str| -> i64 {
@@ -1471,16 +1437,6 @@ mod tests {
         store.cancel_reminder_cas("rem-1", 1).unwrap();
         assert_eq!(count("delete_reminder", "host_ui"), 1);
         assert!(store.list_due_occurrences(now).unwrap().is_empty());
-
-        // re-pinning returns persisted sort_order & pinned_at
-        let p1 = store
-            .pin_item(&id, ItemKind::Application, "WeChat", None, &target)
-            .unwrap();
-        let p2 = store
-            .pin_item(&id, ItemKind::Application, "WeChat 2", None, &target)
-            .unwrap();
-        assert_eq!(p1.sort_order, p2.sort_order);
-        assert_eq!(p1.pinned_at, p2.pinned_at);
     }
 
     #[test]

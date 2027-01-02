@@ -378,9 +378,13 @@ impl SearchInputView {
             underline: None,
             strikethrough: None,
         };
-        let line = window
-            .text_system()
-            .shape_line(text.to_owned().into(), px(16.), &[run], None);
+        let search = self.accessible_role == gpui::Role::SearchInput;
+        let line = window.text_system().shape_line(
+            text.to_owned().into(),
+            px(if search { 22. } else { 16. }),
+            &[run],
+            None,
+        );
         let caret = line.x_for_index(self.buffer.caret());
         let width = (bounds.size.width - px(2.)).max(px(0.));
         self.scroll_x = self
@@ -400,7 +404,11 @@ impl SearchInputView {
         let selection = self.buffer.selected_range_utf8();
         if !selection.is_empty() {
             window.paint_quad(fill(
-                rect(selection.clone(), bounds.top() + px(5.), px(24.)),
+                rect(
+                    selection.clone(),
+                    bounds.top() + px(5.),
+                    bounds.size.height - px(10.),
+                ),
                 rgb(theme.selection),
             ));
         }
@@ -410,8 +418,14 @@ impl SearchInputView {
                 rgb(theme.caret),
             ));
         }
+        // Keep the placeholder clear of the caret without moving committed text or IME bounds.
+        let text_origin = if empty && self.focus_handle.is_focused(window) {
+            point(origin.x + px(5.), origin.y)
+        } else {
+            origin
+        };
         if let Err(e) = line.paint(
-            origin,
+            text_origin,
             bounds.size.height,
             TextAlign::Left,
             None,
@@ -424,7 +438,7 @@ impl SearchInputView {
             window.paint_quad(fill(
                 Bounds::new(
                     point(origin.x + caret, bounds.top() + px(6.)),
-                    size(px(2.), px(22.)),
+                    size(px(2.), bounds.size.height - px(12.)),
                 ),
                 rgb(theme.caret),
             ));
@@ -449,7 +463,11 @@ impl Render for SearchInputView {
             .flex_1()
             .min_w_0()
             .overflow_hidden()
-            .h(px(34.))
+            .h(px(if self.accessible_role == gpui::Role::SearchInput {
+                42.
+            } else {
+                34.
+            }))
             .px(px(8.))
             .cursor(CursorStyle::IBeam)
             .on_key_down(cx.listener(Self::on_key_down))

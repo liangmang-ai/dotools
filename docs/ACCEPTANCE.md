@@ -9,7 +9,7 @@
 | S03 | `centers_in_the_target_work_area_including_negative_monitor_origins` `centers_appkit_points_without_double_scaling_and_fits_small_displays` <a id="s03"></a> | 双屏负坐标、跨屏移动与 100–200% 混合缩放 |
 | S04 | `s04_scan_to_search_uses_display_name_and_original_stem` `s04_dispatched_application_only_enters_recents_after_success` <a id="s04"></a> | 在安装微信的桌面确认 wx 实际启动或聚焦 |
 | S05 | `s05_custom_directories_support_pinyin_and_distinguish_same_name_hits` <a id="s05"></a> | 系统索引提供方及桌面异步结果融合 |
-| S06 | `s06_history_requires_success_and_never_clears_pins_or_leaks_private_items` `s06_storage_snapshot_stale_and_frequency_decay` <a id="s06"></a> | 完整窗口历史操作流程 |
+| S06 | `s06_history_requires_success_and_excludes_private_items` `s06_storage_snapshot_stale_and_frequency_decay` `recent_results_preserve_launch_order_after_restart` `expanding_examples_fits_the_empty_home_and_collapses_back` `recents_only_rejects_pointer_and_keyboard_actions_without_changing_selection` `recents_only_sizes_the_input_grid_and_results_to_the_launcher` <a id="s06"></a> | 双平台检查最近使用顺序和不同显示缩放下的布局 |
 | S07 | `enter_during_index_refresh_keeps_the_selected_target` `pending_enter_does_not_survive_edits_escape_or_hiding` `selection_lock_prevents_async_batch_jump_and_long_hide_trims_cache` `fast_enter_activates_once_after_the_same_pending_query` <a id="s07"></a> | — |
 | C01 | `enabling_and_resuming_skip_current_contents_but_capture_the_next_copy` `clipboard_pinned_items_respect_quota_without_auto_deletion` <a id="c01"></a> | 图片、模糊检索和跨应用纯文本粘贴 |
 | C02 | `unchanged_generations_are_not_read_and_unstable_snapshots_are_discarded` `either_name_or_bundle_id_blocks_capture_even_after_switching_apps` <a id="c02"></a> | 系统剪贴板原生排除标记 |

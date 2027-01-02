@@ -51,7 +51,6 @@ mod home_card;
 mod home_grid;
 mod icons;
 mod inline_fields;
-mod item_actions;
 mod item_icons;
 mod keyboard;
 mod layout;
@@ -99,19 +98,15 @@ pub struct LauncherWindow {
     activating: HashSet<dotools_protocol::ItemId>,
     state: LauncherState,
     home_recent: Vec<SearchItem>,
-    home_pinned: Vec<SearchItem>,
     home_scroll: gpui::ScrollHandle,
     home_target_scroll: gpui::ScrollHandle,
     hovered_home: Option<usize>,
     nav_menu_open: bool,
-    item_action: item_actions::ItemAction,
-    item_menu: Option<gpui::Point<gpui::Pixels>>,
     search_success: Option<(String, gpui::Task<()>)>,
     icon_cache: icons::IconMemoryCache,
     #[cfg(target_os = "macos")]
     icon_cache_fd: Option<Arc<std::os::fd::OwnedFd>>,
     pending_icon_paths: HashMap<String, u64>,
-    pin_busy_ids: HashSet<dotools_protocol::ItemId>,
     theme_pref_writing: bool,
     last_applied_height: f32,
     #[cfg(test)]
@@ -244,21 +239,17 @@ impl LauncherWindow {
             activating: HashSet::new(),
             state: LauncherState::default(),
             home_recent: Vec::new(),
-            home_pinned: Vec::new(),
             home_scroll: gpui::ScrollHandle::new(),
             home_target_scroll: gpui::ScrollHandle::new(),
             hovered_home: None,
             nav_menu_open: false,
-            item_action: Default::default(),
-            item_menu: None,
             search_success: None,
             icon_cache: icons::IconMemoryCache::default(),
             #[cfg(target_os = "macos")]
             icon_cache_fd,
             pending_icon_paths: HashMap::new(),
-            pin_busy_ids: HashSet::new(),
             theme_pref_writing: false,
-            last_applied_height: crate::position::MAX_HEIGHT,
+            last_applied_height: crate::PANEL_HEIGHT,
             #[cfg(test)]
             test_icon_loader: Some(Arc::new(|_, _| None)),
             #[cfg(test)]
@@ -487,7 +478,6 @@ impl LauncherWindow {
         self.clipboard_page.pin = None;
         self.pending_removal = None;
         self.nav_menu_open = false;
-        self.item_menu = None;
         self.hovered_home = None;
         self.search_success = None;
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
@@ -509,7 +499,6 @@ impl LauncherWindow {
     pub fn tick_lifecycle(&mut self, cx: &mut Context<Self>) {
         if self.state.tick_lifecycle(Instant::now()) {
             self.home_recent.clear();
-            self.home_pinned.clear();
             Self::evict_gpui_icon_assets(self.icon_cache.clear(), cx);
             self.pending_icon_paths.clear();
             self.view_generation = self.view_generation.wrapping_add(1);
@@ -537,7 +526,6 @@ impl LauncherWindow {
         if self.state.view == LauncherView::Search {
             self.state.status_message = None;
             self.search_success = None;
-            self.item_menu = None;
         }
         self.tab_inputs.insert(self.state.view, query.to_owned());
         if matches!(
@@ -556,7 +544,6 @@ impl LauncherWindow {
         self.clipboard_page.pin = None;
         self.pending_removal = None;
         self.nav_menu_open = false;
-        self.item_menu = None;
         self.hovered_home = None;
         self.search_success = None;
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
@@ -576,7 +563,6 @@ impl LauncherWindow {
             self.state.view = view;
             self.restore_tab_input(cx);
         }
-        self.state.actions_panel_open = false;
         match view {
             LauncherView::QuickShortcutForm => self.restore_shortcut_failure(cx),
             _ => {
@@ -656,12 +642,6 @@ impl LauncherWindow {
             return;
         }
 
-        if self.item_menu.take().is_some() {
-            cx.notify();
-            if matches!(key, "escape" | "enter") {
-                return;
-            }
-        }
         if key == "tab" && mods.control {
             self.move_tab(mods.shift, cx);
             return;
@@ -669,11 +649,6 @@ impl LauncherWindow {
         if key == "escape" {
             if self.state.view == LauncherView::Reminders && self.reminder_page.editor.is_some() {
                 self.cancel_reminder_editor(cx);
-                return;
-            }
-            if self.state.actions_panel_open {
-                self.state.actions_panel_open = false;
-                cx.notify();
                 return;
             }
             if self.nav_menu_open {
@@ -729,8 +704,7 @@ impl LauncherWindow {
             return;
         }
 
-        // The old rows are visual placeholders. In particular, Tab must not
-        // lock one of them or intercept Enter for the new query.
+        // Do not navigate stale rows while the next query is in flight.
         if self.showing_previous_query(cx) {
             if key == "enter" {
                 self.enter_search(cx);
@@ -750,33 +724,28 @@ impl LauncherWindow {
                 cx.notify();
                 return;
             }
-            let recent_count = self.visible_recent_count();
             if key == "right" {
                 cx.stop_propagation();
-                self.state
-                    .move_grid_selection(1, 0, recent_count, crate::state::HOME_GRID_COLS);
+                self.state.move_selection(1);
                 self.reveal_selected_item(cx);
                 cx.notify();
                 return;
             }
             if key == "left" {
                 cx.stop_propagation();
-                self.state
-                    .move_grid_selection(-1, 0, recent_count, crate::state::HOME_GRID_COLS);
+                self.state.move_selection(-1);
                 self.reveal_selected_item(cx);
                 cx.notify();
                 return;
             }
             if key == "down" || (mods.control && key == "n") {
-                self.state
-                    .move_grid_selection(0, 1, recent_count, crate::state::HOME_GRID_COLS);
+                self.state.move_grid_row(1);
                 self.reveal_selected_item(cx);
                 cx.notify();
                 return;
             }
             if key == "up" || (mods.control && key == "p") {
-                self.state
-                    .move_grid_selection(0, -1, recent_count, crate::state::HOME_GRID_COLS);
+                self.state.move_grid_row(-1);
                 self.reveal_selected_item(cx);
                 cx.notify();
                 return;
@@ -794,23 +763,6 @@ impl LauncherWindow {
                 cx.notify();
                 return;
             }
-        }
-        if key == "tab" || ((mods.platform || mods.control) && key == "k") {
-            if self
-                .state
-                .selected_item()
-                .is_some_and(|item| !item.pinned && !AppService::can_pin_item(item.kind))
-            {
-                self.state.actions_panel_open = false;
-                self.state.status_message = Some(crate::messages::instant_copy().into());
-            } else {
-                self.item_action = Default::default();
-                self.state.locked_item_id = self.state.selected_item().map(|item| item.id.clone());
-                self.state.toggle_actions_panel();
-            }
-            self.reveal_selected_item(cx);
-            cx.notify();
-            return;
         }
         let quick_launch_mods = if cfg!(target_os = "macos") {
             gpui::Modifiers {
@@ -839,7 +791,7 @@ impl LauncherWindow {
             let needs_preview = self.unseen_launch_target(idx - 1, cx);
             if let Some(item) = self.state.quick_select(idx).cloned() {
                 // The digit explicitly identifies the target even if an open
-                // drawer or action panel has reduced the available viewport.
+                // drawer has reduced the available viewport.
                 self.reveal_selected_item(cx);
                 if needs_preview {
                     self.queries.cancel_activation();
@@ -885,12 +837,10 @@ impl Render for LauncherWindow {
         if (desired - self.last_applied_height).abs() >= 1.0 {
             self.last_applied_height = desired;
             #[cfg(target_os = "macos")]
-            window.defer(cx, move |window, cx| {
-                crate::position::resize_window(window, desired, cx)
-            });
+            crate::position::resize_window(window, desired, cx);
             #[cfg(not(target_os = "macos"))]
             {
-                let mut size = gpui::size(px(720.0), px(desired));
+                let mut size = gpui::size(px(crate::LAUNCHER_WIDTH), px(desired));
                 if let Some(display) = window.display(cx) {
                     let work = display.visible_bounds().size;
                     size.height = size.height.min(work.height);
@@ -908,10 +858,6 @@ impl Render for LauncherWindow {
             .when(self.active_input().is_none(), |root| {
                 root.track_focus(&self.page_focus)
             })
-            .when(
-                self.state.actions_panel_open || self.item_menu.is_some(),
-                |root| root.capture_key_down(cx.listener(Self::on_item_action_key)),
-            )
             .when(self.state.view == LauncherView::Settings, |root| {
                 root.capture_key_down(cx.listener(Self::capture_setting_key))
             })
@@ -922,8 +868,10 @@ impl Render for LauncherWindow {
             .bg(rgb(self.theme.canvas))
             .border_1()
             .border_color(rgb(self.theme.border))
-            .rounded(px(12.0))
-            .child(self.render_top_bar(cx))
+            .rounded(px(16.0))
+            .when(self.shows_search_input(), |root| {
+                root.child(self.render_top_bar(cx))
+            })
             .when(show_nav_drawer, |root| {
                 root.child(self.render_nav_drawer(cx))
             })
@@ -1025,6 +973,7 @@ impl Render for LauncherWindow {
                         .border_t_1()
                         .border_color(rgb(self.theme.border))
                         .bg(rgb(self.theme.footer))
+                        .rounded_b(px(15.))
                         // Long messages need the entire row. Keep untrusted item
                         // names from displacing all of the controls above it.
                         .when_some(self.state.status_message.as_deref(), |bar, message| {

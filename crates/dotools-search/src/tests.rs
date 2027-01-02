@@ -265,7 +265,6 @@ fn only_manual_keyword_triggers_can_outrank_exact_application_names() {
     ] {
         index.index_plugin_with_origin(&shortcut, origin);
         let item = index.search("团队笔记", 1).pop().unwrap();
-        index.set_pinned(&item, Some(0));
         index.record_execution(&item, ExecutionOutcome::Succeeded, false);
         for q in ["notes", "笔记本", "备忘录"] {
             let expected = if origin == PluginOrigin::UserManual && q == "notes" {
@@ -343,7 +342,7 @@ fn longest_prefix_supplies_only_its_argument_even_when_empty() {
 }
 
 #[test]
-fn shortcuts_aliases_prefixes_win_over_pins_and_frecency() {
+fn shortcuts_aliases_prefixes_win_over_frecency() {
     let mut index = SearchIndex::default();
     let mut m = parse_strict_plugin_str(r#"{
         "schema_version":1,"api_version":1,"version":"1","id":"dotools-repo","name":"项目",
@@ -353,7 +352,6 @@ fn shortcuts_aliases_prefixes_win_over_pins_and_frecency() {
     let id = index.index_plugin(&m);
     let item = file_item(Path::new("/repository"), false);
     index.upsert(item.clone(), &[]);
-    index.set_pinned(&item, Some(1));
     for _ in 0..100 {
         index.record_execution(&item, ExecutionOutcome::Succeeded, false);
     }
@@ -402,7 +400,7 @@ fn s05_custom_directories_support_pinyin_and_distinguish_same_name_hits() {
 }
 
 #[test]
-fn s06_history_requires_success_and_never_clears_pins_or_leaks_private_items() {
+fn s06_history_requires_success_and_excludes_private_items() {
     let mut index = SearchIndex::default();
     let a = file_item(Path::new("/a/target"), false);
     let b = file_item(Path::new("/b/target"), false);
@@ -420,14 +418,8 @@ fn s06_history_requires_success_and_never_clears_pins_or_leaks_private_items() {
     assert!(index.search("", 5).is_empty());
     assert!(index.record_execution(&b, ExecutionOutcome::Succeeded, false));
     assert_eq!(index.search("target", 2)[0].id, b.id);
-    index.set_pinned(&a, Some(1));
-    assert!(index.search("  ", 2)[0].pinned);
-    index.remove_history(&b.id);
-    assert_eq!(index.search("", 2).len(), 1);
-    index.record_execution(&b, ExecutionOutcome::Succeeded, false);
+    assert_eq!(index.search("  ", 2)[0].id, b.id);
     index.clear_history();
-    assert_eq!(index.search("", 2)[0].id, a.id);
-    index.set_pinned(&a, None);
     assert!(index.search("", 2).is_empty());
     assert_eq!(index.search("target", 2)[0].id, a.id);
 }
@@ -451,20 +443,12 @@ fn s06_storage_snapshot_stale_and_frequency_decay() {
     let recent = history("/z/doc", 0, 3, false);
     let old = history("/a/doc", 365, 200, false);
     let stale = history("/b/gone", 1, 2, true);
-    let pin = PinnedItem {
-        item_id: old.item_id.clone(),
-        kind: old.kind,
-        title: old.title.clone(),
-        subtitle: None,
-        target: old.target.clone(),
-        sort_order: 0,
-        pinned_at: Utc::now(),
-    };
-    index.set_recent(&[old.clone(), recent.clone(), stale], &[]);
+    index.set_recent(&[old, recent.clone(), stale]);
     assert_eq!(index.search("doc", 2)[0].id, recent.item_id);
     assert!(index.search("gone", 1)[0].stale);
-    index.set_recent(&[recent], &[pin]);
-    assert_eq!(index.search("", 2)[0].id, old.item_id);
+    index.set_recent(std::slice::from_ref(&recent));
+    assert_eq!(index.search("", 2)[0].id, recent.item_id);
+    assert_eq!(index.search("doc", 2).len(), 1);
     assert!(index.search("gone", 1).is_empty());
 }
 
@@ -663,7 +647,7 @@ fn s04_dispatched_application_only_enters_recents_after_success() {
     assert_eq!(index.search("", 1)[0].id, id);
     index.mark_stale(&id, true);
     assert!(index.search("", 1)[0].stale);
-    index.remove_history(&id);
+    index.set_recent(&[]);
     assert!(index.search("", 1).is_empty());
 }
 

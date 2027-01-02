@@ -29,7 +29,6 @@ struct Entry {
     app_bindings: Vec<String>,
     prefixes: Vec<String>,
     registered: bool,
-    pin_order: Option<i64>,
     history: Option<(u64, DateTime<Utc>, bool)>,
 }
 
@@ -43,32 +42,27 @@ impl Entry {
             app_bindings: Vec::new(),
             prefixes: Vec::new(),
             registered: false,
-            pin_order: None,
             history: None,
         }
     }
 
     fn rank(&self, query: &mut Query, now: DateTime<Utc>) -> Option<Rank> {
         if query.text.is_empty() {
-            return match self.pin_order {
-                Some(order) => Some((2, order.saturating_neg())),
-                None => self
-                    .history
-                    .map(|(_, used, _)| (1, used.timestamp_micros())),
-            };
+            return self
+                .history
+                .map(|(_, used, _)| (1, used.timestamp_micros()));
         }
         let (group, relevance) = self.match_rank(query)?;
         let frecency = self.history.map_or(0, |(count, used, _)| {
             let hours = (now - used).num_hours().max(0) as f64;
             ((24.0 + 14.0 * (count as f64).ln_1p()) / (1.0 + hours / 168.0)) as i64
         });
-        let pinned = if self.pin_order.is_some() { 80 } else { 0 };
         let stale = if self.item.stale || self.history.is_some_and(|(_, _, stale)| stale) {
             200
         } else {
             0
         };
-        Some((group, relevance + frecency + pinned - stale))
+        Some((group, relevance + frecency - stale))
     }
 
     fn rank_without_history(&self, query: &mut Query) -> Option<Rank> {
@@ -127,14 +121,12 @@ impl Entry {
 
     fn render_without_history(&self, query: &str) -> SearchItem {
         let mut item = self.render(query);
-        item.pinned = false;
         item.stale = false;
         item
     }
 
     fn render(&self, query: &str) -> SearchItem {
         let mut item = self.item.clone();
-        item.pinned = self.pin_order.is_some();
         item.stale |= self.history.is_some_and(|(_, _, stale)| stale);
         if let ActionSpec::RunPlugin { input, .. } = &mut item.primary_action
             && let Some(rest) = self.prefix_input(query)
@@ -178,15 +170,11 @@ impl SearchIndex {
     fn insert_registered(&mut self, mut entry: Entry) {
         if let Some(old) = self.catalog.get(&entry.item.id) {
             entry.history = old.history;
-            entry.pin_order = old.pin_order;
-        }
-        if entry.item.pinned {
-            entry.pin_order.get_or_insert(0);
         }
         self.catalog.insert(entry.item.id.clone(), entry);
     }
 
-    /// Replace only the discovered applications. Preserve recent/pinned
+    /// Replace only the discovered applications. Preserve recent
     /// references to unavailable apps, but show them as stale.
     pub fn replace_apps(&mut self, snapshot: Self) {
         for entry in self.catalog.values_mut() {
@@ -371,7 +359,7 @@ impl SearchIndex {
     }
 
     /// An exact active binding may still be used. Bring it to the front if
-    /// frequency or a pin would otherwise put a fuzzy result ahead of it.
+    /// frequency would otherwise put a fuzzy result ahead of it.
     pub fn guard_disabled_keyword(&self, text: &str, rows: &mut [SearchItem]) -> bool {
         if self.disabled_keywords.is_empty()
             || !self.disabled_keywords.contains(&text.trim().to_lowercase())
@@ -396,7 +384,7 @@ impl SearchIndex {
         }
     }
 
-    /// Mark missing history or pinned targets after a host-side availability
+    /// Mark missing history targets after a host-side availability
     /// check. No filesystem or platform calls run on the query path.
     pub fn mark_stale(&mut self, id: &ItemId, stale: bool) {
         if let Some(entry) = self.catalog.get_mut(id) {
@@ -407,25 +395,11 @@ impl SearchIndex {
         }
     }
 
-    /// Replace both snapshots after storage mutations. A missing history row
-    /// removes its entire frecency weight, independently of pinned state.
-    pub fn set_recent(&mut self, history: &[HistoryEntry], pins: &[PinnedItem]) {
+    /// Replace the history snapshot, dropping expired entries and their usage weights.
+    pub fn set_recent(&mut self, history: &[HistoryEntry]) {
         self.catalog.retain(|_, e| e.registered);
         for entry in self.catalog.values_mut() {
             entry.history = None;
-            entry.pin_order = None;
-        }
-        for pin in pins.iter().filter(|p| !private(p.kind)) {
-            let entry = self.catalog.entry(pin.item_id.clone()).or_insert_with(|| {
-                Entry::new(make_item(
-                    pin.item_id.clone(),
-                    pin.kind,
-                    pin.title.clone(),
-                    pin.subtitle.clone(),
-                    pin.target.clone(),
-                ))
-            });
-            entry.pin_order = Some(pin.sort_order);
         }
         for h in history
             .iter()
@@ -465,24 +439,6 @@ impl SearchIndex {
         true
     }
 
-    pub fn set_pinned(&mut self, item: &SearchItem, order: Option<i64>) {
-        if private(item.kind) {
-            return;
-        }
-        self.catalog
-            .entry(item.id.clone())
-            .or_insert_with(|| Entry::new(item.clone()))
-            .pin_order = order;
-        self.prune();
-    }
-
-    pub fn remove_history(&mut self, id: &ItemId) {
-        if let Some(entry) = self.catalog.get_mut(id) {
-            entry.history = None;
-        }
-        self.prune();
-    }
-
     pub fn clear_history(&mut self) {
         for entry in self.catalog.values_mut() {
             entry.history = None;
@@ -492,7 +448,7 @@ impl SearchIndex {
 
     fn prune(&mut self) {
         self.catalog
-            .retain(|_, e| e.registered || e.pin_order.is_some() || e.history.is_some());
+            .retain(|_, e| e.registered || e.history.is_some());
     }
 
     pub fn search(&self, text: &str, limit: usize) -> Vec<SearchItem> {
@@ -500,7 +456,7 @@ impl SearchIndex {
     }
 
     /// Searches ONLY registered catalog entries and indexed files WITHOUT using history
-    /// frecency or pin weights that could disclose activity to unauthorized clients.
+    /// frecency weights that could disclose activity to unauthorized clients.
     pub fn search_without_history(&self, text: &str, limit: usize) -> Vec<SearchItem> {
         self.search_filtered(text, limit, false, |_| true)
     }
@@ -522,7 +478,7 @@ impl SearchIndex {
             .collect()
     }
 
-    /// Resolve an old pin or history ID by its actual plugin target. A stale
+    /// Resolve an old history ID by its actual plugin target. A stale
     /// stored title must never be paired with a fresh launch binding.
     pub fn bind_plugin_launch(&self, item: &mut SearchItem) {
         let ItemTarget::Plugin { plugin_id } = &item.target else {
@@ -742,7 +698,6 @@ fn make_item(
         shortcut_label: None,
         icon: None,
         badge: None,
-        pinned: false,
         stale,
         primary_action,
         secondary_actions: Vec::new(),

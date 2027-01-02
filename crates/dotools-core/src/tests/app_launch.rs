@@ -112,22 +112,25 @@ async fn launcher_never_runs_a_replacement_for_an_already_displayed_target() {
     service.refresh_index_from_storage().unwrap();
     let old = service.search_local("notebook", 1).unwrap().remove(0);
     assert!(old.launch_preview.as_ref().unwrap().contains("Alpha.app"));
-    service.set_item_pinned_ui(&old, true).unwrap();
-    let pinned = service.home_grid_snapshot_ui(10).unwrap().1.remove(0);
+    service
+        .storage
+        .record_history_launch(&old.id, old.kind, &old.title, None, &old.target)
+        .unwrap();
+    let recent = service.home_grid_snapshot_ui(10).unwrap().remove(0);
 
     // The client commits after the row was drawn but before the launch worker starts.
     service
         .plugins
         .update_plugin(actor(), "quick-notes", &manifest(&apps[1].app_id), 1, None)
         .unwrap();
-    for selected in [&old, &pinned] {
+    for selected in [&old, &recent] {
         let result = service.activate_ui_item(selected, "", false).await;
         assert!(
             matches!(result, Err(ref error) if error.code == ErrorCode::RevisionConflict),
             "{result:?}"
         );
         assert!(desktop.launched.lock().unwrap().is_empty());
-        assert!(service.list_recent_history_ui(1).unwrap().is_empty());
+        assert_eq!(service.list_recent_history_ui(1).unwrap()[0].use_count, 1);
     }
     service.refresh_index_from_storage().unwrap();
     let fresh = service.search_local("notebook", 1).unwrap().remove(0);
@@ -148,7 +151,7 @@ async fn launcher_never_runs_a_replacement_for_an_already_displayed_target() {
 }
 
 #[test]
-fn legacy_pin_id_shows_the_current_verified_launch_target() {
+fn legacy_history_id_shows_the_current_verified_launch_target() {
     let (service, _, _) = make_service(false);
     let app = DiscoveredApp {
         app_id: "app:alpha".into(),
@@ -169,10 +172,10 @@ fn legacy_pin_id_shows_the_current_verified_launch_target() {
         )
         .unwrap();
     service.refresh_index_from_storage().unwrap();
-    let legacy = dotools_protocol::ItemId::new("legacy-pin");
+    let legacy = dotools_protocol::ItemId::new("legacy-history");
     service
         .storage
-        .pin_item(
+        .record_history_launch(
             &legacy,
             dotools_protocol::ItemKind::Shortcut,
             "Old label",
@@ -187,12 +190,12 @@ fn legacy_pin_id_shows_the_current_verified_launch_target() {
         if reloaded {
             service.refresh_index_from_storage().unwrap();
         }
-        let pinned = service.home_grid_snapshot_ui(10).unwrap().1.remove(0);
-        assert_eq!(pinned.id, legacy);
-        assert_eq!(pinned.title, "My notebook");
-        assert!(pinned.launch_manifest_digest.is_some());
+        let recent = service.home_grid_snapshot_ui(10).unwrap().remove(0);
+        assert_eq!(recent.id, legacy);
+        assert_eq!(recent.title, "My notebook");
+        assert!(recent.launch_manifest_digest.is_some());
         assert!(
-            pinned
+            recent
                 .launch_preview
                 .as_deref()
                 .is_some_and(|s| s.contains("Alpha.app"))
@@ -240,9 +243,18 @@ fn launch_policy_shows_ai_workflow_targets_only_in_local_results() {
     assert!(preview.starts_with("AI · Editor (/private/Editor.app)"));
     assert!(preview.contains("private-project.pdf") && preview.contains("notes://search/meeting"));
     assert!(!preview.contains("friendly description"));
-    service.set_item_pinned_ui(&item, true).unwrap();
+    service
+        .storage
+        .record_history_launch(
+            &item.id,
+            item.kind,
+            &item.title,
+            item.subtitle.as_deref(),
+            &item.target,
+        )
+        .unwrap();
     assert!(
-        !serde_json::to_string(&service.storage.list_pinned_items().unwrap())
+        !serde_json::to_string(&service.storage.list_recent_history(10).unwrap())
             .unwrap()
             .contains("private-project.pdf")
     );

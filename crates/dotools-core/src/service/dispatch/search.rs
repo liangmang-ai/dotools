@@ -81,15 +81,4 @@ impl Request<'_> {
             .list_recent_history(limit.unwrap_or(20))?;
         Ok(IpcPayload::History { entries })
     }
-
-    pub(super) fn list_pinned_items(&self) -> DomainResult<IpcPayload> {
-        if !self.grants.allow_history_read {
-            return Err(DomainError::new(
-                ErrorCode::PermissionDenied,
-                "client is not authorized to read pinned items",
-            ));
-        }
-        let items = self.service.storage.list_pinned_items()?;
-        Ok(IpcPayload::Pinned { items })
-    }
 }

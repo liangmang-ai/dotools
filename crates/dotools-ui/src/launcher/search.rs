@@ -18,7 +18,6 @@ pub(super) fn disabled_notice() -> SearchItem {
         icon: None,
         badge: None,
         source_hint: None,
-        pinned: false,
         stale: false,
         primary_action: ActionSpec::PromptHandover {
             message: crate::messages::manage().into(),
@@ -206,51 +205,9 @@ impl LauncherWindow {
         .detach();
     }
 
-    #[cfg(test)]
-    pub(super) fn toggle_pin_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(item) = self.state.selected_item().cloned() else {
-            return;
-        };
-        self.toggle_pin_item(item, cx);
-    }
-
-    pub(super) fn remove_history_item(&mut self, item: SearchItem, cx: &mut Context<Self>) {
-        if !self.pin_busy_ids.insert(item.id.clone()) {
-            return;
-        }
-        let item_id = item.id.clone();
-        let title = single_line(&item.title);
-        let req_gen = self.view_generation;
-        let svc = self.service.clone();
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { svc.remove_history_ui(&item_id.0) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.pin_busy_ids.remove(&item.id);
-                if this.view_generation != req_gen || this.state.view != LauncherView::Search {
-                    return;
-                }
-                match res {
-                    Ok(_) => {
-                        this.refresh_search(cx);
-                        this.show_success(crate::messages::removed_recent(title), cx);
-                    }
-                    Err(e) => {
-                        this.state.status_message =
-                            Some(crate::messages::history_remove_error(labels::error(&e)));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     fn row_is_visible(&self, index: usize, cx: &Context<Self>) -> bool {
         let (scroll_handle, child_ix) = if self.is_home_grid_active(cx) {
-            (&self.home_scroll, self.home_scroll_row_for_index(index))
+            (&self.home_scroll, Self::home_scroll_row_for_index(index))
         } else {
             (&self.search_scroll, index)
         };

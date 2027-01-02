@@ -274,8 +274,8 @@ fn keyboard_navigation_activates_the_selected_result_and_hides(cx: &mut TestAppC
     cx.simulate_keystrokes("up");
     launcher.read_with(cx, |view, _| assert_eq!(view.state.selected_index, 0));
     cx.simulate_keystrokes("down tab");
-    launcher.read_with(cx, |view, _| assert!(view.state.actions_panel_open));
-    cx.simulate_keystrokes("escape enter");
+    assert!(cx.debug_bounds("search-actions").is_none());
+    cx.simulate_keystrokes("enter");
     wait_for(&launcher, cx, |view| !view.is_visible());
     launcher.read_with(cx, |view, cx| {
         assert_eq!(view.search_input.read(cx).text(), "note");
@@ -517,7 +517,6 @@ fn failed_activation_keeps_the_window_open(cx: &mut TestAppContext) {
     });
     cx.simulate_input("edit");
     settle_query(cx);
-    assert!(cx.debug_bounds("pin-window").is_none());
     launcher.update(cx, |view, _| {
         view.state.items[0].primary_action = dotools_protocol::ActionSpec::RunPlugin {
             plugin_id: "missing".into(),
@@ -941,7 +940,7 @@ fn first_reminder_offers_login_startup_without_enabling_it(cx: &mut TestAppConte
 }
 
 #[gpui::test]
-async fn service_updates_pins_and_history_without_a_manual_refresh(cx: &mut TestAppContext) {
+async fn service_updates_recents_only_after_successful_activation(cx: &mut TestAppContext) {
     let (launcher, cx) = setup(cx);
     let service = launcher.read_with(cx, |v, _| v.service.clone());
     service
@@ -954,16 +953,7 @@ async fn service_updates_pins_and_history_without_a_manual_refresh(cx: &mut Test
         }])
         .unwrap();
     let item = service.search_local("notes", 9).unwrap().remove(0);
-    service.set_item_pinned_ui(&item, true).unwrap();
-    assert!(
-        service
-            .search_local("", 9)
-            .unwrap()
-            .iter()
-            .any(|i| i.id == item.id && i.pinned)
-    );
-    service.set_item_pinned_ui(&item, false).unwrap();
-    assert!(!service.search_local("notes", 9).unwrap()[0].pinned);
+    assert!(service.search_local("", 9).unwrap().is_empty());
     service.activate_ui_item(&item, "", false).await.unwrap();
     assert!(
         service
@@ -972,14 +962,7 @@ async fn service_updates_pins_and_history_without_a_manual_refresh(cx: &mut Test
             .iter()
             .any(|i| i.id == item.id)
     );
-    service.remove_history_ui(&item.id.0).unwrap();
-    assert!(
-        !service
-            .search_local("", 9)
-            .unwrap()
-            .iter()
-            .any(|i| i.id == item.id)
-    );
+    assert_eq!(service.home_grid_snapshot_ui(16).unwrap()[0].id, item.id);
 }
 
 #[gpui::test]
@@ -1031,47 +1014,16 @@ fn held_enter_repeated_submits_and_double_clicks_do_not_relaunch(cx: &mut TestAp
 }
 
 #[gpui::test]
-fn transient_results_never_offer_or_accept_pinning(cx: &mut TestAppContext) {
+fn transient_results_have_no_secondary_actions(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx);
     for query in ["=12*34", "uuid"] {
         cx.simulate_input(query);
         settle_query(cx);
         cx.simulate_keystrokes("tab");
-        assert!(cx.debug_bounds("act-pin").is_none());
-        view.read_with(cx, |v, _| {
-            let item = v.state.selected_item().unwrap();
-            assert!(v.service.set_item_pinned_ui(item, true).is_err());
-            assert!(!v.state.actions_panel_open);
-        });
+        assert!(cx.debug_bounds("search-actions").is_none());
+        view.read_with(cx, |v, _| assert!(v.state.selected_item().is_some()));
         cx.simulate_keystrokes("escape");
     }
-    assert!(fixture_storage(cx).list_pinned_items().unwrap().is_empty());
-}
-
-#[gpui::test]
-fn old_calculator_pins_are_excluded_when_reloading_the_index(cx: &mut TestAppContext) {
-    let (view, cx) = setup(cx);
-    let storage = fixture_storage(cx);
-    let service = view.read_with(cx, |v, _| v.service.clone());
-    let item = service.search_local("=12*34", 9).unwrap().remove(0);
-    storage
-        .pin_item(
-            &item.id,
-            item.kind,
-            &item.title,
-            item.subtitle.as_deref(),
-            &item.target,
-        )
-        .unwrap();
-    assert_eq!(storage.list_pinned_items().unwrap().len(), 1);
-    service.remove_history_ui(&item.id.0).unwrap();
-    assert!(
-        !service
-            .search_local("", 9)
-            .unwrap()
-            .iter()
-            .any(|row| row.id == item.id)
-    );
 }
 
 #[gpui::test]

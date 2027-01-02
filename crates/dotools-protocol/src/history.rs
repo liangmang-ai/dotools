@@ -15,16 +15,3 @@ pub struct HistoryEntry {
     pub last_used_at: DateTime<Utc>,
     pub stale: bool,
 }
-
-/// Pinned items are stored independently from Recent History.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PinnedItem {
-    pub item_id: ItemId,
-    pub kind: ItemKind,
-    pub title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subtitle: Option<String>,
-    pub target: ItemTarget,
-    pub sort_order: i64,
-    pub pinned_at: DateTime<Utc>,
-}

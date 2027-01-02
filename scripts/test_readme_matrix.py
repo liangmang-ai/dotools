@@ -72,24 +72,25 @@ class ReadmeMatrixTests(unittest.TestCase):
         assets = ROOT / "docs" / "assets"
         gif = (assets / "dotools-demo.gif").read_bytes()
         self.assertEqual(gif[:6], b"GIF89a")
-        self.assertEqual(struct.unpack_from("<HH", gif, 6), (720, 480))
+        self.assertEqual(struct.unpack_from("<HH", gif, 6), (800, 460))
         # Frame delays in GIF graphic control extensions are centiseconds.
         delays = re.findall(rb"\x21\xf9\x04.(..).\x00", gif, re.DOTALL)
         self.assertGreater(len(delays), 1)
         duration = sum(int.from_bytes(delay, "little") for delay in delays)
         self.assertGreater(duration, 0)
         self.assertLessEqual(duration, 2000)
-        for name, height in (("dotools-search.png", 356), ("dotools-shortcut.png", 480)):
+        for name, height in (("dotools-search.png", 376), ("dotools-shortcut.png", 460)):
             image = (assets / name).read_bytes()
             self.assertEqual(image[:8], b"\x89PNG\r\n\x1a\n")
-            self.assertEqual(struct.unpack_from(">II", image, 16), (720, height))
+            self.assertEqual(struct.unpack_from(">II", image, 16), (800, height))
         for path in ("README.md", "README_EN.md"):
             content = (ROOT / path).read_text(encoding="utf-8")
             demo = content.split("\n---", 2)[-1].split("\n---", 1)[0]
             for asset in ("dotools-demo.gif", "dotools-search.png", "dotools-shortcut.png"):
                 self.assertIn(f"](./docs/assets/{asset})", demo)
             self.assertNotIn("dotools-approval.png", content)
-            for term in ("GPUI", "Windows", "DT", "快捷指令", "rel", "/dotools/releases"):
+            menu = "四格菜单" if path == "README.md" else "Grid menu"
+            for term in ("GPUI", "macOS", menu, "快捷指令", "rel", "/dotools/releases"):
                 self.assertIn(term, demo)
 
     def test_development_and_preview_docs_track_the_right_features(self):
@@ -102,7 +103,9 @@ class ReadmeMatrixTests(unittest.TestCase):
         self.assertIn("CHANGELOG", template)
         for path in ("README.md", "README_EN.md"):
             content = (ROOT / path).read_text(encoding="utf-8")
-            self.assertIn("DT → 设置 → 语言", content)
+            self.assertIn("四格菜单 → 设置 → 语言", content)
+            self.assertNotIn("DT →", content)
+            self.assertIn("800 点" if path == "README.md" else "800 points", content)
             self.assertIn("v0.1.0", content)
             self.assertIn("git clone https://github.com/liangmang-ai/dotools.git", content)
             self.assertNotRegex(changes + content, r"sub-millisecond|P95 < 2\.2|verified DoTools vs|25\.24 MiB")

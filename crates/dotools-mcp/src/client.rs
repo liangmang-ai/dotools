@@ -438,7 +438,6 @@ fn accepts(command: &IpcCommand, payload: &IpcPayload, meta: &RequestMeta, clien
         C::SendNotification { .. } => matches!(payload, P::NotificationSent { .. }),
         C::SearchItems { .. } => matches!(payload, P::SearchResults { .. }),
         C::ListRecentHistory { .. } => matches!(payload, P::History { .. }),
-        C::ListPinnedItems => matches!(payload, P::Pinned { .. }),
         C::ClipboardRead { .. } => matches!(payload, P::ClipboardEntries { .. }),
         C::ClipboardWrite { .. } => matches!(payload, P::ClipboardWritten),
         C::GetDiagnostics => matches!(payload, P::Diagnostics { .. }),

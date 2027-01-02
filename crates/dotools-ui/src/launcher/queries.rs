@@ -1,6 +1,7 @@
 //! Dispatch local searches immediately, keeping only the latest waiter.
 //! Only typed clipboard filters pause before querying SQLite.
 use super::{CLIPBOARD_PAGE_SIZE, LauncherView, LauncherWindow, MAX_VISIBLE_SEARCH_ITEMS, labels};
+use crate::state::HOME_RECENT_LIMIT;
 use dotools_core::ClipboardWindow;
 use dotools_core::builtins::{CalculationError, LauncherSearch};
 use dotools_protocol::{DomainResult, ItemId, SearchItem};
@@ -67,10 +68,7 @@ impl Queries {
 }
 
 enum Results {
-    HomeGrid {
-        recent: Vec<SearchItem>,
-        pinned: Vec<SearchItem>,
-    },
+    HomeGrid(Vec<SearchItem>),
     Search((LauncherSearch, bool)),
     Clipboard {
         page: ClipboardWindow,
@@ -189,8 +187,11 @@ impl LauncherWindow {
                             service.refresh_indexed_file_ui(std::path::Path::new(path))?;
                         }
                         if query.is_empty() {
-                            let (recent, pinned) = service.home_grid_snapshot_ui(48)?;
-                            return Ok(Results::HomeGrid { recent, pinned });
+                            // Allow for filtered targets, but only retain the two visible rows.
+                            let mut recent =
+                                service.home_grid_snapshot_ui(HOME_RECENT_LIMIT * 3)?;
+                            recent.truncate(HOME_RECENT_LIMIT);
+                            return Ok(Results::HomeGrid(recent));
                         }
                         return service
                             .search_launcher_ui(&query, MAX_VISIBLE_SEARCH_ITEMS)
@@ -235,9 +236,8 @@ impl LauncherWindow {
                     view.state.status_message = None;
                 }
                 match result {
-                    Ok(Results::HomeGrid { recent, pinned }) => {
+                    Ok(Results::HomeGrid(recent)) => {
                         view.home_recent = recent;
-                        view.home_pinned = pinned;
                         if view.is_home_grid_active(cx) {
                             view.sync_home_grid_items();
                             view.schedule_icon_loads_for_visible_items(cx);
@@ -311,7 +311,6 @@ impl LauncherWindow {
                             view.navigation.clear();
                         } else if is_home_query {
                             view.home_recent.clear();
-                            view.home_pinned.clear();
                             view.sync_home_grid_items();
                         } else {
                             view.state.set_results(Vec::new());
