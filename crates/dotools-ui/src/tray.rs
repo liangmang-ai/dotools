@@ -23,6 +23,7 @@ pub struct HostShellHandles {
     pub hotkey_registered: bool,
     pub _tray_icon: Option<TrayIcon>,
     pub menu_ids: Option<TrayMenuIds>,
+    approval_item: Option<MenuItem>,
 }
 
 impl HostShellHandles {
@@ -48,18 +49,43 @@ impl HostShellHandles {
             }
         };
 
-        let (tray_icon, menu_ids) = build_tray_icon();
+        let (tray_icon, menu_ids, approval_item) = match build_tray_icon() {
+            Some((icon, ids, item)) => (Some(icon), Some(ids), Some(item)),
+            None => (None, None, None),
+        };
         Self {
             _hotkey_manager: hotkey_manager,
             toggle_hotkey_id,
             hotkey_registered,
             _tray_icon: tray_icon,
             menu_ids,
+            approval_item,
+        }
+    }
+
+    pub(crate) fn update_approval_count(&self, count: usize) {
+        let text = if count == 0 {
+            "待审批列表".to_owned()
+        } else {
+            format!("待审批列表 ({count})")
+        };
+        if let Some(item) = &self.approval_item {
+            item.set_text(&text);
+        }
+        if let Some(icon) = &self._tray_icon {
+            let tooltip = if count == 0 {
+                "DoTools".to_owned()
+            } else {
+                format!("DoTools · {count} 项待审批")
+            };
+            if let Err(error) = icon.set_tooltip(Some(tooltip)) {
+                tracing::debug!("cannot update approval tooltip: {error}");
+            }
         }
     }
 }
 
-fn build_tray_icon() -> (Option<TrayIcon>, Option<TrayMenuIds>) {
+fn build_tray_icon() -> Option<(TrayIcon, TrayMenuIds, MenuItem)> {
     let menu = Menu::new();
     let open = MenuItem::new("打开 DoTools (Alt+Space)", true, None);
     let approvals = MenuItem::new("待审批列表", true, None);
@@ -71,7 +97,7 @@ fn build_tray_icon() -> (Option<TrayIcon>, Option<TrayMenuIds>) {
         .append_items(&[&open, &approvals, &diagnostics, &sep, &quit])
         .is_err()
     {
-        return (None, None);
+        return None;
     }
 
     let ids = TrayMenuIds {
@@ -82,7 +108,7 @@ fn build_tray_icon() -> (Option<TrayIcon>, Option<TrayMenuIds>) {
     };
 
     let Ok(icon) = make_dotools_icon_rgba() else {
-        return (None, None);
+        return None;
     };
 
     match TrayIconBuilder::new()
@@ -91,10 +117,10 @@ fn build_tray_icon() -> (Option<TrayIcon>, Option<TrayMenuIds>) {
         .with_menu(Box::new(menu))
         .build()
     {
-        Ok(tray) => (Some(tray), Some(ids)),
+        Ok(tray) => Some((tray, ids, approvals)),
         Err(e) => {
             tracing::warn!("system tray icon unavailable: {e}");
-            (None, None)
+            None
         }
     }
 }

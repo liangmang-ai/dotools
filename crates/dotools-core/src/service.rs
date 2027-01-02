@@ -473,6 +473,11 @@ impl AppService {
 
     // --- Host-UI-only Approval & Governance APIs (NEVER exposed to public IPC) ---
 
+    /// Change signal only. Approval details must be reloaded by the native host.
+    pub fn subscribe_approval_changes_ui(&self) -> watch::Receiver<()> {
+        self.plugins.subscribe_approval_changes()
+    }
+
     pub fn list_pending_approvals_ui(&self) -> DomainResult<Vec<ApprovalRecord>> {
         self.storage.list_pending_approvals()
     }
@@ -971,6 +976,7 @@ impl AppService {
                 let updated = self
                     .storage
                     .cancel_operation_and_approval(&operation_id, authenticated_client_id)?;
+                self.plugins.notify_approval_change();
                 let candidate = self.storage.paths().candidate_file(&operation_id);
                 if candidate.is_file()
                     && let Err(err) = std::fs::remove_file(&candidate)

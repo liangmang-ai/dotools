@@ -46,6 +46,7 @@ pub struct PluginManager {
     store: Arc<dyn PluginStore>,
     reserved: TriggerBindings,
     apps: crate::AppCatalog,
+    approval_changes: tokio::sync::watch::Sender<()>,
 }
 
 /// Native approval UI data. Contains source and host-only metadata, not an IPC payload.
@@ -106,7 +107,19 @@ impl PluginManager {
             store,
             reserved: TriggerBindings::default(),
             apps: crate::AppCatalog::default(),
+            approval_changes: tokio::sync::watch::Sender::new(()),
         }
+    }
+
+    /// Invalidate pending approval lists only after a committed change. Subscribers
+    /// reload the latest snapshot, so a burst of writes can coalesce into one event.
+    pub fn subscribe_approval_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.approval_changes.subscribe()
+    }
+
+    /// Also used after atomic cancellation via the host's operation store.
+    pub fn notify_approval_change(&self) {
+        self.approval_changes.send_replace(());
     }
 
     pub fn with_bindings(mut self, reserved: TriggerBindings) -> Self {
@@ -677,6 +690,7 @@ impl PluginManager {
             let _ = fs::remove_file(path);
             return Err(error);
         }
+        self.notify_approval_change();
         Ok(IpcPayload::ApprovalPending {
             operation,
             approval,
@@ -908,6 +922,7 @@ impl PluginManager {
         };
         op.updated_at = now;
         self.store.save_approval_and_operation(&a, &op)?;
+        self.notify_approval_change();
         let _ = fs::remove_file(self.store.data_paths().candidate_file(&a.operation_id));
         Ok(op)
     }

@@ -22,6 +22,7 @@ use tokio::runtime::Handle as TokioHandle;
 mod click_tests;
 
 const MAX_VISIBLE_SEARCH_ITEMS: usize = 9;
+const APPROVAL_NOTIFICATION_TAG: &str = "approvals";
 
 #[cfg(all(test, debug_assertions))]
 mod approval_tests;
@@ -41,6 +42,7 @@ pub struct LauncherWindow {
     reminder_perm: NotificationPermissionStatus,
     approvals: Vec<ApprovalDisplayItem>,
     approval_cooldown: bool,
+    _approval_watcher: gpui::Task<()>,
     mcp_clients: Vec<McpClientStatus>,
     mcp_grants: Vec<ClientPrivacyGrants>,
     mcp_guard: McpWriteGuardStatus,
@@ -75,6 +77,29 @@ impl LauncherWindow {
         let input_focus = search_input.read(cx).focus_handle(cx);
         window.focus(&input_focus, cx);
 
+        let mut changes = service.subscribe_approval_changes_ui();
+        let approval_watcher = cx.spawn(async move |this, cx| {
+            while changes.changed().await.is_ok() {
+                if this
+                    .update(cx, |view, cx| view.on_approval_change(cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        cx.set_app_identity("ai.liangmang.dotools", "DoTools");
+        if let Some(handle) = window.window_handle().downcast::<Self>() {
+            cx.on_system_notification_response(move |response, cx| {
+                if response.tag == APPROVAL_NOTIFICATION_TAG {
+                    let _ = handle.update(cx, |view, window, cx| {
+                        crate::show_native_window(window, cx);
+                        view.on_window_shown(window, cx);
+                        view.switch_view(LauncherView::Approvals, cx);
+                    });
+                }
+            });
+        }
         let mcp_guard = service.mcp_write_guard();
         let mut this = Self {
             service,
@@ -88,6 +113,7 @@ impl LauncherWindow {
             reminder_perm: NotificationPermissionStatus::NotDetermined,
             approvals: Vec::new(),
             approval_cooldown: false,
+            _approval_watcher: approval_watcher,
             mcp_clients: Vec::new(),
             mcp_grants: Vec::new(),
             mcp_guard,
@@ -103,6 +129,7 @@ impl LauncherWindow {
         };
         this.refresh_search("");
         this.refresh_approvals();
+        this.update_approval_badge(cx);
         this
     }
 
@@ -118,6 +145,7 @@ impl LauncherWindow {
         let q = self.search_input.read(cx).text().to_string();
         self.refresh_search(&q);
         self.refresh_approvals();
+        self.update_approval_badge(cx);
         self.mcp_guard = self.service.mcp_write_guard();
         if self.state.view == LauncherView::Mcp {
             self.refresh_mcp_state_async(cx);
@@ -204,6 +232,50 @@ impl LauncherWindow {
             }
         })
         .detach();
+    }
+
+    fn update_approval_badge(&self, cx: &App) {
+        if let Some(shell) = cx.try_global::<crate::ShellGlobal>() {
+            shell.0.update_approval_count(self.approvals.len());
+        }
+        if self.approvals.is_empty()
+            || (self.is_visible() && self.state.view == LauncherView::Approvals)
+        {
+            cx.dismiss_system_notification(APPROVAL_NOTIFICATION_TAG)
+                .detach();
+        }
+    }
+
+    fn on_approval_change(&mut self, cx: &mut Context<Self>) {
+        let previous: HashMap<_, _> = self
+            .approvals
+            .iter()
+            .enumerate()
+            .map(|(i, item)| (item.record.operation_id.clone(), i))
+            .collect();
+        self.refresh_approvals();
+        self.update_approval_badge(cx);
+        if self.is_visible() && self.state.view == LauncherView::Approvals {
+            // New arrivals must not replace an existing item under the pointer.
+            self.approvals.sort_by_key(|item| {
+                previous
+                    .get(&item.record.operation_id)
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            });
+        } else if self
+            .approvals
+            .iter()
+            .any(|item| !previous.contains_key(&item.record.operation_id))
+        {
+            cx.show_system_notification(gpui::SystemNotification {
+                tag: APPROVAL_NOTIFICATION_TAG.into(),
+                title: "DoTools · 新的审批申请".into(),
+                body: "有操作等待审批，点击查看变更。".into(),
+                actions: Vec::new(),
+            });
+        }
+        cx.notify();
     }
 
     fn refresh_approvals(&mut self) {
@@ -544,7 +616,10 @@ impl LauncherWindow {
             }
             LauncherView::Clipboard => self.refresh_clipboard(None),
             LauncherView::Reminders => self.refresh_reminders_async(cx),
-            LauncherView::Approvals => self.refresh_approvals(),
+            LauncherView::Approvals => {
+                self.refresh_approvals();
+                self.update_approval_badge(cx);
+            }
             LauncherView::Mcp => self.refresh_mcp_state_async(cx),
             LauncherView::Diagnostics => self.refresh_diagnostics_async(cx),
             LauncherView::QuickShortcutForm => {

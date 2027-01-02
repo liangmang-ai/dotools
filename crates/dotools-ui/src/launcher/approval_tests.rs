@@ -5,13 +5,17 @@ use dotools_protocol::{
 use gpui::{ScrollDelta, ScrollEvent, TestAppContext, point, px, size};
 
 async fn request_path_approval(service: &AppService, id: &str) {
+    request_path_of_length(service, id, 220).await;
+}
+
+async fn request_path_of_length(service: &AppService, id: &str, length: usize) {
     let root = std::env::temp_dir();
     let manifest_json = serde_json::json!({
         "schema_version": CURRENT_SCHEMA_VERSION, "api_version": CURRENT_API_VERSION,
         "version": "1.0.0", "kind": "shortcut", "runtime": "declarative",
         "id": id, "name": id, "triggers": [{"type": "keyword", "keywords": [id]}],
         "permissions": [{"kind": "open_path", "allowed_roots": [root]}],
-        "action": {"type": "open_path", "path": root.join("w".repeat(220))}
+        "action": {"type": "open_path", "path": root.join("w".repeat(length))}
     })
     .to_string();
     let meta = RequestMeta {
@@ -66,10 +70,9 @@ async fn long_path_keeps_both_decisions_visible_and_clickable(cx: &mut TestAppCo
 async fn a_single_oversized_preview_can_be_read_to_the_end(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx);
     let service = view.read_with(cx, |view, _| view.service.clone());
-    request_path_approval(&service, "oversized").await;
+    request_path_of_length(&service, "oversized", 4000).await;
     view.update(cx, |view, cx| {
         view.switch_view(LauncherView::Approvals, cx);
-        view.approvals[0].preview_summary = "a".repeat(4000);
     });
     cx.run_until_parked();
     let viewport = cx.debug_bounds("approval-scroll").unwrap();
@@ -332,4 +335,66 @@ async fn missing_candidate_cannot_be_approved_but_can_be_rejected(cx: &mut TestA
     cx.simulate_click(reject, Default::default());
     assert!(service.list_pending_approvals_ui().unwrap().is_empty());
     assert!(service.get_active_manifest_ui("missing-path").is_err());
+}
+
+#[gpui::test]
+async fn arrivals_refresh_open_panel_without_reordering_a_pending_decision(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = setup(cx);
+    let service = view.read_with(cx, |view, _| view.service.clone());
+    view.update(cx, |view, cx| view.switch_view(LauncherView::Approvals, cx));
+    request_path_approval(&service, "arrival-one").await;
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| assert_eq!(view.approvals.len(), 1));
+    request_path_approval(&service, "arrival-two").await;
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.approvals.len(), 2);
+        assert_eq!(view.approvals[0].record.plugin_id, "arrival-one");
+        assert_eq!(view.approvals[1].record.plugin_id, "arrival-two");
+    });
+    assert!(cx.shown_system_notifications().is_empty());
+}
+
+#[gpui::test]
+async fn hidden_approval_notification_opens_review_without_exposing_content(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = setup(cx);
+    let service = view.read_with(cx, |view, _| view.service.clone());
+    view.update(cx, |view, cx| view.on_window_hidden(cx));
+    request_path_approval(&service, "private-name").await;
+    cx.run_until_parked();
+    let notices = cx.delivered_system_notifications();
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].body.contains("点击查看变更"));
+    assert!(!notices[0].body.contains("private-name"));
+    assert!(notices[0].actions.is_empty());
+    assert!(!view.read_with(cx, |view, _| view.is_visible()));
+    cx.simulate_system_notification_response(gpui::SystemNotificationResponse {
+        tag: notices[0].tag.clone(),
+        action_id: None,
+    });
+    cx.run_until_parked();
+    let operation_id = view.read_with(cx, |view, _| {
+        assert!(view.is_visible());
+        assert_eq!(view.state.view, LauncherView::Approvals);
+        view.approvals[0].record.operation_id.clone()
+    });
+    assert!(cx.delivered_system_notifications().is_empty());
+    service
+        .dispatch_ipc_command(
+            "approval-layout-test",
+            &RequestMeta {
+                request_id: "cancel".into(),
+                idempotency_key: None,
+                timeout_ms: None,
+            },
+            IpcCommand::CancelOperation { operation_id },
+        )
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |view, _| view.approvals.is_empty()));
 }
