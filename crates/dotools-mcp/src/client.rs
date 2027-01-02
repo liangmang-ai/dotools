@@ -180,14 +180,32 @@ impl HostClient {
                     "host binary path must be absolute",
                 ));
             }
-            let mut child = Command::new(binary)
+            let mut command = Command::new(binary);
+            command
                 .args(args)
                 .env("DOTOOLS_DATA_DIR", &self.data_root)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|_| unavailable())?;
+                .stderr(Stdio::null());
+            #[cfg(unix)]
+            // SAFETY: after fork, setsid and errno access are async-signal-safe.
+            // No allocation, logging or other runtime activity before exec.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::System::Threading::{
+                    CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
+                };
+                command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+            }
+            let mut child = command.spawn().map_err(|_| unavailable())?;
             // Reap a short-lived launcher without tying the host's lifetime
             // to an MCP request or the stdio proxy.
             tokio::spawn(async move {

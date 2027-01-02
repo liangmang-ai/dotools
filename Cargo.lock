@@ -1553,12 +1553,14 @@ version = "0.1.0"
 dependencies = [
  "dotools-platform",
  "dotools-protocol",
+ "libc",
  "rmcp",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

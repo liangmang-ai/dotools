@@ -837,3 +837,73 @@ async fn silent_peer_times_out_during_handshake_without_waking_again() {
     let ((), result) = tokio::join!(serve, client.connect());
     assert_eq!(result.err().unwrap().code, ErrorCode::Timeout);
 }
+
+#[tokio::test]
+async fn auto_wake_host_survives_proxy_shutdown() {
+    const PROXY_ROOT: &str = "DOTOOLS_TEST_ISOLATED_PROXY_ROOT";
+    const TEST_NAME: &str = "tests::auto_wake_host_survives_proxy_shutdown";
+    let limit = Duration::from_secs(10);
+    async fn wait_for(path: PathBuf) {
+        timeout(Duration::from_secs(5), async {
+            while !path.is_file() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("did not observe {}", path.display()));
+    }
+
+    if let Some(dir) = std::env::var_os(PROXY_ROOT) {
+        let root = PathBuf::from(dir);
+        if std::env::var_os("DOTOOLS_DATA_DIR").as_deref() == Some(root.as_os_str()) {
+            // The host can only acknowledge the second marker after its proxy has exited.
+            #[cfg(unix)]
+            // SAFETY: getsid(0) only queries the current process.
+            let detached = unsafe { libc::getsid(0) } as u32 == std::process::id();
+            #[cfg(windows)]
+            // SAFETY: GetConsoleCP has no parameters and reports zero without a console.
+            let detached = unsafe { windows_sys::Win32::System::Console::GetConsoleCP() } == 0;
+            fs::write(root.join("ready"), detached.to_string()).unwrap();
+            wait_for(root.join("proxy-exited")).await;
+            fs::write(root.join("survived"), []).unwrap();
+        } else {
+            let wake = AutoWakeConfig::Enabled {
+                binary: std::env::current_exe().unwrap(),
+                args: vec!["--exact".into(), TEST_NAME.into()],
+                timeout: limit,
+                poll_interval: Duration::from_millis(30),
+            };
+            let _ = HostClient::new(&root, "test-proxy", wake).connect().await;
+        }
+        return;
+    }
+
+    let root = Root::new();
+    fs::create_dir_all(&root.0).unwrap();
+    let mut proxy = tokio::process::Command::new(std::env::current_exe().unwrap());
+    proxy
+        .args(["--exact", TEST_NAME])
+        .env(PROXY_ROOT, &root.0)
+        .env_remove("DOTOOLS_DATA_DIR")
+        .stdout(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    proxy.process_group(0);
+    let mut proxy = proxy.spawn().unwrap();
+    wait_for(root.0.join("ready")).await;
+    #[cfg(unix)]
+    {
+        let pid: libc::pid_t = proxy.id().unwrap().try_into().unwrap();
+        assert!(pid > 1);
+        // SAFETY: process_group(0) creates a private group led by this child.
+        // Never signal the test runner's own process group.
+        assert_eq!(unsafe { libc::getpgid(pid) }, pid);
+        assert_eq!(unsafe { libc::killpg(pid, libc::SIGTERM) }, 0);
+    }
+    #[cfg(windows)]
+    proxy.start_kill().unwrap();
+    timeout(limit, proxy.wait()).await.unwrap().unwrap();
+    fs::write(root.0.join("proxy-exited"), []).unwrap();
+    wait_for(root.0.join("survived")).await;
+    assert_eq!(fs::read_to_string(root.0.join("ready")).unwrap(), "true");
+}
