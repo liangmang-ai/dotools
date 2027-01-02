@@ -216,6 +216,7 @@ impl ReminderService {
     )> {
         let perm = self.notifier.permission_status().await;
         let now = Utc::now();
+        let reschedule = schedule.is_some();
         let (updated, occ) = self.storage.update_reminder_cas_with_occurrence(
             reminder_id,
             expected_revision,
@@ -225,7 +226,13 @@ impl ReminderService {
             |updated_def, preserved_fire_at| {
                 let next_fire = match preserved_fire_at {
                     Some(ts) => ts,
-                    None => compute_next_fire_time(&updated_def.schedule, now)?,
+                    None if reschedule => compute_next_fire_time(&updated_def.schedule, now)?,
+                    // A claimed delivery may be in flight or have an unknown
+                    // outcome after restart. A text edit cannot replay it.
+                    None => return Err(DomainError::new(
+                        ErrorCode::RevisionConflict,
+                        "no pending occurrence to edit; refresh the reminder or explicitly reschedule",
+                    )),
                 };
                 Ok(Some(ReminderOccurrence {
                     occurrence_id: Uuid::new_v4().to_string(),

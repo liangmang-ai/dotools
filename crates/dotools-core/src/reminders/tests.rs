@@ -68,6 +68,45 @@ async fn once(
 }
 
 #[tokio::test]
+async fn metadata_edits_never_rearm_a_claimed_one_shot() {
+    let (service, id, due) = once([]).await;
+    let (edited, pending, _) = service
+        .update_reminder(&id, 1, Some("edit".into()), None, None)
+        .await
+        .unwrap();
+    assert_eq!(pending.unwrap().scheduled_for, due);
+    assert!(
+        service
+            .storage
+            .claim_and_reschedule(due, |_, _| Ok(None))
+            .unwrap()
+            .is_some()
+    );
+    let path = service.storage.paths().root.clone();
+    for active in [
+        service,
+        ReminderService::new(Storage::open(path).unwrap(), Arc::new(Notifier::default())),
+    ] {
+        let error = active
+            .update_reminder(&id, edited.revision, None, Some("body".into()), None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::RevisionConflict);
+        assert_eq!(
+            active.storage.get_reminder(&id).unwrap().unwrap().revision,
+            edited.revision
+        );
+        assert_eq!(
+            active
+                .reconcile_due(due + Duration::minutes(20))
+                .await
+                .unwrap(),
+            0
+        );
+    }
+}
+
+#[tokio::test]
 async fn one_shot_retries_failures_with_backoff_across_restart() {
     let (service, id, now) = once([OccurrenceStatus::Failed]).await;
     assert_eq!(service.reconcile_due(now).await.unwrap(), 1);
