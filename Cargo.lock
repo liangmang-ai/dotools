@@ -1509,6 +1509,7 @@ dependencies = [
  "dotools-storage",
  "dotools-ui",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

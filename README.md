@@ -26,7 +26,7 @@
 
 通过内置的本地 **MCP（Model Context Protocol）**，你还可以用自然语言让 Codex、Claude Desktop、Cursor 等 AI 助手把一句话变成**永久生效的本地工具**——**关闭 AI 客户端后，快捷指令与提醒依然持续可用。**
 
-- **Rust + GPUI 0.3 原生界面**：无 Electron / Chromium / Node.js 运行时，同机 macOS Intel 托盘常驻静置约 **25 MiB** 物理内存，压缩发行包仅 **7.7–8.6 MiB**（核心应用为 Rust 编写，内嵌轻量 SQLite 与隔离 QuickJS Worker）。
+- **Rust + GPUI 0.3 原生界面**使用 SQLite 和隔离的 QuickJS Worker，无需 Electron、Chromium 或 Node.js 运行时。[性能基准](./benchmarks/README.md)分别测量搜索、事件转发和空闲内存。
 - **零云端服务端**：数据、搜索索引、快捷指令和审计记录全部保存在本机。
 - **保守隐私默认**：剪贴板历史默认关闭；高危权限与插件修改必须经过原生 UI 人工审批。
 
@@ -184,14 +184,11 @@ flowchart LR
     HOST --> PLATFORM["dotools-platform (macOS / Windows)"]
 ```
 
-在单台 macOS `x86_64` 宿主机通过 [`benchmarks/benchmark.py`](./benchmarks/benchmark.py) 实测的独立指标如下（完整测试口径、与 ZTools/uTools 的条件差异说明及一键复现步骤详见 **[benchmarks/README.md](./benchmarks/README.md)**）：
+[性能基准及复现命令](./benchmarks/README.md)区分以下场景。
 
-- **DoTools GUI（`--hidden` 托盘常驻，32 秒缓存修剪后）**：单进程、**25.24 MiB `phys_footprint`**（40.69 MiB RSS）、冷启动到 IPC 就绪 **75.92 ms**、MCP `search_items` 端到端 P50/P95 **3.01 / 3.78 ms**；
-- **DoTools Headless（无界面宿主，2 秒采样）**：单进程、**3.78 MiB `phys_footprint`**（8.19 MiB RSS）；
-- **发行压缩包体积（GitHub Actions 实测产物）**：macOS ARM64 **7.70 MiB** / macOS x64 **7.87 MiB**（`.tar.gz`）/ Windows x64 **8.59 MiB**（`.zip`）；
-- **合成基准参考**：10,000 中文/拼音文件名搜索 P95 **1.02–2.10 ms**；热键进程内事件转发 P95 **0.118 ms**。
-
-> 注意：接入 MCP 代理或运行独立 QuickJS Worker 时会按需拉起额外子进程；完整竞品对比（注意 DoTools `--hidden` 静置、ZTools 干净冷启动、uTools 本机常驻三者条件存在差异）请查看 [benchmarks/README.md](./benchmarks/README.md)。
+- **MCP 文件搜索**通过真实代理和本地 IPC 查询 10,000 个临时文件。Release 测试对中文、全拼和首字母各采 200 次，校验命中的文件后报告 P50 和 P95。
+- **空闲内存**分别测量从未唤出、剪贴板历史关闭的隐藏 GUI（静置 32 秒）和无界面宿主（静置 2 秒）。实际使用后的内存尚未测量。
+- **MCP 计算器**只测 `=12*34` 请求。**热键事件转发**只测进程内耗时，不含系统投递和窗口首帧绘制。
 
 ---
 

@@ -14,6 +14,24 @@ else:
 
 
 class ProcessMetricsTests(unittest.TestCase):
+    def test_calculator_samples_are_labeled_and_reject_a_non_calculator_hit(self):
+        def rpc(request_id, method, params):
+            self.assertEqual(method, "tools/call")
+            self.assertEqual(params["arguments"]["query"], "=12*34")
+            return float(request_id - 9), {
+                "structuredContent": {"items": [{"kind": "calculator", "title": "408"}]}
+            }
+
+        metrics = bench.sample_calculator(rpc)
+        self.assertEqual(metrics["mcp_calculator_samples"], 200)
+        self.assertEqual(metrics["mcp_calculator_p50_ms"], 100.5)
+        self.assertEqual(metrics["mcp_calculator_p95_ms"], 190)
+        self.assertNotIn("mcp_search_p95_ms", metrics)
+        with self.assertRaises(RuntimeError):
+            bench.sample_calculator(lambda *_: (0, {
+                "structuredContent": {"items": [{"kind": "file", "title": "408"}]}
+            }))
+
     def test_nested_helpers_multiple_roots_and_shared_bundle_are_counted_once(self):
         with tempfile.TemporaryDirectory() as temp:
             bundle = Path(temp) / "Demo App.app"
@@ -108,6 +126,8 @@ class ProcessMetricsTests(unittest.TestCase):
                 sleep.assert_called_once_with(seconds)
                 host.terminate.assert_called_once()
                 self.assertEqual(report["idle_host"]["rss_mib"], 1)
+                self.assertEqual(report["idle_scenario"],
+                                 "never_shown_clipboard_off" if mode == "gui" else "headless")
                 self.assertEqual("idle_headless_host_rss_mib" in report, mode == "headless")
 
 

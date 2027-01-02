@@ -277,6 +277,27 @@ def wait_ready(host, data_dir, started):
     raise RuntimeError("DoTools IPC did not become ready within 10 seconds")
 
 
+def sample_calculator(rpc):
+    """Measure only an instant calculator request over MCP, never file search."""
+    query = "=12*34"
+    latencies = []
+    for request_id in range(10, 210):
+        elapsed, result = rpc(request_id, "tools/call", {
+            "name": "search_items", "arguments": {"query": query},
+        })
+        items = result.get("structuredContent", {}).get("items", [])
+        if result.get("isError") or not any(
+                item.get("kind") == "calculator" and item.get("title") == "408" for item in items):
+            raise RuntimeError("MCP did not return the expected calculator result")
+        latencies.append(elapsed)
+    return {
+        "mcp_calculator_query": query,
+        "mcp_calculator_samples": len(latencies),
+        "mcp_calculator_p50_ms": round(statistics.median(latencies), 2),
+        "mcp_calculator_p95_ms": round(sorted(latencies)[math.ceil(len(latencies) * 0.95) - 1], 2),
+    }
+
+
 def benchmark_mcp(api, data_dir):
     cmd = [BIN_MAIN, "--data-dir", data_dir, "mcp", "--client-name", "bench-client"]
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -324,15 +345,7 @@ def benchmark_mcp(api, data_dir):
             if not any(tool.get("name") == "search_items" for tool in tools):
                 raise RuntimeError("MCP did not advertise search_items")
 
-            latencies = []
-            for index in range(20):
-                elapsed, result = rpc(10 + index, "tools/call", {
-                    "name": "search_items", "arguments": {"query": "=12*34"},
-                })
-                items = result.get("structuredContent", {}).get("items", [])
-                if result.get("isError") or not any(item.get("title") == "408" for item in items):
-                    raise RuntimeError("MCP search did not return the expected calculator result")
-                latencies.append(elapsed)
+            calculator = sample_calculator(rpc)
             proxy_tree = summarize(api, api.snapshot(), [proxy.pid])
             proxy.stdin.close()
             if proxy.wait(timeout=5):
@@ -346,9 +359,7 @@ def benchmark_mcp(api, data_dir):
         "mcp_initialize_ms": round(init_ms, 2),
         "mcp_tools_list_ms": round(list_ms, 2),
         "mcp_tool_count": len(tools),
-        "mcp_search_samples": len(latencies),
-        "mcp_search_p50_ms": round(statistics.median(latencies), 2),
-        "mcp_search_p95_ms": round(sorted(latencies)[math.ceil(len(latencies) * 0.95) - 1], 2),
+        **calculator,
     }
 
 
@@ -362,6 +373,7 @@ def benchmark(api, report):
         "total": round((main_size + worker_size) / MIB, 2),
     }
     headless = report["mode"] == "headless"
+    report["idle_scenario"] = "headless" if headless else "never_shown_clipboard_off"
     report["idle_seconds"] = 2 if headless else 32
     with tempfile.TemporaryDirectory(prefix="dotools-bench-") as data_dir:
         args = [BIN_MAIN, "--headless" if headless else "--hidden", "--data-dir", data_dir]
@@ -402,7 +414,9 @@ def main():
             raise RuntimeError("This benchmark requires macOS or Windows")
         if args.compare_app:
             processes = api.snapshot()
-            report["comparisons"] = [compare_app(api, processes, name) for name in args.compare_app]
+            report["uncontrolled_process_snapshots"] = [
+                compare_app(api, processes, name) for name in args.compare_app
+            ]
         benchmark(api, report)
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, KeyError) as error:
         report["error"] = str(error)
