@@ -108,7 +108,12 @@ impl ScheduleSpec {
                         "/schedule/fire_at",
                         "fire_at_in_past",
                         "absolute reminder `fire_at` must be in the future",
-                        Some("Provide a future UTC timestamp.".into()),
+                        Some(format!(
+                            "Use a future UTC timestamp, e.g. {}.",
+                            now.checked_add_signed(chrono::Duration::hours(1))
+                                .unwrap_or(now)
+                                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                        )),
                     ));
                 } else if fire_at.year() > 9999
                     || now
@@ -142,23 +147,29 @@ impl ScheduleSpec {
                     issues.push(ValidationIssue::new(
                         "/schedule/hour",
                         "invalid_hour",
-                        format!("hour {hour} must be 0..=23"),
-                        Some("Provide a valid 24-hour value between 0 and 23.".into()),
+                        "hour must be 0..=23",
+                        Some("Provide a valid 24-hour value between 0 and 23, e.g. 9.".into()),
                     ));
                 }
                 if *minute > 59 {
                     issues.push(ValidationIssue::new(
                         "/schedule/minute",
                         "invalid_minute",
-                        format!("minute {minute} must be 0..=59"),
-                        Some("Provide a valid minute between 0 and 59.".into()),
+                        "minute must be 0..=59",
+                        Some("Provide a valid minute between 0 and 59, e.g. 30.".into()),
                     ));
                 }
                 validate_timezone("/schedule/timezone", timezone, &mut issues);
             }
         }
-        if !issues.is_empty() {
-            return Err(DomainError::validation("invalid reminder schedule", issues));
+        if let Some(issue) = issues.first() {
+            let field = issue.path.trim_start_matches('/').replace('/', ".");
+            let summary = format!(
+                "{field} · {}. {}",
+                issue.message,
+                issue.suggestion.as_deref().unwrap_or_default()
+            );
+            return Err(DomainError::validation(summary, issues));
         }
         Ok(())
     }
@@ -178,7 +189,7 @@ fn validate_timezone(path: &str, tz: &str, issues: &mut Vec<ValidationIssue>) {
         issues.push(ValidationIssue::new(
             path,
             "invalid_timezone",
-            format!("invalid timezone identifier `{tz}`"),
+            "invalid timezone identifier",
             Some(
                 "Use an IANA timezone such as `Asia/Shanghai`, `America/Los_Angeles`, or `UTC`."
                     .into(),

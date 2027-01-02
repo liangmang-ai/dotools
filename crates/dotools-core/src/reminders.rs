@@ -777,10 +777,15 @@ fn resolve_jiff_timezone(
         })?;
         return Ok(jiff::tz::TimeZone::fixed(offset));
     }
-    jiff::tz::TimeZone::get(trimmed).map_err(|e| {
-        DomainError::new(
-            ErrorCode::ValidationFailed,
-            format!("unknown IANA timezone `{trimmed}`: {e}"),
+    jiff::tz::TimeZone::get(trimmed).map_err(|_| {
+        DomainError::validation(
+            "schedule.timezone · Unknown IANA timezone. Use Asia/Shanghai or UTC.",
+            vec![dotools_protocol::ValidationIssue::new(
+                "/schedule/timezone",
+                "invalid_timezone",
+                "Unknown IANA timezone",
+                Some("Use an IANA timezone, e.g. Asia/Shanghai or UTC.".into()),
+            )],
         )
     })
 }

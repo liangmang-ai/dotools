@@ -581,7 +581,7 @@ impl AppService {
                 input: preset,
             } => {
                 let effective_input = preset.as_deref().unwrap_or(input);
-                let (op_id, outcome, message) = self
+                let (op_id, outcome, message, _) = self
                     .run_plugin("host_ui", plugin_id, effective_input, Some(item))
                     .await?;
                 ActionExecutionResult {
@@ -770,7 +770,24 @@ impl AppService {
     pub fn detect_mcp_clients_ui(&self) -> DomainResult<Vec<McpClientStatus>> {
         let bin = resolve_dotools_binary()?;
         let custom = self.custom_profile_data_dir();
-        Ok(detect_all_clients(&bin, custom.as_deref()))
+        let mut clients = detect_all_clients(&bin, custom.as_deref());
+        for client in &mut clients {
+            if !client.client_found && client.target != McpClientTarget::ClaudeCode {
+                let name = if client.target == McpClientTarget::ClaudeDesktop {
+                    "Claude"
+                } else {
+                    client.target.display_name()
+                };
+                client.client_found = self
+                    .search_filtered(name, 20, false, |kind| kind == ItemKind::Application)?
+                    .iter()
+                    .any(|app| {
+                        app.title.eq_ignore_ascii_case(name)
+                            || app.title.eq_ignore_ascii_case(client.target.display_name())
+                    });
+            }
+        }
+        Ok(clients)
     }
 
     /// Writes this host's configuration to the selected client, then audits the change.
@@ -876,6 +893,7 @@ impl AppService {
     ) -> DomainResult<(String, ExecutionOutcome, String)> {
         self.run_plugin(actor_client_id, plugin_id, input, None)
             .await
+            .map(|(id, outcome, message, _)| (id, outcome, message))
     }
 
     async fn run_plugin(
@@ -884,7 +902,12 @@ impl AppService {
         plugin_id: &str,
         input: &str,
         selected: Option<&SearchItem>,
-    ) -> DomainResult<(String, ExecutionOutcome, String)> {
+    ) -> DomainResult<(
+        String,
+        ExecutionOutcome,
+        String,
+        Option<dotools_protocol::HandoverProgress>,
+    )> {
         if self.safe_mode {
             return Err(DomainError::new(
                 ErrorCode::PermissionDenied,
@@ -997,6 +1020,17 @@ impl AppService {
                 {
                     details["handover_message"] = serde_json::Value::String(message.clone());
                 }
+                let handover = (report.outcome == ExecutionOutcome::HandoverRequired).then(|| {
+                    let total = manifest
+                        .workflow
+                        .as_ref()
+                        .map_or(1, |workflow| workflow.steps.len());
+                    dotools_protocol::HandoverProgress {
+                        step: (!steps.is_empty()).then_some(steps.len()),
+                        remaining_steps: total.saturating_sub(steps.len()),
+                        can_resume: false,
+                    }
+                });
                 let summary_msg = report.handover_message.unwrap_or_else(|| summary.clone());
                 self.append_plugin_log(
                     plugin_id,
@@ -1034,9 +1068,10 @@ impl AppService {
                         format!(
                             "{summary_msg} (warning: failed to persist terminal operation status)"
                         ),
+                        None,
                     ));
                 }
-                Ok((op_id, report.outcome, summary_msg))
+                Ok((op_id, report.outcome, summary_msg, handover))
             }
             Err(err) => {
                 self.append_plugin_log(

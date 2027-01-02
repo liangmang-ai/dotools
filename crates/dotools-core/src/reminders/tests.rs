@@ -1040,3 +1040,11 @@ async fn delayed_receipt_cannot_resurrect_a_cancelled_reminder() {
         ReminderDefinitionStatus::Cancelled
     );
 }
+
+#[test]
+fn unknown_iana_timezone_never_echoes_user_input() {
+    let error = super::resolve_jiff_timezone("Example/Private", false).unwrap_err();
+    assert_eq!(error.issues[0].path, "/schedule/timezone");
+    assert!(error.message.contains("Asia/Shanghai"));
+    assert!(!serde_json::to_string(&error).unwrap().contains("Private"));
+}

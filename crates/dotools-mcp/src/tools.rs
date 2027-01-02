@@ -254,13 +254,28 @@ pub(crate) static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
 });
 
 fn invalid(path: &str, reason: &str, hint: impl Into<String>) -> DomainError {
+    let hint = hint.into();
+    // Include actionable details only for known public schema keys. Unknown
+    // field names can themselves contain user data.
+    let summary = match path {
+        "/schedule/hour"
+        | "/schedule/minute"
+        | "/schedule/fire_at"
+        | "/schedule/timezone"
+        | "/schedule/delay_seconds"
+        | "/schedule/kind" => format!(
+            "{} · {reason}. {hint}",
+            path.trim_start_matches('/').replace('/', ".")
+        ),
+        _ => "Invalid tool arguments".into(),
+    };
     DomainError::validation(
-        "Invalid tool arguments",
+        summary,
         vec![ValidationIssue::new(
             path,
             "invalid_argument",
             reason,
-            Some(hint.into()),
+            Some(hint),
         )],
     )
 }
@@ -332,7 +347,13 @@ fn validate_object(schema: &JsonObject, args: &JsonObject, prefix: &str) -> Doma
                     return Err(invalid(
                         &path,
                         "Invalid integer",
-                        format!("Use an integer between {min} and {max}."),
+                        match path.as_str() {
+                            "/schedule/hour" => "Use an integer between 0 and 23, e.g. 9.".into(),
+                            "/schedule/minute" => {
+                                "Use an integer between 0 and 59, e.g. 30.".into()
+                            }
+                            _ => format!("Use an integer between {min} and {max}."),
+                        },
                     ));
                 }
             }

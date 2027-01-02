@@ -142,10 +142,23 @@ pub enum McpClientInstallState {
     Configured,
     /// The executable changed or the entry lacks a valid identity slot.
     NeedsUpdate,
-    /// Client directory or config file is present on disk, but `dotools` is not configured yet.
+    /// A client config file exists without a usable DoTools entry.
     InstalledNotConfigured,
-    /// Neither config file nor parent client directory was detected.
+    /// No recognized client config file. A directory alone does not prove installation.
     NotDetected,
+}
+
+/// Read-only assessment. Actual writes still run all checks under the lock.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpConfigPreflight {
+    Ready,
+    UnsafePath,
+    MoveApplication,
+    ReadOnly,
+    InvalidConfig,
+    #[default]
+    Unavailable,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,6 +168,12 @@ pub struct McpClientStatus {
     pub config_path: String,
     pub binary_path: String,
     pub state: McpClientInstallState,
+    #[serde(default)]
+    pub directory_present: bool,
+    #[serde(default)]
+    pub client_found: bool,
+    #[serde(default)]
+    pub preflight: McpConfigPreflight,
     /// Distinguishes legacy configurations from executable-only changes.
     #[serde(default)]
     pub needs_identity_slot: bool,
@@ -267,12 +286,26 @@ pub fn detect_all_clients(
         .into_iter()
         .filter_map(|target| {
             let path = target.config_path()?;
-            Some(detect_client_at_path(
-                target,
-                &path,
-                binary_path,
-                custom_data_dir,
-            ))
+            let mut status = detect_client_at_path(target, &path, binary_path, custom_data_dir);
+            // Inspect known local executable locations only. Never run a client
+            // or follow instructions from an untrusted configuration file.
+            status.client_found = match target {
+                McpClientTarget::ClaudeCode | McpClientTarget::Codex => {
+                    let name = if target == McpClientTarget::Codex {
+                        "codex"
+                    } else {
+                        "claude"
+                    };
+                    let binary = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+                    dirs::home_dir()
+                        .is_some_and(|home| home.join(".local/bin").join(&binary).is_file())
+                        || dirs::data_dir().is_some_and(|data| {
+                            data.join("npm").join(format!("{name}.cmd")).is_file()
+                        })
+                }
+                _ => false,
+            };
+            Some(status)
         })
         .collect()
 }
@@ -283,27 +316,86 @@ pub fn detect_client_at_path(
     binary_path: &Path,
     custom_data_dir: Option<&Path>,
 ) -> McpClientStatus {
-    let entry = if config_path.is_file() {
-        fs::read_to_string(config_path)
-            .ok()
-            .and_then(|raw| configured_entry(target, &raw))
+    // Validate before inspecting any config content. In particular, do not
+    // read through a rejected junction while rendering the Settings page.
+    let root = target.trusted_base_root(config_path);
+    let safe = validate_safe_config_path(config_path, root.as_deref()).is_ok();
+    let directory_present = safe
+        && config_path.parent().is_some_and(|parent| {
+            if target == McpClientTarget::ClaudeCode {
+                parent.join(".claude").is_dir()
+            } else {
+                parent.is_dir()
+            }
+        });
+    let mut entry = None;
+    let preflight = if !safe {
+        McpConfigPreflight::UnsafePath
     } else {
-        None
+        let existed = config_path.is_file();
+        let raw = if existed {
+            fs::read_to_string(config_path)
+        } else {
+            Ok(String::new())
+        };
+        match raw {
+            Err(_) => McpConfigPreflight::Unavailable,
+            Ok(raw) => {
+                entry = configured_entry(target, &raw);
+                if !existed && config_path.exists() {
+                    McpConfigPreflight::InvalidConfig
+                } else if writable_config_permissions(config_path).is_err()
+                    || config_path
+                        .parent()
+                        .and_then(|p| p.metadata().ok())
+                        .is_some_and(|m| m.permissions().readonly() && !cfg!(windows))
+                {
+                    McpConfigPreflight::ReadOnly
+                } else if prepare_install(
+                    target,
+                    config_path,
+                    binary_path,
+                    custom_data_dir,
+                    existed,
+                    &raw,
+                    entry.is_some(),
+                )
+                .is_err()
+                {
+                    McpConfigPreflight::InvalidConfig
+                } else {
+                    McpConfigPreflight::Ready
+                }
+            }
+        }
     };
-    let state = inspect_install_state(target, config_path, binary_path, entry.as_ref());
+    #[cfg(target_os = "macos")]
+    let preflight = if check_install_location(binary_path).is_err() {
+        McpConfigPreflight::MoveApplication
+    } else {
+        preflight
+    };
+    let state = if safe {
+        inspect_install_state(target, config_path, binary_path, entry.as_ref())
+    } else {
+        McpClientInstallState::NotDetected
+    };
     McpClientStatus {
         target,
         display_name: target.display_name().to_string(),
         config_path: config_path.to_string_lossy().into_owned(),
         binary_path: binary_path.to_string_lossy().into_owned(),
         state,
+        directory_present,
+        client_found: false,
+        preflight,
         needs_identity_slot: entry.is_some_and(|entry| entry.slot.is_none()),
         snippet: render_snippet(target, binary_path, custom_data_dir),
     }
 }
 
 fn inspect_install_state(
-    target: McpClientTarget,
+    _target: McpClientTarget,
     config_path: &Path,
     binary_path: &Path,
     entry: Option<&ConfiguredEntry>,
@@ -327,21 +419,7 @@ fn inspect_install_state(
         return McpClientInstallState::InstalledNotConfigured;
     }
 
-    // For Claude Code (`~/.claude.json`), `~/.claude` directory indicates installation.
-    if target == McpClientTarget::ClaudeCode {
-        if let Some(parent) = config_path.parent()
-            && parent.join(".claude").is_dir()
-        {
-            return McpClientInstallState::InstalledNotConfigured;
-        }
-        return McpClientInstallState::NotDetected;
-    }
-
-    if config_path.parent().is_some_and(Path::is_dir) {
-        McpClientInstallState::InstalledNotConfigured
-    } else {
-        McpClientInstallState::NotDetected
-    }
+    McpClientInstallState::NotDetected
 }
 
 struct ConfiguredEntry {
@@ -764,6 +842,37 @@ pub fn install_client_config_at_path(
     )
 }
 
+// Use the same parser, merge rules and retained-slot checks for the
+// settings dry-run and the locked, revalidated write. Detection writes no
+// test files and never opens the system credential store.
+fn prepare_install(
+    target: McpClientTarget,
+    config_path: &Path,
+    binary_path: &Path,
+    custom_data_dir: Option<&Path>,
+    existed: bool,
+    existing: &str,
+    currently_installed: bool,
+) -> DomainResult<(String, bool)> {
+    let retained = if currently_installed {
+        None
+    } else {
+        backups::Installation::read(config_path)?.retained(target, custom_data_dir)
+    };
+    if target.is_toml() {
+        upsert_codex_toml(existing, binary_path, custom_data_dir, retained)
+    } else {
+        upsert_json_config(
+            target,
+            existing,
+            existed,
+            binary_path,
+            custom_data_dir,
+            retained,
+        )
+    }
+}
+
 fn install_client_config_at_path_with_root(
     target: McpClientTarget,
     config_path: &Path,
@@ -791,25 +900,19 @@ fn install_client_config_at_path_with_root(
         };
 
         let currently_installed = configured_entry(target, &existing).is_some();
-        let retained = if currently_installed {
-            None
-        } else {
-            backups::Installation::read(config_path)?.retained(target, custom_data_dir)
-        };
+        let (updated, changed) = prepare_install(
+            target,
+            config_path,
+            binary_path,
+            custom_data_dir,
+            existed,
+            &existing,
+            currently_installed,
+        )?;
 
-        let (updated, changed) = if target.is_toml() {
-            upsert_codex_toml(&existing, binary_path, custom_data_dir, retained)?
-        } else {
-            upsert_json_config(
-                target,
-                &existing,
-                existed,
-                binary_path,
-                custom_data_dir,
-                retained,
-            )?
-        };
-
+        if changed {
+            writable_config_permissions(config_path)?;
+        }
         let snippet = render_snippet(target, binary_path, custom_data_dir);
         if dry_run || !changed {
             return Ok(McpInstallOutcome {
@@ -1780,6 +1883,10 @@ mod tests {
         readonly.set_readonly(true);
         fs::set_permissions(&config, readonly).unwrap();
         assert_eq!(
+            detect_client_at_path(target, &config, &binary, None).preflight,
+            McpConfigPreflight::ReadOnly
+        );
+        assert_eq!(
             remove(false, true).unwrap_err().code,
             ErrorCode::PermissionDenied
         );
@@ -1922,6 +2029,40 @@ mod tests {
         } else {
             json!({"mcpServers":{"dotools":{"command":binary,"args":args}}}).to_string()
         }
+    }
+
+    #[test]
+    fn guidance_empty_directory_does_not_confirm_a_client() {
+        let dir = std::env::temp_dir().join(format!("mcp-empty-{}", Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let cfg = dir.join("config.toml");
+        let status =
+            detect_client_at_path(McpClientTarget::Codex, &cfg, &dir.join("dotools"), None);
+        assert!(!cfg.exists());
+        assert!(status.directory_present);
+        assert_eq!(status.state, McpClientInstallState::NotDetected);
+        assert_eq!(status.preflight, McpConfigPreflight::Ready);
+        let traversal = dir.join("ignored/../config.toml");
+        assert_eq!(
+            detect_client_at_path(
+                McpClientTarget::Codex,
+                &traversal,
+                &dir.join("dotools"),
+                None
+            )
+            .preflight,
+            McpConfigPreflight::UnsafePath
+        );
+        fs::write(&cfg, "[malformed").unwrap();
+        assert_eq!(
+            detect_client_at_path(McpClientTarget::Codex, &cfg, &dir.join("dotools"), None)
+                .preflight,
+            McpConfigPreflight::InvalidConfig
+        );
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), "[malformed");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_file(&cfg).unwrap();
+        fs::remove_dir(&dir).unwrap();
     }
 
     #[test]
