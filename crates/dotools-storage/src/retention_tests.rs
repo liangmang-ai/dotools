@@ -2,6 +2,42 @@ use super::*;
 use uuid::Uuid;
 
 #[test]
+fn inactive_proxy_cleanup_retains_permissions_pairings_and_owned_data() {
+    let root = std::env::temp_dir().join(format!("dt-client-{}", Uuid::new_v4()));
+    let store = Storage::open(&root).unwrap();
+    for id in [
+        "mcp-unused",
+        "mcp-granted",
+        "mcp-owner",
+        "mcp-linked",
+        "mcp-fresh",
+        "mcp-draft",
+    ] {
+        store.record_mcp_connection(id, "test").unwrap();
+    }
+    store
+        .set_mcp_pairing("mcp-linked", "mcp-owner", true)
+        .unwrap();
+    let mut grants = store.get_or_create_client_grants("mcp-granted").unwrap();
+    grants.allow_history_read = true;
+    store.save_client_grants(&grants).unwrap();
+    let mut conn = store.lock_conn().unwrap();
+    conn.execute_batch(r#"
+        UPDATE mcp_clients SET last_seen_at='2001-01-01T00:00:00Z' WHERE client_id!='mcp-fresh';
+        INSERT INTO plugin_drafts(draft_id,plugin_id,status,origin,draft_revision,client_id,
+            content_hash,manifest_json,expires_at,created_at,updated_at) VALUES
+          ('d','p','"draft"','"ai_created"',1,'mcp-draft','h','{}','2100-01-01T00:00:00Z','2001-01-01T00:00:00Z','2001-01-01T00:00:00Z');
+    "#).unwrap();
+    prune_history(&mut conn).unwrap();
+    let ids = operations::list_mcp_clients(&conn).unwrap();
+    assert_eq!(ids.len(), 5);
+    assert!(!ids.iter().any(|id| id == "mcp-unused"));
+    drop(conn);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn startup_prunes_only_expired_and_unreferenced_history() {
     let root = std::env::temp_dir().join(format!("dt-retain-{}", Uuid::new_v4()));
     let store = Storage::open(&root).unwrap();

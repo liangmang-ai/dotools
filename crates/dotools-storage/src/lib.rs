@@ -189,6 +189,7 @@ fn prune_history(conn: &mut Connection) -> DomainResult<()> {
     .map_err(plugins::storage_err)?;
     tx.execute_batch(include_str!("retention.sql"))
         .map_err(plugins::storage_err)?;
+    operations::prune_unused_clients(&tx)?;
     tx.commit().map_err(plugins::storage_err)
 }
 

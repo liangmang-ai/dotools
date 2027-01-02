@@ -114,6 +114,10 @@ enum Command {
         #[arg(long, default_value = "mcp-stdio-client")]
         client_name: String,
 
+        /// Random slot in the OS credential store, created by MCP installation.
+        #[arg(long)]
+        identity_slot: Option<String>,
+
         /// Automatically launch the local host if not already running (uses hidden GUI tray host by default).
         #[arg(long)]
         auto_wake: bool,
@@ -331,11 +335,18 @@ fn main() -> ExitCode {
         Some(Command::Mcp {
             action: None,
             client_name,
+            identity_slot,
             auto_wake,
             auto_wake_headless,
         }) => {
             let wake = build_auto_wake(auto_wake, auto_wake_headless, &data_dir);
-            let host = HostClient::new(&data_dir, client_name, wake);
+            let mut host = HostClient::new(&data_dir, client_name, wake);
+            if let Some(slot) = identity_slot
+                && let Err(error) = host.use_identity_slot(&slot)
+            {
+                eprintln!("MCP identity error: {error}");
+                return ExitCode::FAILURE;
+            }
             match rt.block_on(run_stdio_server(host)) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {

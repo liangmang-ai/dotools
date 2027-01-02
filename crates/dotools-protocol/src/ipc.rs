@@ -55,8 +55,8 @@ impl IpcVersions {
 pub const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_IPC_TIMEOUT_MS: u64 = 15_000;
 
-/// Per-proxy capability. Transmitted only on a verified local stream, never
-/// printed or stored. The assigned client ID is not a usable capability.
+/// Proxy capability. Persistent installations use the OS credential store.
+/// Only sent over verified local IPC. The public client ID is not a credential.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SessionCredential(pub [u8; 32]);

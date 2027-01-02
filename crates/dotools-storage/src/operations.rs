@@ -329,6 +329,40 @@ pub fn set_mcp_pairing(
     tx.commit().map_err(storage_err)
 }
 
+/// Prune stale, unpaired sessions only when both the original conservative
+/// grants and the absence of owned data can be proved. Preserve unknown schemas.
+pub(crate) fn prune_unused_clients(conn: &Connection) -> DomainResult<()> {
+    let mut stmt = conn.prepare(
+        "SELECT client_id, grants_json FROM mcp_clients AS c
+         WHERE client_id GLOB 'mcp-*' AND julianday(last_seen_at) < julianday('now','-90 days')
+         AND NOT EXISTS (SELECT 1 FROM host_settings
+             WHERE key = 'mcp.pair.' || c.client_id OR (key GLOB 'mcp.pair.*' AND value=c.client_id))
+         AND NOT EXISTS (SELECT 1 FROM reminders WHERE created_by_client=c.client_id)
+         AND NOT EXISTS (SELECT 1 FROM plugins WHERE created_by_client=c.client_id)
+         AND NOT EXISTS (SELECT 1 FROM plugin_drafts WHERE client_id=c.client_id)
+         AND NOT EXISTS (SELECT 1 FROM approvals WHERE client_id=c.client_id)
+         AND NOT EXISTS (SELECT 1 FROM operations WHERE client_id=c.client_id)
+         AND NOT EXISTS (SELECT 1 FROM idempotency_records WHERE client_id=c.client_id)"
+    ).map_err(storage_err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(storage_err)?;
+    let mut unused = Vec::new();
+    for (id, json) in rows.flatten() {
+        let default = ClientPrivacyGrants::conservative_default(&id);
+        if json == serde_json::to_string(&default).map_err(ser_err)? {
+            unused.push(id);
+        }
+    }
+    for id in unused {
+        conn.execute("DELETE FROM mcp_clients WHERE client_id=?1", [id])
+            .map_err(storage_err)?;
+    }
+    Ok(())
+}
+
 /// Updates a client's display label and last connection time for local review.
 pub fn record_mcp_connection(
     conn: &mut Connection,
