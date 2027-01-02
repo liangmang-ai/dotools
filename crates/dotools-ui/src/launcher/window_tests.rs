@@ -1285,6 +1285,38 @@ fn clipboard_filters_the_full_body_but_only_copies_by_current_id(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn windows_callbacks_can_reenter_gpui_and_skip_cancelled_shows(cx: &mut TestAppContext) {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let (view, cx) = setup(cx);
+    let count = Rc::new(Cell::new(0));
+    for cancel in [false, true] {
+        cx.update(|window, app| {
+            let handle = window.window_handle().downcast::<LauncherWindow>().unwrap();
+            let seq = view.update(app, |v, _| v.begin_native_show());
+            let count = count.clone();
+            crate::outside_window_update(
+                handle,
+                app,
+                Some(seq),
+                |_| Some(()),
+                move |(), app| {
+                    // Simulate the immediate callback made by ShowWindow/SetWindowPos.
+                    handle
+                        .update(app, |_, _, _| count.set(count.get() + 1))
+                        .unwrap();
+                },
+            );
+            if cancel {
+                view.update(app, |v, cx| v.on_window_hidden(cx));
+            }
+        });
+        cx.run_until_parked();
+        assert_eq!(count.get(), 1);
+    }
+}
+
+#[gpui::test]
 fn reveal_resyncs_layout_after_the_platform_restores_initial_bounds(cx: &mut TestAppContext) {
     use gpui::{AppContext, px, size};
     let (_view, cx) = setup(cx);

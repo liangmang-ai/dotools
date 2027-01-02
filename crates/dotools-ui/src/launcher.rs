@@ -331,6 +331,11 @@ impl LauncherWindow {
         }
     }
 
+    #[cfg(any(windows, test))]
+    pub(crate) fn is_latest_show(&self, seq: u64) -> bool {
+        self.show_seq == seq
+    }
+
     pub(crate) fn begin_native_show(&mut self) -> u64 {
         self.show_seq = self.show_seq.wrapping_add(1);
         self.pending_native_shows = self.pending_native_shows.saturating_add(1);
