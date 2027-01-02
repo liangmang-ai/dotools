@@ -1,0 +1,182 @@
+use super::Request;
+use dotools_plugin::MutationContext;
+use dotools_protocol::{DomainResult, IpcPayload, PluginRuntime, PluginStatus, TestPluginTarget};
+
+impl Request<'_> {
+    fn mutation(&self) -> MutationContext<'_> {
+        MutationContext {
+            client_id: self.client,
+            idempotency_key: self.meta.idempotency_key.as_deref(),
+        }
+    }
+    pub(super) fn list_plugins(
+        &self,
+        runtime: Option<PluginRuntime>,
+        status: Option<PluginStatus>,
+        keyword: Option<String>,
+    ) -> DomainResult<IpcPayload> {
+        let plugins = self
+            .service
+            .plugins
+            .list_plugins(runtime, status, keyword.as_deref())?;
+        Ok(IpcPayload::Plugins { plugins })
+    }
+
+    pub(super) fn get_plugin(&self, plugin_id: String) -> DomainResult<IpcPayload> {
+        let record = self.service.plugins.get_plugin(&plugin_id)?;
+        // Enforce PRD §12.2: only expose plugin source/manifest when client holds grant
+        // or is the original creator of this AI-created plugin.
+        let can_read_source =
+            crate::ipc::may_read_plugin_source(&record, self.client, &self.grants);
+        let (manifest, raw) = if can_read_source {
+            let m = self.service.plugins.current_manifest(&record)?;
+            let r = serde_json::to_string_pretty(&m).ok();
+            (Some(m), r)
+        } else {
+            (None, None)
+        };
+        Ok(IpcPayload::PluginDetail {
+            record,
+            manifest,
+            raw_manifest_json: raw,
+        })
+    }
+
+    pub(super) fn create_plugin(
+        &self,
+        manifest_json: String,
+        as_draft: bool,
+    ) -> DomainResult<IpcPayload> {
+        let payload =
+            self.service
+                .plugins
+                .create_plugin(self.mutation(), &manifest_json, as_draft)?;
+        let _ = self.service.refresh_index_from_storage();
+        Ok(payload)
+    }
+
+    pub(super) fn update_plugin(
+        &self,
+        plugin_id: String,
+        manifest_json: String,
+        expected_revision: u64,
+        draft_id: Option<String>,
+    ) -> DomainResult<IpcPayload> {
+        let payload = self.service.plugins.update_plugin(
+            self.mutation(),
+            &plugin_id,
+            &manifest_json,
+            expected_revision,
+            draft_id.as_deref(),
+        )?;
+        let _ = self.service.refresh_index_from_storage();
+        Ok(payload)
+    }
+
+    pub(super) fn commit_draft(
+        &self,
+        draft_id: String,
+        expected_draft_revision: u64,
+    ) -> DomainResult<IpcPayload> {
+        let payload = self.service.plugins.commit_draft(
+            self.mutation(),
+            &draft_id,
+            expected_draft_revision,
+        )?;
+        let _ = self.service.refresh_index_from_storage();
+        Ok(payload)
+    }
+
+    pub(super) fn toggle_plugin(
+        &self,
+        plugin_id: String,
+        enabled: bool,
+        expected_revision: u64,
+    ) -> DomainResult<IpcPayload> {
+        let payload = self.service.plugins.toggle_plugin(
+            self.mutation(),
+            &plugin_id,
+            enabled,
+            expected_revision,
+        )?;
+        let _ = self.service.refresh_index_from_storage();
+        Ok(payload)
+    }
+
+    pub(super) fn delete_plugin(
+        &self,
+        plugin_id: String,
+        expected_revision: u64,
+    ) -> DomainResult<IpcPayload> {
+        let payload =
+            self.service
+                .plugins
+                .delete_plugin(self.mutation(), &plugin_id, expected_revision)?;
+        let _ = self.service.refresh_index_from_storage();
+        Ok(payload)
+    }
+
+    pub(super) fn restore_plugin(
+        &self,
+        plugin_id: String,
+        expected_revision: u64,
+        target_revision: Option<u64>,
+    ) -> DomainResult<IpcPayload> {
+        let payload = self.service.plugins.restore_plugin(
+            self.mutation(),
+            &plugin_id,
+            expected_revision,
+            target_revision,
+        )?;
+        let _ = self.service.refresh_index_from_storage();
+        Ok(payload)
+    }
+
+    pub(super) async fn test_plugin(
+        &self,
+        target: TestPluginTarget,
+        mock_input: Option<String>,
+    ) -> DomainResult<IpcPayload> {
+        let result = self
+            .service
+            .plugins
+            .test_plugin(self.client, target, mock_input.as_deref())
+            .await?;
+        Ok(IpcPayload::TestResult { result })
+    }
+
+    pub(super) async fn run_plugin(
+        &self,
+        plugin_id: String,
+        input: Option<String>,
+    ) -> DomainResult<IpcPayload> {
+        if !self.service.safe_mode
+            && let Some(pending) = self
+                .service
+                .plugins
+                .request_url_run(self.client, &plugin_id)?
+        {
+            return Ok(pending);
+        }
+        let (operation_id, outcome, message) = self
+            .service
+            .run_plugin_by_id(self.client, &plugin_id, input.as_deref().unwrap_or(""))
+            .await?;
+        Ok(IpcPayload::RunResult {
+            operation_id,
+            outcome,
+            message,
+        })
+    }
+
+    pub(super) fn get_plugin_logs(
+        &self,
+        plugin_id: String,
+        limit: Option<usize>,
+    ) -> DomainResult<IpcPayload> {
+        let lines = self
+            .service
+            .get_plugin_logs_redacted(&plugin_id, limit.unwrap_or(50));
+        Ok(IpcPayload::Logs { lines })
+    }
+}

@@ -8,13 +8,13 @@ impl LauncherWindow {
         link: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.mcp_pairing_busy || self.mcp_grant_in_flight > 0 {
+        if self.mcp.pairing_busy || self.mcp.grant_in_flight > 0 {
             self.state.status_message = Some("正在保存权限，请稍后重试。".into());
             cx.notify();
             return;
         }
-        self.mcp_pairing_busy = true;
-        self.mcp_pairing = None;
+        self.mcp.pairing_busy = true;
+        self.mcp.pairing = None;
         let service = self.service.clone();
         let task = self
             .tokio
@@ -22,7 +22,7 @@ impl LauncherWindow {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.mcp_pairing_busy = false;
+                this.mcp.pairing_busy = false;
                 this.state.status_message = Some(match result {
                     Ok(Ok(())) if link => "已关联旧身份，下次请求起使用其权限和数据。".into(),
                     Ok(Ok(())) => "已解除关联，下次请求起恢复此会话原有的权限和数据。".into(),
@@ -50,7 +50,7 @@ impl LauncherWindow {
             .flex_col()
             .gap(px(4.))
             .text_xs()
-            .text_color(rgb(0x93c5fd));
+            .text_color(rgb(self.theme.accent));
         if let Some(owner) = &client.paired_with {
             let account = owner.clone();
             return panel.child(
@@ -66,11 +66,12 @@ impl LauncherWindow {
                     .child(format!("正在使用 {owner} 的身份与权限 · 解除关联")),
             );
         }
-        let selecting = self.mcp_pairing.as_ref() == Some(id);
+        let selecting = self.mcp.pairing.as_ref() == Some(id);
         if !selecting
-            && (!self.mcp_grants.iter().any(|row| client.can_pair_with(row))
+            && (!self.mcp.grants.iter().any(|row| client.can_pair_with(row))
                 || self
-                    .mcp_grants
+                    .mcp
+                    .grants
                     .iter()
                     .any(|row| row.paired_with.as_ref() == Some(id)))
         {
@@ -88,7 +89,7 @@ impl LauncherWindow {
                 .cursor_pointer()
                 .debug_selector(|| format!("mcp-pair-{id}"))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.mcp_pairing = (!selecting).then(|| session.clone());
+                    this.mcp.pairing = (!selecting).then(|| session.clone());
                     cx.notify();
                 }))
                 .child(if selecting {
@@ -98,10 +99,11 @@ impl LauncherWindow {
                 }),
         );
         if selecting {
-            panel = panel.child(div().text_color(rgb(0xfcd34d))
+            panel = panel.child(div().text_color(rgb(self.theme.warning))
                 .child(format!("确认下方旧身份后，{id} 将获得其全部权限并可访问其草稿、提醒等数据。请先核对两个 ID。")));
             for (n, candidate) in self
-                .mcp_grants
+                .mcp
+                .grants
                 .iter()
                 .enumerate()
                 .filter(|(_, row)| client.can_pair_with(row))

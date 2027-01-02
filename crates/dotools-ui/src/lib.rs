@@ -4,6 +4,7 @@ pub mod launcher;
 mod login;
 mod position;
 pub mod state;
+mod theme;
 pub mod tray;
 
 use dotools_core::AppService;

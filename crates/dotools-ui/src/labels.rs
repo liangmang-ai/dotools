@@ -89,35 +89,3 @@ pub(crate) fn error(error: &DomainError) -> &str {
         Internal => "内部错误，请查看诊断信息",
     }
 }
-
-pub(crate) const SECONDARY: u32 = 0xbfc9d8;
-pub(crate) const APPROVE: u32 = 0x15803d;
-pub(crate) const REJECT: u32 = 0x991b1b;
-
-#[test]
-fn text_meets_normal_size_contrast_on_selected_rows_and_buttons() {
-    fn luminance(rgb: u32) -> f64 {
-        let channel = |shift: u32| {
-            let value = f64::from((rgb >> shift) & 255) / 255.;
-            if value <= 0.04045 {
-                value / 12.92
-            } else {
-                ((value + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
-    }
-    for (text, background) in [
-        (SECONDARY, 0x16181d),
-        (SECONDARY, 0x263145),
-        (SECONDARY, 0x294a74),
-        (0xffffff, APPROVE),
-        (0xffffff, REJECT),
-        (0x93c5fd, 0x2d3748),
-    ] {
-        assert!(
-            (luminance(text) + 0.05) / (luminance(background) + 0.05) >= 4.5,
-            "{text:x} on {background:x}"
-        );
-    }
-}

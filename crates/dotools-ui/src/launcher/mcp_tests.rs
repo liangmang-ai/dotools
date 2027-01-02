@@ -36,16 +36,16 @@ async fn refresh_grant_and_revoke_enforce_history_for_only_one_client(cx: &mut T
     let denied = ErrorCode::PermissionDenied;
     assert_eq!(history(&service, "first").await.unwrap_err().code, denied);
     click(cx, "tab-mcp");
-    wait_for(&launcher, cx, |view| view.mcp_grants.len() == 1);
+    wait_for(&launcher, cx, |view| view.mcp.grants.len() == 1);
     assert_eq!(history(&service, "second").await.unwrap_err().code, denied);
     assert!(cx.debug_bounds("mcp-grant-second-HistoryRead").is_none());
     click(cx, "mcp-refresh");
-    wait_for(&launcher, cx, |view| view.mcp_grants.len() == 2);
+    wait_for(&launcher, cx, |view| view.mcp.grants.len() == 2);
     for enabled in [true, false] {
         click(cx, "mcp-grant-second-HistoryRead");
         wait_for(&launcher, cx, |view| {
-            view.mcp_grant_in_flight == 0
-                && view.mcp_grants.iter().any(|g| {
+            view.mcp.grant_in_flight == 0
+                && view.mcp.grants.iter().any(|g| {
                     g.grants.client_id == "second" && g.grants.allow_history_read == enabled
                 })
         });
@@ -67,7 +67,7 @@ async fn clipboard_and_file_grants_are_independent_and_reversible(cx: &mut TestA
     let service = launcher.read_with(cx, |view, _| view.service.clone());
     history(&service, "client").await.unwrap_err();
     click(cx, "tab-mcp");
-    wait_for(&launcher, cx, |view| view.mcp_grants.len() == 1);
+    wait_for(&launcher, cx, |view| view.mcp.grants.len() == 1);
     let mut expected = dotools_protocol::ClientPrivacyGrants::conservative_default("client");
     for enabled in [true, false] {
         for (selector, field) in [
@@ -85,7 +85,7 @@ async fn clipboard_and_file_grants_are_independent_and_reversible(cx: &mut TestA
             ),
         ] {
             click(cx, selector);
-            wait_for(&launcher, cx, |view| view.mcp_grant_in_flight == 0);
+            wait_for(&launcher, cx, |view| view.mcp.grant_in_flight == 0);
             field.set(&mut expected, enabled);
             assert_eq!(
                 service.list_mcp_client_grants_ui().unwrap(),
@@ -114,14 +114,15 @@ fn self_reported_names_keep_host_ids_and_connection_times_separate(cx: &mut Test
         .get_or_create_client_grants("mcp-04")
         .unwrap();
     click(cx, "tab-mcp");
-    wait_for(&launcher, cx, |view| view.mcp_grants.len() == 4);
+    wait_for(&launcher, cx, |view| view.mcp.grants.len() == 4);
     launcher.read_with(cx, |view, _| {
         for (row, expected) in
-            view.mcp_grants
+            view.mcp
+                .grants
                 .iter()
                 .zip(["Codex", "Cursor", r"other\u{202e}\」", "未知"])
         {
-            let (label, connection) = super::mcp_client_heading(row);
+            let (label, connection) = super::mcp::mcp_client_heading(row);
             assert!(label.contains(expected), "{label}");
             assert!(connection.starts_with(&row.grants.client_id));
             if row.display_label.is_some() {
@@ -133,7 +134,7 @@ fn self_reported_names_keep_host_ids_and_connection_times_separate(cx: &mut Test
         }
     });
     click(cx, "mcp-grant-mcp-02-HistoryRead");
-    wait_for(&launcher, cx, |view| view.mcp_grant_in_flight == 0);
+    wait_for(&launcher, cx, |view| view.mcp.grant_in_flight == 0);
     let list = service.list_mcp_client_access_ui().unwrap();
     assert_eq!(list[1].display_label.as_deref(), Some("cursor"));
     assert!(list[1].grants.allow_history_read);
@@ -152,8 +153,8 @@ fn long_config_paths_and_many_clients_keep_mcp_controls_reachable(cx: &mut TestA
     launcher.update(cx, |view, cx| {
         // Synthetic paths only. Never modify any installed AI client.
         view.state.view = LauncherView::Mcp;
-        view.mcp_guard.enforced_by_env = true;
-        view.mcp_clients = vec![McpClientStatus {
+        view.mcp.guard.enforced_by_env = true;
+        view.mcp.clients = vec![McpClientStatus {
             target: McpClientTarget::ClaudeDesktop,
             display_name: "Claude Desktop".into(),
             config_path: format!(
@@ -164,7 +165,7 @@ fn long_config_paths_and_many_clients_keep_mcp_controls_reachable(cx: &mut TestA
             state: McpClientInstallState::Configured,
             snippet: String::new(),
         }];
-        view.mcp_grants = (0..12)
+        view.mcp.grants = (0..12)
             .map(|idx| McpClientAccess {
                 grants: dotools_protocol::ClientPrivacyGrants::conservative_default(format!(
                     "mcp-{idx:016}"
@@ -230,20 +231,20 @@ fn pairing_requires_confirmation_and_can_be_revoked(cx: &mut TestAppContext) {
         storage.record_mcp_connection(id, "codex").unwrap();
     }
     click(cx, "tab-mcp");
-    wait_for(&launcher, cx, |view| view.mcp_grants.len() == 2);
+    wait_for(&launcher, cx, |view| view.mcp.grants.len() == 2);
     click(cx, "mcp-pair-mcp-new");
     cx.run_until_parked();
     assert_eq!(storage.mcp_identity("mcp-new").unwrap(), "mcp-new");
     click(cx, "mcp-confirm-mcp-new-mcp-old");
     wait_for(&launcher, cx, |view| {
-        view.mcp_grants[0].paired_with.is_some()
+        view.mcp.grants[0].paired_with.is_some()
     });
     assert_eq!(storage.mcp_identity("mcp-new").unwrap(), "mcp-old");
     assert!(cx.debug_bounds("mcp-grant-mcp-new-HistoryRead").is_none());
     assert!(cx.debug_bounds("mcp-grant-mcp-old-HistoryRead").is_some());
     click(cx, "mcp-unpair-mcp-new");
     wait_for(&launcher, cx, |view| {
-        view.mcp_grants[0].paired_with.is_none()
+        view.mcp.grants[0].paired_with.is_none()
     });
     assert_eq!(storage.mcp_identity("mcp-new").unwrap(), "mcp-new");
 }

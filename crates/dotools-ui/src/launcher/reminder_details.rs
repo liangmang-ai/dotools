@@ -1,7 +1,7 @@
 //! Reminder presentation and schedule input, independent of delivery logic.
 use super::{
     LauncherView, LauncherWindow, ReminderDefinition, ReminderDefinitionStatus, ScheduleSpec,
-    labels, management::button,
+    controls::button, labels,
 };
 use chrono::{DateTime, Timelike, Utc};
 use dotools_protocol::{OccurrenceStatus, ReminderOccurrence};
@@ -222,13 +222,13 @@ impl LauncherWindow {
             editor.original = Some([time.clone(), name.into()]);
             editor.fields = [def.title.clone(), time, name.into()];
         }
-        self.reminder_editor = Some(editor);
+        self.reminder_page.editor = Some(editor);
         self.restore_tab_input(cx);
         cx.notify();
     }
 
     pub(super) fn cancel_reminder_editor(&mut self, cx: &mut Context<Self>) {
-        self.reminder_editor = None;
+        self.reminder_page.editor = None;
         if self.state.view == LauncherView::Reminders {
             self.restore_tab_input(cx);
         }
@@ -236,10 +236,10 @@ impl LauncherWindow {
     }
 
     pub(super) fn save_reminder(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = self.reminder_editor.clone() else {
+        let Some(editor) = self.reminder_page.editor.clone() else {
             return;
         };
-        if self.reminder_busy || self.search_input.read(cx).is_composing() {
+        if self.reminder_page.busy || self.search_input.read(cx).is_composing() {
             return;
         }
         let title = editor.fields[0].trim().to_owned();
@@ -256,7 +256,7 @@ impl LauncherWindow {
                 return;
             }
         };
-        self.reminder_busy = true;
+        self.reminder_page.busy = true;
         let svc = self.service.clone();
         let existing = editor.existing.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -272,10 +272,10 @@ impl LauncherWindow {
         cx.spawn(async move |this, cx| {
             let result = rx.await;
             let _ = this.update(cx, |this, cx| {
-                this.reminder_busy = false;
+                this.reminder_page.busy = false;
                 this.state.status_message = Some(match result {
                     Ok(Ok(def)) => {
-                        if this.reminder_editor.as_ref() == Some(&editor)
+                        if this.reminder_page.editor.as_ref() == Some(&editor)
                             && !this.search_input.read(cx).is_composing()
                         {
                             if editor.existing.is_none() {
@@ -303,13 +303,13 @@ impl LauncherWindow {
             .gap(px(8.))
             .p(px(14.))
             .text_sm()
-            .text_color(rgb(0xf3f4f6))
+            .text_color(rgb(self.theme.primary))
             .child(if editor.existing.is_some() {
                 "编辑提醒 · 时间不变时保留原计划"
             } else {
                 "新建提醒 · 点击字段后在顶部输入"
             })
-            .child(div().text_xs().text_color(rgb(labels::SECONDARY)).child(
+            .child(div().text_xs().text_color(rgb(self.theme.secondary)).child(
                 "一次 YYYY-MM-DD HH:MM　每天 HH:MM　相对分钟 30m　时区 Local、UTC 或 Asia/Shanghai",
             ));
         for (idx, label) in FIELDS.into_iter().enumerate() {
@@ -325,9 +325,9 @@ impl LauncherWindow {
                     .rounded(px(5.))
                     .cursor_pointer()
                     .bg(rgb(if editor.active == idx {
-                        0x294a74
+                        self.theme.highlight
                     } else {
-                        0x252c39
+                        self.theme.field
                     }))
                     .child(label)
                     .child(
@@ -338,7 +338,7 @@ impl LauncherWindow {
                             .child(editor.fields[idx].clone()),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(editor) = this.reminder_editor.as_mut() {
+                        if let Some(editor) = this.reminder_page.editor.as_mut() {
                             editor.active = idx;
                             this.restore_tab_input(cx);
                             cx.notify();
@@ -357,7 +357,7 @@ impl LauncherWindow {
                 label,
                 cx,
                 move |this, cx| {
-                    if let Some(editor) = this.reminder_editor.as_mut() {
+                    if let Some(editor) = this.reminder_page.editor.as_mut() {
                         editor.active = 1;
                         editor.change(time);
                         this.restore_tab_input(cx);
@@ -375,7 +375,7 @@ impl LauncherWindow {
             ))
             .child(button(
                 "rem-save",
-                if self.reminder_busy {
+                if self.reminder_page.busy {
                     "保存中…"
                 } else {
                     "保存提醒"

@@ -89,14 +89,14 @@ async fn long_clipboard_and_reminder_lists_scroll_to_their_last_row(cx: &mut Tes
     assert!(cx.debug_bounds("status-bar").unwrap().bottom() <= px(480.));
 
     view.update(cx, |view, cx| view.switch_view(LauncherView::Reminders, cx));
-    wait_for(&view, cx, |view| view.reminders.len() == 12);
+    wait_for(&view, cx, |view| view.reminder_page.items.len() == 12);
     scroll_to_end(cx, "reminder-scroll");
     let last = cx.debug_bounds("reminder-delete-11").unwrap();
     assert!(last.is_contained_within(&cx.debug_bounds("reminder-scroll").unwrap()));
     cx.simulate_click(last.center(), Default::default());
     let confirm = cx.debug_bounds("removal-confirm").unwrap().center();
     cx.simulate_click(confirm, Default::default());
-    wait_for(&view, cx, |view| view.reminders.len() == 11);
+    wait_for(&view, cx, |view| view.reminder_page.items.len() == 11);
 }
 
 #[gpui::test]
@@ -119,20 +119,23 @@ fn clipboard_paging_preserves_the_query_and_reaches_older_matches(cx: &mut TestA
     cx.simulate_input("entry");
     super::window_tests::settle_query(cx);
     let first = view.read_with(cx, |v, _| {
-        assert_eq!(v.clipboard_total, 35);
-        assert_eq!(v.clipboard_items.len(), 30);
-        v.clipboard_items.clone()
+        assert_eq!(v.clipboard_page.total, 35);
+        assert_eq!(v.clipboard_page.items.len(), 30);
+        v.clipboard_page.items.clone()
     });
     let next = cx.debug_bounds("clipboard-next").unwrap().center();
     cx.simulate_click(next, Default::default());
     view.read_with(cx, |v, _| {
-        assert_eq!(v.clipboard_items.len(), 5);
-        assert!(v.clipboard_items.iter().all(|i| !first.contains(i)));
-        assert_eq!(v.clipboard_total, 35);
+        assert_eq!(v.clipboard_page.items.len(), 5);
+        assert!(v.clipboard_page.items.iter().all(|i| !first.contains(i)));
+        assert_eq!(v.clipboard_page.total, 35);
     });
     let prev = cx.debug_bounds("clipboard-prev").unwrap().center();
     cx.simulate_click(prev, Default::default());
-    assert_eq!(view.read_with(cx, |v, _| v.clipboard_items.clone()), first);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.clipboard_page.items.clone()),
+        first
+    );
 }
 
 #[gpui::test]
@@ -155,9 +158,9 @@ fn clipboard_pin_and_capture_toggle_keep_the_current_filter(cx: &mut TestAppCont
         cx.simulate_click(target, Default::default());
         view.read_with(cx, |v, app| {
             assert_eq!(v.search_input.read(app).text(), "alpha");
-            assert_eq!(v.clipboard_total, 1);
-            assert_eq!(v.clipboard_items[0].preview.as_deref(), Some("alpha"));
-            assert_eq!(v.clipboard_items[0].pinned, pinned);
+            assert_eq!(v.clipboard_page.total, 1);
+            assert_eq!(v.clipboard_page.items[0].preview.as_deref(), Some("alpha"));
+            assert_eq!(v.clipboard_page.items[0].pinned, pinned);
         });
     }
 }
@@ -207,7 +210,7 @@ fn clipboard_removal_requires_confirmation_and_preserves_unrelated_entries(
     assert_eq!(remaining[0].text_content.as_deref(), Some("keep"));
     view.read_with(cx, |v, app| {
         assert_eq!(v.search_input.read(app).text(), "alpha");
-        assert!(v.clipboard_items.is_empty());
+        assert!(v.clipboard_page.items.is_empty());
     });
 }
 
@@ -229,7 +232,7 @@ fn stale_clipboard_pin_reports_the_error(cx: &mut TestAppContext) {
     click(cx, "cb-pin-0");
     view.read_with(cx, |v, _| {
         assert!(v.state.status_message.as_ref().unwrap().contains("失败"));
-        assert!(v.clipboard_items.is_empty());
+        assert!(v.clipboard_page.items.is_empty());
     });
 }
 
@@ -245,7 +248,7 @@ async fn stale_reminder_cancellation_leaves_new_revision_intact(cx: &mut TestApp
         .await
         .unwrap();
     view.update(cx, |v, cx| v.switch_view(LauncherView::Reminders, cx));
-    wait_for(&view, cx, |v| v.reminders.len() == 1);
+    wait_for(&view, cx, |v| v.reminder_page.items.len() == 1);
     click(cx, "reminder-delete-0");
     super::window_tests::fixture_storage(cx)
         .update_reminder_cas_with_occurrence(
@@ -262,7 +265,10 @@ async fn stale_reminder_cancellation_leaves_new_revision_intact(cx: &mut TestApp
         .unwrap();
     click(cx, "removal-confirm");
     wait_for(&view, cx, |v| {
-        v.reminders.first().is_some_and(|r| r.title == "Walk later")
+        v.reminder_page
+            .items
+            .first()
+            .is_some_and(|r| r.title == "Walk later")
     });
     view.read_with(cx, |v, _| {
         assert!(v.state.status_message.as_ref().unwrap().contains("更新"))
@@ -281,9 +287,9 @@ fn schedule_and_edit_a_daily_reminder_from_the_window(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("tab ctrl-a");
     cx.simulate_input("Asia/Shanghai");
     click(cx, "rem-save");
-    wait_for(&view, cx, |v| v.reminders.len() == 1);
+    wait_for(&view, cx, |v| v.reminder_page.items.len() == 1);
     view.read_with(cx, |v, _| {
-        let def = &v.reminders[0];
+        let def = &v.reminder_page.items[0];
         assert_eq!(def.title, "Dinner");
         assert_eq!(
             def.schedule,
@@ -305,11 +311,11 @@ fn schedule_and_edit_a_daily_reminder_from_the_window(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-a");
     cx.simulate_input("16:15");
     cx.simulate_keystrokes("ctrl-enter");
-    wait_for(&view, cx, |v| v.reminders[0].revision == 2);
+    wait_for(&view, cx, |v| v.reminder_page.items[0].revision == 2);
     view.read_with(cx, |v, _| {
-        assert_eq!(v.reminders[0].title, "Tea");
+        assert_eq!(v.reminder_page.items[0].title, "Tea");
         assert_eq!(
-            v.reminders[0].schedule,
+            v.reminder_page.items[0].schedule,
             ScheduleSpec::Daily {
                 hour: 16,
                 minute: 15,
@@ -354,9 +360,9 @@ async fn reminder_list_uses_current_schedule_and_last_delivery_result(cx: &mut T
     later.scheduled_for += chrono::Duration::hours(28);
     storage.upsert_occurrence(&later).unwrap();
     view.update(cx, |v, cx| v.switch_view(LauncherView::Reminders, cx));
-    wait_for(&view, cx, |v| v.reminders.len() == 1);
+    wait_for(&view, cx, |v| v.reminder_page.items.len() == 1);
     view.read_with(cx, |v, _| {
-        let line = &v.reminder_info[&def.id];
+        let line = &v.reminder_page.info[&def.id];
         assert!(
             line.contains("每天 08:30")
                 && line.contains("08:30:00 Asia/Shanghai")
@@ -372,9 +378,9 @@ async fn reminder_list_uses_current_schedule_and_last_delivery_result(cx: &mut T
     cx.simulate_keystrokes("ctrl-a");
     cx.simulate_input("Meeting renamed");
     click(cx, "rem-save");
-    wait_for(&view, cx, |v| v.reminders[0].revision == 2);
+    wait_for(&view, cx, |v| v.reminder_page.items[0].revision == 2);
     view.read_with(cx, |v, _| {
-        let line = &v.reminder_info[&def.id];
+        let line = &v.reminder_page.info[&def.id];
         assert!(
             line.contains("08:30:00 Asia/Shanghai") && line.contains("上次发送失败"),
             "{line}"
@@ -397,8 +403,8 @@ fn absolute_reminder_uses_the_selected_zone_and_detects_revision_conflicts(
     cx.simulate_keystrokes("tab ctrl-a");
     cx.simulate_input("Asia/Shanghai");
     click(cx, "rem-save");
-    wait_for(&view, cx, |v| v.reminders.len() == 1);
-    let def = view.read_with(cx, |v, _| v.reminders[0].clone());
+    wait_for(&view, cx, |v| v.reminder_page.items.len() == 1);
+    let def = view.read_with(cx, |v, _| v.reminder_page.items[0].clone());
     assert_eq!(
         def.schedule,
         ScheduleSpec::Absolute {
@@ -423,9 +429,9 @@ fn absolute_reminder_uses_the_selected_zone_and_detects_revision_conflicts(
     cx.simulate_keystrokes("ctrl-a");
     cx.simulate_input("Stale edit");
     click(cx, "rem-save");
-    wait_for(&view, cx, |v| v.reminders[0].revision == 2);
+    wait_for(&view, cx, |v| v.reminder_page.items[0].revision == 2);
     view.read_with(cx, |v, app| {
-        assert_eq!(v.reminders[0].title, "Changed remotely");
+        assert_eq!(v.reminder_page.items[0].title, "Changed remotely");
         assert!(
             v.state
                 .status_message
