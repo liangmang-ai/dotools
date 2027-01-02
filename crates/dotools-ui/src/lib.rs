@@ -129,10 +129,7 @@ pub fn run_gui(
     }
     app.run(move |cx| {
         // P0-04: Initialize tray & global hotkey AFTER GPUI event loop starts and store in App global
-        let configured = service
-            .storage
-            .get_host_setting(tray::HOTKEY_SETTING)
-            .unwrap_or_default();
+        let configured = service.launcher_hotkey_ui().unwrap_or_default();
         let shell =
             HostShellHandles::initialize(configured.as_deref().unwrap_or(tray::DEFAULT_HOTKEY));
         service.set_hotkey_registered(shell.active_name().is_some());

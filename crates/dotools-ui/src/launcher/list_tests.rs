@@ -65,18 +65,13 @@ async fn long_clipboard_and_reminder_lists_scroll_to_their_last_row(cx: &mut Tes
     };
     for i in 0..12 {
         let text = format!("entry {i}\n{}", "line\n".repeat(24));
-        service
-            .storage
+        super::window_tests::fixture_storage(cx)
             .record_text_clipboard(&policy, &text, None)
             .unwrap();
         service
-            .reminders
-            .create_reminder(
-                None,
+            .create_reminder_ui(
                 format!("Reminder {i}"),
-                None,
                 ScheduleSpec::RelativeSeconds { delay_seconds: 600 },
-                None,
             )
             .await
             .unwrap();
@@ -104,20 +99,17 @@ async fn long_clipboard_and_reminder_lists_scroll_to_their_last_row(cx: &mut Tes
 #[gpui::test]
 fn clipboard_paging_preserves_the_query_and_reaches_older_matches(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx);
-    let service = view.read_with(cx, |view, _| view.service.clone());
     let policy = ClipboardPolicy {
         enabled: true,
         min_free_disk_bytes: 0,
         ..Default::default()
     };
     for i in 0..35 {
-        service
-            .storage
+        super::window_tests::fixture_storage(cx)
             .record_text_clipboard(&policy, &format!("Entry {i}"), None)
             .unwrap();
     }
-    service
-        .storage
+    super::window_tests::fixture_storage(cx)
         .record_text_clipboard(&policy, "unrelated", None)
         .unwrap();
     view.update(cx, |view, cx| view.switch_view(LauncherView::Clipboard, cx));

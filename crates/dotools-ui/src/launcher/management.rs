@@ -5,8 +5,8 @@ use super::{
 };
 use dotools_core::ShortcutChange;
 use dotools_protocol::{
-    ActionSpec, DomainError, DomainResult, ErrorCode, PluginKind, PluginManifest, PluginOrigin,
-    PluginRecord, PluginRevisionRecord, PluginStatus, TriggerSpec,
+    ActionSpec, DomainError, DomainResult, ErrorCode, PluginManifest, PluginOrigin, PluginRecord,
+    PluginRevisionRecord, PluginStatus, TriggerSpec,
 };
 use gpui::{
     ClickEvent, Context, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled,
@@ -194,14 +194,8 @@ fn scroll(id: &'static str) -> gpui::Stateful<gpui::Div> {
 
 impl LauncherWindow {
     pub(super) fn refresh_shortcuts(&mut self) {
-        let status = self.shortcuts.trash.then_some(PluginStatus::Deleted);
-        match self.service.plugins.list_plugins(None, status, None) {
-            Ok(records) => {
-                self.shortcuts.rows = records
-                    .into_iter()
-                    .filter(|r| r.kind == PluginKind::Shortcut)
-                    .collect()
-            }
+        match self.service.list_shortcuts_ui(self.shortcuts.trash) {
+            Ok(records) => self.shortcuts.rows = records,
             Err(e) => {
                 self.shortcuts.rows.clear();
                 self.state.status_message = Some(format!("加载指令失败 ({})", e.message));
@@ -233,11 +227,7 @@ impl LauncherWindow {
     fn show_history(&mut self, row: PluginRecord, newest: u64, cx: &mut Context<Self>) {
         let entries = (newest.saturating_sub(PAGE_SIZE - 1).max(1)..=newest)
             .rev()
-            .map(|rev| {
-                self.service
-                    .plugins
-                    .shortcut_revision_internal(&row.id, rev)
-            })
+            .map(|rev| self.service.shortcut_revision_ui(&row.id, rev))
             .collect::<DomainResult<Vec<_>>>();
         match entries {
             Ok(entries) => {
@@ -261,7 +251,7 @@ impl LauncherWindow {
     }
 
     fn prepare_review(&self, row: PluginRecord, change: ShortcutChange) -> DomainResult<Review> {
-        let before = self.service.plugins.current_manifest(&row)?;
+        let before = self.service.current_manifest_ui(&row)?;
         let mut after = None;
         let title = match &change {
             ShortcutChange::Edit(m) => {
@@ -276,8 +266,7 @@ impl LauncherWindow {
             ShortcutChange::Restore { revision, .. } => {
                 after = Some(
                     self.service
-                        .plugins
-                        .shortcut_revision_internal(&row.id, *revision)?
+                        .shortcut_revision_ui(&row.id, *revision)?
                         .manifest,
                 );
                 let status = if row.status == PluginStatus::Active {
@@ -594,7 +583,7 @@ impl LauncherWindow {
                     "编辑",
                     cx,
                     move |this, cx| {
-                        match this.service.plugins.current_manifest(&r) {
+                        match this.service.current_manifest_ui(&r) {
                             Ok(manifest) => {
                                 this.shortcuts.editor = Some(Editor::new(r.clone(), manifest))
                             }

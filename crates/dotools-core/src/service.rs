@@ -30,6 +30,7 @@ use uuid::Uuid;
 
 mod clipboard;
 mod indexing;
+mod launcher;
 
 pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
 const HOST_SETTING_MCP_READ_ONLY: &str = "mcp_read_only";
@@ -91,17 +92,17 @@ fn mcp_read_only_enforced_by_env() -> bool {
 /// Single authoritative DoTools host service (PRD §11.1 & §13.1).
 /// All UI, MCP IPC, and CLI state mutations go through `AppService`.
 pub struct AppService {
-    pub storage: Storage,
-    pub safe_mode: bool,
-    pub plugins: PluginManager,
-    pub executor: WorkflowExecutor,
-    pub reminders: ReminderService,
-    pub search_index: Arc<RwLock<SearchIndex>>,
+    pub(crate) storage: Storage,
+    pub(crate) safe_mode: bool,
+    pub(crate) plugins: PluginManager,
+    pub(crate) executor: WorkflowExecutor,
+    pub(crate) reminders: ReminderService,
+    pub(crate) search_index: Arc<RwLock<SearchIndex>>,
     file_scanner: Mutex<()>,
-    pub platform_actions: Arc<dyn PlatformActions>,
-    pub platform_search: Arc<dyn PlatformSearch>,
-    pub notifier: Arc<dyn NotificationBackend>,
-    pub clipboard: Arc<dyn ClipboardBackend>,
+    pub(crate) platform_actions: Arc<dyn PlatformActions>,
+    pub(crate) platform_search: Arc<dyn PlatformSearch>,
+    pub(crate) notifier: Arc<dyn NotificationBackend>,
+    pub(crate) clipboard: Arc<dyn ClipboardBackend>,
     clipboard_capture: Mutex<clipboard::Capture>,
     pub(crate) ipc_online: AtomicBool,
     mcp_read_only: AtomicBool,
@@ -219,7 +220,7 @@ impl AppService {
 
     /// Rebuilds in-memory Tier-1 index from history, pins, and active plugins (skipped in safe mode).
     /// Also filters out history/pins referencing deleted or disabled plugins (P1-05).
-    pub fn refresh_index_from_storage(&self) -> DomainResult<()> {
+    pub(crate) fn refresh_index_from_storage(&self) -> DomainResult<()> {
         let mut history = self.storage.list_recent_history(200)?;
         let mut pins = self.storage.list_pinned_items()?;
 

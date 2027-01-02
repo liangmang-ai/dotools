@@ -74,11 +74,17 @@ impl PlatformActions for LaunchRecorder {
 }
 
 struct Fixture {
+    storage: Storage,
+    clipboard: Arc<MemoryClipboard>,
     launches: mpsc::Receiver<String>,
     runtime: tokio::runtime::Runtime,
     _profile: tempfile::TempDir,
 }
 impl gpui::Global for Fixture {}
+
+pub(super) fn fixture_storage(cx: &VisualTestContext) -> Storage {
+    cx.read(|app| app.global::<Fixture>().storage.clone())
+}
 
 pub(super) fn setup(cx: &mut TestAppContext) -> (Entity<LauncherWindow>, &mut VisualTestContext) {
     let profile = tempfile::tempdir().unwrap();
@@ -88,17 +94,21 @@ pub(super) fn setup(cx: &mut TestAppContext) -> (Entity<LauncherWindow>, &mut Vi
         .build()
         .unwrap();
     let (tx, launches) = mpsc::channel();
+    let storage = Storage::open(profile.path()).unwrap();
+    let clipboard = Arc::new(MemoryClipboard::default());
     let service = AppService::with_backends(
-        Storage::open(profile.path()).unwrap(),
+        storage.clone(),
         false,
         Arc::new(LaunchRecorder(tx)),
         Arc::new(NoopPlatformSearch),
         Arc::new(TestNotifications),
-        Arc::new(MemoryClipboard::default()),
+        clipboard.clone(),
     )
     .unwrap();
     let handle = runtime.handle().clone();
     cx.set_global(Fixture {
+        storage,
+        clipboard,
         launches,
         runtime,
         _profile: profile,
@@ -296,14 +306,12 @@ fn toggle_raises_an_inactive_pinned_window_then_hides_it_once_active(cx: &mut Te
 #[gpui::test]
 fn clipboard_history_click_copies_and_requests_manual_paste(cx: &mut TestAppContext) {
     let (launcher, cx) = setup(cx);
-    let service = launcher.read_with(cx, |view, _| view.service.clone());
     let policy = dotools_protocol::ClipboardPolicy {
         enabled: true,
         min_free_disk_bytes: 0,
         ..Default::default()
     };
-    service
-        .storage
+    fixture_storage(cx)
         .record_text_clipboard(&policy, "a copied note", None)
         .unwrap()
         .unwrap();
@@ -312,7 +320,8 @@ fn clipboard_history_click_copies_and_requests_manual_paste(cx: &mut TestAppCont
     let row = cx.debug_bounds("cb-copy-0").unwrap().center();
     cx.simulate_click(row, Default::default());
     assert_eq!(
-        service.clipboard.read_text().unwrap().as_deref(),
+        cx.read(|app| app.global::<Fixture>().clipboard.read_text().unwrap())
+            .as_deref(),
         Some("a copied note")
     );
     launcher.read_with(cx, |view, _| {
@@ -417,7 +426,7 @@ fn long_hide_restores_filtered_clipboard(cx: &mut TestAppContext) {
             ..Default::default()
         };
         for text in ["alpha", "beta"] {
-            v.service
+            cx.global::<Fixture>()
                 .storage
                 .record_text_clipboard(&policy, text, None)
                 .unwrap();
@@ -438,13 +447,9 @@ async fn long_hide_reloads_reminders(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx);
     let service = view.read_with(cx, |v, _| v.service.clone());
     service
-        .reminders
-        .create_reminder(
-            None,
+        .create_reminder_ui(
             "Resume".into(),
-            None,
             dotools_protocol::ScheduleSpec::RelativeSeconds { delay_seconds: 600 },
-            None,
         )
         .await
         .unwrap();
@@ -465,7 +470,7 @@ fn long_hide_reloads_diagnostics(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn hotkey_conflict_offers_a_replacement_in_diagnostics(cx: &mut TestAppContext) {
-    use crate::tray::{DEFAULT_HOTKEY, HOTKEY_SETTING, HostShellHandles, HotkeyRegistrar};
+    use crate::tray::{DEFAULT_HOTKEY, HostShellHandles, HotkeyRegistrar};
     use global_hotkey::hotkey::HotKey;
     struct Conflict;
     impl HotkeyRegistrar for Conflict {
@@ -507,13 +512,7 @@ fn hotkey_conflict_offers_a_replacement_in_diagnostics(cx: &mut TestAppContext) 
     wait_for(&view, cx, |v| {
         v.diagnostics.as_ref().is_some_and(|d| d.hotkey_registered)
     });
-    let saved = view.read_with(cx, |v, _| {
-        v.service
-            .storage
-            .get_host_setting(HOTKEY_SETTING)
-            .unwrap()
-            .unwrap()
-    });
+    let saved = view.read_with(cx, |v, _| v.service.launcher_hotkey_ui().unwrap().unwrap());
     let mut restarted = HostShellHandles::with_registrar(Some(Box::new(Conflict)), &saved);
     assert_eq!(restarted.open_label(), "打开 DoTools (Ctrl+Shift+K)");
     assert!(restarted.change_hotkey("K", |_| true).is_err());
@@ -528,12 +527,7 @@ fn hotkey_conflict_offers_a_replacement_in_diagnostics(cx: &mut TestAppContext) 
         )
     });
     assert_eq!(
-        view.read_with(cx, |v, _| v
-            .service
-            .storage
-            .get_host_setting(HOTKEY_SETTING)
-            .unwrap()
-            .unwrap()),
+        view.read_with(cx, |v, _| v.service.launcher_hotkey_ui().unwrap().unwrap()),
         saved
     );
 }
@@ -579,4 +573,46 @@ fn first_reminder_offers_login_startup_without_enabling_it(cx: &mut TestAppConte
     view.update(cx, |v, cx| v.switch_view(LauncherView::Reminders, cx));
     wait_for(&view, cx, |v| !v.reminders.is_empty());
     assert!(cx.debug_bounds("login-enable").is_none());
+}
+
+#[gpui::test]
+async fn service_updates_pins_and_history_without_a_manual_refresh(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    let service = launcher.read_with(cx, |v, _| v.service.clone());
+    service
+        .index_discovered_apps(&[DiscoveredApp {
+            app_id: "notes".into(),
+            name: "Notes".into(),
+            path: "Notes".into(),
+            icon: None,
+            localized_name: None,
+        }])
+        .unwrap();
+    let item = service.search_local("notes", 9).unwrap().remove(0);
+    service.set_item_pinned_ui(&item, true).unwrap();
+    assert!(
+        service
+            .search_local("", 9)
+            .unwrap()
+            .iter()
+            .any(|i| i.id == item.id && i.pinned)
+    );
+    service.set_item_pinned_ui(&item, false).unwrap();
+    assert!(!service.search_local("notes", 9).unwrap()[0].pinned);
+    service.activate_ui_item(&item, "", false).await.unwrap();
+    assert!(
+        service
+            .search_local("", 9)
+            .unwrap()
+            .iter()
+            .any(|i| i.id == item.id)
+    );
+    service.remove_history_ui(&item.id.0).unwrap();
+    assert!(
+        !service
+            .search_local("", 9)
+            .unwrap()
+            .iter()
+            .any(|i| i.id == item.id)
+    );
 }

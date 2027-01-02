@@ -21,7 +21,6 @@ pub struct TrayMenuIds {
     pub quit_id: String,
 }
 
-pub(crate) const HOTKEY_SETTING: &str = "launcher.hotkey";
 pub(crate) const DEFAULT_HOTKEY: &str = "Alt+Space";
 
 pub(crate) trait HotkeyRegistrar {

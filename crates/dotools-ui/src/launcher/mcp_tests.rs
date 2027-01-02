@@ -106,10 +106,11 @@ fn self_reported_names_keep_host_ids_and_connection_times_separate(cx: &mut Test
         ("mcp-02", "cursor"),
         ("mcp-03", "other\u{202e}」"),
     ] {
-        service.storage.record_mcp_connection(id, name).unwrap();
+        super::window_tests::fixture_storage(cx)
+            .record_mcp_connection(id, name)
+            .unwrap();
     }
-    service
-        .storage
+    super::window_tests::fixture_storage(cx)
         .get_or_create_client_grants("mcp-04")
         .unwrap();
     click(cx, "tab-mcp");

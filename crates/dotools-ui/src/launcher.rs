@@ -31,7 +31,6 @@ mod mcp_tests;
 
 const MAX_VISIBLE_SEARCH_ITEMS: usize = 9;
 const CLIPBOARD_PAGE_SIZE: usize = 30;
-const LOGIN_PROMPT_DISMISSED: &str = "launcher.dismissed-login-prompt";
 const HOTKEY_NOTIFICATION_TAG: &str = "hotkey-conflict";
 const APPROVAL_NOTIFICATION_TAG: &str = "approvals";
 
@@ -169,7 +168,7 @@ impl LauncherWindow {
         }
         let mcp_guard = service.mcp_write_guard();
         let mut this = Self {
-            new_shortcut: service.plugins.take_new_shortcut_internal(),
+            new_shortcut: service.take_new_shortcut_ui(),
             service,
             tokio,
             search_input,
@@ -343,7 +342,7 @@ impl LauncherWindow {
         let svc = self.service.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio.spawn(async move {
-            let res = svc.reminders.list_reminders(true).await;
+            let res = svc.list_reminders_ui().await;
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
@@ -362,12 +361,7 @@ impl LauncherWindow {
                             this.reminder_perm = perm;
                             this.login_prompt = !this.reminders.is_empty()
                                 && this.login_state == LoginState::Disabled
-                                && matches!(
-                                    this.service
-                                        .storage
-                                        .get_host_setting(LOGIN_PROMPT_DISMISSED),
-                                    Ok(None)
-                                );
+                                && matches!(this.service.login_prompt_dismissed_ui(), Ok(false));
                         }
                         Err(e) => {
                             this.state.status_message = Some(format!("读取提醒失败: {}", e.message))
@@ -394,7 +388,7 @@ impl LauncherWindow {
 
     fn on_approval_change(&mut self, cx: &mut Context<Self>) {
         if self.new_shortcut.is_none() {
-            self.new_shortcut = self.service.plugins.take_new_shortcut_internal();
+            self.new_shortcut = self.service.take_new_shortcut_ui();
         }
         if self.new_shortcut.is_some() && self.state.view == LauncherView::Search {
             let query = self.search_input.read(cx).text().to_owned();
@@ -885,23 +879,8 @@ impl LauncherWindow {
         let Some(item) = self.state.selected_item().cloned() else {
             return;
         };
-        let res = if item.pinned {
-            self.service.storage.unpin_item(&item.id.0)
-        } else {
-            self.service
-                .storage
-                .pin_item(
-                    &item.id,
-                    item.kind,
-                    &item.title,
-                    item.subtitle.as_deref(),
-                    &item.target,
-                )
-                .map(|_| ())
-        };
-        match res {
+        match self.service.set_item_pinned_ui(&item, !item.pinned) {
             Ok(()) => {
-                let _ = self.service.refresh_index_from_storage();
                 let q = self.search_input.read(cx).text().to_string();
                 self.refresh_search(&q);
                 self.state.actions_panel_open = false;
@@ -920,9 +899,8 @@ impl LauncherWindow {
         let Some(item) = self.state.selected_item().cloned() else {
             return;
         };
-        match self.service.storage.remove_history_entry(&item.id.0) {
+        match self.service.remove_history_ui(&item.id.0) {
             Ok(_) => {
-                let _ = self.service.refresh_index_from_storage();
                 let q = self.search_input.read(cx).text().to_string();
                 self.refresh_search(&q);
                 self.state.actions_panel_open = false;
@@ -1014,14 +992,7 @@ impl LauncherWindow {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio.spawn(async move {
             let res = svc
-                .reminders
-                .create_reminder(
-                    None,
-                    title,
-                    None,
-                    ScheduleSpec::RelativeSeconds { delay_seconds: 600 },
-                    None,
-                )
+                .create_reminder_ui(title, ScheduleSpec::RelativeSeconds { delay_seconds: 600 })
                 .await;
             let _ = tx.send(res);
         });
@@ -1030,7 +1001,7 @@ impl LauncherWindow {
             let created = matches!(result, Ok(Ok(_)));
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(Ok((def, _, _))) => {
+                    Ok(Ok(def)) => {
                         this.state.status_message =
                             Some(format!("已创建 10 分钟后提醒: {}", def.title));
                         // Only clear the submitted draft, never a newly typed title.
@@ -1656,7 +1627,7 @@ impl LauncherWindow {
                                 .text_xs()
                                 .text_color(rgb(0xfecaca))
                                 .on_click(cx.listener(|this, _, _window, cx| {
-                                    match this.service.storage.clear_clipboard(false) {
+                                    match this.service.clear_unpinned_clipboard_ui() {
                                         Ok(n) => {
                                             this.state.status_message =
                                                 Some(format!("已清空 {n} 条非置顶剪贴板记录"));
@@ -1793,7 +1764,7 @@ impl LauncherWindow {
                                     .find(|item| item.id == copy_id)
                                     .and_then(|item| item.text_content.as_deref())
                                 {
-                                    match this.service.clipboard.write_text(txt) {
+                                    match this.service.copy_text_to_clipboard_ui(txt) {
                                         Ok(()) => {
                                             this.state.status_message =
                                                 Some("已复制，请在目标应用手动粘贴".into());
@@ -1824,10 +1795,8 @@ impl LauncherWindow {
                                 rgb(0x9ca3af)
                             })
                             .on_click(cx.listener(move |this, _, _window, cx| {
-                                let _ = this
-                                    .service
-                                    .storage
-                                    .set_clipboard_pinned(&entry_id, next_pinned);
+                                let _ =
+                                    this.service.set_clipboard_pinned_ui(&entry_id, next_pinned);
                                 this.refresh_clipboard(None);
                                 cx.notify();
                             }))
@@ -1983,7 +1952,7 @@ impl LauncherWindow {
                                 .text_xs()
                                 .text_color(rgb(0xfecaca))
                                 .on_click(cx.listener(move |this, _, _window, cx| {
-                                    let _ = this.service.reminders.delete_reminder(&rid, rev);
+                                    let _ = this.service.delete_reminder_ui(&rid, rev);
                                     this.refresh_reminders_async(cx);
                                     cx.notify();
                                 }))
@@ -2475,12 +2444,7 @@ impl LauncherWindow {
 
     fn dismiss_login_prompt(&mut self, cx: &mut Context<Self>) {
         self.login_prompt = false;
-        if self
-            .service
-            .storage
-            .set_host_setting(LOGIN_PROMPT_DISMISSED, "1")
-            .is_err()
-        {
+        if self.service.dismiss_login_prompt_ui().is_err() {
             self.state.status_message = Some("无法保存提示偏好".into());
         }
         cx.notify();
@@ -2551,10 +2515,7 @@ impl LauncherWindow {
         } else {
             let shell = &mut cx.global_mut::<crate::ShellGlobal>().0;
             let result = shell.change_hotkey(key, |name| {
-                self.service
-                    .storage
-                    .set_host_setting(crate::tray::HOTKEY_SETTING, name)
-                    .is_ok()
+                self.service.set_launcher_hotkey_ui(name).is_ok()
             });
             self.service
                 .set_hotkey_registered(shell.active_name().is_some());
@@ -2726,7 +2687,7 @@ impl Focusable for LauncherWindow {
 
 impl Render for LauncherWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let safe_badge = self.service.safe_mode.then(|| {
+        let safe_badge = self.service.safe_mode().then(|| {
             div()
                 .px(px(8.0))
                 .py(px(2.0))
@@ -2840,8 +2801,7 @@ impl Render for LauncherWindow {
                                         Ok(()) => "已停用指令".into(),
                                         Err(error) => format!("撤销失败，{}", error.message),
                                     });
-                                view.new_shortcut =
-                                    view.service.plugins.take_new_shortcut_internal();
+                                view.new_shortcut = view.service.take_new_shortcut_ui();
                                 if view.state.view == LauncherView::Search {
                                     let query = view.search_input.read(cx).text().to_owned();
                                     view.refresh_search(&query);
@@ -2855,8 +2815,7 @@ impl Render for LauncherWindow {
                             .cursor_pointer()
                             .child("知道了")
                             .on_click(cx.listener(|view, _, _, cx| {
-                                view.new_shortcut =
-                                    view.service.plugins.take_new_shortcut_internal();
+                                view.new_shortcut = view.service.take_new_shortcut_ui();
                                 cx.notify();
                             })),
                     )
