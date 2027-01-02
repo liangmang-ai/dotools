@@ -117,6 +117,8 @@ pub struct LauncherWindow {
     test_native_active: Option<bool>,
     tab_inputs: HashMap<LauncherView, String>,
     shortcut_busy: bool,
+    shortcut_edit_epoch: u64,
+    shortcut_failure: Option<quick_shortcut::Failure>,
     shortcuts: management::ShortcutManager,
     search_scroll: gpui::ScrollHandle,
     trim_task: Option<gpui::Task<()>>,
@@ -257,6 +259,8 @@ impl LauncherWindow {
             test_native_active: None,
             tab_inputs: HashMap::new(),
             shortcut_busy: false,
+            shortcut_edit_epoch: 0,
+            shortcut_failure: None,
             shortcuts: Default::default(),
             search_scroll: gpui::ScrollHandle::new(),
             trim_task: None,
@@ -545,8 +549,11 @@ impl LauncherWindow {
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
         self.view_generation = self.view_generation.wrapping_add(1);
         if self.state.view != view {
-            // Never carry private reminder titles in the shared footer when leaving Reminders.
-            if self.state.view == LauncherView::Reminders {
+            // Reminder titles and shortcut form errors belong to their own page.
+            if matches!(
+                self.state.view,
+                LauncherView::Reminders | LauncherView::QuickShortcutForm
+            ) {
                 self.state.status_message = None;
             }
             self.status_expanded = false;
@@ -555,7 +562,7 @@ impl LauncherWindow {
         }
         self.state.actions_panel_open = false;
         match view {
-            LauncherView::QuickShortcutForm => self.state.status_message = None,
+            LauncherView::QuickShortcutForm => self.restore_shortcut_failure(cx),
             _ => {
                 self.reload_tab_data(cx);
                 if view == LauncherView::Search {
@@ -662,6 +669,7 @@ impl LauncherWindow {
             }
             if self.state.view == LauncherView::QuickShortcutForm {
                 self.state.shortcut_form = Default::default();
+                self.shortcut_draft_changed();
                 self.state.status_message = None;
             }
             if matches!(

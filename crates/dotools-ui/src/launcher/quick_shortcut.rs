@@ -1,16 +1,96 @@
 use super::*;
+use dotools_protocol::{DomainError, ErrorCode, MAX_PLUGIN_NAME_CHARS, MAX_TRIGGER_KEYWORD_CHARS};
+
+// Keep a reason, not the host's diagnostics (which may contain user data)
+// or translated text that would go stale on a language change.
+#[derive(Clone, Copy)]
+pub(super) enum Failure {
+    Required(usize),
+    Name,
+    Keyword,
+    Url,
+    HttpsOnly,
+    Conflict,
+    Validation(ErrorCode),
+    Creation(ErrorCode),
+    Interrupted,
+}
+
+impl Failure {
+    fn validation(form: &crate::state::ShortcutFormState, error: &DomainError) -> Self {
+        if let Some(index) = [&form.name, &form.keyword, &form.url]
+            .iter()
+            .position(|s| s.trim().is_empty())
+        {
+            return Self::Required(index);
+        }
+        if error.message == labels::HTTPS_ONLY {
+            return Self::HttpsOnly;
+        }
+        for issue in &error.issues {
+            match issue.path.as_str() {
+                "/name" => return Self::Name,
+                path if path.starts_with("/triggers") => return Self::Keyword,
+                "/action/url" => return Self::Url,
+                _ => {}
+            }
+        }
+        Self::Validation(error.code)
+    }
+
+    fn feedback(self) -> (Option<usize>, String) {
+        use crate::messages as m;
+        match self {
+            Self::Required(index) => (
+                Some(index),
+                m::shortcut_required([m::name(), m::trigger_keyword(), m::target_url()][index]),
+            ),
+            Self::Name => (Some(0), m::shortcut_name_limit(MAX_PLUGIN_NAME_CHARS)),
+            Self::Keyword => (
+                Some(1),
+                m::shortcut_keyword_limit(MAX_TRIGGER_KEYWORD_CHARS),
+            ),
+            Self::Url => (Some(2), m::invalid_shortcut_url().into()),
+            Self::HttpsOnly => (Some(2), m::https_only().into()),
+            Self::Conflict => (Some(1), m::keyword_taken().into()),
+            Self::Validation(code) => (None, m::shortcut_validation(labels::error_code(code))),
+            Self::Creation(code) => (None, m::create_error(labels::error_code(code))),
+            Self::Interrupted => (None, m::create_interrupted().into()),
+        }
+    }
+}
 
 impl LauncherWindow {
+    pub(super) fn shortcut_draft_changed(&mut self) {
+        self.shortcut_edit_epoch = self.shortcut_edit_epoch.wrapping_add(1);
+        self.shortcut_failure = None;
+    }
+
+    pub(super) fn restore_shortcut_failure(&mut self, cx: &mut Context<Self>) {
+        self.state.status_message = None;
+        if let Some(problem) = self.shortcut_failure {
+            let (field, message) = problem.feedback();
+            self.state.status_message = Some(message);
+            if let Some(field) = field
+                && !self.is_composing(cx)
+            {
+                self.focus_field(field, cx);
+            }
+        }
+    }
+
     pub(super) fn submit_quick_shortcut(&mut self, cx: &mut Context<Self>) {
         if self.shortcut_busy || self.is_composing(cx) {
             return;
         }
-        let submitted = self.state.shortcut_form.clone();
-        let manifest_json = match submitted.build_manifest_json() {
+        let submitted = self.shortcut_edit_epoch;
+        self.shortcut_failure = None;
+        self.state.status_message = None;
+        let manifest_json = match self.state.shortcut_form.build_manifest_json() {
             Ok(j) => j,
             Err(e) => {
-                self.state.status_message =
-                    Some(crate::messages::shortcut_validation(labels::error(&e)));
+                self.shortcut_failure = Some(Failure::validation(&self.state.shortcut_form, &e));
+                self.restore_shortcut_failure(cx);
                 cx.notify();
                 return;
             }
@@ -33,11 +113,12 @@ impl LauncherWindow {
                 this.shortcut_busy = false;
                 match result {
                     Ok(Ok(_)) => {
-                        if this.state.shortcut_form == submitted
+                        if this.shortcut_edit_epoch == submitted
                             && !(this.state.view == LauncherView::QuickShortcutForm
                                 && this.is_composing(cx))
                         {
                             this.state.shortcut_form = Default::default();
+                            this.shortcut_draft_changed();
                             if this.state.view == LauncherView::QuickShortcutForm {
                                 this.tab_inputs.remove(&LauncherView::Search);
                                 this.switch_view(LauncherView::Search, cx);
@@ -45,24 +126,30 @@ impl LauncherWindow {
                         }
                         this.show_success(crate::messages::shortcut_created().into(), cx);
                     }
+                    _ if this.shortcut_edit_epoch != submitted => {
+                        // A failed save cannot apply to a draft edited or discarded in the meantime.
+                        cx.notify();
+                        return;
+                    }
                     Ok(Err(e)) => {
-                        use dotools_protocol::ErrorCode;
-                        this.state.status_message = Some(
+                        this.shortcut_failure = Some(
                             if matches!(
                                 e.code,
                                 ErrorCode::RevisionConflict | ErrorCode::KeywordConflict
                             ) || e.message.starts_with("trigger keyword conflict:")
                             {
-                                crate::messages::keyword_taken().into()
+                                Failure::Conflict
                             } else {
-                                crate::messages::create_error(labels::error(&e))
+                                Failure::Creation(e.code)
                             },
                         )
                     }
-                    Err(_) => {
-                        this.state.status_message =
-                            Some(crate::messages::create_interrupted().into())
-                    }
+                    Err(_) => this.shortcut_failure = Some(Failure::Interrupted),
+                }
+                if this.shortcut_failure.is_some()
+                    && this.state.view == LauncherView::QuickShortcutForm
+                {
+                    this.restore_shortcut_failure(cx);
                 }
                 cx.notify();
             });

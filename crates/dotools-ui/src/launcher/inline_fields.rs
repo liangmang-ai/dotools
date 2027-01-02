@@ -109,6 +109,7 @@ impl LauncherWindow {
         self.state.status_message = None;
         match self.state.view {
             LauncherView::QuickShortcutForm => {
+                self.shortcut_draft_changed();
                 let form = &mut self.state.shortcut_form;
                 value.clone_into([&mut form.name, &mut form.keyword, &mut form.url][idx]);
             }

@@ -14,6 +14,8 @@ use std::sync::LazyLock;
 use url::Url;
 
 pub const MAX_PLUGIN_JSON_BYTES: usize = 256 * 1024;
+pub const MAX_PLUGIN_NAME_CHARS: usize = 120;
+pub const MAX_TRIGGER_KEYWORD_CHARS: usize = 64;
 pub const MAX_JSON_DEPTH: usize = 32;
 pub const MAX_WORKFLOW_STEPS: usize = 32;
 pub const MAX_STEP_TIMEOUT_MS: u64 = 120_000;
@@ -569,13 +571,13 @@ fn validate_identity(manifest: &PluginManifest, issues: &mut Vec<ValidationIssue
     }
 
     if manifest.name.trim().is_empty()
-        || manifest.name.chars().count() > 120
+        || manifest.name.chars().count() > MAX_PLUGIN_NAME_CHARS
         || manifest.name.chars().any(is_unsafe_display_char)
     {
         issues.push(ValidationIssue::new(
             "/name",
             "unsafe_display_name",
-            "plugin names must contain 1–120 characters without line breaks, controls or bidi formatting",
+            format!("plugin names must contain 1–{MAX_PLUGIN_NAME_CHARS} characters without line breaks, controls or bidi formatting"),
             None,
         ));
     }
@@ -653,12 +655,12 @@ fn validate_triggers(manifest: &PluginManifest, issues: &mut Vec<ValidationIssue
         );
     if bindings
         .enumerate()
-        .any(|(index, key)| index >= 16 || key.chars().count() > 64)
+        .any(|(index, key)| index >= 16 || key.chars().count() > MAX_TRIGGER_KEYWORD_CHARS)
     {
         issues.push(ValidationIssue::new(
             "/triggers",
             "keyword_limit",
-            "at most 16 keywords, prefixes and aliases combined, each at most 64 characters",
+            format!("at most 16 keywords, prefixes and aliases combined, each at most {MAX_TRIGGER_KEYWORD_CHARS} characters"),
             Some("Reduce the total across triggers, metadata.alias and metadata.aliases.".into()),
         ));
     }

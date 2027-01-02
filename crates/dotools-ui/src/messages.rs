@@ -54,6 +54,7 @@ labels! {
     move_to_apps => "请先将 DoTools.app 移至「应用程序」并重新打开，再配置 MCP", "Move DoTools.app to Applications, then reopen it before configuring MCP";
     missing_fields => "请填写名称、关键词和网址", "Enter a name, keyword and URL";
     https_only => "网址必须以 https:// 开头", "The URL must start with https://";
+    invalid_shortcut_url => "请输入完整的 https:// 网址，不能包含用户名或密码", "Enter a full https:// URL without a username or password.";
     invalid_input => "输入格式不正确，请检查后重试", "Check your input and try again";
     too_large => "输入内容过长或嵌套过深", "Input is too long or too deeply nested";
     conflict => "记录已更新，请刷新后重试", "Record changed. Refresh and try again.";
@@ -541,6 +542,9 @@ messages! {
     action_failed(action, arg1) => "{action}失败 · {arg1}", "{action} failed · {arg1}";
     copy_error(arg1) => "复制失败 · {arg1}", "Copy failed · {arg1}";
     shortcut_validation(arg1) => "快捷指令校验失败: {arg1}", "Check shortcut · {arg1}";
+    shortcut_required(field) => "请填写{field}", "{field} is required.";
+    shortcut_name_limit(limit) => "名称限 1 到 {limit} 个字符，不能含控制符或双向格式字符", "Use 1 to {limit} characters for the name. Remove control and bidi characters.";
+    shortcut_keyword_limit(limit) => "关键词最多 {limit} 个字符", "Use at most {limit} characters for the keyword.";
     create_error(arg1) => "创建快捷指令失败: {arg1}", "Cannot create shortcut · {arg1}";
     daily(hour, minute) => "每天 {hour:02}:{minute:02}", "Daily at {hour:02}:{minute:02}";
     retries_stopped(arg1) => "发送失败，已停止重试{arg1}", "Delivery failed. Retries stopped{arg1}";
