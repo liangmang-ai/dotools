@@ -71,6 +71,11 @@ impl PluginManager {
             );
             return Ok(result);
         }
+        if result.detected_permissions.contains(&Permission::Notify) {
+            result.warnings.push(
+                "Dry run only. OS notification permission and delivery were not checked.".into(),
+            );
+        }
         let platform = PlatformTarget::current().unwrap_or(m.platforms[0]);
         let executor = WorkflowExecutor::new(Arc::new(MockActionSink), platform);
         let (_sender, cancel) = tokio::sync::watch::channel(false);
