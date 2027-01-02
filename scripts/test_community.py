@@ -17,3 +17,10 @@ class CommunityPolicy(unittest.TestCase):
         self.assertIn("## Supported versions", security)
         self.assertIn("`main`", security)
         self.assertIn("https://github.com/contact/report-abuse", conduct)
+
+    def test_conduct_reports_can_go_directly_to_the_maintainer(self):
+        conduct = (ROOT / "CODE_OF_CONDUCT.md").read_text(encoding="utf-8")
+        enforcement = conduct.partition("## Enforcement")[2].partition("\n## ")[0]
+        address = "xykyankun123@gmail.com"
+        self.assertIn(f"[{address}](mailto:{address})", enforcement)
+        self.assertIn("[SECURITY.md](SECURITY.md)", enforcement)
