@@ -809,7 +809,7 @@ impl Render for LauncherWindow {
         let desired = self.desired_window_height(self.is_home_grid_active(cx));
         if (desired - self.last_applied_height).abs() >= 1.0 {
             self.last_applied_height = desired;
-            window.resize(gpui::size(px(720.0), px(desired)));
+            crate::resize_launcher_height(window, 720.0, desired, cx);
         }
 
         let show_nav_drawer = self.nav_menu_open || self.state.view != LauncherView::Search;

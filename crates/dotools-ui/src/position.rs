@@ -1,5 +1,14 @@
-//! Place the launcher on the screen under the pointer. Windows reports physical
-//! monitor rectangles, while AppKit's screen and window frames are both in points.
+//! Place the launcher horizontally centered in the upper third of the screen
+//! under the pointer (like Spotlight / Raycast / uTools), and keep its top edge
+//! anchored as content height grows or shrinks downward. Windows reports
+//! physical monitor rectangles (Y downward), while AppKit screen and window
+//! frames are in points (Y upward).
+
+#[cfg(any(windows, target_os = "macos", test))]
+const TOP_MARGIN_RATIO: f64 = 0.20;
+
+#[cfg(any(windows, target_os = "macos", test))]
+const MAX_LAUNCHER_HEIGHT: f64 = 480.0;
 
 #[cfg(any(windows, target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -11,12 +20,46 @@ struct Rect {
 }
 
 #[cfg(any(windows, target_os = "macos", test))]
-fn centered(work: Rect, width: f64, height: f64, scale: f64) -> Rect {
+fn placed_upper_center(
+    work: Rect,
+    width: f64,
+    height: f64,
+    scale: f64,
+    max_target_height: f64,
+    y_up: bool,
+) -> Rect {
     let width = (width * scale).round().min(work.width);
     let height = (height * scale).round().min(work.height);
+    let reserved_height = height.max(max_target_height.round()).min(work.height);
+    let top_margin = (work.height * TOP_MARGIN_RATIO)
+        .round()
+        .min((work.height - reserved_height).max(0.0));
+    let x = work.x + ((work.width - width) / 2.).round();
+    let y = if y_up {
+        work.y + (work.height - top_margin - height).max(0.0)
+    } else {
+        work.y + top_margin
+    };
     Rect {
-        x: work.x + ((work.width - width) / 2.).round(),
-        y: work.y + ((work.height - height) / 2.).round(),
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn resized_keeping_top_y_up(frame: Rect, work: Rect, new_width: f64, new_height: f64) -> Rect {
+    let width = new_width.round().min(work.width);
+    let height = new_height.round().min(work.height);
+    let old_top = frame.y + frame.height;
+    let max_y = work.y + (work.height - height).max(0.0);
+    let y = (old_top - height).clamp(work.y, max_y);
+    let max_x = work.x + (work.width - width).max(0.0);
+    let x = frame.x.clamp(work.x, max_x);
+    Rect {
+        x,
+        y,
         width,
         height,
     }
@@ -60,7 +103,8 @@ pub(super) fn center_window(hwnd: windows_sys::Win32::Foundation::HWND) {
             return;
         }
         let work = info.rcWork;
-        let target = centered(
+        let max_target_height = MAX_LAUNCHER_HEIGHT * f64::from(dpi) / 96.0;
+        let target = placed_upper_center(
             Rect {
                 x: work.left.into(),
                 y: work.top.into(),
@@ -70,6 +114,8 @@ pub(super) fn center_window(hwnd: windows_sys::Win32::Foundation::HWND) {
             (frame.right - frame.left).into(),
             (frame.bottom - frame.top).into(),
             f64::from(dpi) / f64::from(source_dpi),
+            max_target_height,
+            false,
         );
         SetWindowPos(
             hwnd,
@@ -109,7 +155,7 @@ pub(super) fn center_window(view: &objc2_app_kit::NSView) {
     if let Some(screen) = screen {
         let work = screen.visibleFrame();
         let size = window.frame().size;
-        let rect = centered(
+        let rect = placed_upper_center(
             Rect {
                 x: work.origin.x,
                 y: work.origin.y,
@@ -119,6 +165,8 @@ pub(super) fn center_window(view: &objc2_app_kit::NSView) {
             size.width,
             size.height,
             1.,
+            MAX_LAUNCHER_HEIGHT,
+            true,
         );
         window.setFrame_display(
             NSRect::new(
@@ -128,6 +176,60 @@ pub(super) fn center_window(view: &objc2_app_kit::NSView) {
             true,
         );
     }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn resize_window_keeping_top(
+    view: &objc2_app_kit::NSView,
+    new_width: f64,
+    new_height: f64,
+) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSScreen;
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(window) = view.window() else {
+        return;
+    };
+    let frame = window.frame();
+    let screen = window.screen().or_else(|| NSScreen::mainScreen(mtm));
+    let work = screen
+        .map(|s| {
+            let f = s.visibleFrame();
+            Rect {
+                x: f.origin.x,
+                y: f.origin.y,
+                width: f.size.width,
+                height: f.size.height,
+            }
+        })
+        .unwrap_or(Rect {
+            x: frame.origin.x,
+            y: frame.origin.y,
+            width: frame.size.width.max(new_width),
+            height: frame.size.height.max(new_height),
+        });
+    let rect = resized_keeping_top_y_up(
+        Rect {
+            x: frame.origin.x,
+            y: frame.origin.y,
+            width: frame.size.width,
+            height: frame.size.height,
+        },
+        work,
+        new_width,
+        new_height,
+    );
+    window.setFrame_display(
+        NSRect::new(
+            NSPoint::new(rect.x, rect.y),
+            NSSize::new(rect.width, rect.height),
+        ),
+        window.isVisible(),
+    );
 }
 
 #[cfg(test)]
@@ -143,11 +245,12 @@ mod tests {
             height: 1400.,
         };
         // Move from 100% scaling to 150%; taskbar already excluded by rcWork.
+        // Upper-third placement anchors the top edge at 20% of work height.
         assert_eq!(
-            centered(display, 720., 480., 1.5),
+            placed_upper_center(display, 720., 480., 1.5, 480. * 1.5, false),
             Rect {
                 x: -1820.,
-                y: 20.,
+                y: -40.,
                 width: 1080.,
                 height: 720.
             }
@@ -159,10 +262,10 @@ mod tests {
             height: 1040.,
         };
         assert_eq!(
-            centered(primary, 1080., 720., 1. / 1.5),
+            placed_upper_center(primary, 1080., 720., 1. / 1.5, 480., false),
             Rect {
                 x: 600.,
-                y: 280.,
+                y: 208.,
                 width: 720.,
                 height: 480.
             }
@@ -177,8 +280,11 @@ mod tests {
             width: 1280.,
             height: 800.,
         };
+        // AppKit Y grows upward: top of visibleFrame is 880, 20% margin = 160,
+        // so the window's top edge sits at 720 regardless of height (480 or 220).
+        let full = placed_upper_center(visible, 720., 480., 1., MAX_LAUNCHER_HEIGHT, true);
         assert_eq!(
-            centered(visible, 720., 480., 1.),
+            full,
             Rect {
                 x: 1720.,
                 y: 240.,
@@ -186,11 +292,44 @@ mod tests {
                 height: 480.
             }
         );
+        let compact = placed_upper_center(visible, 720., 220., 1., MAX_LAUNCHER_HEIGHT, true);
+        assert_eq!(compact.x, full.x);
+        assert_eq!(compact.y + compact.height, full.y + full.height);
+
         let tiny = Rect {
             width: 650.,
             height: 375.,
             ..visible
         };
-        assert_eq!(centered(tiny, 720., 480., 1.), tiny);
+        assert_eq!(
+            placed_upper_center(tiny, 720., 480., 1., MAX_LAUNCHER_HEIGHT, true),
+            tiny
+        );
+    }
+
+    #[test]
+    fn macos_resize_keeps_top_edge_anchored_while_growing_downward() {
+        let work = Rect {
+            x: 0.,
+            y: 80.,
+            width: 1440.,
+            height: 800.,
+        };
+        let compact = placed_upper_center(work, 720., 220., 1., MAX_LAUNCHER_HEIGHT, true);
+        let expanded = resized_keeping_top_y_up(compact, work, 720., 480.);
+        assert_eq!(expanded.x, compact.x);
+        assert_eq!(expanded.y + expanded.height, compact.y + compact.height);
+        assert_eq!(expanded.height, 480.);
+
+        // If dragged near the bottom, expanding clamps cleanly above the Dock.
+        let low = Rect {
+            x: 360.,
+            y: 90.,
+            width: 720.,
+            height: 220.,
+        };
+        let clamped = resized_keeping_top_y_up(low, work, 720., 480.);
+        assert_eq!(clamped.y, work.y);
+        assert_eq!(clamped.height, 480.);
     }
 }

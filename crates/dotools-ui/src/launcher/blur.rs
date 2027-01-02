@@ -166,11 +166,21 @@ mod macos {
         // SAFETY: GPUI lends this live content view on the AppKit main thread.
         let view = unsafe { app.ns_view.cast::<NSView>().as_ref() };
         if let Some(panel) = view.window() {
+            use objc2_app_kit::{NSFloatingWindowLevel, NSWindowAnimationBehavior};
+
             panel.setHidesOnDeactivate(true);
-            // Follow explicit activations to the current Space, without
-            // remaining visible on every desktop as the user switches Spaces.
-            panel
-                .setCollectionBehavior(Behavior::MoveToActiveSpace | Behavior::FullScreenAuxiliary);
+            // Keep level at floating (3) rather than pop-up (101) so macOS CJK
+            // IME candidate windows remain above the launcher, and disable
+            // utility-window fade animations for instant show/dismiss.
+            panel.setLevel(NSFloatingWindowLevel);
+            panel.setAnimationBehavior(NSWindowAnimationBehavior::None);
+            // Allow the non-activating panel to appear on the current Space
+            // (including over full-screen apps) without triggering a macOS Space
+            // switch. Explicit `orderOut(None)` on blur / Space changes ensures
+            // it never lingers when switching Spaces.
+            panel.setCollectionBehavior(
+                Behavior::CanJoinAllSpaces | Behavior::FullScreenAuxiliary | Behavior::Transient,
+            );
         }
         Some(observe(
             NSNotificationCenter::defaultCenter(),

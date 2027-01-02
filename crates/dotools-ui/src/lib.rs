@@ -247,11 +247,10 @@ pub fn run_gui(
             titlebar: None,
             focus: !start_hidden,
             show: !start_hidden,
-            // GPUI's macOS PopUp uses a non-activating NSPanel that joins all
-            // Spaces. A floating panel participates in app activation instead.
-            #[cfg(target_os = "macos")]
-            kind: WindowKind::Floating,
-            #[cfg(not(target_os = "macos"))]
+            // Use GPUI's non-activating NSPanel on macOS so activating the
+            // launcher over full-screen apps or another Space never triggers
+            // a macOS Space switch; explicit `orderOut(None)` on hide/blur/Space
+            // changes ensures it never lingers across Spaces.
             kind: WindowKind::PopUp,
             is_movable: true,
             ..Default::default()
@@ -394,6 +393,37 @@ pub(crate) fn hide_native_window(window: &gpui::Window, cx: &mut gpui::App) {
     }
 }
 
+/// Resizes the launcher window while keeping its top edge anchored so the
+/// search input stays stationary as results expand or collapse downward.
+pub(crate) fn resize_launcher_height(
+    window: &mut gpui::Window,
+    width: f32,
+    height: f32,
+    cx: &mut gpui::App,
+) {
+    #[cfg(target_os = "macos")]
+    if !cfg!(test) {
+        let handle = window.window_handle();
+        cx.spawn(async move |cx| {
+            let _ = cx.update_window(handle, |_, window, cx| {
+                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                if let Ok(raw) = HasWindowHandle::window_handle(&*window)
+                    && let RawWindowHandle::AppKit(app) = raw.as_raw()
+                {
+                    // SAFETY: GPUI lends this live content view on the AppKit main thread.
+                    let view = unsafe { app.ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
+                    position::resize_window_keeping_top(view, f64::from(width), f64::from(height));
+                    window.bounds_changed(cx);
+                }
+            });
+        })
+        .detach();
+        return;
+    }
+    let _ = cx;
+    window.resize(size(px(width), px(height)));
+}
+
 fn center_launcher(window: &mut gpui::Window, cx: &mut gpui::App) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     if let Ok(handle) = HasWindowHandle::window_handle(&*window) {
@@ -487,7 +517,39 @@ fn show_native_window_inner(window: &mut gpui::Window, show_seq: Option<u64>, cx
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    let mut macos_ordered_front = false;
+    #[cfg(target_os = "macos")]
+    if !cfg!(test) {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+        // Position and order the non-activating panel onto the active Space
+        // BEFORE activating the app so macOS never switches Spaces or flashes
+        // the panel at stale coordinates.
+        center_launcher(window, cx);
+        if let Ok(handle) = HasWindowHandle::window_handle(&*window)
+            && let RawWindowHandle::AppKit(app) = handle.as_raw()
+        {
+            // SAFETY: GPUI lends this live content view on the AppKit main thread.
+            let view = unsafe { app.ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
+            if let Some(panel) = view.window() {
+                if !panel.isVisible() {
+                    view.setNeedsDisplay(true);
+                }
+                panel.makeKeyAndOrderFront(None);
+                macos_ordered_front = true;
+            }
+        }
+    }
     cx.activate(true);
+    // On macOS, GPUI's `activate_window()` unconditionally queues a second
+    // deferred `makeKeyAndOrderFront` that could resurrect a panel hidden right
+    // after show. Skip it once native ordering already succeeded synchronously.
+    #[cfg(target_os = "macos")]
+    if !macos_ordered_front {
+        window.activate_window();
+    }
+    #[cfg(not(target_os = "macos"))]
     window.activate_window();
     // Both GPUI's macOS `activate_window()` (which defers `makeKeyAndOrderFront`)
     // and Windows's initial placement run on the foreground executor. Reconcile
