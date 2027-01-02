@@ -2,10 +2,12 @@
 //! shadow "enabled" flag that can drift away from system settings.
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum LoginState {
     Disabled,
     Registered,
+    #[cfg(windows)]
+    Previous(String),
     #[cfg(target_os = "macos")]
     RequiresApproval,
     Unavailable(&'static str),
@@ -13,7 +15,7 @@ pub(crate) enum LoginState {
 
 pub(crate) trait LoginItem {
     fn state(&self) -> LoginState;
-    fn set_enabled(&self, enabled: bool) -> Result<(), &'static str>;
+    fn set_enabled(&self, enabled: bool, expected: &LoginState) -> Result<(), &'static str>;
 }
 
 pub(crate) struct NativeLoginItem {
@@ -54,6 +56,25 @@ mod windows {
     const READ_ERROR: &str = "无法读取当前用户的登录项";
     const WRITE_ERROR: &str = "无法更改当前用户的登录项";
 
+    // Only offer to take over entries matching our portable launch command.
+    // A foreign command under the same Run value name must remain untouched.
+    fn is_portable_command(value: &str) -> bool {
+        let Some((exe, args)) = value.strip_prefix('"').and_then(|s| s.split_once('"')) else {
+            return false;
+        };
+        let exe = std::path::Path::new(exe);
+        exe.is_absolute()
+            && exe
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("dotools.exe"))
+            && !value.contains(['\n', '\r', '\0'])
+            && (args == " --hidden"
+                || args
+                    .strip_prefix(" --hidden --data-dir \"")
+                    .and_then(|s| s.strip_suffix('"'))
+                    .is_some_and(|s| !s.is_empty() && !s.contains('"')))
+    }
+
     impl NativeLoginItem {
         fn command(&self) -> Result<String, &'static str> {
             let binary = std::env::current_exe().map_err(|_| "无法定位 DoTools")?;
@@ -65,15 +86,15 @@ mod windows {
             windows_command(binary.to_str().ok_or("程序路径无效")?, profile)
         }
 
-        fn registered(&self) -> Result<bool, &'static str> {
-            let command = self.command()?;
+        fn registered(&self, run: &str) -> Result<LoginState, &'static str> {
             let current = RegKey::predef(HKEY_CURRENT_USER)
-                .open_subkey(RUN)
+                .open_subkey(run)
                 .and_then(|key| key.get_value::<String, _>(NAME));
             match current {
-                Ok(value) if value == command => Ok(true),
-                Ok(_) => Err("已存在其他路径或配置的 DoTools 登录项，请先在原应用中关闭"),
-                Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+                Ok(value) if self.command().as_ref() == Ok(&value) => Ok(LoginState::Registered),
+                Ok(value) if is_portable_command(&value) => Ok(LoginState::Previous(value)),
+                Ok(_) => Err("登录项包含无法识别的命令，已保留原设置"),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(LoginState::Disabled),
                 Err(_) => Err(READ_ERROR),
             }
         }
@@ -81,31 +102,92 @@ mod windows {
 
     impl LoginItem for NativeLoginItem {
         fn state(&self) -> LoginState {
-            match self.registered() {
-                Ok(true) => LoginState::Registered,
-                Ok(false) => LoginState::Disabled,
-                Err(error) => LoginState::Unavailable(error),
-            }
+            self.registered(RUN).unwrap_or_else(LoginState::Unavailable)
         }
 
-        fn set_enabled(&self, enabled: bool) -> Result<(), &'static str> {
-            if self.registered()? == enabled {
+        fn set_enabled(&self, enabled: bool, expected: &LoginState) -> Result<(), &'static str> {
+            self.update_registry(RUN, enabled, expected)
+        }
+    }
+
+    impl NativeLoginItem {
+        fn update_registry(
+            &self,
+            run: &str,
+            enabled: bool,
+            expected: &LoginState,
+        ) -> Result<(), &'static str> {
+            let current = self.registered(run)?;
+            if &current != expected {
+                return Err("登录项已变化，请确认后重试");
+            }
+            if matches!(
+                (current, enabled),
+                (LoginState::Registered, true) | (LoginState::Disabled, false)
+            ) {
                 return Ok(());
             }
             let user = RegKey::predef(HKEY_CURRENT_USER);
             if enabled {
                 let (key, _) = user
-                    .create_subkey_with_flags(RUN, KEY_SET_VALUE)
+                    .create_subkey_with_flags(run, KEY_SET_VALUE)
                     .map_err(|_| WRITE_ERROR)?;
                 key.set_value(NAME, &self.command()?)
                     .map_err(|_| WRITE_ERROR)?;
             } else {
                 let key = user
-                    .open_subkey_with_flags(RUN, KEY_SET_VALUE)
+                    .open_subkey_with_flags(run, KEY_SET_VALUE)
                     .map_err(|_| WRITE_ERROR)?;
                 key.delete_value(NAME).map_err(|_| WRITE_ERROR)?;
             }
             Ok(())
+        }
+    }
+
+    #[test]
+    fn moved_portable_login_can_be_repaired_or_removed() {
+        use winreg::enums::{KEY_READ, REG_OPTION_VOLATILE};
+
+        let user = RegKey::predef(HKEY_CURRENT_USER);
+        let run = format!(r"Software\DoTools-login-test-{}", uuid::Uuid::new_v4());
+        let (key, _) = user
+            .create_subkey_with_options_flags(&run, REG_OPTION_VOLATILE, KEY_READ | KEY_SET_VALUE)
+            .unwrap();
+        struct Cleanup(String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                RegKey::predef(HKEY_CURRENT_USER)
+                    .delete_subkey(&self.0)
+                    .unwrap();
+            }
+        }
+        let _cleanup = Cleanup(run.clone());
+        let old = windows_command(r"C:\DoTools 0.1\dotools.exe", Some(r"C:\data\")).unwrap();
+        let item = NativeLoginItem { profile: None };
+        key.set_value(NAME, &old).unwrap();
+        let previous = LoginState::Previous(old.clone());
+        assert_eq!(item.registered(&run).unwrap(), previous);
+        item.update_registry(&run, true, &previous).unwrap();
+        assert_eq!(
+            key.get_value::<String, _>(NAME).unwrap(),
+            item.command().unwrap()
+        );
+        key.set_value(NAME, &old).unwrap();
+        item.update_registry(&run, false, &previous).unwrap();
+        assert_eq!(
+            key.get_value::<String, _>(NAME).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+        for changed in [
+            r#""C:\another\dotools.exe" --hidden"#,
+            r#""C:\other.exe" --hidden"#,
+            r#""C:\DoTools\dotools.exe" --hidden --unrecognized"#,
+        ] {
+            key.set_value(NAME, &changed).unwrap();
+            for enabled in [true, false] {
+                assert!(item.update_registry(&run, enabled, &previous).is_err());
+                assert_eq!(key.get_value::<String, _>(NAME).unwrap(), changed);
+            }
         }
     }
 }
@@ -145,7 +227,7 @@ mod macos {
             }
         }
 
-        fn set_enabled(&self, enabled: bool) -> Result<(), &'static str> {
+        fn set_enabled(&self, enabled: bool, _: &LoginState) -> Result<(), &'static str> {
             self.check_bundle()?;
             // SAFETY: same availability and main-thread checks as state(); the
             // OS owns registration and any required user approval.
@@ -171,7 +253,7 @@ impl LoginItem for NativeLoginItem {
         let _ = &self.profile;
         LoginState::Unavailable("此系统暂不支持登录启动")
     }
-    fn set_enabled(&self, _: bool) -> Result<(), &'static str> {
+    fn set_enabled(&self, _: bool, _: &LoginState) -> Result<(), &'static str> {
         Err("此系统暂不支持登录启动")
     }
 }

@@ -9,12 +9,29 @@ struct Notifier {
     sent: Mutex<Vec<(String, String)>>,
     stall: bool,
     replies: Mutex<std::collections::VecDeque<OccurrenceStatus>>,
+    authorization: Option<Mutex<NotificationPermissionStatus>>,
+    prompts: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait]
 impl NotificationBackend for Notifier {
     async fn permission_status(&self) -> NotificationPermissionStatus {
-        NotificationPermissionStatus::NotDetermined
+        self.authorization
+            .as_ref()
+            .map_or(NotificationPermissionStatus::NotDetermined, |status| {
+                *status.lock().unwrap()
+            })
+    }
+
+    fn prepare_reminder(&self, status: NotificationPermissionStatus) -> bool {
+        if self.authorization.is_none() {
+            return true;
+        }
+        if status == NotificationPermissionStatus::NotDetermined {
+            self.prompts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        status == NotificationPermissionStatus::Granted
     }
 
     async fn send_now(
@@ -67,6 +84,69 @@ async fn once(
         .await
         .unwrap();
     (service, def.id, occ.scheduled_for)
+}
+
+#[tokio::test]
+async fn permission_prompt_precedes_due_time_and_never_consumes_a_delivery_attempt() {
+    use NotificationPermissionStatus::{Denied, Granted, NotDetermined};
+    let notifier = Arc::new(Notifier {
+        authorization: Some(Mutex::new(NotDetermined)),
+        ..Default::default()
+    });
+    let service = ReminderService::new(database(), notifier.clone());
+    let (daily_id, fire) = daily(&service).await;
+    assert_eq!(
+        notifier.prompts.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    let (once, once_event, _) = service
+        .create_reminder(
+            None,
+            "once".into(),
+            None,
+            ScheduleSpec::RelativeSeconds { delay_seconds: 1 },
+            None,
+        )
+        .await
+        .unwrap();
+    let due = fire.max(once_event.scheduled_for);
+    let path = service.storage.paths().root.clone();
+    assert_eq!(service.reconcile_due(due).await.unwrap(), 0);
+    drop(service);
+    let service = ReminderService::new(Storage::open(path).unwrap(), notifier.clone());
+    for (delay, status) in [(10, NotDetermined), (75, NotDetermined), (90, Denied)] {
+        *notifier.authorization.as_ref().unwrap().lock().unwrap() = status;
+        assert_eq!(
+            service
+                .reconcile_due(due + Duration::seconds(delay))
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(notifier.sent.lock().unwrap().is_empty());
+        for id in [&once.id, &daily_id] {
+            let events = service.storage.list_occurrences(Some(id)).unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].status, OccurrenceStatus::Scheduled);
+        }
+    }
+    *notifier.authorization.as_ref().unwrap().lock().unwrap() = Granted;
+    let granted = due + Duration::minutes(2);
+    assert_eq!(service.reconcile_due(granted).await.unwrap(), 2);
+    assert_eq!(service.reconcile_due(granted).await.unwrap(), 0);
+    assert_eq!(notifier.sent.lock().unwrap().len(), 2);
+    assert_eq!(
+        service
+            .storage
+            .list_occurrences(Some(&once.id))
+            .unwrap()
+            .len(),
+        1
+    );
+    let daily_events = service.storage.list_occurrences(Some(&daily_id)).unwrap();
+    assert_eq!(daily_events.len(), 2);
+    assert_eq!(daily_events[0].status, OccurrenceStatus::Submitted);
+    assert_eq!(daily_events[1].scheduled_for, fire + Duration::days(1));
 }
 
 #[tokio::test]

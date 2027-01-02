@@ -6,7 +6,14 @@ use objc2_user_notifications::{
     UNAuthorizationOptions, UNAuthorizationStatus, UNMutableNotificationContent,
     UNNotificationRequest, UNNotificationSettings, UNUserNotificationCenter,
 };
-use std::{ptr::NonNull, sync::mpsc, time::Duration};
+use std::{
+    ptr::NonNull,
+    sync::{LazyLock, mpsc},
+    time::Duration,
+};
+use tokio::sync::watch;
+
+static AUTHORIZING: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::Sender::new(false));
 
 fn bundled() -> bool {
     NSBundle::mainBundle()
@@ -19,6 +26,9 @@ pub(super) fn permission() -> Permission {
     // raise an Objective-C exception. Never fall back to another app's ID.
     if !bundled() {
         return Permission::Unavailable;
+    }
+    if *AUTHORIZING.borrow() {
+        return Permission::NotDetermined;
     }
     let (tx, rx) = mpsc::channel();
     let callback = RcBlock::new(move |settings: NonNull<UNNotificationSettings>| {
@@ -39,26 +49,29 @@ pub(super) fn permission() -> Permission {
         .unwrap_or(Permission::Unavailable)
 }
 
+pub(super) fn request_authorization() -> watch::Receiver<bool> {
+    let pending = AUTHORIZING.subscribe();
+    if bundled() && AUTHORIZING.send_if_modified(|pending| !std::mem::replace(pending, true)) {
+        let callback = RcBlock::new(move |_: Bool, _: *mut NSError| {
+            // The native settings query is authoritative for both grants and denials.
+            AUTHORIZING.send_replace(false);
+        });
+        UNUserNotificationCenter::currentNotificationCenter()
+            .requestAuthorizationWithOptions_completionHandler(
+                UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
+                &callback,
+            );
+    }
+    pending
+}
+
 pub(super) fn submit(title: &str, body: &str, permission: Permission) -> Submission {
-    if !bundled() || matches!(permission, Permission::Denied | Permission::Unavailable) {
+    if !bundled() || permission != Permission::Granted {
         return Submission::Failed(
             "DoTools.app is unavailable or notifications are disabled".into(),
         );
     }
     let center = UNUserNotificationCenter::currentNotificationCenter();
-    if permission == Permission::NotDetermined {
-        let (tx, rx) = mpsc::channel();
-        let callback = RcBlock::new(move |granted: Bool, error: *mut NSError| {
-            let _ = tx.send(granted.as_bool() && error.is_null());
-        });
-        center.requestAuthorizationWithOptions_completionHandler(
-            UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
-            &callback,
-        );
-        if !matches!(rx.recv_timeout(Duration::from_secs(5)), Ok(true)) {
-            return Submission::Failed("notification authorization not granted".into());
-        }
-    }
     let id = uuid::Uuid::new_v4().to_string();
     let content = UNMutableNotificationContent::new();
     content.setTitle(&NSString::from_str(title));

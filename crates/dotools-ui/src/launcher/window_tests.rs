@@ -588,6 +588,71 @@ fn hotkey_conflict_offers_a_replacement_in_diagnostics(cx: &mut TestAppContext) 
     );
 }
 
+#[cfg(windows)]
+#[gpui::test]
+fn diagnostics_can_repair_or_remove_a_previous_login_item(cx: &mut TestAppContext) {
+    use crate::login::{LoginItem, LoginState};
+    use std::{cell::RefCell, rc::Rc};
+
+    struct FakeLogin(Rc<RefCell<LoginState>>);
+    impl LoginItem for FakeLogin {
+        fn state(&self) -> LoginState {
+            self.0.borrow().clone()
+        }
+        fn set_enabled(&self, enabled: bool, expected: &LoginState) -> Result<(), &'static str> {
+            assert_eq!(&self.state(), expected);
+            self.0.replace(if enabled {
+                LoginState::Registered
+            } else {
+                LoginState::Disabled
+            });
+            Ok(())
+        }
+    }
+    let state = Rc::new(RefCell::new(LoginState::Disabled));
+    cx.set_global(crate::LoginGlobal(Box::new(FakeLogin(state.clone()))));
+    let (view, cx) = setup(cx);
+    for (action, result) in [
+        ("toggle-login", LoginState::Registered),
+        ("remove-login", LoginState::Disabled),
+    ] {
+        state.replace(LoginState::Previous(
+            r#""C:\DoTools old\dotools.exe" --hidden"#.into(),
+        ));
+        view.update(cx, |v, cx| v.switch_view(LauncherView::Diagnostics, cx));
+        cx.run_until_parked();
+        let button = cx.debug_bounds(action).unwrap().center();
+        cx.simulate_click(button, Default::default());
+        assert_eq!(*state.borrow(), result);
+        assert!(cx.debug_bounds("remove-login").is_none());
+        view.update(cx, |v, cx| v.switch_view(LauncherView::Search, cx));
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn reminder_page_shows_settings_guidance_only_when_notifications_are_denied(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = setup(cx);
+    view.update(cx, |v, cx| v.switch_view(LauncherView::Reminders, cx));
+    cx.run_until_parked();
+    for permission in [
+        NotificationPermissionStatus::Denied,
+        NotificationPermissionStatus::Granted,
+    ] {
+        view.update(cx, |v, cx| {
+            v.reminder_page.perm = permission;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("rem-permission-denied").is_some(),
+            permission == NotificationPermissionStatus::Denied
+        );
+    }
+}
+
 #[gpui::test]
 fn first_reminder_offers_login_startup_without_enabling_it(cx: &mut TestAppContext) {
     use crate::login::{LoginItem, LoginState};
@@ -601,7 +666,7 @@ fn first_reminder_offers_login_startup_without_enabling_it(cx: &mut TestAppConte
                 LoginState::Disabled
             }
         }
-        fn set_enabled(&self, enabled: bool) -> Result<(), &'static str> {
+        fn set_enabled(&self, enabled: bool, _: &LoginState) -> Result<(), &'static str> {
             self.0.set(enabled);
             Ok(())
         }

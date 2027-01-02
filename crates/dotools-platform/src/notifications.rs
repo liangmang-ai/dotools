@@ -18,6 +18,14 @@ pub struct NotificationReceipt {
 #[async_trait]
 pub trait NotificationBackend: Send + Sync {
     async fn permission_status(&self) -> NotificationPermissionStatus;
+
+    /// Start any interactive authorization asynchronously. Return false when
+    /// reminders must remain unclaimed until permission is resolved.
+    /// Some platforms (notably Windows) cannot query permission in advance.
+    fn prepare_reminder(&self, _status: NotificationPermissionStatus) -> bool {
+        true
+    }
+
     async fn send_now(
         &self,
         title: &str,
@@ -34,6 +42,15 @@ pub struct OsNotificationBackend;
 
 #[async_trait]
 impl NotificationBackend for OsNotificationBackend {
+    #[cfg(target_os = "macos")]
+    fn prepare_reminder(&self, status: NotificationPermissionStatus) -> bool {
+        if status == NotificationPermissionStatus::NotDetermined {
+            // The OS retains the callback. The scheduler will check again.
+            drop(apple::request_authorization());
+        }
+        status == NotificationPermissionStatus::Granted
+    }
+
     async fn permission_status(&self) -> NotificationPermissionStatus {
         #[cfg(target_os = "macos")]
         {
@@ -61,6 +78,17 @@ impl NotificationBackend for OsNotificationBackend {
         let title_owned = title.to_string();
         let body_owned = body.to_string();
         let perm = self.permission_status().await;
+
+        #[cfg(target_os = "macos")]
+        let perm = if perm == NotificationPermissionStatus::NotDetermined {
+            // Direct notifications have no persisted occurrence. Await the
+            // user's answer asynchronously, sharing any outstanding prompt.
+            let mut pending = apple::request_authorization();
+            let _ = pending.wait_for(|pending| !*pending).await;
+            self.permission_status().await
+        } else {
+            perm
+        };
 
         let res =
             tokio::task::spawn_blocking(move || submit(&title_owned, &body_owned, perm)).await;

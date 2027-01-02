@@ -2,6 +2,18 @@ use dotools_protocol::DomainResult;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub(crate) fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    metadata.is_symlink()
+}
+
 #[test]
 fn startup_leaves_reserved_directories_alone() {
     let paths = DataPaths::from_root(
@@ -76,12 +88,29 @@ impl DataPaths {
             fs::create_dir_all(dir)
                 .map_err(|e| crate::storage_io_error("create data directory", e))?;
         }
+        self.check_backups_dir()?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             for private_dir in [&self.root, &self.clipboard_images_dir, &self.backups_dir] {
                 fs::set_permissions(private_dir, fs::Permissions::from_mode(0o700))
                     .map_err(|e| crate::storage_io_error("secure data directory", e))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_backups_dir(&self) -> DomainResult<()> {
+        if self.backups_dir != self.root.join("backups") {
+            return Err(crate::corrupt_record(
+                "unexpected migration snapshot directory",
+            ));
+        }
+        for path in [&self.root, &self.backups_dir] {
+            let meta = fs::symlink_metadata(path)
+                .map_err(|e| crate::storage_io_error("inspect migration snapshot directory", e))?;
+            if !meta.is_dir() || is_link(&meta) {
+                return Err(crate::corrupt_record("unsafe migration snapshot directory"));
             }
         }
         Ok(())

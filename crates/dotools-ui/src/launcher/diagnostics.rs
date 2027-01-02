@@ -54,13 +54,15 @@ impl LauncherWindow {
         let Some(login) = cx.try_global::<crate::LoginGlobal>() else {
             return;
         };
-        let result = login.0.set_enabled(enabled);
+        let result = login.0.set_enabled(enabled, &self.login_state);
         self.login_state = login.0.state();
         self.state.status_message = Some(match result {
             Ok(()) => {
                 self.dismiss_login_prompt(cx);
                 match self.login_state {
                     LoginState::Registered => "已登记登录启动".into(),
+                    #[cfg(windows)]
+                    LoginState::Previous(_) => "登录项已变化，请确认后重试".into(),
                     LoginState::Disabled => "登录启动已关闭".into(),
                     #[cfg(target_os = "macos")]
                     LoginState::RequiresApproval => "请在系统设置的登录项中允许 DoTools".into(),
@@ -76,6 +78,8 @@ impl LauncherWindow {
         let (state, action) = match self.login_state {
             LoginState::Registered => ("已登记", Some(("关闭", false))),
             LoginState::Disabled => ("未开启", Some(("开启", true))),
+            #[cfg(windows)]
+            LoginState::Previous(_) => ("其他路径或数据目录", Some(("改为当前程序", true))),
             #[cfg(target_os = "macos")]
             LoginState::RequiresApproval => (
                 "等待系统批准，请在系统设置的登录项中允许 DoTools",
@@ -87,6 +91,7 @@ impl LauncherWindow {
             .flex()
             .items_center()
             .flex_shrink_0()
+            .gap(px(6.))
             .px(px(10.))
             .py(px(6.))
             .rounded(px(6.))
@@ -105,6 +110,28 @@ impl LauncherWindow {
                 cx,
                 move |this, cx| this.set_login_item(next, cx),
             ));
+        }
+        #[cfg(windows)]
+        if let LoginState::Previous(command) = &self.login_state {
+            row = row.child(controls::button(
+                "remove-login",
+                "移除",
+                cx,
+                |this, cx| this.set_login_item(false, cx),
+            ));
+            return div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .gap(px(4.))
+                .child(row)
+                .child(
+                    div()
+                        .whitespace_normal()
+                        .text_xs()
+                        .text_color(rgb(self.theme.secondary))
+                        .child(format!("原登录项 · {command}")),
+                );
         }
         row
     }
