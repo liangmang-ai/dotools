@@ -5,7 +5,7 @@
 | 编号 | 自动化测试函数 | 验收缺口 |
 | --- | --- | --- |
 | S01 | `toggle_raises_a_hidden_window_then_hides_it_once_active` `hotkey_forwarding_latency_sample` <a id="s01"></a> | 双平台实测热键到首帧及输入可用延迟 |
-| S02 | `ime_composition_blocks_enter_and_esc_clears_composition_first` `blur_hides_the_window_except_during_composition` <a id="s02"></a> | 实机逐项确认输入法候选框跟随、组合态和七项规则 |
+| S02 | `ime_composition_blocks_enter_and_esc_clears_composition_first` `blur_cancels_preedit_and_hides_without_waiting_for_ime` `native_blur_hides_an_active_panel_once_and_ignores_old_notifications` <a id="s02"></a> | 实机逐项确认输入法候选框跟随、组合态和七项规则，并执行[失焦检查](#blur) |
 | S03 | `centers_in_the_target_work_area_including_negative_monitor_origins` `centers_appkit_points_without_double_scaling_and_fits_small_displays` <a id="s03"></a> | 双屏负坐标、跨屏移动与 100–200% 混合缩放 |
 | S04 | `s04_scan_to_search_uses_display_name_and_original_stem` `s04_dispatched_application_only_enters_recents_after_success` <a id="s04"></a> | 在安装微信的桌面确认 wx 实际启动或聚焦 |
 | S05 | `s05_custom_directory_pinyin_and_system_fusion` <a id="s05"></a> | 系统索引提供方及桌面异步结果融合 |
@@ -29,6 +29,12 @@
 | P01 | — <a id="p01"></a> | 24 小时、至少 100 次唤出的内存、句柄、GPU 和唤醒趋势 |
 | P02 | `real_listener_rejects_bad_hello_serves_concurrent_peers_and_restarts` `offline_discovery_and_validation_never_dispatch_unlisted_commands` <a id="p02"></a> | 实际断网后的本地全链路 |
 | P03 | `malformed_reminders_cannot_block_due_or_history_queries_after_restart` `native_preview_and_interrupted_approval_recovery_do_not_apply_twice` <a id="p03"></a> | 损坏索引、插件崩溃与安全模式恢复 |
+
+## 失焦检查 <a id="blur"></a>
+
+1. 在 Windows 和 macOS 上唤出启动器，切到中文输入法，连续输入拼音。确认候选框出现时面板仍可见，方向键和回车只操作候选词。
+2. 分别在候选框打开时和已上屏后，点击其他应用或使用 Alt+Tab、⌘Tab 切走并打字。确认面板立即隐藏，新输入只出现在前台应用。再次唤出时应能直接输入，未确认的拼音不会残留。
+3. 在 macOS 创建两个桌面，分别通过快捷键和触控板切换桌面。确认面板不跟随、切回原桌面时仍隐藏，在新桌面主动唤出可正常输入。重复测试全屏应用与快速切换后立即唤起。
 
 ## 打包冒烟
 

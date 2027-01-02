@@ -44,6 +44,7 @@ mod list_tests;
 
 mod approval_details;
 mod approvals;
+mod blur;
 mod clipboard;
 mod controls;
 mod diagnostics;
@@ -75,6 +76,7 @@ pub struct LauncherWindow {
     search_input: Entity<SearchInputView>,
     _input_sub: Subscription,
     _activation_sub: Subscription,
+    native_blur: blur::NativeBlur,
     activation_epoch: u64,
     view_generation: u64,
     activating: HashSet<dotools_protocol::ItemId>,
@@ -209,6 +211,7 @@ impl LauncherWindow {
             search_input,
             _input_sub: input_sub,
             _activation_sub: activation_sub,
+            native_blur: blur::NativeBlur::new(window, cx),
             activation_epoch: 0,
             view_generation: 0,
             activating: HashSet::new(),
@@ -270,6 +273,7 @@ impl LauncherWindow {
     }
 
     pub fn on_window_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.native_blur.reset();
         let was_visible = self.is_visible();
         self.trim_task = None;
         self.window_appearance = window.appearance();
@@ -307,13 +311,15 @@ impl LauncherWindow {
     }
 
     fn auto_hide(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.is_visible() && !self.search_input.read(cx).is_composing() {
+        if self.is_visible() {
             self.on_window_hidden(cx);
             crate::hide_native_window(window, cx);
         }
     }
 
     pub fn on_window_hidden(&mut self, cx: &mut Context<Self>) {
+        self.search_input
+            .update(cx, |input, cx| input.cancel_composition(cx));
         self.queries.cancel();
         self.navigation.clear();
         self.pending_removal = None;

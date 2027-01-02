@@ -249,7 +249,7 @@ fn backspace_then_escape_clears_the_query_before_hiding(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
-fn blur_hides_the_window_except_during_composition(cx: &mut TestAppContext) {
+fn blur_hides_the_window_after_each_activation(cx: &mut TestAppContext) {
     let (launcher, cx) = setup(cx);
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
@@ -260,15 +260,52 @@ fn blur_hides_the_window_except_during_composition(cx: &mut TestAppContext) {
         launcher.update(cx, |view, cx| view.on_window_shown(window, cx));
     });
     cx.run_until_parked();
-    launcher.update(cx, |view, cx| {
-        view.search_input.update(cx, |input, _| {
-            input
-                .buffer
-                .replace_and_mark_text_in_utf16_range(None, "ni", None);
-        });
-    });
     cx.deactivate_window();
+    assert!(!launcher.read_with(cx, |view, _| view.is_visible()));
+}
+
+#[gpui::test]
+fn blur_cancels_preedit_and_hides_without_waiting_for_ime(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler;
+
+    let (launcher, cx) = setup(cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.simulate_input("saved");
+    let input = launcher.read_with(cx, |view, _| view.search_input.clone());
+    cx.update(|window, cx| {
+        input.update(cx, |input, cx| {
+            input.replace_and_mark_text_in_range(None, "ni", None, window, cx)
+        })
+    });
+    cx.run_until_parked();
+    assert!(input.read_with(cx, |input, _| input.is_composing()));
     assert!(launcher.read_with(cx, |view, _| view.is_visible()));
+    cx.deactivate_window();
+    assert!(!launcher.read_with(cx, |view, _| view.is_visible()));
+    input.read_with(cx, |input, _| {
+        assert!(!input.is_composing());
+        assert_eq!(input.text(), "saved");
+    });
+    // A delayed unmark must not publish the discarded preedit as a new search.
+    let epoch = launcher.read_with(cx, |view, _| view.activation_epoch);
+    cx.update(|window, cx| {
+        input.update(cx, |input, cx| input.unmark_text(window, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        launcher.read_with(cx, |view, _| view.activation_epoch),
+        epoch
+    );
+    cx.update(|window, cx| {
+        window.activate_window();
+        launcher.update(cx, |view, cx| view.on_window_shown(window, cx));
+    });
+    cx.run_until_parked();
+    input.read_with(cx, |input, _| {
+        assert!(!input.is_composing());
+        assert_eq!(input.text(), "");
+    });
 }
 
 #[gpui::test]

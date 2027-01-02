@@ -73,6 +73,15 @@ impl SearchInputView {
         self.buffer.is_composing()
     }
 
+    /// A real window deactivation can end preedit without a final IME callback.
+    /// Roll back silently so a late unmark cannot publish uncommitted text.
+    pub(crate) fn cancel_composition(&mut self, cx: &mut Context<Self>) {
+        if self.is_composing() {
+            let committed = self.before_composition.take().unwrap_or_default();
+            self.restore_draft(committed, cx);
+        }
+    }
+
     pub fn unmark(&mut self, cx: &mut Context<Self>) {
         let was_marked = self.buffer.is_composing();
         self.buffer.unmark_text();

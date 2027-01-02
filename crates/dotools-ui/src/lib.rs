@@ -163,6 +163,11 @@ pub fn run_gui(
             titlebar: None,
             focus: !start_hidden,
             show: !start_hidden,
+            // GPUI's macOS PopUp uses a non-activating NSPanel that joins all
+            // Spaces. A floating panel participates in app activation instead.
+            #[cfg(target_os = "macos")]
+            kind: WindowKind::Floating,
+            #[cfg(not(target_os = "macos"))]
             kind: WindowKind::PopUp,
             is_movable: true,
             ..Default::default()

@@ -95,7 +95,11 @@ impl LauncherWindow {
                         this.state.status_message =
                             Some(labels::activation(kind, &title, res.outcome, &res.message));
                         this.refresh_search(cx);
-                        if res.outcome == dotools_protocol::ExecutionOutcome::Succeeded {
+                        // Finishing a launch is not itself a blur. Never cancel
+                        // a fresh preedit if the user is still typing here.
+                        if res.outcome == dotools_protocol::ExecutionOutcome::Succeeded
+                            && !this.search_input.read(cx).is_composing()
+                        {
                             this.auto_hide(window, cx);
                         }
                     }
