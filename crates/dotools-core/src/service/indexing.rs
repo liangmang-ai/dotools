@@ -283,10 +283,21 @@ impl AppService {
 
     /// Run on the host's blocking pool. Re-register periodically to recover
     /// roots that were unavailable, deleted or replaced during a prior scan.
-    pub fn monitor_indexes(&self, paths: Vec<PathBuf>, shutdown: watch::Receiver<bool>) {
+    pub fn monitor_indexes(
+        &self,
+        desktop: Option<PathBuf>,
+        mut paths: Vec<PathBuf>,
+        shutdown: watch::Receiver<bool>,
+    ) {
+        // Deduplicate physical watches but retain the desktop as a separate
+        // allocation even when a configured root includes it.
+        let desktop = desktop.and_then(|path| roots(vec![path]).pop());
+        if let Some(path) = &desktop {
+            paths.insert(0, path.clone());
+        }
         let mut discovery = dotools_platform::apps::AppDiscovery::default();
         let apps = roots(dotools_platform::apps::application_directories());
-        let future = self.monitor(roots(paths), apps, shutdown, |full, changes| {
+        let future = self.monitor(desktop, roots(paths), apps, shutdown, |full, changes| {
             if !full {
                 discovery.invalidate_display_names(changes);
             }
@@ -308,6 +319,7 @@ impl AppService {
 
     async fn monitor(
         &self,
+        desktop: Option<PathBuf>,
         roots: Vec<PathBuf>,
         app_roots: Vec<PathBuf>,
         mut shutdown: watch::Receiver<bool>,
@@ -377,7 +389,9 @@ impl AppService {
                 if stopping(&shutdown) {
                     return;
                 }
-                if let Err(err) = self.update_files(|index| index.scan_directories(&roots)) {
+                if let Err(err) = self.update_files(|index| {
+                    index.scan_directories_with_desktop(&roots, desktop.as_deref())
+                }) {
                     tracing::warn!("directory scan failed: {err}");
                 }
                 next_files = Deadline::now() + FILE_REFRESH;
@@ -437,7 +451,9 @@ impl AppService {
                 if stopping(&shutdown) {
                     return;
                 }
-                if let Err(err) = self.update_files(|index| index.scan_directories(&roots)) {
+                if let Err(err) = self.update_files(|index| {
+                    index.scan_directories_with_desktop(&roots, desktop.as_deref())
+                }) {
                     tracing::warn!("file index refresh failed: {err}");
                 }
                 continue;
@@ -636,10 +652,12 @@ mod tests {
                 .enable_time()
                 .build()
                 .unwrap();
-            rt.block_on(service.monitor(Vec::new(), vec![apps], rx, |full, paths| {
-                tx.send((full, paths.len())).unwrap();
-                Ok(0)
-            }));
+            rt.block_on(
+                service.monitor(None, Vec::new(), vec![apps], rx, |full, paths| {
+                    tx.send((full, paths.len())).unwrap();
+                    Ok(0)
+                }),
+            );
         });
         assert_eq!(
             scans.recv_timeout(Duration::from_secs(8)).unwrap(),
@@ -727,7 +745,7 @@ mod tests {
         // Both scans are due at startup. Simulate a quit while the first one
         // is blocked on application discovery, before it can check shutdown.
         service
-            .monitor(vec![documents], Vec::new(), rx, |full, _| {
+            .monitor(None, vec![documents], Vec::new(), rx, |full, _| {
                 assert!(full);
                 stop.send(true).unwrap();
                 Ok(0)
@@ -744,7 +762,7 @@ mod tests {
         let service = AppService::open_default(dir.path(), true).unwrap();
         let (stop, rx) = watch::channel(false);
         let scans = Cell::new(0);
-        let monitor = service.monitor(Vec::new(), Vec::new(), rx, |full, _| {
+        let monitor = service.monitor(None, Vec::new(), Vec::new(), rx, |full, _| {
             assert!(full);
             scans.set(scans.get() + 1);
             Ok(0)
@@ -773,7 +791,7 @@ mod tests {
         let apps = dir.path().join("applications");
         let (stop, rx) = watch::channel(false);
         let scans = Cell::new(0);
-        let monitor = service.monitor(Vec::new(), vec![apps.clone()], rx, |full, paths| {
+        let monitor = service.monitor(None, Vec::new(), vec![apps.clone()], rx, |full, paths| {
             if scans.get() > 0 {
                 assert!(!full);
                 assert!(paths.contains(&apps));
@@ -825,7 +843,7 @@ mod tests {
                 .enable_time()
                 .build()
                 .unwrap();
-            runtime.block_on(worker.monitor(Vec::new(), vec![apps], rx, |full, _| {
+            runtime.block_on(worker.monitor(None, Vec::new(), vec![apps], rx, |full, _| {
                 let snapshot = if target.is_dir() {
                     vec![DiscoveredApp {
                         app_id: "app:watch-sample".into(),
@@ -895,7 +913,7 @@ mod tests {
                 .enable_time()
                 .build()
                 .unwrap()
-                .block_on(worker.monitor(paths, Vec::new(), rx, |_, _| Ok(0)))
+                .block_on(worker.monitor(None, paths, Vec::new(), rx, |_, _| Ok(0)))
         });
         let wait_for = |name: &str, present: bool| {
             let start = Instant::now();

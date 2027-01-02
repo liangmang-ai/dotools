@@ -710,6 +710,89 @@ fn monitored_roots_report_coverage_and_do_not_reserve_slots_for_small_folders() 
 }
 
 #[test]
+fn desktop_priority_preserves_files_and_shares_the_remainder_after_updates() {
+    let dir = Temp::new();
+    for i in 0..12 {
+        dir.file(&format!("Code/code{i}.rs"));
+        dir.file(&format!("Docs/doc{i}.txt"));
+    }
+    for i in 0..6 {
+        dir.file(&format!("Desktop/report{i}.md"));
+    }
+    let [desktop, code, docs] = ["Desktop", "Code", "Docs"].map(|name| dir.0.join(name));
+    let mut index = SearchIndex::new(IndexConfig {
+        max_indexed_files: 10,
+        ..Default::default()
+    });
+    index
+        .scan_directories_with_desktop(&[desktop.clone(), code, docs], Some(&desktop))
+        .unwrap();
+    let counts = |index: &SearchIndex| {
+        index
+            .file_index_roots()
+            .into_iter()
+            .map(|(_, count, _)| count)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(counts(&index), [6, 2, 2]);
+    assert_eq!(index.search("report", 12).len(), 6);
+    for i in 0..4 {
+        fs::remove_file(desktop.join(format!("report{i}.md"))).unwrap();
+    }
+    index.rescan_subtree(&desktop).unwrap();
+    assert_eq!(counts(&index), [2, 4, 4]);
+    for i in 6..16 {
+        dir.file(&format!("Desktop/report{i}.md"));
+    }
+    index.rescan_subtree(&desktop).unwrap();
+    assert_eq!(counts(&index), [10, 0, 0]);
+    assert!(
+        index
+            .file_index_roots()
+            .iter()
+            .all(|(_, _, truncated)| *truncated)
+    );
+}
+
+#[test]
+fn desktop_priority_survives_an_ancestor_watch_without_double_counting() {
+    let dir = Temp::new();
+    for i in 0..24 {
+        dir.file(&format!("Downloads/large{i}.txt"));
+    }
+    for i in 0..5 {
+        dir.file(&format!("Desktop/客户/client{i}.txt"));
+    }
+    let desktop = dir.0.join("Desktop");
+    let mut index = SearchIndex::new(IndexConfig {
+        max_indexed_files: 8,
+        ..Default::default()
+    });
+    index
+        .scan_directories_with_desktop(std::slice::from_ref(&dir.0), Some(&desktop))
+        .unwrap();
+    assert_eq!(index.search("client", 12).len(), 5);
+    assert_eq!(
+        index.file_index_roots(),
+        [(desktop.clone(), 6, false), (dir.0.clone(), 2, true)]
+    );
+    let removed = desktop.join("客户/client0.txt");
+    fs::remove_file(&removed).unwrap();
+    index
+        .compensate(
+            &dir.0,
+            &notify::Event::new(notify::EventKind::Any).add_path(removed),
+        )
+        .unwrap();
+    assert_eq!(index.search("client", 12).len(), 4);
+    assert!(index.search("client0", 12).is_empty());
+    assert_eq!(
+        index.file_index_roots(),
+        [(desktop, 5, false), (dir.0.clone(), 3, true)]
+    );
+}
+
+#[test]
 fn continuous_phrases_rank_above_ordered_and_reversed_terms() {
     for (query, phrase, ordered, reversed) in [
         (

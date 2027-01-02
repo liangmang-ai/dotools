@@ -71,6 +71,7 @@ pub(crate) struct FileIndex {
     #[cfg(debug_assertions)]
     scanned: usize,
     roots: Vec<PathBuf>,
+    desktop: Option<PathBuf>,
     truncated_roots: HashSet<PathBuf>,
     pub hot: Arc<HashMap<PathBuf, (Terms, bool)>>,
 }
@@ -135,15 +136,17 @@ impl FileIndex {
             .is_some_and(|name| self.config.excluded_dirs.contains(&name.to_lowercase()))
     }
 
-    // Divide the budget in registration order (desktop first). A small
-    // root passes spare slots to the next one. Revisit only truncated roots
-    // when a later root leaves room, keeping the open-reader count bounded.
+    // Give the desktop the same capacity it would have without extra roots.
+    // Other directories share the remainder, passing spare slots forward and
+    // revisiting truncated roots when a later directory leaves room.
     fn rebalance(
         &mut self,
         roots: Vec<PathBuf>,
+        desktop: Option<PathBuf>,
         requested: Option<&Path>,
     ) -> io::Result<ScanReport> {
         let mut next = Self::new(self.config.clone());
+        next.desktop = desktop;
         #[cfg(debug_assertions)]
         {
             next.scanned = self.scanned;
@@ -155,7 +158,11 @@ impl FileIndex {
             let mut pending = Vec::new();
             for (index, root) in active.iter().copied().enumerate() {
                 let previous = reports.get(root).map_or(0, |r| r.indexed);
-                let share = remaining.div_ceil(active.len() - index);
+                let share = if next.desktop.as_deref() == Some(root) {
+                    remaining
+                } else {
+                    remaining.div_ceil(active.len() - index)
+                };
                 let report = match next.scan_limited(root, root, previous + share) {
                     Ok(report) => report,
                     // Missing or inaccessible optional roots must not prevent
@@ -200,12 +207,16 @@ impl FileIndex {
         if !roots.iter().any(|dir| dir == root) {
             roots.push(root.to_owned());
         }
-        if roots.len() > 1 && !self.truncated_roots.is_empty() {
-            return self.rebalance(roots, Some(root));
+        let includes_desktop = self
+            .desktop
+            .as_deref()
+            .is_some_and(|desktop| root != desktop && desktop.starts_with(subtree));
+        if roots.len() > 1 && (includes_desktop || !self.truncated_roots.is_empty()) {
+            return self.rebalance(roots, self.desktop.clone(), Some(root));
         }
         let report = self.scan_limited(root, subtree, self.config.max_indexed_files)?;
         if roots.len() > 1 && report.truncated {
-            return self.rebalance(roots, Some(root));
+            return self.rebalance(roots, self.desktop.clone(), Some(root));
         }
         self.roots = roots;
         Ok(report)
@@ -248,7 +259,16 @@ impl FileIndex {
             cursor.push(part);
         }
         let mut report = ScanReport::default();
-        let retained = self.hot.keys().filter(|p| !p.starts_with(subtree)).count();
+        // A recursive watch on an ancestor also covers the desktop. Its
+        // separate allocation must survive parent rescans and count only once.
+        let separate = self
+            .desktop
+            .as_deref()
+            .filter(|dir| *dir != root && dir.starts_with(root));
+        let keep = |path: &Path| {
+            !path.starts_with(subtree) || separate.is_some_and(|desktop| path.starts_with(desktop))
+        };
+        let retained = self.hot.keys().filter(|p| keep(p)).count();
         let slots = self
             .config
             .max_indexed_files
@@ -264,6 +284,9 @@ impl FileIndex {
             let mut queue = BreadthFirst::default();
             let max_depth = root.components().count() + 96;
             while let Some(path) = first.take().or_else(|| queue.next(&mut report)) {
+                if separate == Some(path.as_path()) {
+                    continue;
+                }
                 #[cfg(debug_assertions)]
                 {
                     self.scanned += 1;
@@ -321,7 +344,7 @@ impl FileIndex {
             self.hot = Arc::new(fresh);
         } else {
             let hot = Arc::make_mut(&mut self.hot);
-            hot.retain(|p, _| !p.starts_with(subtree));
+            hot.retain(|p, _| keep(p));
             hot.extend(fresh);
         }
         if report.truncated {
@@ -430,15 +453,35 @@ impl SearchIndex {
         !self.files.truncated_roots.is_empty()
     }
 
-    /// Replace the monitored local roots in priority order.
+    /// Share the available capacity across ordinary local roots.
     pub fn scan_directories(&mut self, roots: &[PathBuf]) -> io::Result<()> {
+        self.scan_directories_with_desktop(roots, None)
+    }
+
+    /// Watch roots may subsume the desktop. Keep the actual system desktop
+    /// separate from ordinary roots regardless of its name or localization.
+    pub fn scan_directories_with_desktop(
+        &mut self,
+        roots: &[PathBuf],
+        desktop: Option<&Path>,
+    ) -> io::Result<()> {
         if roots
             .iter()
+            .map(PathBuf::as_path)
+            .chain(desktop)
             .any(|root| !root.is_absolute() || root.components().any(|c| c == Component::ParentDir))
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        self.files.rebalance(roots.to_vec(), None)?;
+        let mut ordered: Vec<_> = desktop.into_iter().map(Path::to_owned).collect();
+        ordered.extend(
+            roots
+                .iter()
+                .filter(|root| !desktop.is_some_and(|dir| root.starts_with(dir)))
+                .cloned(),
+        );
+        self.files
+            .rebalance(ordered, desktop.map(Path::to_owned), None)?;
         Ok(())
     }
 
@@ -448,11 +491,18 @@ impl SearchIndex {
             .roots
             .iter()
             .map(|root| {
+                let separate = self
+                    .files
+                    .desktop
+                    .as_ref()
+                    .filter(|dir| *dir != root && dir.starts_with(root));
                 let count = self
                     .files
                     .hot
                     .keys()
-                    .filter(|path| path.starts_with(root))
+                    .filter(|path| {
+                        path.starts_with(root) && !separate.is_some_and(|dir| path.starts_with(dir))
+                    })
                     .count();
                 (
                     root.clone(),
@@ -498,7 +548,7 @@ impl SearchIndex {
             .roots
             .iter()
             .filter(|root| directory.starts_with(root))
-            .min_by_key(|root| root.components().count())
+            .max_by_key(|root| root.components().count())
             .cloned()
             .ok_or(io::ErrorKind::PermissionDenied)?;
         // Reallocate freed slots fairly when a truncated root changes.
