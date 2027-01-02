@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 /// Active top-level view inside the DoTools floating launcher.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum LauncherView {
     #[default]
     Search,
@@ -243,7 +243,7 @@ impl ImeBuffer {
 }
 
 /// Form state for creating a quick HTTPS shortcut directly from the native UI.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShortcutFormState {
     pub name: String,
     pub keyword: String,
