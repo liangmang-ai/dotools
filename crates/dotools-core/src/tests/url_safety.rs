@@ -24,10 +24,16 @@ fn ai_bindings_cannot_impersonate_installed_apps() {
             icon: None,
         }])
         .unwrap();
-    for patch in [
-        json!({"name":" nOtes "}),
-        json!({"triggers":[{"type":"keyword","keywords":["备忘录"]}]}),
-        json!({"metadata":{"aliases":"stuff, NOTES"}}),
+    for (patch, field) in [
+        (json!({"name":" nOtes "}), "/name"),
+        (
+            json!({"triggers":[{"type":"keyword","keywords":["备忘录"]}]}),
+            "/triggers/0/keywords/0",
+        ),
+        (
+            json!({"metadata":{"aliases":"stuff, NOTES"}}),
+            "/metadata/aliases",
+        ),
     ] {
         let mut candidate = shortcut();
         candidate
@@ -39,6 +45,10 @@ fn ai_bindings_cannot_impersonate_installed_apps() {
             .create_plugin(MutationContext::new("agent"), &candidate.to_string(), false)
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::KeywordConflict);
+        assert!(
+            error.message.contains(field) && error.message.contains("Notes"),
+            "{error:?}"
+        );
     }
 }
 
@@ -153,8 +163,8 @@ async fn url_reenable_does_not_require_a_live_creator_or_new_consent() {
     );
 }
 
-#[test]
-fn later_app_discovery_removes_ai_conflicts_from_search() {
+#[tokio::test]
+async fn later_app_discovery_keeps_ai_shortcuts_visible_below_the_app_and_manageable() {
     let (service, _, _) = make_service(false);
     service
         .plugins
@@ -175,5 +185,27 @@ fn later_app_discovery_removes_ai_conflicts_from_search() {
             icon: None,
         }])
         .unwrap();
-    assert!(service.search_local("webex", 10).unwrap().is_empty());
+    let results = service.search_local("Open website", 10).unwrap();
+    assert_eq!(results[0].kind, dotools_protocol::ItemKind::Application);
+    assert_eq!(results[1].kind, dotools_protocol::ItemKind::Shortcut);
+    assert!(results[1].subtitle.as_deref().unwrap().contains("AI"));
+    assert!(!service.search_local("webex", 10).unwrap().is_empty());
+    service
+        .run_plugin_by_id("host_ui", "tools-url", "")
+        .await
+        .unwrap();
+    let ctx = MutationContext::new("agent");
+    let m = &service.plugins;
+    m.toggle_plugin(ctx, "tools-url", false, 1).unwrap();
+    m.toggle_plugin(ctx, "tools-url", true, 2).unwrap();
+    let rec = m.get_plugin("tools-url").unwrap();
+    let rec = m
+        .manage_shortcut_internal(&rec, dotools_plugin::ShortcutChange::Toggle(false))
+        .unwrap();
+    m.manage_shortcut_internal(&rec, dotools_plugin::ShortcutChange::Toggle(true))
+        .unwrap();
+    let mut renamed = shortcut();
+    renamed["name"] = json!("Quick website");
+    m.update_plugin(ctx, "tools-url", &renamed.to_string(), 5, None)
+        .unwrap();
 }

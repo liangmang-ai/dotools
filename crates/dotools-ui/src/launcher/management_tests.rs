@@ -168,8 +168,19 @@ async fn manage_an_ai_created_shortcut_without_changing_its_origin(cx: &mut Test
         .await
         .unwrap();
     let id = service.list_shortcuts_ui(false).unwrap().remove(0).id;
+    service
+        .index_discovered_apps(&[dotools_platform::DiscoveredApp {
+            app_id: "docs-app".into(),
+            name: "Docs".into(),
+            path: "/Applications/Docs.app".into(),
+            localized_name: None,
+            icon: None,
+        }])
+        .unwrap();
     click(cx, "tab-shortcut");
     click(cx, "manage-shortcuts");
+    assert!(cx.debug_bounds("app-conflict-0").is_some());
+    assert!(cx.debug_bounds("toggle-0").is_some());
     click(cx, "edit-0");
     cx.simulate_keystrokes("ctrl-a");
     cx.simulate_input("Help");
@@ -178,6 +189,7 @@ async fn manage_an_ai_created_shortcut_without_changing_its_origin(cx: &mut Test
     let record = service.plugin_record_ui(&id).unwrap();
     assert_eq!(record.origin, PluginOrigin::AiCreated);
     assert_eq!(record.name, "Help");
+    assert!(cx.debug_bounds("app-conflict-0").is_none());
     click(cx, "delete-0");
     confirm(&launcher, cx);
     assert_eq!(

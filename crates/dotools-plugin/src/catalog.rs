@@ -1,5 +1,7 @@
 use dotools_platform::DiscoveredApp;
-use dotools_protocol::{ActionSpec, DomainError, DomainResult, ErrorCode, PluginManifest};
+use dotools_protocol::{
+    ActionSpec, DomainError, DomainResult, ErrorCode, PluginManifest, TriggerSpec,
+};
 use std::{
     collections::HashMap,
     sync::{Arc, RwLock},
@@ -10,17 +12,50 @@ use std::{
 #[derive(Clone, Default)]
 pub struct AppCatalog(Arc<RwLock<HashMap<String, DiscoveredApp>>>);
 
+/// A manifest field would intercept a search for an installed application.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppConflict {
+    pub field: String,
+    pub application: String,
+}
+
 impl AppCatalog {
-    pub fn conflicts(&self, manifest: &PluginManifest) -> DomainResult<bool> {
-        let mut bindings = crate::TriggerBindings::default();
-        bindings.add(manifest);
-        bindings.reserve_keyword(&manifest.name);
+    pub fn conflict(&self, manifest: &PluginManifest) -> DomainResult<Option<AppConflict>> {
         let apps = self.0.read().map_err(|_| unavailable())?;
-        Ok(apps.values().any(|app| {
-            app.search_names()
-                .iter()
-                .any(|name| bindings.contains(name))
-        }))
+        let mut fields = vec![(manifest.name.trim().to_lowercase(), "/name".to_string())];
+        for (i, trigger) in manifest.triggers.iter().enumerate() {
+            if let TriggerSpec::Keyword { keywords } | TriggerSpec::Prefix { keywords, .. } =
+                trigger
+            {
+                for (j, keyword) in keywords.iter().enumerate() {
+                    fields.push((
+                        keyword.trim().to_lowercase(),
+                        format!("/triggers/{i}/keywords/{j}"),
+                    ));
+                }
+            }
+        }
+        for key in ["alias", "aliases"] {
+            if let Some(value) = manifest.metadata.get(key) {
+                for alias in value.split(',') {
+                    fields.push((alias.trim().to_lowercase(), format!("/metadata/{key}")));
+                }
+            }
+        }
+        for app in apps.values() {
+            for name in app.search_names() {
+                let name = name.trim().to_lowercase();
+                if !name.is_empty()
+                    && let Some((_, field)) = fields.iter().find(|(key, _)| *key == name)
+                {
+                    return Ok(Some(AppConflict {
+                        field: field.clone(),
+                        application: app.name.clone(),
+                    }));
+                }
+            }
+        }
+        Ok(None)
     }
 
     pub fn replace(&self, apps: &[DiscoveredApp]) -> DomainResult<()> {

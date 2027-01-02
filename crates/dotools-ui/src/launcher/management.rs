@@ -17,6 +17,7 @@ const PAGE_SIZE: u64 = 10;
 pub(super) struct ShortcutManager {
     rows: Vec<PluginRecord>,
     issues: std::collections::HashMap<String, String>,
+    app_conflicts: std::collections::HashMap<String, String>,
     trash: bool,
     pub(super) editor: Option<Editor>,
     history: Option<History>,
@@ -152,10 +153,18 @@ fn label(text: impl Into<String>) -> gpui::Div {
 impl LauncherWindow {
     pub(super) fn refresh_shortcuts(&mut self) {
         self.shortcuts.issues.clear();
+        self.shortcuts.app_conflicts.clear();
         match self.service.list_shortcuts_ui(self.shortcuts.trash) {
             Ok(records) => {
                 for record in &records {
-                    if let Err(error) = self.service.current_manifest_ui(record) {
+                    let checked = self.service.current_manifest_ui(record);
+                    if record.origin == PluginOrigin::AiCreated
+                        && let Ok(manifest) = &checked
+                        && let Ok(Some(app)) = self.service.conflicting_app_ui(manifest)
+                    {
+                        self.shortcuts.app_conflicts.insert(record.id.clone(), app);
+                    }
+                    if let Err(error) = checked {
                         let reason = match error.issues.first() {
                             Some(issue) => format!(
                                 "不兼容，需要修复或重建 · {} · {}",
@@ -610,6 +619,16 @@ impl LauncherWindow {
                             .child(format!("来源客户端 {}", quote(client)))
                     }),
             )
+            .children(self.shortcuts.app_conflicts.get(&record.id).map(|app| {
+                div()
+                    .debug_selector(|| format!("app-conflict-{idx}"))
+                    .text_xs()
+                    .text_color(rgb(self.theme.warning))
+                    .child(format!(
+                        "与已安装应用 {} 重名，搜索时应用优先。可编辑名称或关键词。",
+                        quote(app)
+                    ))
+            }))
             .children(issue.map(|reason| {
                 div()
                     .debug_selector(|| format!("incompatible-{idx}"))

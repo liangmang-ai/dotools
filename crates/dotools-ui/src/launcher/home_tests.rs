@@ -642,7 +642,9 @@ fn rapid_preference_toggles_coalesce_to_final_persisted_state(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-async fn home_grid_excludes_ai_shortcut_conflicting_with_discovered_app(cx: &mut TestAppContext) {
+async fn home_grid_keeps_pinned_ai_shortcut_but_search_prioritizes_the_discovered_app(
+    cx: &mut TestAppContext,
+) {
     let (launcher, cx) = setup(cx);
     let service = launcher.read_with(cx, |v, _| v.service.clone());
     let storage = fixture_storage(cx);
@@ -705,7 +707,7 @@ async fn home_grid_excludes_ai_shortcut_conflicting_with_discovered_app(cx: &mut
     // Load Home while the AI shortcut is still eligible so it is rendered on Home.
     launcher.update(cx, |v, cx| v.refresh_search(cx));
     cx.run_until_parked();
-    let stale_item = launcher.read_with(cx, |v, _| {
+    let shortcut_item = launcher.read_with(cx, |v, _| {
         v.home_pinned
             .iter()
             .find(|i| i.id == item_id)
@@ -724,29 +726,21 @@ async fn home_grid_excludes_ai_shortcut_conflicting_with_discovered_app(cx: &mut
         }])
         .unwrap();
 
-    // 1. Live Home Grid automatically invalidates the newly-conflicting shortcut.
-    wait_for(&launcher, cx, |v| {
-        !v.home_pinned.iter().any(|i| i.id == item_id)
-            && !v.home_recent.iter().any(|i| i.id == item_id)
+    cx.run_until_parked();
+    launcher.read_with(cx, |v, _| {
+        assert!(v.home_pinned.iter().any(|i| i.id == item_id))
     });
-
-    // 2. Fresh snapshot excludes the conflicting shortcut from both recent and pinned.
-    let (recent, pinned) = service.home_grid_snapshot_ui(48).unwrap();
+    let (_, pinned) = service.home_grid_snapshot_ui(48).unwrap();
+    let pinned = pinned.iter().find(|item| item.id == item_id).unwrap();
     assert!(
-        !recent.iter().any(|i| i.id == item_id),
-        "conflicting AI shortcut must not appear in Home recent"
+        pinned
+            .subtitle
+            .as_deref()
+            .is_some_and(|s| s.starts_with("AI"))
     );
-    assert!(
-        !pinned.iter().any(|i| i.id == item_id),
-        "conflicting AI shortcut must not appear in Home pinned"
-    );
-
-    // 3. Even activating a stale copy directly is rejected by service-level conflict revalidation.
-    let err = service
-        .activate_ui_item(&stale_item, "", false)
-        .await
-        .unwrap_err();
-    assert_eq!(err.code, dotools_protocol::ErrorCode::KeywordConflict);
+    let results = service.search_local("safari", 2).unwrap();
+    assert_eq!(results[0].kind, ItemKind::Application);
+    assert_eq!(results[1].id, shortcut_item.id);
 }
 
 #[gpui::test]
@@ -807,7 +801,7 @@ async fn index_refresh_during_ime_composition_preserves_home_grid_alignment(
         assert_eq!(v.home_recent[0].id, shortcut_id);
     });
 
-    // Enter uncommitted IME preedit on Home, then discover Safari.app so Home membership
+    // Enter uncommitted IME preedit on Home, then disable the shortcut and refresh the index so membership
     // shifts from [AI Safari, App02, App01] -> [App02, App01] during active composition.
     cx.update(|window, cx| {
         launcher.update(cx, |view, cx| {
@@ -816,6 +810,12 @@ async fn index_refresh_during_ime_composition_preserves_home_grid_alignment(
             });
         });
     });
+    service
+        .manage_shortcut_ui(
+            &service.plugin_record_ui(&plugin_id).unwrap(),
+            dotools_core::ShortcutChange::Toggle(false),
+        )
+        .unwrap();
     service
         .index_discovered_apps(&[
             DiscoveredApp {
@@ -938,7 +938,13 @@ async fn mouse_down_across_index_refresh_never_launches_replacement_card(cx: &mu
         ..Default::default()
     });
 
-    // Discover Safari.app while mouse button is held: AI shortcut vanishes, shifting App01 into slot 1.
+    // Disable the shortcut and refresh the index while mouse button is held: AI shortcut vanishes, shifting App01 into slot 1.
+    service
+        .manage_shortcut_ui(
+            &service.plugin_record_ui(&plugin_id).unwrap(),
+            dotools_core::ShortcutChange::Toggle(false),
+        )
+        .unwrap();
     service
         .index_discovered_apps(&[
             DiscoveredApp {
@@ -1043,7 +1049,13 @@ async fn actions_panel_press_across_index_refresh_never_mutates_replacement_item
         ..Default::default()
     });
 
-    // Discover Safari.app while mouse is held: AI shortcut vanishes and slot 0 shifts to App02.
+    // Disable the shortcut and refresh the index while mouse is held: AI shortcut vanishes and slot 0 shifts to App02.
+    service
+        .manage_shortcut_ui(
+            &service.plugin_record_ui(&plugin_id).unwrap(),
+            dotools_core::ShortcutChange::Toggle(false),
+        )
+        .unwrap();
     service
         .index_discovered_apps(&[
             DiscoveredApp {

@@ -80,7 +80,8 @@ impl PluginManager {
         }
         result.keyword_conflicts = self.conflicts(&m)?;
         if !result.keyword_conflicts.is_empty() {
-            issue(&mut result, conflict());
+            let error = conflict(&result.keyword_conflicts);
+            issue(&mut result, error);
         }
         if m.runtime != PluginRuntime::Declarative {
             result.warnings.push(

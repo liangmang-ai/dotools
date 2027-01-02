@@ -103,7 +103,10 @@ impl PluginManager {
                     if manifest.permissions != current.approved_permissions {
                         return Err(invalid("unapproved shortcut permissions"));
                     }
-                    self.check_native_bindings(&manifest, current.origin)?;
+                    let conflicts = self.plugin_conflicts(&manifest)?;
+                    if !conflicts.is_empty() {
+                        return Err(conflict(&conflicts));
+                    }
                     PluginStatus::Active
                 } else {
                     PluginStatus::Disabled

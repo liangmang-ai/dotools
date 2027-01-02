@@ -233,6 +233,15 @@ impl SearchIndex {
             },
         );
         item.icon = m.icon.clone();
+        if origin == PluginOrigin::AiCreated {
+            // Authenticated provenance must precede any author-supplied text.
+            let detail = m
+                .description
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&m.id);
+            item.subtitle = Some(format!("AI · {detail}"));
+        }
         let mut aliases = Vec::new();
         let mut prefixes = Vec::new();
         let mut user_keywords = Vec::new();
