@@ -1,4 +1,4 @@
-use super::icons::fallback_icon_tile;
+use super::icons::{fallback_glyph_color, fallback_icon_tile};
 use super::search::{kind_badge, search_subtitle};
 use super::{LauncherView, LauncherWindow, single_line};
 use crate::labels;
@@ -344,7 +344,7 @@ impl LauncherWindow {
             .flex()
             .items_center()
             .justify_center()
-            .text_color(rgb(0xffffff))
+            .text_color(rgb(fallback_glyph_color(color_hex)))
             .text_size(px((size_px * 0.44).max(12.0)))
             .child(glyph)
             .into_any_element()

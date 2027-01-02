@@ -1111,6 +1111,15 @@ fn adler32(bytes: &[u8]) -> u32 {
     (b << 16) | a
 }
 
+/// List icons can use 12px glyphs, so apply the normal text threshold.
+pub(super) fn fallback_glyph_color(background: u32) -> u32 {
+    if crate::theme::contrast_ratio(0xffffff, background) >= 4.5 {
+        0xffffff
+    } else {
+        0x000000
+    }
+}
+
 /// Crisp fallback glyph and vibrant tile background color for items without an extracted OS icon.
 pub fn fallback_icon_tile(item: &SearchItem) -> (String, u32) {
     match item.kind {

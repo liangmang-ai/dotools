@@ -137,6 +137,42 @@ fn rechecking_identical_icons_preserves_the_gpui_decoded_asset(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn fallback_icons_meet_normal_text_contrast_for_all_tile_colors(cx: &mut TestAppContext) {
+    use super::icons::{fallback_glyph_color, fallback_icon_tile};
+    use crate::theme::contrast_ratio;
+
+    let (launcher, cx) = setup(cx);
+    seed_recent_apps(&launcher, cx, 1);
+    let mut item = launcher.read_with(cx, |view, _| view.state.items[0].clone());
+    let check = |item: &dotools_protocol::SearchItem| {
+        let (_, background) = fallback_icon_tile(item);
+        let text = fallback_glyph_color(background);
+        let ratio = contrast_ratio(text, background);
+        assert!(ratio >= 4.5, "{text:06x} on {background:06x}: {ratio:.2}");
+    };
+    for initial in 'A'..='Z' {
+        item.title = initial.to_string();
+        check(&item);
+    }
+    for kind in [
+        ItemKind::File,
+        ItemKind::Directory,
+        ItemKind::Shortcut,
+        ItemKind::Workflow,
+        ItemKind::Plugin,
+        ItemKind::Clipboard,
+        ItemKind::Reminder,
+        ItemKind::Calculator,
+        ItemKind::BuiltinCommand,
+    ] {
+        item.kind = kind;
+        check(&item);
+    }
+    item.id = ItemId::new("uuid");
+    check(&item);
+}
+
+#[gpui::test]
 fn reopen_resumes_a_shortcut_draft_but_resets_search_and_stale_status(cx: &mut TestAppContext) {
     let (launcher, cx) = setup(cx);
     cx.update(|window, _| window.activate_window());
