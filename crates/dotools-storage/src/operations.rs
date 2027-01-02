@@ -17,7 +17,8 @@ pub fn upsert_operation(conn: &Connection, op: &OperationRecord) -> DomainResult
         .optional()
         .map_err(storage_err)?;
     if let Some(st_s) = existing {
-        let prev: OperationStatus = serde_json::from_str(&st_s).map_err(ser_err)?;
+        let prev: OperationStatus =
+            serde_json::from_str(&st_s).map_err(crate::storage_decode_error)?;
         if prev.is_terminal() && prev != op.status {
             return Err(DomainError::new(
                 ErrorCode::RevisionConflict,
@@ -116,7 +117,7 @@ pub fn cancel_operation_and_approval(
     .map_err(storage_err)?;
 
     let updated = get_operation(&tx, operation_id)?
-        .ok_or_else(|| DomainError::new(ErrorCode::StorageError, "cancelled operation missing"))?;
+        .ok_or_else(|| crate::corrupt_record("cancelled operation missing"))?;
     tx.commit().map_err(storage_err)?;
     Ok(updated)
 }
@@ -218,7 +219,7 @@ pub fn get_or_create_client_grants(
             |r| r.get(0),
         )
         .map_err(storage_err)?;
-    serde_json::from_str(&raw).map_err(ser_err)
+    serde_json::from_str(&raw).map_err(crate::storage_decode_error)
 }
 
 /// Metadata for native consent UI only. The peer's label is never an authorization key.
@@ -315,7 +316,8 @@ pub fn list_all_client_grants(conn: &Connection) -> DomainResult<Vec<ClientPriva
     let mut out = Vec::new();
     for raw in rows {
         let json = raw.map_err(storage_err)?;
-        let grants: ClientPrivacyGrants = serde_json::from_str(&json).map_err(ser_err)?;
+        let grants: ClientPrivacyGrants =
+            serde_json::from_str(&json).map_err(crate::storage_decode_error)?;
         out.push(grants);
     }
     Ok(out)
@@ -391,7 +393,8 @@ where
             format!("MCP client `{client_id}` not found"),
         )
     })?;
-    let mut grants: ClientPrivacyGrants = serde_json::from_str(&raw).map_err(ser_err)?;
+    let mut grants: ClientPrivacyGrants =
+        serde_json::from_str(&raw).map_err(crate::storage_decode_error)?;
     mutate(&mut grants);
     save_client_grants(&tx, &grants)?;
     let detail = serde_json::to_value(&grants).map_err(ser_err)?;

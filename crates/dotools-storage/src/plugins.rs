@@ -129,41 +129,21 @@ pub fn write_immutable_snapshot(
     validate_safe_plugin_id(plugin_id)?;
     let target = paths.revision_file(plugin_id, revision);
     if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|e| {
-            DomainError::new(
-                ErrorCode::StorageError,
-                format!("failed creating revision dir `{}`: {e}", parent.display()),
-            )
-        })?;
+        fs::create_dir_all(parent)
+            .map_err(|e| crate::storage_io_error("create revision directory", e))?;
     }
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&target)
-        .map_err(|e| {
-            DomainError::new(
-                ErrorCode::StorageError,
-                format!(
-                    "failed creating immutable snapshot `{}` (overwrite forbidden): {e}",
-                    target.display()
-                ),
-            )
-        })?;
+        .map_err(|e| crate::storage_io_error("create immutable snapshot", e))?;
     // P1-09: Arm rollback guard immediately after creating the file so partial write/sync errors
     // never leave a half-written file blocking retry.
     let mut guard = SnapshotRollbackGuard::new(target.clone());
-    file.write_all(canonical_json.as_bytes()).map_err(|e| {
-        DomainError::new(
-            ErrorCode::StorageError,
-            format!("failed writing immutable snapshot: {e}"),
-        )
-    })?;
-    file.sync_all().map_err(|e| {
-        DomainError::new(
-            ErrorCode::StorageError,
-            format!("failed fsyncing immutable snapshot: {e}"),
-        )
-    })?;
+    file.write_all(canonical_json.as_bytes())
+        .map_err(|e| crate::storage_io_error("write immutable snapshot", e))?;
+    file.sync_all()
+        .map_err(|e| crate::storage_io_error("sync immutable snapshot", e))?;
     guard.disarm();
     Ok(target)
 }
@@ -198,12 +178,8 @@ pub fn activate_plugin(
         && let IdempotencyLookup::Matched(cached_json) =
             check_idempotency_tx(&tx, &plan.actor_client_id, idem_key, req_hash)?
     {
-        let cached: PluginRecord = serde_json::from_str(&cached_json).map_err(|e| {
-            DomainError::new(
-                ErrorCode::StorageError,
-                format!("corrupted cached idempotency record: {e}"),
-            )
-        })?;
+        let cached: PluginRecord =
+            serde_json::from_str(&cached_json).map_err(crate::storage_decode_error)?;
         return Ok((cached, Some(cached_json)));
     }
 
@@ -262,7 +238,7 @@ pub fn activate_plugin(
                 ));
             }
             let parsed_origin: PluginOrigin =
-                serde_json::from_str(&stored_origin).map_err(ser_err)?;
+                serde_json::from_str(&stored_origin).map_err(crate::storage_decode_error)?;
             if parsed_origin == PluginOrigin::Builtin && plan.actor_client_id != "host_ui" {
                 return Err(DomainError::new(
                     ErrorCode::BuiltinProtected,
@@ -369,7 +345,7 @@ pub fn activate_plugin(
 
     // ST-11: Re-read authoritative PluginRecord from DB so `created_by_client` matches persisted truth
     let record = get_plugin(&tx, &plan.manifest.id)?
-        .ok_or_else(|| DomainError::new(ErrorCode::StorageError, "activated plugin missing"))?;
+        .ok_or_else(|| crate::corrupt_record("activated plugin missing"))?;
     let record_json = serde_json::to_string(&record).map_err(ser_err)?;
 
     // ST-05 / P0-02: Update operation & transition matching Pending approval atomically,
@@ -384,7 +360,8 @@ pub fn activate_plugin(
             .optional()
             .map_err(storage_err)?;
         if let Some((app_st_s, app_pid, app_hash)) = existing_approval {
-            let app_st: ApprovalStatus = serde_json::from_str(&app_st_s).map_err(ser_err)?;
+            let app_st: ApprovalStatus =
+                serde_json::from_str(&app_st_s).map_err(crate::storage_decode_error)?;
             if app_st != ApprovalStatus::Pending
                 || app_pid != plan.manifest.id
                 || app_hash != content_hash
@@ -430,7 +407,8 @@ pub fn activate_plugin(
             .optional()
             .map_err(storage_err)?;
         if let Some(op_st_s) = existing_op {
-            let prev_op: OperationStatus = serde_json::from_str(&op_st_s).map_err(ser_err)?;
+            let prev_op: OperationStatus =
+                serde_json::from_str(&op_st_s).map_err(crate::storage_decode_error)?;
             if prev_op.is_terminal() {
                 return Err(DomainError::new(
                     ErrorCode::RevisionConflict,
@@ -674,12 +652,8 @@ pub fn update_plugin_status_cas(
     )
     .map_err(storage_err)?;
 
-    let updated = get_plugin(&tx, plugin_id)?.ok_or_else(|| {
-        DomainError::new(
-            ErrorCode::StorageError,
-            format!("plugin `{plugin_id}` disappeared during status update"),
-        )
-    })?;
+    let updated = get_plugin(&tx, plugin_id)?
+        .ok_or_else(|| crate::corrupt_record("plugin missing during status update"))?;
     tx.commit().map_err(storage_err)?;
     Ok(updated)
 }
@@ -720,7 +694,8 @@ pub fn save_draft(conn: &Connection, draft: &DraftRecord) -> DomainResult<()> {
         .map_err(storage_err)?;
 
     if let Some((cur_rev, cur_status_s, cur_revoked)) = existing {
-        let cur_status: DraftStatus = serde_json::from_str(&cur_status_s).map_err(ser_err)?;
+        let cur_status: DraftStatus =
+            serde_json::from_str(&cur_status_s).map_err(crate::storage_decode_error)?;
         if cur_status == DraftStatus::Committed && draft.status != DraftStatus::Committed {
             return Err(DomainError::new(
                 ErrorCode::DraftRevoked,
@@ -839,7 +814,8 @@ pub fn save_approval_and_operation(
         .optional()
         .map_err(storage_err)?;
     if let Some((st_s, existing_hash)) = existing_status {
-        let st: ApprovalStatus = serde_json::from_str(&st_s).map_err(ser_err)?;
+        let st: ApprovalStatus =
+            serde_json::from_str(&st_s).map_err(crate::storage_decode_error)?;
         if st != ApprovalStatus::Pending
             && (st != approval.status || existing_hash != approval.content_hash)
         {
@@ -1101,7 +1077,7 @@ pub(crate) fn decode_sql_err(
 }
 
 pub(crate) fn storage_err(e: rusqlite::Error) -> DomainError {
-    DomainError::new(ErrorCode::StorageError, format!("sqlite error: {e}"))
+    crate::storage_error::sqlite("SQLite operation", e)
 }
 
 pub(crate) fn ser_err(e: serde_json::Error) -> DomainError {

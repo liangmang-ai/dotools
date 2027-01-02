@@ -146,12 +146,8 @@ pub fn record_text_clipboard(
             params![now_str, source_app, id],
         )
         .map_err(storage_err)?;
-        let entry = get_clipboard_entry(&tx, &id)?.ok_or_else(|| {
-            DomainError::new(
-                ErrorCode::StorageError,
-                "existing clipboard entry disappeared during update",
-            )
-        })?;
+        let entry = get_clipboard_entry(&tx, &id)?
+            .ok_or_else(|| crate::corrupt_record("clipboard entry missing during update"))?;
         tx.commit().map_err(storage_err)?;
         delete_pending_images(paths, images_to_delete);
         return Ok(Some(entry));
@@ -179,12 +175,8 @@ pub fn record_text_clipboard(
     )
     .map_err(storage_err)?;
 
-    let entry = get_clipboard_entry(&tx, &id)?.ok_or_else(|| {
-        DomainError::new(
-            ErrorCode::StorageError,
-            "newly inserted clipboard entry disappeared before commit",
-        )
-    })?;
+    let entry = get_clipboard_entry(&tx, &id)?
+        .ok_or_else(|| crate::corrupt_record("clipboard entry missing before commit"))?;
     tx.commit().map_err(storage_err)?;
     // Delete image files strictly after SQLite transaction commits so failed commits never orphan records.
     delete_pending_images(paths, images_to_delete);

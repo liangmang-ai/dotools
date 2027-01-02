@@ -189,7 +189,8 @@ pub fn upsert_occurrence_in_conn(conn: &Connection, occ: &ReminderOccurrence) ->
                 "occurrence_id belongs to a different reminder_id",
             ));
         }
-        let prev: OccurrenceStatus = serde_json::from_str(&existing_status_s).map_err(ser_err)?;
+        let prev: OccurrenceStatus =
+            serde_json::from_str(&existing_status_s).map_err(crate::storage_decode_error)?;
         let is_terminal = matches!(
             prev,
             OccurrenceStatus::Delivered | OccurrenceStatus::Missed | OccurrenceStatus::Failed

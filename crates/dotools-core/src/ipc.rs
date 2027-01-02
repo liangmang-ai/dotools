@@ -9,7 +9,7 @@ use dotools_protocol::{
     HelloReply, IPC_PROTOCOL_VERSION, IpcCommand, IpcParams, IpcPayload, IpcResult, ItemId,
     ItemKind, ItemTarget, JsonRpcRequest, JsonRpcResponse, MAX_STRING_LEN, OperationRecord,
     Permission, PluginManifest, PluginRecord, PreferenceType, ReminderDefinition, RequestMeta,
-    sha256_hex,
+    StorageDiagnostic, StorageErrorKind, sha256_hex,
 };
 use std::{
     collections::HashSet,
@@ -265,20 +265,9 @@ async fn handle_connection(
     };
     let cid = hello.assigned_client_id.clone();
     // Do not acknowledge a session for which grants cannot be loaded.
-    if host
-        .service
-        .storage
-        .record_mcp_connection(&cid, &label)
-        .is_err()
-    {
-        return write_frame(
-            &mut w,
-            JsonRpcResponse::err(
-                id,
-                DomainError::new(ErrorCode::StorageError, "cannot load client authorization"),
-            ),
-        )
-        .await;
+    if let Err(mut error) = host.service.storage.record_mcp_connection(&cid, &label) {
+        redact_error(&mut error);
+        return write_frame(&mut w, JsonRpcResponse::err(id, error)).await;
     }
     write_frame(&mut w, JsonRpcResponse::ok(id, IpcResult::Hello(hello))).await?;
     while let Some(req) = read_jsonrpc_request(&mut reader).await? {
@@ -425,9 +414,31 @@ fn check_command(service: &AppService, cid: &str, command: &IpcCommand) -> Domai
 }
 
 fn redact_error(error: &mut DomainError) {
+    if error.code == ErrorCode::StorageError {
+        // Older operation records lack diagnostics. Do not let a stored message,
+        // malformed identifier or stale retry hint escape as trusted metadata.
+        let (kind, id) = error
+            .storage
+            .as_ref()
+            .and_then(|diagnostic| {
+                uuid::Uuid::parse_str(&diagnostic.error_id)
+                    .ok()
+                    .map(|id| (diagnostic.storage_kind, id))
+            })
+            .unwrap_or_else(|| {
+                let id = uuid::Uuid::new_v4();
+                tracing::error!(error_id = %id, "unclassified local storage failure");
+                (StorageErrorKind::Other, id)
+            });
+        error.message = kind.message().into();
+        error.issues.clear();
+        error.storage = Some(Box::new(StorageDiagnostic::new(kind, id.to_string())));
+        return;
+    }
+    error.storage = None;
     if matches!(
         error.code,
-        ErrorCode::Internal | ErrorCode::StorageError | ErrorCode::PlatformUnsupported
+        ErrorCode::Internal | ErrorCode::PlatformUnsupported
     ) {
         error.message = "Host operation failed. See local diagnostics.".into();
     }
@@ -613,7 +624,7 @@ pub(crate) fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) ->
         }
         IpcPayload::DraftCreated { draft, .. } => {
             let mut manifest: PluginManifest = serde_json::from_str(&draft.manifest_json)
-                .map_err(|_| DomainError::new(ErrorCode::StorageError, "invalid draft"))?;
+                .map_err(dotools_storage::storage_decode_error)?;
             project_manifest(&mut manifest, grants);
             draft.manifest_json = serde_json::to_string_pretty(&manifest)
                 .map_err(|_| DomainError::new(ErrorCode::Internal, "invalid draft"))?;
@@ -775,6 +786,45 @@ mod tests {
     use serde_json::json;
     use tokio::io::DuplexStream;
     use uuid::Uuid;
+
+    #[test]
+    fn storage_errors_keep_traceable_metadata_without_leaking_local_details() {
+        let mut error = dotools_storage::storage_io_error(
+            "test",
+            std::io::Error::new(std::io::ErrorKind::StorageFull, "private path"),
+        );
+        let original = error.storage.as_ref().unwrap().error_id.clone();
+        error.message = "private path".into();
+        error.issues.push(dotools_protocol::ValidationIssue::new(
+            "private path",
+            "raw",
+            "secret",
+            None,
+        ));
+        redact_error(&mut error);
+        let frame = JsonRpcResponse::err("request", error);
+        let json = json!(frame);
+        assert!(!json.to_string().contains("private"));
+        assert!(!json.to_string().contains("secret"));
+        assert_eq!(json["error"]["code"], -32070);
+        let data = &json["error"]["data"];
+        assert_eq!(data["error_id"], original);
+        assert_eq!(data["storage_kind"], "disk_full");
+        assert_eq!(data["retryable"], false);
+        assert_eq!(
+            serde_json::from_value::<JsonRpcResponse>(json).unwrap(),
+            frame
+        );
+
+        let mut legacy: DomainError = serde_json::from_value(json!({
+            "code":"storage_error","message":"private"
+        }))
+        .unwrap();
+        redact_error(&mut legacy);
+        let diagnostic = legacy.storage.unwrap();
+        assert!(!diagnostic.retryable);
+        assert!(Uuid::parse_str(&diagnostic.error_id).is_ok());
+    }
 
     struct Fixture(Arc<Host>);
     impl Fixture {

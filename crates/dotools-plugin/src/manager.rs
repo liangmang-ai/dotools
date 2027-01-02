@@ -78,10 +78,7 @@ fn missing() -> DomainError {
     DomainError::new(ErrorCode::NotFound, "resource not found")
 }
 fn corrupt() -> DomainError {
-    DomainError::new(
-        ErrorCode::StorageError,
-        "inconsistent plugin record or snapshot",
-    )
+    dotools_storage::corrupt_record("inconsistent plugin record or snapshot")
 }
 fn conflict() -> DomainError {
     DomainError::new(
@@ -786,15 +783,18 @@ impl PluginManager {
             .write(true)
             .create_new(true)
             .open(&path)
-            .map_err(|_| corrupt())?;
+            .map_err(|e| dotools_storage::storage_io_error("create approval candidate", e))?;
         let written = file
             .write_all(json.as_bytes())
             .and_then(|_| file.sync_all());
         drop(file);
-        if let Err(error) = written.map_err(|_| corrupt()).and_then(|_| {
-            self.store
-                .save_approval_and_operation(&approval, &operation)
-        }) {
+        if let Err(error) = written
+            .map_err(|e| dotools_storage::storage_io_error("write approval candidate", e))
+            .and_then(|_| {
+                self.store
+                    .save_approval_and_operation(&approval, &operation)
+            })
+        {
             let _ = fs::remove_file(path);
             return Err(error);
         }
@@ -815,10 +815,10 @@ impl PluginManager {
         }
         let mut bytes = Vec::new();
         fs::File::open(path)
-            .map_err(|_| corrupt())?
+            .map_err(|e| dotools_storage::storage_io_error("open approval candidate", e))?
             .take(MAX_PLUGIN_JSON_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
-            .map_err(|_| corrupt())?;
+            .map_err(|e| dotools_storage::storage_io_error("read approval candidate", e))?;
         if sha256_hex(&bytes) != a.content_hash {
             return Err(corrupt());
         }

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use thiserror::Error;
 
 /// Structured error codes shared across Core, Storage, Plugin, IPC, MCP, CLI, and UI.
@@ -107,6 +108,85 @@ impl ValidationIssue {
     }
 }
 
+/// Stable public categories. Only lock contention permits an automatic retry
+/// of an otherwise safe/idempotent operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageErrorKind {
+    Busy,
+    DiskFull,
+    Corrupt,
+    ReadOnly,
+    Io,
+    Other,
+}
+
+impl StorageErrorKind {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Busy => "Local storage is busy. Retry later.",
+            Self::DiskFull => "Local storage is full. Free disk space before retrying.",
+            Self::Corrupt => "Stored data is invalid. Check local diagnostics and backups.",
+            Self::ReadOnly => "Local storage is read-only or access was denied.",
+            Self::Io => "Local storage I/O failed. Check local diagnostics.",
+            Self::Other => "Local storage operation failed. Check local diagnostics.",
+        }
+    }
+}
+
+/// The original typed error is available only inside the process. It may
+/// contain private file names, SQL or values and must never cross IPC.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct StorageDiagnostic {
+    pub storage_kind: StorageErrorKind,
+    pub retryable: bool,
+    pub error_id: String,
+    #[serde(skip)]
+    pub cause: Option<Arc<dyn std::error::Error + Send + Sync>>,
+}
+
+impl std::fmt::Display for StorageDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?} ({})", self.storage_kind, self.error_id)
+    }
+}
+
+impl std::fmt::Debug for StorageDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::error::Error for StorageDiagnostic {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        // Expose the original type for downcasting, rather than its Arc wrapper.
+        self.cause
+            .as_deref()
+            .map(|e| e as &(dyn std::error::Error + 'static))
+    }
+}
+
+impl StorageDiagnostic {
+    pub fn new(storage_kind: StorageErrorKind, error_id: String) -> Self {
+        Self {
+            storage_kind,
+            retryable: storage_kind == StorageErrorKind::Busy,
+            error_id,
+            cause: None,
+        }
+    }
+}
+
+// Equality compares only the data preserved in operation records and on the wire.
+impl PartialEq for StorageDiagnostic {
+    fn eq(&self, other: &Self) -> bool {
+        self.storage_kind == other.storage_kind
+            && self.retryable == other.retryable
+            && self.error_id == other.error_id
+    }
+}
+impl Eq for StorageDiagnostic {}
+
 /// Canonical domain error serializable over IPC and MCP boundaries.
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
 #[error("[{code:?}] {message}")]
@@ -119,6 +199,9 @@ pub struct DomainError {
     pub operation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_revision: Option<u64>,
+    #[source]
+    #[serde(default, flatten)]
+    pub storage: Option<Box<StorageDiagnostic>>,
 }
 
 impl DomainError {
@@ -129,6 +212,7 @@ impl DomainError {
             issues: Vec::new(),
             operation_id: None,
             current_revision: None,
+            storage: None,
         }
     }
 
@@ -139,6 +223,7 @@ impl DomainError {
             issues,
             operation_id: None,
             current_revision: None,
+            storage: None,
         }
     }
 
@@ -151,6 +236,7 @@ impl DomainError {
             issues: Vec::new(),
             operation_id: None,
             current_revision: Some(current),
+            storage: None,
         }
     }
 
@@ -161,6 +247,7 @@ impl DomainError {
             issues: Vec::new(),
             operation_id: Some(operation_id.into()),
             current_revision: None,
+            storage: None,
         }
     }
 }

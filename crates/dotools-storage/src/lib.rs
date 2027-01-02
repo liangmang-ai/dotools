@@ -5,10 +5,15 @@ pub mod operations;
 pub mod paths;
 pub mod plugins;
 pub mod reminders;
+mod storage_error;
+
+#[cfg(test)]
+mod storage_error_tests;
 
 pub use operations::McpClientAccess;
 pub use paths::DataPaths;
 pub use plugins::{ActivationPlan, IdempotencyLookup, IdempotencyRecord};
+pub use storage_error::{corrupt_record, io as storage_io_error, json as storage_decode_error};
 
 use chrono::{DateTime, Utc};
 use dotools_protocol::{
@@ -103,12 +108,8 @@ impl Storage {
     pub fn open(root_dir: impl AsRef<Path>) -> DomainResult<Self> {
         let paths = DataPaths::from_root(root_dir);
         paths.ensure_dirs()?;
-        let mut conn = Connection::open(&paths.db_path).map_err(|e| {
-            DomainError::new(
-                ErrorCode::StorageError,
-                format!("failed to open SQLite `{}`: {e}", paths.db_path.display()),
-            )
-        })?;
+        let mut conn = Connection::open(&paths.db_path)
+            .map_err(|e| storage_error::sqlite("open database", e))?;
         migrations::configure_connection(&conn)?;
         migrations::run_migrations(&mut conn, &paths)?;
         reminders::quarantine_invalid_times(&mut conn)?;

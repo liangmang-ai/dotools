@@ -104,6 +104,9 @@ SDK 中的 `{"type":"run_plugin","plugin_id":"example.docs"}` 仅供宿主界面
 | `permission_denied` −32020、`approval_required` −32021、`keyword_conflict` −32025 | 收窄权限、等待本地审批或修改冲突关键词。 |
 | `host_not_running` −32040、`platform_unsupported` −32060、`quota_exceeded` −32061 | 启动宿主，确认平台、运行时和配额。 |
 | `timeout` −32051、`outcome_unknown` −32052 | 先确认系统动作是否已发生，避免重复派发。 |
+| `storage_error` −32070 | 在本地宿主日志中搜索 `error_id`。默认日志输出到标准错误。 |
+
+存储错误的 `storage_kind` 区分 `busy`、`disk_full`、`corrupt`、`read_only`、`io` 和 `other`。仅 `busy` 返回 `retryable=true`，请退避后重试可安全重放的操作。磁盘满时先释放空间，数据损坏时保留原件和备份，再检查本地诊断。
 
 ## 离线 JavaScript 开发
 

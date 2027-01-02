@@ -259,6 +259,7 @@ pub fn parse_strict_plugin_str(text: &str) -> DomainResult<PluginManifest> {
                 )],
                 operation_id: None,
                 current_revision: None,
+                storage: None,
             };
         }
         if msg.contains("nesting depth exceeded") {
