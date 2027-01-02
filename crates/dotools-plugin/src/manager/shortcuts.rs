@@ -17,7 +17,16 @@ impl PluginManager {
         id: &str,
         revision: u64,
     ) -> DomainResult<PluginRevisionRecord> {
-        self.revision(id, revision)
+        let mut entry = self.revision(id, revision)?;
+        if entry.status == Some(PluginStatus::Deleted) && revision > 1 {
+            // A deletion keeps the exact manifest; recover the preceding state.
+            entry.status = self
+                .store
+                .get_plugin_revision(id, revision - 1)?
+                .filter(|prior| prior.content_hash == entry.content_hash)
+                .and_then(|prior| prior.status);
+        }
+        Ok(entry)
     }
 
     /// Guard the exact record (including its lock) shown at confirmation time.
@@ -82,17 +91,8 @@ impl PluginManager {
                 if content_hash != old.content_hash {
                     return Err(corrupt());
                 }
-                if current.status == PluginStatus::Deleted
-                    && current.origin == PluginOrigin::AiCreated
-                {
-                    self.check_ai_capacity()?;
-                }
-                // A deleted shortcut must be explicitly enabled again.
-                let status = if current.status == PluginStatus::Active {
-                    PluginStatus::Active
-                } else {
-                    PluginStatus::Disabled
-                };
+                self.check_restore_capacity(&current)?;
+                let status = old.restore_status();
                 (old.manifest, status, "ui_restore_shortcut", Some(revision))
             }
             ShortcutChange::Toggle(enabled) if editable => {

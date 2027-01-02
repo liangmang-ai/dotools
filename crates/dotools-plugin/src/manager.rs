@@ -434,15 +434,11 @@ impl PluginManager {
                     previous: Option<dotools_protocol::PluginVersion>,
                 }
                 if let Ok(Cached { record, previous }) = serde_json::from_str::<Cached>(&json) {
-                    return Ok(IpcPayload::PluginMutated {
-                        warnings: self
-                            .current_manifest(&record)
-                            .map(|m| self.saved_warnings(&m))
-                            .unwrap_or_default(),
-                        record,
-                        previous,
-                        operation_id: None,
-                    });
+                    let warnings = self
+                        .current_manifest(&record)
+                        .map(|m| self.saved_warnings(&m))
+                        .unwrap_or_default();
+                    return Ok(self.mutation_result(ctx.client_id, record, previous, warnings));
                 }
                 let cached = serde_json::from_str(&json).map_err(|_| corrupt())?;
                 // A previous release may have cached an approval request. Never
@@ -670,12 +666,7 @@ impl PluginManager {
         if current.origin == PluginOrigin::UserManual {
             self.notify_change(&record);
         }
-        Ok(IpcPayload::PluginMutated {
-            record,
-            previous: Some(current.into()),
-            warnings,
-            operation_id: None,
-        })
+        Ok(self.mutation_result(intent.ctx.client_id, record, Some(current.into()), warnings))
     }
 
     pub fn restore_plugin(
@@ -698,13 +689,15 @@ impl PluginManager {
             if number == 0 || number > expected {
                 return Err(missing());
             }
-            let m = self.revision(id, number)?.manifest;
+            let target = self.shortcut_revision_internal(id, number)?;
+            let status = target.restore_status();
+            let m = target.manifest;
             self.activate(
                 intent,
                 m,
                 "restore_plugin",
                 Some(&r),
-                PluginStatus::Active,
+                status,
                 ManifestSource::Revision(number),
             )
         })
@@ -712,22 +705,114 @@ impl PluginManager {
 
     /// All proxies share one profile quota. Disabled items still reserve a slot.
     fn check_ai_capacity(&self) -> DomainResult<()> {
-        const LIMIT: usize = 32;
+        self.check_capacity_with_ceiling(32)
+    }
+
+    fn check_restore_capacity(&self, current: &PluginRecord) -> DomainResult<()> {
+        if current.origin != PluginOrigin::AiCreated || current.status != PluginStatus::Deleted {
+            return Ok(());
+        }
+        self.check_capacity_with_ceiling(self.store.restore_ceiling(current)?.max(32))
+    }
+
+    fn check_capacity_with_ceiling(&self, limit: usize) -> DomainResult<()> {
         let at_capacity = self
             .list_plugins(None, None, None)?
             .into_iter()
             .filter(|r| r.origin == PluginOrigin::AiCreated && r.status != PluginStatus::Deleted)
-            .nth(LIMIT - 1)
+            .nth(limit - 1)
             .is_some();
         if at_capacity {
             return Err(DomainError::new(
                 ErrorCode::QuotaExceeded,
-                format!(
-                    "This profile has reached its limit of {LIMIT} AI-created items. Delete an unused AI item before creating or restoring one."
-                ),
+                "This profile has reached its AI item limit. Delete an unused AI-created item before adding another one.",
             ));
         }
         Ok(())
+    }
+
+    // Evaluate the returned undo operation using the same publication checks,
+    // without executing it. A replay must not suggest overwriting a newer edit.
+    fn mutation_result(
+        &self,
+        client: &str,
+        record: PluginRecord,
+        previous: Option<PluginVersion>,
+        warnings: Vec<String>,
+    ) -> IpcPayload {
+        let check = || -> DomainResult<()> {
+            let live = self.existing(&record.id, record.active_revision)?;
+            self.check_manual_change(client, &live, None)?;
+            let Some(old) = previous else {
+                return if record.active_revision == 1 {
+                    Ok(())
+                } else {
+                    Err(missing())
+                };
+            };
+            if old.status == PluginStatus::Deleted {
+                return Ok(());
+            }
+            let snapshot = self.revision(&record.id, old.revision)?;
+            if snapshot.restore_status() != old.status {
+                return Err(invalid("previous status unavailable"));
+            }
+            self.preflight(
+                client,
+                &snapshot.manifest,
+                "restore_plugin",
+                Some(&live),
+                old.status,
+            )?;
+            Ok(())
+        };
+        IpcPayload::PluginMutated {
+            rollback_error: check().err().map(|err| err.code),
+            record,
+            previous,
+            warnings,
+            operation_id: None,
+        }
+    }
+
+    fn preflight(
+        &self,
+        client: &str,
+        m: &PluginManifest,
+        action: &str,
+        base: Option<&PluginRecord>,
+        status: PluginStatus,
+    ) -> DomainResult<Vec<String>> {
+        if let Some(current) = base {
+            self.check_manual_change(client, current, Some(m))?;
+            if current.origin == PluginOrigin::UserManual && action == "create_plugin" {
+                return Err(invalid("use restore_plugin to preserve manual ownership"));
+            }
+        }
+        allowed(m)?;
+        runnable_runtime(m)?;
+        if status == PluginStatus::Active {
+            m.require_current_platform()?;
+            self.apps.validate(m)?;
+        }
+        // Compare against the current verified revision, even on restore.
+        // Recreating a deleted ID cannot inherit the old bindings.
+        let creating = matches!(action, "create_plugin" | "commit_draft");
+        let previous = base
+            .filter(|_| !creating)
+            .map(|record| self.inspect_manifest_internal(record))
+            .transpose()?;
+        let mut warnings = m.runtime_warnings();
+        let conflicts = self.conflicts(m, previous.as_ref(), &mut warnings)?;
+        if !conflicts.is_empty() {
+            return Err(conflict(&conflicts));
+        }
+        if creating {
+            self.check_ai_capacity()?;
+        } else if let Some(current) = base {
+            self.check_restore_capacity(current)?;
+        }
+        Ok(warnings)
     }
 
     fn activate(
@@ -744,41 +829,11 @@ impl PluginManager {
             ManifestSource::Draft(draft) => (Some(draft), None),
             ManifestSource::Revision(revision) => (None, Some(revision)),
         };
-        if let Some(current) = base {
-            self.check_manual_change(intent.ctx.client_id, current, Some(&m))?;
-            if current.origin == PluginOrigin::UserManual && action == "create_plugin" {
-                return Err(invalid("use restore_plugin to preserve manual ownership"));
-            }
-        }
-        allowed(&m)?;
-        runnable_runtime(&m)?;
-        if status == PluginStatus::Active {
-            m.require_current_platform()?;
-            self.apps.validate(&m)?;
-        }
-        // Compare against the current verified revision, even on restore.
-        // Recreating a deleted ID cannot inherit the old bindings.
-        let creating = matches!(action, "create_plugin" | "commit_draft");
-        let previous = base
-            .filter(|_| !creating)
-            .map(|record| self.inspect_manifest_internal(record))
-            .transpose()?;
-        let mut warnings = m.runtime_warnings();
-        let conflicts = self.conflicts(&m, previous.as_ref(), &mut warnings)?;
-        if !conflicts.is_empty() {
-            return Err(conflict(&conflicts));
-        }
         let client = intent.ctx.client_id;
+        let warnings = self.preflight(client, &m, action, base, status)?;
+        let creating = matches!(action, "create_plugin" | "commit_draft");
         if let Some(d) = draft {
             check_draft(d, client, d.draft_revision)?;
-        }
-        // Check again under the writer guard, including on draft commit and undelete.
-        if creating
-            || base.is_some_and(|r| {
-                r.origin == PluginOrigin::AiCreated && r.status == PluginStatus::Deleted
-            })
-        {
-            self.check_ai_capacity()?;
         }
         let (record, _) = self.store.activate_plugin(&ActivationPlan {
             approved_permissions: m.permissions.clone(),
@@ -800,11 +855,6 @@ impl PluginManager {
         if creating || record.origin == PluginOrigin::UserManual {
             self.notify_change(&record);
         }
-        Ok(IpcPayload::PluginMutated {
-            record,
-            previous: base.map(Into::into),
-            warnings,
-            operation_id: None,
-        })
+        Ok(self.mutation_result(client, record, base.map(Into::into), warnings))
     }
 }

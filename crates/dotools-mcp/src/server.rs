@@ -113,11 +113,18 @@ impl McpServer {
             Ok(payload) => {
                 let mut data = json!(payload);
                 if let IpcPayload::PluginMutated {
-                    record, previous, ..
+                    record,
+                    previous,
+                    rollback_error,
+                    ..
                 } = &payload
                 {
                     use dotools_protocol::PluginStatus;
                     data["revision"] = json!(record.active_revision);
+                    if let Some(code) = rollback_error {
+                        data["rollback"] = json!({"available":false, "reason":code});
+                        return Ok(CallToolResult::structured(data));
+                    }
                     let mut undo = match previous {
                         None if record.active_revision == 1 => json!({"tool":"delete_plugin"}),
                         None => json!({"tool":"get_activity"}),
@@ -129,7 +136,7 @@ impl McpServer {
                         }),
                         Some(old) => json!({
                             "tool":"restore_plugin", "target_revision":old.revision,
-                            "restores_as":"active",
+                            "restores_as":old.status,
                         }),
                     };
                     undo["plugin_id"] = json!(record.id);

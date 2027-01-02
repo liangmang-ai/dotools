@@ -116,7 +116,7 @@ fn lock_toggle_trash_and_restore_require_confirmation(cx: &mut TestAppContext) {
     click(cx, "history-0");
     click(cx, "restore-4");
     confirm(&launcher, cx);
-    assert_eq!(current().status, PluginStatus::Disabled);
+    assert_eq!(current().status, PluginStatus::Active);
     assert_eq!(current().active_revision, 5);
 }
 
@@ -294,7 +294,13 @@ async fn legacy_cleanup_via_ipc_rechecks_revision_and_idempotency(cx: &mut TestA
         };
         let send = || service.dispatch_ipc_command("legacy-client", &meta, cmd.clone());
         let result = send().await.unwrap();
-        assert!(matches!(result, IpcPayload::PluginMutated { .. }));
+        assert!(matches!(
+            result,
+            IpcPayload::PluginMutated {
+                rollback_error: Some(dotools_protocol::ErrorCode::ValidationFailed),
+                ..
+            }
+        ));
         assert_eq!(send().await.unwrap(), result);
         let row = current();
         assert_eq!(row.active_revision, index as u64 + 2);

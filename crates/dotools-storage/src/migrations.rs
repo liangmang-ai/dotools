@@ -15,9 +15,13 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (6, MIGRATION_V6),
     (7, MIGRATION_V7),
     (8, MIGRATION_V8),
+    (9, MIGRATION_V9),
 ];
 /// Most recent schema version understood by this build.
 pub const LATEST_DB_VERSION: i64 = MIGRATIONS.len() as i64;
+
+// Bound the exception to an exact deletion, even on profiles over the new quota.
+const MIGRATION_V9: &str = "ALTER TABLE plugin_revisions ADD COLUMN restore_ceiling INTEGER;";
 
 // The author of the manifest, owner of the ID and actor who activated the
 // revision can be different. Only the current status is known for old data.

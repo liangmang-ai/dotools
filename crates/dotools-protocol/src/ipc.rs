@@ -825,6 +825,9 @@ pub enum IpcPayload {
         /// State before the write. Missing on creation or replay of a legacy result.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         previous: Option<PluginVersion>,
+        /// When set the saved state cannot be restored by this client right now.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rollback_error: Option<ErrorCode>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         warnings: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

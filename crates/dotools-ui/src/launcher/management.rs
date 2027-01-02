@@ -264,12 +264,10 @@ impl LauncherWindow {
             ShortcutChange::Toggle(true) => crate::messages::enable_hint().into(),
             ShortcutChange::Toggle(false) => crate::messages::disable_hint().into(),
             ShortcutChange::Restore { revision, .. } => {
-                after = Some(
-                    self.service
-                        .shortcut_revision_ui(&row.id, *revision)?
-                        .manifest,
-                );
-                let status = if row.status == PluginStatus::Active {
+                let snapshot = self.service.shortcut_revision_ui(&row.id, *revision)?;
+                let enabled = snapshot.restore_status() == PluginStatus::Active;
+                after = Some(snapshot.manifest);
+                let status = if enabled {
                     crate::messages::enable()
                 } else {
                     crate::messages::disable()
