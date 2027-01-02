@@ -5,8 +5,8 @@ use dotools_platform::{
     ClipboardBackend, DiscoveredApp, ForegroundWindowIdentity, McpClientStatus, McpClientTarget,
     McpInstallOutcome, NoopPlatformSearch, NotificationBackend, OsClipboardBackend,
     OsNotificationBackend, OsPlatformActions, PasteOutcome, PlatformActions, PlatformSearch,
-    default_data_dir, detect_all_clients, discover_installed_apps, install_client_config,
-    resolve_dotools_binary, uninstall_client_config,
+    detect_all_clients, discover_installed_apps, install_client_config,
+    resolve_custom_profile_data_dir, resolve_dotools_binary, uninstall_client_config,
 };
 use dotools_plugin::{
     ApprovalPreview, MutationContext, PlatformActionSink, PluginManager, TriggerBindings,
@@ -590,14 +590,14 @@ impl AppService {
         self.storage.list_all_client_grants()
     }
 
-    fn custom_profile_data_dir(&self) -> Option<&Path> {
-        let root = self.storage.paths().root.as_path();
-        (root != default_data_dir().as_path()).then_some(root)
+    fn custom_profile_data_dir(&self) -> Option<std::path::PathBuf> {
+        resolve_custom_profile_data_dir(self.storage.paths().root.as_path())
     }
 
     pub fn detect_mcp_clients_ui(&self) -> DomainResult<Vec<McpClientStatus>> {
         let bin = resolve_dotools_binary()?;
-        Ok(detect_all_clients(&bin, self.custom_profile_data_dir()))
+        let custom = self.custom_profile_data_dir();
+        Ok(detect_all_clients(&bin, custom.as_deref()))
     }
 
     pub fn install_mcp_client_ui(
@@ -605,7 +605,8 @@ impl AppService {
         target: McpClientTarget,
     ) -> DomainResult<McpInstallOutcome> {
         let bin = resolve_dotools_binary()?;
-        let outcome = install_client_config(target, &bin, self.custom_profile_data_dir(), false)?;
+        let custom = self.custom_profile_data_dir();
+        let outcome = install_client_config(target, &bin, custom.as_deref(), false)?;
         self.storage.append_audit_log(
             "host_ui",
             "mcp_client_install",
@@ -623,7 +624,8 @@ impl AppService {
         target: McpClientTarget,
     ) -> DomainResult<McpInstallOutcome> {
         let bin = resolve_dotools_binary()?;
-        let outcome = uninstall_client_config(target, &bin, self.custom_profile_data_dir(), false)?;
+        let custom = self.custom_profile_data_dir();
+        let outcome = uninstall_client_config(target, &bin, custom.as_deref(), false)?;
         self.storage.append_audit_log(
             "host_ui",
             "mcp_client_uninstall",

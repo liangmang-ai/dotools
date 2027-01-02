@@ -24,7 +24,14 @@ pub use notifications::{NotificationBackend, NotificationReceipt, OsNotification
 pub use search::{NoopPlatformSearch, PlatformFileHit, PlatformSearch};
 
 use dotools_protocol::DomainResult;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Returns the built-in default DoTools data root (`~/.dotools`), ignoring `DOTOOLS_DATA_DIR`.
+pub fn unconfigured_default_data_dir() -> PathBuf {
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".dotools")
+}
 
 /// Returns the default per-user DoTools local data root (`~/.dotools` or `DOTOOLS_DATA_DIR`).
 pub fn default_data_dir() -> PathBuf {
@@ -33,9 +40,26 @@ pub fn default_data_dir() -> PathBuf {
     {
         return PathBuf::from(custom);
     }
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".dotools")
+    unconfigured_default_data_dir()
+}
+
+/// If `active_data_dir` points to a non-default profile (via `--data-dir` or `DOTOOLS_DATA_DIR`),
+/// returns its resolved absolute path so generated MCP configs bind to that exact profile.
+pub fn resolve_custom_profile_data_dir(active_data_dir: &Path) -> Option<PathBuf> {
+    let abs_active = absolutize_path(active_data_dir);
+    let abs_default = absolutize_path(&unconfigured_default_data_dir());
+    (abs_active != abs_default).then_some(abs_active)
+}
+
+fn absolutize_path(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    std::fs::canonicalize(&joined).unwrap_or(joined)
 }
 
 /// Platform action abstraction injected into `dotools-plugin` / `dotools-core` for testability.

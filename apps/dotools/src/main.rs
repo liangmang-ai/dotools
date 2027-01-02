@@ -3,8 +3,8 @@ use dotools_core::{AppService, ipc::serve_local_ipc};
 use dotools_mcp::{AutoWakeConfig, HostClient, run_stdio_server};
 use dotools_platform::{
     McpClientTarget, SingleInstanceLock, default_data_dir, detect_all_clients,
-    install_client_config, render_snippet, resolve_dotools_binary, transport::LocalIpcListener,
-    uninstall_client_config,
+    install_client_config, render_snippet, resolve_custom_profile_data_dir, resolve_dotools_binary,
+    transport::LocalIpcListener, uninstall_client_config,
 };
 use dotools_protocol::IpcCommand;
 use std::path::{Path, PathBuf};
@@ -174,7 +174,8 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let custom_data_dir = (data_dir != default_data_dir()).then_some(data_dir.as_path());
+            let custom_data_dir = resolve_custom_profile_data_dir(&data_dir);
+            let custom_data_dir_ref = custom_data_dir.as_deref();
             match mcp_action {
                 McpAction::Install {
                     target,
@@ -182,9 +183,14 @@ fn main() -> ExitCode {
                     uninstall,
                 } => {
                     let res = if uninstall {
-                        uninstall_client_config(target.into(), &binary, custom_data_dir, dry_run)
+                        uninstall_client_config(
+                            target.into(),
+                            &binary,
+                            custom_data_dir_ref,
+                            dry_run,
+                        )
                     } else {
-                        install_client_config(target.into(), &binary, custom_data_dir, dry_run)
+                        install_client_config(target.into(), &binary, custom_data_dir_ref, dry_run)
                     };
                     match res {
                         Ok(outcome) => {
@@ -201,7 +207,7 @@ fn main() -> ExitCode {
                     }
                 }
                 McpAction::Status => {
-                    let statuses = detect_all_clients(&binary, custom_data_dir);
+                    let statuses = detect_all_clients(&binary, custom_data_dir_ref);
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&statuses).unwrap_or_default()
@@ -211,7 +217,7 @@ fn main() -> ExitCode {
                 McpAction::Snippet { target } => {
                     println!(
                         "{}",
-                        render_snippet(target.into(), &binary, custom_data_dir)
+                        render_snippet(target.into(), &binary, custom_data_dir_ref)
                     );
                     ExitCode::SUCCESS
                 }
