@@ -8,6 +8,7 @@ license.workspace = true
 # Strictly forbidden from depending on dotools-core or dotools-storage!
 dotools-protocol = { workspace = true }
 dotools-platform = { workspace = true }
+chrono = { workspace = true }
 rmcp = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }

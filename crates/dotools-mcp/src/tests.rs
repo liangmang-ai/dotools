@@ -37,6 +37,60 @@ fn unsupported_notification_links_are_never_advertised_or_forwarded() {
 }
 
 #[test]
+fn tool_validation_identifies_nested_fields_without_echoing_values() {
+    for (name, args, path, hint) in [
+        (
+            "create_reminder",
+            json!({"title":"tea","schedule":{"kind":"daily","hour":9,"minute":0}}),
+            "/schedule/timezone",
+            "timezone",
+        ),
+        (
+            "create_reminder",
+            json!({"title":"tea","schedule":{"kind":"absolute","fire_at":"private-value","timezone":"UTC"}}),
+            "/schedule/fire_at",
+            "RFC 3339",
+        ),
+        (
+            "update_reminder",
+            json!({"reminder_id":"r1","expected_revision":0,"schedule":{"kind":"relative_seconds","delay_seconds":1,"extra":"private-value"}}),
+            "/schedule/extra",
+            "Remove",
+        ),
+        (
+            "create_plugin",
+            json!({"manifest_json":{"secret":"private-value"}}),
+            "/manifest_json",
+            "JSON string",
+        ),
+        (
+            "create_reminder",
+            json!({"title":"tea","schedule":{"kind":"daily","hour":24,"minute":0,"timezone":"UTC"}}),
+            "/schedule/hour",
+            "23",
+        ),
+        (
+            "get_plugin",
+            json!({"plugin_id":"id","a/b~":"private-value"}),
+            "/a~1b~0",
+            "Remove",
+        ),
+    ] {
+        let error = crate::tools::route(name, args.as_object().unwrap().clone()).unwrap_err();
+        let detail = &error.issues[0];
+        assert_eq!(detail.path, path);
+        assert!(
+            detail.suggestion.as_ref().unwrap().contains(hint),
+            "{detail:?}"
+        );
+        assert!(!format!("{error:?}").contains("private-value"));
+        if name.ends_with("reminder") {
+            assert!(!format!("{error:?}").contains("plugin"));
+        }
+    }
+}
+
+#[test]
 fn daily_tools_advertise_and_honor_named_timezone_by_default() {
     for tool in crate::tools::TOOLS
         .iter()
