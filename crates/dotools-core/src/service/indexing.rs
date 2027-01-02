@@ -234,7 +234,6 @@ impl AppService {
             .read()
             .map_err(|_| poisoned())?
             .file_snapshot();
-        #[cfg(debug_assertions)]
         let previous = snapshot.file_snapshot();
         let result = update(&mut snapshot).map_err(|err| {
             DomainError::new(
@@ -242,8 +241,10 @@ impl AppService {
                 format!("directory scan failed: {err}"),
             )
         })?;
+        #[cfg(not(debug_assertions))]
+        let rows_changed = snapshot.file_rows_changed(&previous);
         #[cfg(debug_assertions)]
-        {
+        let rows_changed = {
             let (scanned, changed) = snapshot.file_refresh_counts(&previous);
             tracing::debug!(
                 target: "dotools_index",
@@ -252,12 +253,21 @@ impl AppService {
                 elapsed_us = started.elapsed().as_micros() as u64,
                 "files"
             );
-        }
+            changed > 0
+        };
         self.search_index
             .write()
             .map_err(|_| poisoned())?
             .swap_files(&mut snapshot);
+        if rows_changed {
+            self.index_changes.send_modify(|n| *n = n.wrapping_add(1));
+        }
         Ok(result)
+    }
+
+    /// Called on a worker when the user retries a missing indexed file.
+    pub fn refresh_indexed_file_ui(&self, path: &Path) -> DomainResult<()> {
+        self.update_files(|index| index.refresh_indexed_parent(path))
     }
 
     /// Scans the selected directory synchronously and returns the number of files indexed.
@@ -464,18 +474,22 @@ impl AppService {
                 }
                 continue;
             }
-            for root in &roots {
-                if stopping(&shutdown) {
-                    return;
+            // One debounced event can include both sides of a cross-root
+            // rename. Publish the coherent snapshot and notify observers once.
+            if let Err(err) = self.update_files(|index| {
+                for root in &roots {
+                    if stopping(&shutdown) {
+                        break;
+                    }
+                    if batch.paths.iter().any(|path| path.starts_with(root))
+                        && let Err(err) = index.compensate(root, &batch)
+                    {
+                        tracing::warn!("file index refresh failed: {err}");
+                    }
                 }
-                let result = if batch.paths.iter().any(|path| path.starts_with(root)) {
-                    self.update_files(|index| index.compensate(root, &batch).map(|_| ()))
-                } else {
-                    continue;
-                };
-                if let Err(err) = result {
-                    tracing::warn!("file index refresh failed: {err}");
-                }
+                Ok(())
+            }) {
+                tracing::warn!("file index refresh failed: {err}");
             }
         }
     }
@@ -922,6 +936,31 @@ mod tests {
     }
 
     #[test]
+    fn file_refresh_publishes_one_change_per_batch_and_skips_unchanged_scans() {
+        let data = tempfile::tempdir().unwrap();
+        let files = tempfile::Builder::new()
+            .prefix("dotools-fixture-")
+            .tempdir()
+            .unwrap();
+        let service = AppService::open_default(data.path(), true).unwrap();
+        let mut changes = service.subscribe_index_changes_ui();
+        let before = *changes.borrow_and_update();
+        for i in 0..32 {
+            fs::write(files.path().join(format!("Budget-{i}.txt")), []).unwrap();
+        }
+        service.scan_user_directory(files.path()).unwrap();
+        assert_eq!(*changes.borrow_and_update(), before + 1);
+        fs::write(files.path().join("Budget-0.txt"), b"new contents").unwrap();
+        service.scan_user_directory(files.path()).unwrap();
+        assert!(!changes.has_changed().unwrap());
+        let path = files.path().join("Budget-1.txt");
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        service.scan_user_directory(files.path()).unwrap();
+        assert!(changes.has_changed().unwrap());
+    }
+
+    #[test]
     fn native_watcher_tracks_create_rename_and_delete_in_extra_root() {
         let dir = std::env::temp_dir().join(format!("dotools-watcher-{}", Uuid::new_v4()));
         let service = AppService::open_default(dir.join("data"), true).unwrap();
@@ -938,6 +977,7 @@ mod tests {
         ]);
         assert_eq!(paths.len(), 2);
         let (stop, rx) = watch::channel(false);
+        let mut changes = service.subscribe_index_changes_ui();
         let worker = service.clone();
         let task = thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread()
@@ -946,22 +986,25 @@ mod tests {
                 .unwrap()
                 .block_on(worker.monitor(None, paths, Vec::new(), rx, |_, _| Ok(0)))
         });
-        let wait_for = |name: &str, present: bool| {
+        let mut wait_for = |name: &str, present: bool| {
             let start = Instant::now();
-            while service.search_local(name, 1).unwrap().is_empty() == present {
+            while !changes.has_changed().unwrap()
+                || service.search_local(name, 1).unwrap().is_empty() == present
+            {
                 assert!(
                     start.elapsed() < Duration::from_secs(8),
                     "{name} present={present}"
                 );
                 thread::sleep(Duration::from_millis(20));
             }
+            changes.borrow_and_update();
         };
         wait_for("Initial", true);
         fs::write(extra.join("Draft.txt"), []).unwrap();
         wait_for("Draft", true);
         fs::rename(extra.join("Draft.txt"), extra.join("Final.txt")).unwrap();
         wait_for("Final", true);
-        wait_for("Draft", false);
+        assert!(service.search_local("Draft", 1).unwrap().is_empty());
         fs::remove_file(extra.join("Final.txt")).unwrap();
         wait_for("Final", false);
         stop.send(true).unwrap();
