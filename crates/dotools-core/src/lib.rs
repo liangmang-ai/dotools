@@ -801,46 +801,8 @@ mod tests {
         assert_eq!(unauth_items.len(), 1);
         assert!(!unauth_items[0].pinned);
 
-        // Cancelling a pending delete approval prevents subsequent UI approval from activating it
-        let del_pending_1 = svc
-            .dispatch_ipc_command(
-                "client-a",
-                &RequestMeta {
-                    request_id: "p2-cancel".into(),
-                    idempotency_key: None,
-                    timeout_ms: None,
-                },
-                IpcCommand::DeletePlugin {
-                    plugin_id: "temp-game".into(),
-                    expected_revision: 1,
-                },
-            )
-            .await
-            .unwrap();
-        let cancel_op_id = match del_pending_1 {
-            IpcPayload::ApprovalPending { approval, .. } => approval.operation_id,
-            _ => panic!("expected ApprovalPending for DeletePlugin"),
-        };
-        svc.dispatch_ipc_command(
-            "client-a",
-            &RequestMeta {
-                request_id: "p2-do-cancel".into(),
-                idempotency_key: None,
-                timeout_ms: None,
-            },
-            IpcCommand::CancelOperation {
-                operation_id: cancel_op_id.clone(),
-            },
-        )
-        .await
-        .unwrap();
-        assert!(
-            svc.decide_approval_ui(&cancel_op_id, true).is_err(),
-            "cancelled approval must never be activatable"
-        );
-
-        // Now submit delete again and approve via host UI, then verify search index is cleanly cleared
-        let del_pending_2 = svc
+        // A direct status change must invalidate stale search and pin targets.
+        let deleted = svc
             .dispatch_ipc_command(
                 "client-a",
                 &RequestMeta {
@@ -855,10 +817,9 @@ mod tests {
             )
             .await
             .unwrap();
-        if let IpcPayload::ApprovalPending { approval, .. } = del_pending_2 {
-            svc.decide_approval_ui(&approval.operation_id, true)
-                .unwrap();
-        }
+        assert!(
+            matches!(deleted, IpcPayload::PluginMutated {record,..} if record.status == dotools_protocol::PluginStatus::Deleted)
+        );
         assert!(
             svc.search_local("lsyx", 5)
                 .unwrap()

@@ -141,6 +141,13 @@ fn pending(payload: IpcPayload) -> ApprovalRecord {
     assert!(approval.expires_at > Utc::now());
     approval
 }
+fn mutated(payload: IpcPayload) -> PluginRecord {
+    let IpcPayload::PluginMutated { record, .. } = payload else {
+        panic!("direct mutation required")
+    };
+    record
+}
+
 fn approved(manager: &PluginManager, payload: IpcPayload) -> PluginRecord {
     let a = pending(payload);
     let op = manager
@@ -475,7 +482,7 @@ fn a05_lock_applies_during_approval_and_builtins_are_protected() {
     let h = host();
     let m = &h.manager;
     m.create_plugin(A, &low(), false).unwrap();
-    let a = pending(m.delete_plugin(B, "repo", 1).unwrap());
+    let a = pending(m.update_plugin(B, "repo", &high(), 1, None).unwrap());
     m.manage_shortcut_internal(&m.get_plugin("repo").unwrap(), ShortcutChange::Lock(true))
         .unwrap();
     assert_eq!(
@@ -550,7 +557,7 @@ fn default_restore_skips_status_only_revisions() {
     let m = &h.manager;
     let first = approved(m, m.create_plugin(A, &high(), false).unwrap());
     let updated = approved(m, m.update_plugin(B, "repo", &low(), 1, None).unwrap());
-    approved(m, m.toggle_plugin(A, "repo", false, 2).unwrap());
+    mutated(m.toggle_plugin(A, "repo", false, 2).unwrap());
     approved(m, m.toggle_plugin(A, "repo", true, 3).unwrap());
     let restored = approved(m, m.restore_plugin(A, "repo", 4, None).unwrap());
     assert_eq!(restored.content_hash, first.content_hash);
@@ -571,7 +578,7 @@ fn a06_toggle_delete_restore_and_rollback_rebind_permissions_monotonically() {
     assert_eq!(reverted.approved_permissions, first.approved_permissions);
     assert_eq!(reverted.active_revision, 3);
     assert_eq!(
-        approved(m, m.toggle_plugin(A, "repo", false, 3).unwrap()).status,
+        mutated(m.toggle_plugin(A, "repo", false, 3).unwrap()).status,
         PluginStatus::Disabled
     );
     assert!(m.execution_manifest("repo").is_err());
@@ -580,7 +587,7 @@ fn a06_toggle_delete_restore_and_rollback_rebind_permissions_monotonically() {
         PluginStatus::Active
     );
     assert_eq!(
-        approved(m, m.delete_plugin(A, "repo", 5).unwrap()).status,
+        mutated(m.delete_plugin(A, "repo", 5).unwrap()).status,
         PluginStatus::Deleted
     );
     assert!(m.list_plugins(None, None, None).unwrap().is_empty());

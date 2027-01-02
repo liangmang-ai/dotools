@@ -17,11 +17,7 @@ impl PluginManager {
         id: &str,
         revision: u64,
     ) -> DomainResult<PluginRevisionRecord> {
-        let r = self.revision(id, revision)?;
-        if r.manifest.kind != PluginKind::Shortcut {
-            return Err(invalid("not a shortcut"));
-        }
-        Ok(r)
+        self.revision(id, revision)
     }
 
     /// Guard the exact record (including its lock) shown at confirmation time.
@@ -39,10 +35,7 @@ impl PluginManager {
                 current.active_revision,
             ));
         }
-        if current != *reviewed
-            || current.kind != PluginKind::Shortcut
-            || current.origin == PluginOrigin::Builtin
-        {
+        if current != *reviewed || current.origin == PluginOrigin::Builtin {
             return Err(invalid(
                 "shortcut changed or protected; refresh before editing",
             ));
@@ -50,6 +43,7 @@ impl PluginManager {
         let id = &current.id;
         let rev = current.active_revision;
         if let ShortcutChange::Lock(locked) = change {
+            self.inspect_manifest_internal(&current)?;
             return self.store.set_plugin_locked(id, locked);
         }
         protect(&current)?;
@@ -60,11 +54,11 @@ impl PluginManager {
         let (manifest, status, action) = match change {
             ShortcutChange::Edit(m) if editable => {
                 verify_id(&m, id)?;
-                let before = self.current_manifest(&current)?;
+                let before = self.inspect_manifest_internal(&current)?;
                 // Editing never grants additional capabilities or changes the runtime.
                 if before.permissions != m.permissions
                     || before.runtime != m.runtime
-                    || m.kind != PluginKind::Shortcut
+                    || before.kind != m.kind
                 {
                     return Err(invalid("cannot change shortcut capabilities"));
                 }
@@ -97,6 +91,7 @@ impl PluginManager {
                 let status = if enabled {
                     let manifest = self.current_manifest(&current)?;
                     manifest.require_current_platform()?;
+                    self.apps.validate(&manifest)?;
                     allowed(&manifest)?;
                     runnable_runtime(&manifest)?;
                     if manifest.permissions != current.approved_permissions {
@@ -113,6 +108,7 @@ impl PluginManager {
                     status,
                     "host_ui",
                     "ui_toggle_shortcut",
+                    None,
                 );
             }
             ShortcutChange::Delete if current.status != PluginStatus::Deleted => {
@@ -122,6 +118,7 @@ impl PluginManager {
                     PluginStatus::Deleted,
                     "host_ui",
                     "ui_delete_shortcut",
+                    None,
                 );
             }
             _ => return Err(invalid("shortcut cannot be changed in its current state")),
@@ -130,6 +127,7 @@ impl PluginManager {
         runnable_runtime(&manifest)?;
         if status == PluginStatus::Active {
             manifest.require_current_platform()?;
+            self.apps.validate(&manifest)?;
         }
         self.check_native_bindings(&manifest, current.origin)?;
         let (record, _) = self.store.activate_plugin(&ActivationPlan {
