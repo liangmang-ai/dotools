@@ -17,6 +17,7 @@ pub enum LauncherView {
     Mcp,
     Diagnostics,
     QuickShortcutForm,
+    Shortcuts,
 }
 
 /// 3-tier UI resource lifecycle (PRD §4.3):

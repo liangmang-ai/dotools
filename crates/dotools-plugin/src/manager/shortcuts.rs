@@ -1,0 +1,146 @@
+//! Native shortcut management. No IPC command accepts a ShortcutChange.
+use super::*;
+
+/// A single operation reviewed in the host's native confirmation panel.
+#[derive(Clone)]
+pub enum ShortcutChange {
+    Edit(Box<PluginManifest>),
+    Toggle(bool),
+    Delete,
+    Lock(bool),
+    Restore { revision: u64, content_hash: String },
+}
+
+impl PluginManager {
+    pub fn shortcut_revision_internal(
+        &self,
+        id: &str,
+        revision: u64,
+    ) -> DomainResult<PluginRevisionRecord> {
+        let r = self.revision(id, revision)?;
+        if r.manifest.kind != PluginKind::Shortcut {
+            return Err(invalid("not a shortcut"));
+        }
+        Ok(r)
+    }
+
+    /// Guard the exact record (including its lock) shown at confirmation time.
+    /// Status changes and rollbacks create new revisions, preserving undo history.
+    pub fn manage_shortcut_internal(
+        &self,
+        reviewed: &PluginRecord,
+        change: ShortcutChange,
+    ) -> DomainResult<PluginRecord> {
+        let _guard = writer()?;
+        let current = self.get_plugin(&reviewed.id)?;
+        if current.active_revision != reviewed.active_revision {
+            return Err(DomainError::revision_conflict(
+                reviewed.active_revision,
+                current.active_revision,
+            ));
+        }
+        if current != *reviewed
+            || current.kind != PluginKind::Shortcut
+            || current.origin == PluginOrigin::Builtin
+        {
+            return Err(invalid(
+                "shortcut changed or protected; refresh before editing",
+            ));
+        }
+        let id = &current.id;
+        let rev = current.active_revision;
+        if let ShortcutChange::Lock(locked) = change {
+            return self.store.set_plugin_locked(id, locked);
+        }
+        protect(&current)?;
+        let editable = matches!(
+            current.status,
+            PluginStatus::Active | PluginStatus::Disabled
+        );
+        let (manifest, status, action) = match change {
+            ShortcutChange::Edit(m) if editable => {
+                verify_id(&m, id)?;
+                let before = self.current_manifest(&current)?;
+                // Editing never grants additional capabilities or changes the runtime.
+                if before.permissions != m.permissions
+                    || before.runtime != m.runtime
+                    || m.kind != PluginKind::Shortcut
+                {
+                    return Err(invalid("cannot change shortcut capabilities"));
+                }
+                (
+                    parse_candidate(&encode(&m)?)?,
+                    current.status,
+                    "ui_update_shortcut",
+                )
+            }
+            ShortcutChange::Restore {
+                revision,
+                content_hash,
+            } if (editable || current.status == PluginStatus::Deleted)
+                && revision > 0
+                && revision <= rev =>
+            {
+                let old = self.shortcut_revision_internal(id, revision)?;
+                if content_hash != old.content_hash {
+                    return Err(corrupt());
+                }
+                // A deleted shortcut must be explicitly enabled again.
+                let status = if current.status == PluginStatus::Active {
+                    PluginStatus::Active
+                } else {
+                    PluginStatus::Disabled
+                };
+                (old.manifest, status, "ui_restore_shortcut")
+            }
+            ShortcutChange::Toggle(enabled) if editable => {
+                let status = if enabled {
+                    let manifest = self.current_manifest(&current)?;
+                    allowed(&manifest)?;
+                    runnable_runtime(&manifest)?;
+                    if manifest.permissions != current.approved_permissions {
+                        return Err(invalid("unapproved shortcut permissions"));
+                    }
+                    self.check_trigger_conflicts(&manifest)?;
+                    PluginStatus::Active
+                } else {
+                    PluginStatus::Disabled
+                };
+                return self.store.update_plugin_status_cas(
+                    id,
+                    rev,
+                    status,
+                    "host_ui",
+                    "ui_toggle_shortcut",
+                );
+            }
+            ShortcutChange::Delete if current.status != PluginStatus::Deleted => {
+                return self.store.update_plugin_status_cas(
+                    id,
+                    rev,
+                    PluginStatus::Deleted,
+                    "host_ui",
+                    "ui_delete_shortcut",
+                );
+            }
+            _ => return Err(invalid("shortcut cannot be changed in its current state")),
+        };
+        allowed(&manifest)?;
+        runnable_runtime(&manifest)?;
+        self.check_trigger_conflicts(&manifest)?;
+        let (record, _) = self.store.activate_plugin(&ActivationPlan {
+            approved_permissions: manifest.permissions.clone(),
+            manifest,
+            expected_revision: Some(rev),
+            origin: current.origin,
+            status,
+            actor_client_id: "host_ui".into(),
+            audit_action: action.into(),
+            operation_id: None,
+            commit_draft_id: None,
+            idempotency_key: None,
+            request_hash: None,
+        })?;
+        Ok(record)
+    }
+}

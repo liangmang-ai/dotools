@@ -80,7 +80,7 @@ impl ApprovalDisplayItem {
     }
 }
 
-fn quote(value: &str) -> String {
+pub(super) fn quote(value: &str) -> String {
     let mut text = String::from("「");
     for c in value.chars() {
         match c {
@@ -104,7 +104,7 @@ fn list(values: &[String]) -> String {
         .join("、")
 }
 
-fn permissions(m: &PluginManifest) -> String {
+pub(super) fn permissions(m: &PluginManifest) -> String {
     if m.permissions.is_empty() {
         return "无额外权限".into();
     }
@@ -286,7 +286,7 @@ fn triggers(m: &PluginManifest) -> String {
     items.join("；")
 }
 
-fn field(
+pub(super) fn field(
     label: &str,
     before: Option<&PluginManifest>,
     after: &PluginManifest,
@@ -301,7 +301,7 @@ fn field(
     format!("{label}  {current}")
 }
 
-fn describe(before: Option<&PluginManifest>, after: &PluginManifest) -> String {
+pub(super) fn describe(before: Option<&PluginManifest>, after: &PluginManifest) -> String {
     let mut details = vec![
         field("动作", before, after, actions),
         field("触发方式", before, after, triggers),

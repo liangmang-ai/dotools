@@ -10,8 +10,10 @@ use std::{
 };
 use uuid::Uuid;
 
+mod shortcuts;
 mod simulate;
 mod url_runs;
+pub use shortcuts::ShortcutChange;
 
 // The host is the sole writer. Serialize checks spanning multiple PluginStore
 // calls, including across handles to the same database. Never hold across await.
