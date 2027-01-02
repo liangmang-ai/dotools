@@ -44,6 +44,17 @@ pub(super) fn find(
         })
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn focus(path: &str) -> bool {
+    objc2::rc::autoreleasepool(|_| {
+        find(path).is_some_and(|app| {
+            app.activateWithOptions(
+                objc2_app_kit::NSApplicationActivationOptions::ActivateAllWindows,
+            )
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

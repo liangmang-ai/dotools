@@ -6,6 +6,79 @@ mod launch_policy;
 pub use launch_policy::{plugin_launch_path, validate_document_path};
 #[cfg(any(target_os = "macos", test))]
 mod mac_apps;
+#[cfg(windows)]
+mod win_apps;
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn is_app_running(path: &str) -> DomainResult<bool> {
+    #[cfg(windows)]
+    {
+        Ok(win_apps::find(path)?.is_some())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(objc2::rc::autoreleasepool(|_| {
+            mac_apps::find(path).is_some()
+        }))
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+impl crate::RunningAppControl for crate::OsPlatformActions {
+    fn focus(&self, path: &str) -> DomainResult<()> {
+        #[cfg(windows)]
+        let activated = win_apps::focus(path)?;
+        #[cfg(target_os = "macos")]
+        let activated = mac_apps::focus(path);
+        if activated {
+            Ok(())
+        } else {
+            Err(DomainError::new(
+                ErrorCode::PlatformUnsupported,
+                "application closed or the OS refused foreground activation",
+            ))
+        }
+    }
+
+    fn launch_new(&self, path: &str, args: &[String]) -> DomainResult<()> {
+        #[cfg(windows)]
+        {
+            // The workflow passes the catalog-resolved executable. Windows
+            // applications may enforce their own single-instance policy.
+            std::process::Command::new(path)
+                .args(args)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| {
+                    DomainError::new(
+                        ErrorCode::Internal,
+                        format!("application launch failed: {e}"),
+                    )
+                })
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut open = std::process::Command::new("/usr/bin/open");
+            open.arg("-n").arg(path);
+            if !args.is_empty() {
+                open.arg("--args").args(args);
+            }
+            let status = open.status().map_err(|e| {
+                DomainError::new(
+                    ErrorCode::Internal,
+                    format!("application launch failed: {e}"),
+                )
+            })?;
+            if !status.success() {
+                return Err(DomainError::new(
+                    ErrorCode::PlatformUnsupported,
+                    "macOS refused to launch another instance",
+                ));
+            }
+            Ok(())
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredApp {

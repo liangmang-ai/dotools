@@ -20,6 +20,22 @@ pub(crate) fn open_process_for_query(pid: u32) -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
+pub(crate) fn process_image_path(pid: u32) -> Option<String> {
+    use windows_sys::Win32::System::Threading::QueryFullProcessImageNameW;
+
+    let process = open_process_for_query(pid).ok()?;
+    let mut path = vec![0u16; 32_768];
+    let mut len = path.len() as u32;
+    // SAFETY: the live handle has query access and len is the buffer capacity in UTF-16 units.
+    if unsafe {
+        QueryFullProcessImageNameW(process.as_raw_handle(), 0, path.as_mut_ptr(), &mut len)
+    } == 0
+    {
+        return None;
+    }
+    String::from_utf16(&path[..len as usize]).ok()
+}
+
 pub(crate) fn process_user_sid(pid: u32) -> io::Result<String> {
     let process = open_process_for_query(pid)?;
     let mut token = null_mut();

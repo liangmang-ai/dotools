@@ -180,16 +180,17 @@ impl AppService {
         }
         let capture = clipboard::Capture::restore(&storage, clipboard.as_ref())?;
 
-        let sink = Arc::new(
-            PlatformActionSink::new(
-                platform_actions.clone(),
-                notifier.clone(),
-                clipboard.clone(),
-            )
-            .with_app_catalog(plugins.app_catalog().clone()),
-        );
+        let mut sink = PlatformActionSink::new(
+            platform_actions.clone(),
+            notifier.clone(),
+            clipboard.clone(),
+        )
+        .with_app_catalog(plugins.app_catalog().clone());
+        if let Some(control) = platform_actions.clone().running_app_control() {
+            sink = sink.with_running_app_control(control);
+        }
         let platform_target = PlatformTarget::current().unwrap_or(PlatformTarget::Macos);
-        let executor = WorkflowExecutor::new(sink, platform_target);
+        let executor = WorkflowExecutor::new(Arc::new(sink), platform_target);
         let reminders = ReminderService::new(storage.clone(), notifier.clone());
 
         let search_index = Arc::new(RwLock::new(SearchIndex::new(IndexConfig::default())));

@@ -233,19 +233,7 @@ fn windows_clipboard_has_exclusion_marker() -> bool {
 
 #[cfg(target_os = "windows")]
 fn windows_executable_name(pid: u32) -> Option<String> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::System::Threading::QueryFullProcessImageNameW;
-
-    let process = crate::windows::open_process_for_query(pid).ok()?;
-    let mut path = vec![0u16; 32_768];
-    let mut len = path.len() as u32;
-    if unsafe {
-        QueryFullProcessImageNameW(process.as_raw_handle(), 0, path.as_mut_ptr(), &mut len)
-    } == 0
-    {
-        return None;
-    }
-    let path = String::from_utf16_lossy(&path[..len as usize]);
+    let path = crate::windows::process_image_path(pid)?;
     Some(
         std::path::Path::new(&path)
             .file_name()?

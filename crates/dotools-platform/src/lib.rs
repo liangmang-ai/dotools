@@ -120,12 +120,28 @@ pub fn resolve_custom_profile_data_dir(active_data_dir: &Path) -> Option<PathBuf
     (abs_active != abs_default).then_some(abs_active)
 }
 
+/// Optional controls for an app already running at a catalog-resolved path.
+pub trait RunningAppControl: Send + Sync {
+    fn focus(&self, path: &str) -> DomainResult<()>;
+    fn launch_new(&self, path: &str, args: &[String]) -> DomainResult<()>;
+}
+
 /// Platform action abstraction injected into `dotools-plugin` / `dotools-core` for testability.
 pub trait PlatformActions: Send + Sync {
     fn open_url(&self, url: &str) -> DomainResult<()>;
     fn open_path(&self, path: &str) -> DomainResult<()>;
     fn launch_app(&self, app_id: &str, args: &[String]) -> DomainResult<()>;
     fn is_window_running(&self, app_or_title: &str) -> DomainResult<bool>;
+
+    fn is_app_running(&self, app: &DiscoveredApp) -> DomainResult<bool> {
+        self.is_window_running(&app.name)
+    }
+
+    fn running_app_control(
+        self: std::sync::Arc<Self>,
+    ) -> Option<std::sync::Arc<dyn RunningAppControl>> {
+        None
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -146,6 +162,18 @@ impl PlatformActions for OsPlatformActions {
 
     fn is_window_running(&self, app_or_title: &str) -> DomainResult<bool> {
         is_window_or_app_running(app_or_title)
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn is_app_running(&self, app: &DiscoveredApp) -> DomainResult<bool> {
+        apps::is_app_running(&app.path)
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn running_app_control(
+        self: std::sync::Arc<Self>,
+    ) -> Option<std::sync::Arc<dyn RunningAppControl>> {
+        Some(self)
     }
 }
 
