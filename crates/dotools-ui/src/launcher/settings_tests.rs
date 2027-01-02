@@ -270,3 +270,107 @@ fn language_changes_live_across_views_and_survives_reload(cx: &mut TestAppContex
             .any(|n| n["label"] == "启动热键")
     );
 }
+
+#[gpui::test]
+fn changing_language_refreshes_login_errors_and_long_footer_messages(cx: &mut TestAppContext) {
+    use crate::login::LoginState;
+    let (launcher, cx) = setup(cx);
+    cx.executor().allow_parking();
+    click(cx, "tab-settings");
+    click(cx, "language-en");
+    launcher.read_with(cx, |view, _| {
+        assert_eq!(
+            view.login_state,
+            LoginState::Unavailable("Login items unavailable")
+        );
+    });
+    click(cx, "tab-clipboard");
+    click(cx, "cb-toggle");
+    launcher.read_with(cx, |view, _| {
+        assert_eq!(
+            view.state.status_message.as_deref(),
+            Some(crate::messages::clipboard_enabled())
+        );
+    });
+    let footer = cx.debug_bounds("status-bar").unwrap();
+    let message = cx.debug_bounds("footer-message").unwrap();
+    let keys = cx.debug_bounds("footer-keys").unwrap();
+    assert!(message.is_contained_within(&footer) && keys.is_contained_within(&footer));
+    assert!(
+        message.size.width >= px(680.) && message.bottom() <= keys.top(),
+        "{message:?} vs {keys:?}"
+    );
+    assert!(footer.right() <= px(720.) && footer.bottom() <= px(480.));
+    click(cx, "tab-settings");
+    click(cx, "language-zh");
+    launcher.read_with(cx, |view, _| {
+        assert_eq!(view.login_state, LoginState::Unavailable("登录项不可用"));
+    });
+}
+
+#[test]
+fn localized_builtin_hints_keep_approximate_results_distinct() {
+    use super::search::search_subtitle;
+    use crate::i18n::{self, Language};
+    let item = |query| dotools_core::evaluate_instant_builtins(query).remove(0);
+    let approx = item("=1/3");
+    let exact = item("=1/2");
+    let now = item("now");
+    for (mode, marker, local) in [
+        (Language::English, "Approximate", "Local"),
+        (Language::Chinese, "近似值", "本地"),
+    ] {
+        i18n::apply(mode);
+        assert!(search_subtitle(&approx).contains(marker));
+        assert!(!search_subtitle(&exact).contains(marker));
+        let clock = search_subtitle(&now);
+        assert!(clock.contains(local) && clock.contains("UTC"), "{clock}");
+    }
+}
+
+#[test]
+fn run_history_localizes_operation_and_step_statuses() {
+    use crate::i18n::{self, Language};
+    use dotools_protocol::{
+        ErrorCode, ExecutionOutcome, OperationRecord, OperationStatus, WorkflowStepResult,
+    };
+    let now = chrono::Utc::now();
+    let run = OperationRecord {
+        operation_id: "op".into(),
+        client_id: "client".into(),
+        kind: "run_plugin:task".into(),
+        status: OperationStatus::HandoverRequired,
+        summary: None,
+        result_json: None,
+        steps: vec![
+            WorkflowStepResult {
+                step_id: "copy".into(),
+                attempts: 1,
+                outcome: Some(ExecutionOutcome::Succeeded),
+                error_code: None,
+            },
+            WorkflowStepResult {
+                step_id: "send".into(),
+                attempts: 2,
+                outcome: Some(ExecutionOutcome::Failed),
+                error_code: Some(ErrorCode::PermissionDenied),
+            },
+        ],
+        error: None,
+        created_at: now,
+        updated_at: now,
+    };
+    for (mode, expected) in [
+        (
+            Language::English,
+            ["User action required", "Succeeded", "Access denied"],
+        ),
+        (Language::Chinese, ["需手动处理", "已成功", "权限不足"]),
+    ] {
+        i18n::apply(mode);
+        let history = super::settings::run_summary(&run);
+        for marker in expected {
+            assert!(history.contains(marker), "{history}");
+        }
+    }
+}

@@ -2,7 +2,22 @@ use super::*;
 
 pub(super) fn search_subtitle(item: &SearchItem) -> String {
     if item.kind == ItemKind::Calculator {
-        return crate::messages::copy_result().into();
+        return if item.badge.as_deref() == Some("≈") {
+            crate::messages::approximate_result()
+        } else {
+            crate::messages::copy_result()
+        }
+        .into();
+    }
+    if item.id.0 == "builtin:ts-now"
+        && let Ok(seconds) = item.title.parse()
+        && let Some(time) = chrono::DateTime::from_timestamp(seconds, 0)
+    {
+        return crate::messages::clock_reading(
+            time.format("%Y-%m-%d %H:%M:%S"),
+            time.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S"),
+        );
     }
     if item.id.0 == "builtin:uuid" {
         return crate::messages::copy_uuid().into();

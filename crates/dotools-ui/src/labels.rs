@@ -49,7 +49,6 @@ pub(crate) fn activation(
 }
 
 pub(crate) fn error(error: &DomainError) -> &str {
-    use ErrorCode::*;
     if error.message == dotools_core::MCP_MOVE_TO_APPLICATIONS {
         return crate::messages::move_to_apps();
     }
@@ -58,7 +57,12 @@ pub(crate) fn error(error: &DomainError) -> &str {
         HTTPS_ONLY => return crate::messages::https_only(),
         _ => {}
     }
-    match error.code {
+    error_code(error.code)
+}
+
+pub(crate) fn error_code(code: ErrorCode) -> &'static str {
+    use ErrorCode::*;
+    match code {
         ValidationFailed | InvalidUtf8 | DuplicateKey => crate::messages::invalid_input(),
         PayloadTooLarge | DepthExceeded => crate::messages::too_large(),
         RevisionConflict | IdempotencyConflict => crate::messages::conflict(),

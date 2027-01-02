@@ -801,32 +801,34 @@ impl Render for LauncherWindow {
                         .debug_selector(|| "status-bar".into())
                         .flex_shrink_0()
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
+                        .flex_col()
+                        .items_end()
+                        .gap(px(2.0))
                         .px(px(14.0))
                         .py(px(6.0))
                         .border_t_1()
                         .border_color(rgb(self.theme.border))
                         .bg(rgb(self.theme.footer))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(rgb(self.theme.secondary))
-                                .debug_selector(|| "footer-message".into())
-                                .child(single_line(
-                                    self.state.status_message.as_deref().unwrap_or_default(),
-                                )),
-                        )
+                        // Long messages need the entire row. Keep untrusted item
+                        // names from displacing all of the controls above it.
+                        .when_some(self.state.status_message.as_deref(), |bar, message| {
+                            bar.child(
+                                div()
+                                    .w_full()
+                                    .whitespace_normal()
+                                    .line_clamp(3)
+                                    .text_xs()
+                                    .text_color(rgb(self.theme.secondary))
+                                    .debug_selector(|| "footer-message".into())
+                                    .child(single_line(message)),
+                            )
+                        })
                         .child(
                             div()
                                 .debug_selector(|| "footer-keys".into())
                                 .flex_shrink_0()
-                                .max_w(gpui::relative(0.68))
-                                .truncate()
+                                .max_w_full()
+                                .whitespace_normal()
                                 .text_xs()
                                 .text_color(rgb(self.theme.secondary))
                                 .child(if self.pending_removal.is_some() {

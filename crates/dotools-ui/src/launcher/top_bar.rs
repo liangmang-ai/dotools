@@ -55,7 +55,7 @@ impl LauncherWindow {
                 .bg(rgb(crate::theme::SAFE_MODE))
                 .text_xs()
                 .text_color(rgb(crate::theme::ON_WARNING))
-                .child("SAFE")
+                .child(crate::messages::safe_mode())
         });
 
         let drag_grip = div()

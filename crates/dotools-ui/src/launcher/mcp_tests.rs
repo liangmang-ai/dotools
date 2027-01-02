@@ -151,6 +151,16 @@ fn self_reported_names_keep_host_ids_and_connection_times_separate(cx: &mut Test
 
 #[gpui::test]
 fn long_config_paths_and_many_clients_keep_mcp_controls_reachable(cx: &mut TestAppContext) {
+    check_mcp_controls(cx);
+}
+
+#[gpui::test]
+fn english_mcp_buttons_fit_beside_long_config_paths(cx: &mut TestAppContext) {
+    crate::i18n::apply(crate::i18n::Language::English);
+    check_mcp_controls(cx);
+}
+
+fn check_mcp_controls(cx: &mut TestAppContext) {
     use super::{
         LauncherView, McpClientAccess, McpClientInstallState, McpClientStatus, McpClientTarget,
     };
