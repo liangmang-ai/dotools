@@ -7,6 +7,24 @@ use uuid::Uuid;
 
 /// Evaluates lightweight built-in instant utilities directly in the search bar (zero latency).
 pub fn evaluate_instant_builtins(query: &str) -> Vec<SearchItem> {
+    evaluate_builtins(query, false)
+}
+
+// A compact phone number or year-month can also be two operands. Only
+// surface these in ranked search where file matches can take precedence.
+pub(crate) fn evaluate_search_builtins(query: &str) -> (Vec<SearchItem>, bool) {
+    let query = query.trim();
+    let ambiguous_pair = query.split_once('-').is_some_and(|(a, b)| {
+        digits(a)
+            && digits(b)
+            && ((a.len() == 3 && b.len() == 4)
+                || (a.len() == 4 && b.len() == 2 && matches!(b.parse::<u8>(), Ok(1..=12))))
+    });
+    let files_first = ambiguous_pair || ambiguous_subtraction(query);
+    (evaluate_builtins(query, ambiguous_pair), files_first)
+}
+
+fn evaluate_builtins(query: &str, ambiguous_pair: bool) -> Vec<SearchItem> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -17,7 +35,7 @@ pub fn evaluate_instant_builtins(query: &str) -> Vec<SearchItem> {
     if let Some(expr) = trimmed
         .strip_prefix('=')
         .map(str::trim)
-        .or_else(|| looks_like_math(trimmed).then_some(trimmed))
+        .or_else(|| (ambiguous_pair || looks_like_math(trimmed)).then_some(trimmed))
         && let Some(val) = eval_exact(expr)
         && let Some((formatted, approximate)) = format_number(&val)
     {
@@ -133,8 +151,7 @@ fn digits(word: &str) -> bool {
 
 /// A long hyphenated number can also be a file identifier. Explicit math
 /// and ordinary short expressions retain their immediate result priority.
-pub(crate) fn ambiguous_subtraction(query: &str) -> bool {
-    let query = query.trim();
+fn ambiguous_subtraction(query: &str) -> bool {
     query.contains('-')
         && query.split('-').all(digits)
         && query.bytes().filter(u8::is_ascii_digit).count() >= 7
