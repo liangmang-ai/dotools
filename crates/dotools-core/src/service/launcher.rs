@@ -129,6 +129,19 @@ impl AppService {
             .map(|(def, _, _)| def)
     }
 
+    pub async fn update_reminder_ui(
+        &self,
+        id: &str,
+        revision: u64,
+        title: String,
+        schedule: Option<ScheduleSpec>,
+    ) -> DomainResult<ReminderDefinition> {
+        self.reminders
+            .update_reminder(id, revision, Some(title), None, schedule)
+            .await
+            .map(|(def, _, _)| def)
+    }
+
     pub fn delete_reminder_ui(&self, id: &str, revision: u64) -> DomainResult<()> {
         self.reminders.delete_reminder(id, revision)
     }

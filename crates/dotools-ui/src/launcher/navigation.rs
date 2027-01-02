@@ -77,6 +77,18 @@ impl LauncherWindow {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
         let view = self.state.view;
+        if view == LauncherView::Reminders
+            && let Some(editor) = self.reminder_editor.as_mut()
+        {
+            if key == "tab" {
+                editor.step(mods.shift);
+                self.restore_tab_input(cx);
+                cx.notify();
+            } else if key == "enter" && mods.control {
+                self.save_reminder(cx);
+            }
+            return;
+        }
         if key == "tab" {
             match view {
                 LauncherView::QuickShortcutForm => {
@@ -190,6 +202,13 @@ impl LauncherWindow {
                 LauncherView::Clipboard => self.copy_history_item(&id, cx),
                 LauncherView::Reminders => {
                     let rem = &self.reminders[index];
+                    if rem.status == super::ReminderDefinitionStatus::Completed {
+                        return;
+                    }
+                    if mods.control {
+                        self.open_reminder_editor(Some(&rem.clone()), cx);
+                        return;
+                    }
                     self.request_removal(
                         Removal::Reminder {
                             id,

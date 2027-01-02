@@ -43,6 +43,7 @@ mod list_tests;
 mod approval_details;
 mod management;
 mod navigation;
+mod reminder_details;
 mod removals;
 use approval_details::ApprovalDisplayItem;
 use removals::Removal;
@@ -97,6 +98,9 @@ pub struct LauncherWindow {
     clipboard_offset: usize,
     clipboard_total: usize,
     reminders: Vec<ReminderDefinition>,
+    reminder_info: HashMap<String, String>,
+    reminder_editor: Option<reminder_details::Editor>,
+    reminder_refresh: u64,
     reminder_perm: NotificationPermissionStatus,
     approvals: Vec<ApprovalDisplayItem>,
     new_shortcut: Option<dotools_protocol::PluginRecord>,
@@ -198,6 +202,9 @@ impl LauncherWindow {
             clipboard_offset: 0,
             clipboard_total: 0,
             reminders: Vec::new(),
+            reminder_info: HashMap::new(),
+            reminder_editor: None,
+            reminder_refresh: 0,
             reminder_perm: NotificationPermissionStatus::NotDetermined,
             approvals: Vec::new(),
             approval_cooldown: false,
@@ -284,6 +291,8 @@ impl LauncherWindow {
         if self.state.tick_lifecycle(Instant::now()) {
             self.clipboard_items.clear();
             self.reminders.clear();
+            self.reminder_info.clear();
+            self.reminder_refresh = self.reminder_refresh.wrapping_add(1);
             self.mcp_clients.clear();
             self.mcp_grants.clear();
             self.diagnostics = None;
@@ -298,6 +307,13 @@ impl LauncherWindow {
         self.pending_removal = None;
         self.activation_epoch = self.activation_epoch.wrapping_add(1);
         self.state.on_query_changed();
+        if self.state.view == LauncherView::Reminders
+            && let Some(editor) = self.reminder_editor.as_mut()
+        {
+            editor.change(query);
+            cx.notify();
+            return;
+        }
         if self.state.view == LauncherView::Shortcuts && self.shortcuts.set_field(query) {
             cx.notify();
             return;
@@ -355,28 +371,45 @@ impl LauncherWindow {
     }
 
     /// Non-blocking async refresh via Tokio + GPUI `cx.spawn` (fixes P1-04).
-    fn refresh_reminders_async(&self, cx: &mut Context<Self>) {
+    fn refresh_reminders_async(&mut self, cx: &mut Context<Self>) {
+        self.reminder_refresh = self.reminder_refresh.wrapping_add(1);
+        let generation = self.reminder_refresh;
         let svc = self.service.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio.spawn(async move {
-            let res = svc.list_reminders_ui().await;
+            let res = svc
+                .list_reminders_ui()
+                .await
+                .map(|(mut defs, events, perm)| {
+                    defs.retain(|def| {
+                        matches!(
+                            def.status,
+                            ReminderDefinitionStatus::Enabled
+                                | ReminderDefinitionStatus::Failed
+                                | ReminderDefinitionStatus::Completed
+                        )
+                    });
+                    defs.sort_by_key(|def| def.status == ReminderDefinitionStatus::Completed);
+                    let info = reminder_details::descriptions(&defs, &events);
+                    (defs, info, perm)
+                });
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
             if let Ok(result) = rx.await {
                 let _ = this.update(cx, |this, cx| {
+                    if generation != this.reminder_refresh {
+                        return;
+                    }
                     match result {
-                        Ok((mut defs, _, perm)) => {
-                            defs.retain(|rem| {
-                                matches!(
-                                    rem.status,
-                                    ReminderDefinitionStatus::Enabled
-                                        | ReminderDefinitionStatus::Failed
-                                )
-                            });
+                        Ok((defs, info, perm)) => {
+                            this.reminder_info = info;
                             this.reminders = defs;
                             this.reminder_perm = perm;
-                            this.login_prompt = !this.reminders.is_empty()
+                            this.login_prompt = this
+                                .reminders
+                                .iter()
+                                .any(|def| def.status == ReminderDefinitionStatus::Enabled)
                                 && this.login_state == LoginState::Disabled
                                 && matches!(this.service.login_prompt_dismissed_ui(), Ok(false));
                         }
@@ -793,7 +826,11 @@ impl LauncherWindow {
 
     fn restore_tab_input(&self, cx: &mut Context<Self>) {
         let form = &self.state.shortcut_form;
-        let value = if self.state.view == LauncherView::Shortcuts
+        let value = if self.state.view == LauncherView::Reminders
+            && let Some(editor) = &self.reminder_editor
+        {
+            editor.input().1.to_owned()
+        } else if self.state.view == LauncherView::Shortcuts
             && let Some(text) = self.shortcuts.input_value()
         {
             text
@@ -821,7 +858,10 @@ impl LauncherWindow {
             input.accessible_label = match self.state.view {
                 LauncherView::Search => "搜索",
                 LauncherView::Clipboard => "筛选剪贴板",
-                LauncherView::Reminders => "提醒标题",
+                LauncherView::Reminders => self
+                    .reminder_editor
+                    .as_ref()
+                    .map_or("提醒标题", |editor| editor.input().0),
                 LauncherView::QuickShortcutForm => {
                     ["指令名称", "触发关键词", "目标网址"][form.active_field.min(2)]
                 }
@@ -1204,6 +1244,10 @@ impl LauncherWindow {
             return;
         }
         if key == "escape" {
+            if self.state.view == LauncherView::Reminders && self.reminder_editor.is_some() {
+                self.cancel_reminder_editor(cx);
+                return;
+            }
             if self.navigation.review.take().is_some() {
                 cx.notify();
                 return;
@@ -1979,6 +2023,9 @@ impl LauncherWindow {
     }
 
     fn render_reminders_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(editor) = self.reminder_editor.as_ref() {
+            return self.render_editor(editor, cx);
+        }
         let mut container = div()
             .flex()
             .flex_col()
@@ -2000,6 +2047,18 @@ impl LauncherWindow {
                     self.reminders.len(),
                     labels::notification_permission(self.reminder_perm)
                 )))
+                .child(management::button(
+                    "rem-refresh",
+                    "刷新",
+                    cx,
+                    |this, cx| this.refresh_reminders_async(cx),
+                ))
+                .child(management::button(
+                    "rem-new",
+                    "指定时间或周期",
+                    cx,
+                    |this, cx| this.open_reminder_editor(None, cx),
+                ))
                 .child(
                     div()
                         .id("rem-quick-add")
@@ -2066,6 +2125,8 @@ impl LauncherWindow {
         } else {
             let mut list = div()
                 .id("reminder-scroll")
+                .role(gpui::Role::List)
+                .aria_label("提醒列表")
                 .track_scroll(&self.navigation.reminders)
                 .debug_selector(|| "reminder-scroll".into())
                 .flex()
@@ -2078,9 +2139,15 @@ impl LauncherWindow {
                 let rid = rem.id.clone();
                 let title = approval_details::quote(&rem.title);
                 let rev = rem.revision;
+                let edit = rem.clone();
+                let info = self.reminder_info.get(&rem.id).cloned().unwrap_or_default();
                 list = list.child(
                     div()
                         .id(("rem-row", idx))
+                        .role(gpui::Role::ListItem)
+                        .aria_label(single_line(&rem.title))
+                        .aria_description(info.clone())
+                        .gap(px(6.))
                         .flex_shrink_0()
                         .flex()
                         .items_center()
@@ -2102,40 +2169,50 @@ impl LauncherWindow {
                                         .text_color(rgb(0xf3f4f6))
                                         .child(single_line(&rem.title)),
                                 )
-                                .child(div().text_xs().text_color(rgb(labels::SECONDARY)).child(
-                                    if rem.status == ReminderDefinitionStatus::Failed {
-                                        "通知发送失败，已停止重试".to_string()
-                                    } else {
-                                        format!("版本 {} · 已启用", rem.revision)
-                                    },
-                                )),
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(labels::SECONDARY))
+                                        .whitespace_normal()
+                                        .child(info),
+                                ),
                         )
-                        .child(
-                            div()
-                                .id(("rem-del", idx))
-                                .role(gpui::Role::Button)
-                                .aria_label(format!("取消提醒 {}", rem.title))
-                                .flex_shrink_0()
-                                .debug_selector(|| format!("reminder-delete-{idx}"))
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .rounded(px(4.0))
-                                .cursor_pointer()
-                                .bg(rgb(0x7f1d1d))
-                                .text_xs()
-                                .text_color(rgb(0xfecaca))
-                                .on_click(cx.listener(move |this, _, _window, cx| {
-                                    this.request_removal(
-                                        Removal::Reminder {
-                                            id: rid.clone(),
-                                            title: title.clone(),
-                                            revision: rev,
-                                        },
-                                        cx,
-                                    );
-                                }))
-                                .child("取消"),
-                        ),
+                        .when(rem.status == ReminderDefinitionStatus::Enabled, |row| {
+                            row.child(management::button(
+                                format!("reminder-edit-{idx}"),
+                                "编辑",
+                                cx,
+                                move |this, cx| this.open_reminder_editor(Some(&edit), cx),
+                            ))
+                        })
+                        .when(rem.status != ReminderDefinitionStatus::Completed, |row| {
+                            row.child(
+                                div()
+                                    .id(("rem-del", idx))
+                                    .role(gpui::Role::Button)
+                                    .aria_label(format!("取消提醒 {}", rem.title))
+                                    .flex_shrink_0()
+                                    .debug_selector(|| format!("reminder-delete-{idx}"))
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .bg(rgb(0x7f1d1d))
+                                    .text_xs()
+                                    .text_color(rgb(0xfecaca))
+                                    .on_click(cx.listener(move |this, _, _window, cx| {
+                                        this.request_removal(
+                                            Removal::Reminder {
+                                                id: rid.clone(),
+                                                title: title.clone(),
+                                                revision: rev,
+                                            },
+                                            cx,
+                                        );
+                                    }))
+                                    .child("取消"),
+                            )
+                        }),
                 );
             }
             container = container.child(list);

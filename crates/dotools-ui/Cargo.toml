@@ -15,6 +15,7 @@ tray-icon = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 chrono = { workspace = true }
+jiff = "1.2"
 serde_json = { workspace = true }
 uuid = { workspace = true }
 unicode-segmentation = "1"
