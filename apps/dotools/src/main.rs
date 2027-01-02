@@ -22,7 +22,7 @@ use tracing_subscriber::EnvFilter;
 #[derive(Debug, Parser)]
 #[command(
     name = "dotools",
-    version,
+    version = dotools_ui::BUILD_VERSION,
     about = "DoTools — Pure-Rust GPUI native launcher, local automation engine, and authoritative MCP host"
 )]
 struct Cli {

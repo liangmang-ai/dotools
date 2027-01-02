@@ -79,7 +79,8 @@ impl LauncherWindow {
             let recent_count = self.visible_recent_count();
             let pinned_count = self.home_pinned.len();
             if recent_count == 0 && pinned_count == 0 {
-                return (chrome + 58.0).clamp(148.0, MAX_HEIGHT);
+                return (chrome + if self.examples_expanded { 108.0 } else { 58.0 })
+                    .clamp(148.0, MAX_HEIGHT);
             }
             let mut body =
                 16.0 + self.home_launch_targets().count() as f32 * super::home_card::TARGET_HEIGHT;

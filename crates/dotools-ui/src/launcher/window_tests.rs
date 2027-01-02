@@ -757,6 +757,15 @@ fn hotkey_conflict_offers_a_replacement_in_diagnostics(cx: &mut TestAppContext) 
     );
     assert!(cx.debug_bounds("launcher-input").is_none());
     assert!(cx.debug_bounds("hotkey-input").is_some());
+    cx.simulate_keystrokes("ctrl-shift-k");
+    view.read_with(cx, |v, app| {
+        assert_eq!(v.active_input().unwrap().read(app).text(), "Ctrl+Shift+K");
+    });
+    cx.simulate_keystrokes("escape");
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.view),
+        LauncherView::Settings
+    );
     cx.simulate_input("K");
     cx.simulate_keystrokes("enter");
     view.read_with(cx, |v, app| {
@@ -771,6 +780,22 @@ fn hotkey_conflict_offers_a_replacement_in_diagnostics(cx: &mut TestAppContext) 
         v.diagnostics.as_ref().is_some_and(|d| d.hotkey_registered)
     });
     let saved = view.read_with(cx, |v, _| v.service.launcher_hotkey_ui().unwrap().unwrap());
+    assert!(view.read_with(cx, |v, app| {
+        v.active_input().unwrap().read(app).text().is_empty()
+    }));
+    let button = cx.debug_bounds("record-hotkey").unwrap().center();
+    cx.simulate_click(button, Default::default());
+    cx.simulate_keystrokes("ctrl-shift-k enter");
+    assert_eq!(
+        view.read_with(cx, |v, _| v.service.launcher_hotkey_ui().unwrap().unwrap()),
+        saved
+    );
+    let button = cx.debug_bounds("test-hotkey").unwrap().center();
+    cx.simulate_click(button, Default::default());
+    view.update(cx, |v, cx| {
+        assert!(v.handle_hotkey_test(cx));
+        assert!(!v.handle_hotkey_test(cx));
+    });
     let mut restarted = HostShellHandles::with_registrar(Some(Box::new(Conflict)), &saved);
     assert_eq!(restarted.open_label(), "打开 DoTools (Ctrl+Shift+K)");
     assert!(restarted.change_hotkey("K", |_| true).is_err());

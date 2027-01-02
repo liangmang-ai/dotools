@@ -206,6 +206,109 @@ impl LauncherWindow {
         }
         row
     }
+}
+
+#[derive(Default)]
+pub(super) struct SettingsUi {
+    recording: bool,
+    testing: bool,
+    scroll: gpui::ScrollHandle,
+    previous: gpui::Point<gpui::Pixels>,
+}
+
+impl LauncherWindow {
+    pub(crate) fn handle_hotkey_test(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.state.view != LauncherView::Settings
+            || !(self.settings_ui.recording || self.settings_ui.testing)
+        {
+            return false;
+        }
+        self.settings_ui.testing = false;
+        self.state.status_message = Some(crate::messages::tested_key().into());
+        cx.notify();
+        true
+    }
+
+    pub(super) fn capture_setting_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending_removal.is_some() || self.is_composing(cx) {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        if key == "escape"
+            && (self.settings_ui.recording
+                || self.settings_ui.testing
+                || self
+                    .tab_inputs
+                    .get(&LauncherView::Settings)
+                    .is_some_and(|s| !s.is_empty()))
+        {
+            self.settings_ui.recording = false;
+            self.settings_ui.testing = false;
+            self.tab_inputs.remove(&LauncherView::Settings);
+            self.state.status_message = None;
+            self.restore_tab_input(cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.settings_ui.testing
+            || self.button_focus.is_some()
+            || event.is_held
+            || !self
+                .active_input()
+                .is_some_and(|input| input.focus_handle(cx).is_focused(window))
+            || !(mods.control || mods.platform || mods.alt)
+            || key == "tab"
+            || key == "enter"
+            || event.prefer_character_input
+            || (!self.settings_ui.recording
+                && !mods.shift
+                && !mods.alt
+                && matches!(
+                    key,
+                    "a" | "c" | "v" | "x" | "z" | "y" | "left" | "right" | "backspace" | "delete"
+                ))
+        {
+            return;
+        }
+        let mut chord = String::new();
+        for (pressed, name) in [
+            (mods.control, "Ctrl+"),
+            (mods.alt, "Alt+"),
+            (mods.shift, "Shift+"),
+            (
+                mods.platform,
+                if cfg!(target_os = "macos") {
+                    "Cmd+"
+                } else {
+                    "Super+"
+                },
+            ),
+        ] {
+            if pressed {
+                chord.push_str(name);
+            }
+        }
+        if key == "space" {
+            chord.push_str("Space");
+        } else {
+            chord.push_str(&key.to_ascii_uppercase());
+        }
+        self.tab_inputs.insert(LauncherView::Settings, chord);
+        self.settings_ui.recording = false;
+        self.state.status_message = None;
+        self.restore_tab_input(cx);
+        window.prevent_default();
+        cx.stop_propagation();
+        cx.notify();
+    }
 
     pub(super) fn submit_hotkey(&mut self, cx: &mut Context<Self>) {
         let key = self
@@ -230,12 +333,14 @@ impl LauncherWindow {
             self.service
                 .set_hotkey_registered(shell.active_name().is_some());
             self.state.status_message = Some(match result {
-                Ok(name) => {
+                Ok(_) => {
+                    self.settings_ui.recording = false;
+                    self.settings_ui.testing = false;
                     cx.dismiss_system_notification(HOTKEY_NOTIFICATION_TAG)
                         .detach();
                     self.tab_inputs.remove(&LauncherView::Settings);
                     self.restore_tab_input(cx);
-                    crate::messages::hotkey_saved(name)
+                    crate::messages::hotkey_saved().into()
                 }
                 Err(message) => message.into(),
             });
@@ -253,6 +358,7 @@ impl LauncherWindow {
             .map(crate::messages::launcher_hotkey)
             .unwrap_or_else(|| crate::messages::no_hotkey().into());
         let mut container = controls::scroll("settings-scroll")
+            .track_scroll(&self.settings_ui.scroll)
             .p(px(12.0))
             .gap(px(8.))
             .child(
@@ -260,9 +366,9 @@ impl LauncherWindow {
                     .flex()
                     .flex_shrink_0()
                     .items_center()
-                    .gap(px(8.))
-                    .px(px(10.))
-                    .py(px(6.))
+                    .gap(px(6.))
+                    .px(px(8.))
+                    .py(px(5.))
                     .rounded(px(6.))
                     .bg(rgb(self.theme.card))
                     .child(
@@ -275,7 +381,35 @@ impl LauncherWindow {
                             })
                             .child(status),
                     )
+                    .child(controls::button(
+                        "record-hotkey",
+                        crate::messages::capture_key(),
+                        cx,
+                        |this, cx| {
+                            this.settings_ui.recording = true;
+                            this.settings_ui.testing = false;
+                            this.state.status_message =
+                                Some(crate::messages::recording_key().into());
+                            this.tab_inputs.remove(&LauncherView::Settings);
+                            this.restore_tab_input(cx);
+                            cx.notify();
+                        },
+                    ))
                     .child(self.render_field("hotkey-input", 0, cx).flex_1().min_w_0())
+                    .when(key.is_some(), |row| {
+                        row.child(controls::button(
+                            "test-hotkey",
+                            crate::messages::test_key(),
+                            cx,
+                            |this, cx| {
+                                this.settings_ui.recording = false;
+                                this.settings_ui.testing = true;
+                                this.state.status_message =
+                                    Some(crate::messages::press_saved().into());
+                                cx.notify();
+                            },
+                        ))
+                    })
                     .child(controls::button(
                         "hotkey-save",
                         crate::messages::save_key(),
@@ -305,7 +439,14 @@ impl LauncherWindow {
                     |this, cx| {
                         this.status_expanded = !this.status_expanded;
                         if this.status_expanded {
+                            this.settings_ui.previous = this.settings_ui.scroll.offset();
+                            // The diagnostics follow hotkey, login, appearance, MCP and toggle.
+                            this.settings_ui.scroll.scroll_to_top_of_item(5);
                             this.refresh_diagnostics_async(cx);
+                        } else {
+                            this.settings_ui
+                                .scroll
+                                .set_offset(this.settings_ui.previous);
                         }
                         cx.notify();
                     },
@@ -313,7 +454,7 @@ impl LauncherWindow {
                 .aria_expanded(self.status_expanded),
             );
         if self.status_expanded {
-            container = container.child(self.render_status());
+            container = container.child(self.render_status(cx));
         }
         container
     }
@@ -363,14 +504,29 @@ impl LauncherWindow {
                     .text_color(rgb(self.theme.secondary))
                     .child(crate::messages::appearance()),
             )
-            .child(
-                controls::button(
-                    "theme-toggle",
-                    self.theme_mode.label(),
-                    cx,
-                    Self::cycle_theme_mode,
-                )
-                .aria_label(crate::messages::change_theme(self.theme_mode.label())),
+            .children(
+                [
+                    ("theme-system", crate::theme::LauncherThemeMode::System),
+                    ("theme-light", crate::theme::LauncherThemeMode::Light),
+                    ("theme-dark", crate::theme::LauncherThemeMode::Dark),
+                ]
+                .into_iter()
+                .map(|(id, mode)| {
+                    controls::button(id, mode.label(), cx, move |this, cx| {
+                        if this.theme_mode != mode {
+                            this.theme_mode = mode;
+                            this.flush_theme_pref(cx);
+                            cx.notify();
+                        }
+                    })
+                    .w(px(65.))
+                    .flex()
+                    .justify_center()
+                    .aria_selected(self.theme_mode == mode)
+                    .when(self.theme_mode == mode, |button| {
+                        button.bg(rgb(crate::theme::BLUE))
+                    })
+                }),
             )
             .child(
                 div()
@@ -394,6 +550,9 @@ impl LauncherWindow {
                     controls::button(id, label, cx, move |this, cx| {
                         this.change_language(mode, cx)
                     })
+                    .w(px(68.))
+                    .flex()
+                    .justify_center()
                     .aria_selected(self.language == mode)
                     .when(self.language == mode, |button| {
                         button.bg(rgb(crate::theme::BLUE))
@@ -402,14 +561,38 @@ impl LauncherWindow {
             )
     }
 
-    fn render_status(&self) -> impl IntoElement {
+    fn render_status(&self, cx: &Context<Self>) -> impl IntoElement {
         let mut container = div()
             .debug_selector(|| "settings-status".into())
             .flex()
             .flex_col()
             .flex_shrink_0()
             .gap(px(6.))
-            .text_color(rgb(self.theme.primary));
+            .text_color(rgb(self.theme.primary))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_xs()
+                    .child(format!("DoTools {}", crate::BUILD_VERSION))
+                    .child(controls::button(
+                        "copy-build",
+                        crate::messages::copy_build(),
+                        cx,
+                        |this, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(format!(
+                                "DoTools {} · {} {}",
+                                crate::BUILD_VERSION,
+                                std::env::consts::OS,
+                                std::env::consts::ARCH
+                            )));
+                            this.state.status_message =
+                                Some(crate::messages::build_copied().into());
+                            cx.notify();
+                        },
+                    )),
+            );
         if let Some(ref d) = self.diagnostics {
             if d.storage_degraded {
                 container = container.child(
