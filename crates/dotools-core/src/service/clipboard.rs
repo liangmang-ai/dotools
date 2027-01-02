@@ -4,7 +4,7 @@ use dotools_protocol::{
     ClipboardEntry, ClipboardPolicy, DomainError, DomainResult, ErrorCode, sha256_hex,
 };
 use dotools_storage::Storage;
-use std::sync::MutexGuard;
+use std::sync::{Arc, MutexGuard};
 
 const POLICY_KEY: &str = "clipboard_policy";
 
@@ -17,12 +17,16 @@ pub(super) struct Capture {
 
 #[derive(PartialEq, Eq)]
 enum Stamp {
+    Generation(u64),
     Empty,
     Text(String),
 }
 
 impl Stamp {
     fn current(clipboard: &dyn ClipboardBackend) -> DomainResult<Self> {
+        if let Some(n) = clipboard.change_count()? {
+            return Ok(Self::Generation(n));
+        }
         if clipboard.has_sensitive_exclusion_marker() {
             return Ok(Self::Empty);
         }
@@ -121,23 +125,76 @@ impl AppService {
         self.storage.prune_expired_clipboard(&state.policy)
     }
 
+    /// Run OS reads and SQLite work sequentially on the blocking pool, away
+    /// from the reminder scheduler. A delayed poll must not create a backlog.
+    pub async fn monitor_clipboard(
+        self: Arc<Self>,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) {
+        use tokio::time::{Duration, Instant, MissedTickBehavior, interval, interval_at};
+
+        let period = Duration::from_secs(300);
+        let mut prune = interval_at(Instant::now() + period, period);
+        let mut poll = interval(Duration::from_millis(1500));
+        prune.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        while !*shutdown.borrow() {
+            let sweep = tokio::select! {
+                biased;
+                _ = shutdown.changed() => break,
+                _ = prune.tick() => true,
+                _ = poll.tick() => false,
+            };
+            let svc = self.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                if sweep {
+                    svc.prune_expired_clipboard_now().map(|_| ())
+                } else {
+                    svc.poll_clipboard_once().map(|_| ())
+                }
+            })
+            .await;
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => tracing::warn!("clipboard monitor failed: {err}"),
+                Err(err) => tracing::error!("clipboard worker failed: {err}"),
+            }
+        }
+    }
+
     pub fn poll_clipboard_once(&self) -> DomainResult<Option<ClipboardEntry>> {
-        let epoch = {
+        let (epoch, last_count) = {
             let state = self.capture()?;
             if !state.active() {
                 return Ok(None);
             }
-            state.epoch
+            let count = match state.seen {
+                Some(Stamp::Generation(n)) => Some(n),
+                _ => None,
+            };
+            (state.epoch, count)
         };
-        if self.clipboard.has_sensitive_exclusion_marker() {
+        let count = self.clipboard.change_count()?;
+        if count.is_some() && count == last_count {
             return Ok(None);
         }
-        let source_app = self
-            .clipboard
-            .capture_foreground_window()
-            .map(|f| f.app_name);
-        let text = self.clipboard.read_text()?;
-        let stamp = Stamp::from_text(text.as_deref());
+        let (source_app, text) = if self.clipboard.has_sensitive_exclusion_marker() {
+            (None, None)
+        } else {
+            let app = self
+                .clipboard
+                .capture_foreground_window()
+                .map(|f| f.app_name);
+            (app, self.clipboard.read_text()?)
+        };
+        let stamp = if let Some(n) = count {
+            if self.clipboard.change_count()? != Some(n) {
+                return Ok(None);
+            }
+            Stamp::Generation(n)
+        } else {
+            Stamp::from_text(text.as_deref())
+        };
 
         // Discard a read that overlapped a policy change, even if capture has
         // already resumed. Freeze the policy through the database commit.
