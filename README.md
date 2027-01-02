@@ -30,28 +30,24 @@
 - **零云端服务端**：数据、搜索索引、快捷指令和审计记录全部保存在本机。
 - **本地执行与隐私**。剪贴板历史默认关闭。接入的 AI 可直接创建、修改和运行允许的动作。需要暂停时，在「设置」打开 MCP 只读开关。
 
-> **[v0.1.0 开发者预览版](https://github.com/liangmang-ai/dotools/releases/tag/v0.1.0)** 面向测试用户。界面以中文为主，安装限制见下方「快速开始」，验证范围见功能矩阵。
+> **版本说明**　本文的演示、操作步骤和功能矩阵对应当前源码。下载的 [v0.1.0 开发者预览版](https://github.com/liangmang-ai/dotools/releases/tag/v0.1.0) 仍使用顶部「快捷指令」「MCP」「审批」「诊断」页签，部分 AI 操作需要审批。想体验新版 DT 菜单，请按下方步骤从源码构建。详见[更新日志](./CHANGELOG.md)。
 
 ---
 
-## 搜索与快捷指令
+## 用关键词打开常用网址
 
-输入 `studio`，用方向键选中 Studio Calendar，按回车启动。接着试着向 AI 提出这个请求。
+在启动器右上角选择 **DT → 快捷指令**。名称填「DoTools 发布记录」，关键词填 `rel`，目标网址填 `https://github.com/liangmang-ai/dotools/releases`。按回车创建，再在搜索框输入 `rel`，选中结果并按回车即可打开发布页。
 
-> 帮我建一个快捷指令，以后输入 `nt` 就打开 Studio Notes。
+![从 DT 菜单创建 HTTPS 快捷指令，再搜索 rel](./docs/assets/dotools-demo.gif)
 
-通过校验后立即生效。回到搜索，输入 `nt`，选中快捷指令并按回车。可在「快捷指令」中检查、锁定或恢复版本。
+这段 14 秒演示由 Windows 开发版（`775915a`）的 GPUI 窗口离屏渲染。测试程序使用独立临时资料和模拟应用列表，按步骤填写表单、创建本地指令并搜索，未打开浏览器。
 
 <details>
-<summary>旧版演示（含当前已移除的审批界面）</summary>
+<summary>查看首页菜单和快捷指令表单截图</summary>
 
-![搜索 Studio 应用、审批快捷指令并用 nt 运行](./docs/assets/dotools-demo.gif)
+![展开 DT 菜单后，首页显示最近使用和已固定项目](./docs/assets/dotools-search.png)
 
-这段 16 秒演示来自 **DoTools v0.1.0 开发版**（Windows，`2bf0def`）的实际窗口。使用独立临时资料，`demo-ai` 请求和应用启动均由测试程序模拟。
-
-![搜索结果和快捷键](./docs/assets/dotools-search.png)
-
-![审批时核对客户端、权限和本机应用路径](./docs/assets/dotools-approval.png)
+![快捷指令页的名称、关键词、网址输入框与管理指令入口](./docs/assets/dotools-shortcut.png)
 
 </details>
 
@@ -75,13 +71,20 @@
 gh attestation verify dotools-0.1.0-windows-x64.zip --repo liangmang-ai/dotools --source-ref refs/tags/v0.1.0
 ```
 
+**首次打开被拦截时**　只在确认来自本仓库的发布页、压缩包校验通过且你信任该版本时继续。校验不代表软件无风险。若系统报告恶意软件或文件损坏、校验不符，或设备策略禁止运行，请停止并联系维护者或管理员，保留系统防护。
+
+- **macOS**　把解压的 `DoTools.app` 移到「应用程序」，双击一次。若仅提示无法验证开发者或未公证，请前往「系统设置 → 隐私与安全性」，在安全性区域核对 DoTools，选择「仍要打开」，再次确认「打开」。参见 [Apple 操作说明](https://support.apple.com/zh-cn/102445)和[官方截图（macOS Sequoia 示例）](https://cdsassets.apple.com/live/7WUAS350/images/macos/sequoia/locale/zh-cn/macos-sequoia-system-settings-privacy-and-security-open-app-anyway.png)。
+- **Windows**　若 Microsoft Defender SmartScreen 仅提示应用无法识别，选择「更多信息」，核对文件为 `dotools.exe`。此预览版显示未知发布者。确认信任后可选择「仍然运行」。如没有该按钮，请停止操作。参见 [Microsoft SmartScreen 说明](https://learn.microsoft.com/zh-cn/windows/apps/package-and-deploy/smartscreen-reputation)。
+
+以上是厂商提供的处理路径。提示和可用按钮随系统版本及管理策略而异。
+
 包内的 `sbom.cdx.json` 按 CycloneDX 格式列出该平台的 Cargo 常规依赖。Windows 存放在解压目录，macOS 存放在 `DoTools.app/Contents/Resources/`。
 
 <details>
-<summary>从源码构建 v0.1.0</summary>
+<summary>从当前源码构建，体验新版界面</summary>
 
 ```bash
-git clone --branch v0.1.0 https://github.com/liangmang-ai/dotools.git
+git clone https://github.com/liangmang-ai/dotools.git
 cd dotools
 cargo build --release --locked
 ./target/release/dotools
@@ -91,10 +94,12 @@ cargo build --release --locked
 
 ### 2. 不用 AI，先体验原生启动器
 
+新版可在 **DT → 设置 → 语言** 选择「跟随系统」「简体中文」或 English，切换后立即生效。
+
 1. 默认按下 **`Alt + Space`**。若热键冲突，通过系统托盘打开「设置」，在「启动热键」栏输入组合键（如 `Ctrl+Shift+K`）并按回车。注册成功后立即生效，重启后保留。
-2. 输入 `=12*34`，即时得出 `408`，按 `Enter` 复制结果；
-3. 输入应用或桌面文件的中文、全拼或拼音首字母（如 `xm` → 项目）快速打开；
-4. 打开右上角 DT 菜单，选择「快捷指令」，在各字段内直接填写名称、关键词和 HTTPS 地址，按回车创建。
+2. 输入 `=12*34`，即时得出 `408`，按 `Enter` 复制结果。
+3. 输入应用或桌面文件的中文、全拼或拼音首字母（如 `xm` → 项目），用方向键选择结果，按回车打开。清空查询即可查看最近使用和已固定项目。
+4. 在 **DT → 快捷指令** 中填写名称、关键词和 HTTPS 地址。按回车创建，点「管理指令」可查看、停用或恢复已有指令。
 
 管理页输入方式如下。表单内按 Tab 或 Shift+Tab 前后切换字段。输入法组词时先完成选词，Esc 可取消编辑或返回上一层。切到其他应用复制内容后再次唤出，启动器会回到未完成的表单及刚才的字段。草稿仅保存在本次运行的内存中。
 
@@ -112,10 +117,11 @@ cargo build --release --locked
 
 ### 3. 一键接入 AI 助手，用一句话创建永久本地工具（可选）
 
-**方式 A — 原生界面 / CLI 一键接入（推荐）**：
+**方式 A　通过界面或命令行接入**
 
-- 打开 DoTools 界面，从 DT 菜单进入 **「设置」** 的 AI 接入区域，直接点击 Codex / Claude Desktop / Cursor / Claude Code 右侧的 **「一键接入」**（自动识别当前可执行文件路径并原子写入，原配置文件自动生成 `.dotools.bak` 备份；也可点击「复制片段」手动粘贴）；
-- 或在终端执行：
+- 打开 **DT → 设置**，在 AI 接入区域找到 Codex、Claude Desktop、Cursor 或 Claude Code，点击「一键接入」。已有配置需要修复时选「更新配置」，手动接入时选「复制片段」。
+- 有原配置时，首次备份名以 `.dotools.bak` 结尾，后续备份名附加 UUID。若其他程序同时改写配置，请检查内容后重试。
+- 也可在终端使用下列命令。
 
 ```bash
 dotools mcp status                       # 检测本机已安装的 AI 客户端及接入状态
@@ -220,7 +226,7 @@ dotools plugin pack ./my-shortcut --out ./my-shortcut.bundle.json
 
 ---
 
-## 功能可用性矩阵（v0.1.0）
+## 功能可用性矩阵（当前源码）
 
 **已实现** 表示有对应代码和下表列出的自动化检查。**CI 通过** 以[同一提交的 macOS 和 Windows 构建记录](https://github.com/liangmang-ai/dotools/actions/workflows/ci.yml)为准。**真机验证** 需要注明系统版本和操作结果的验收记录。以下各项尚无完整的双端真机验收记录。
 
