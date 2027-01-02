@@ -91,6 +91,15 @@ impl LauncherWindow {
         let svc = self.service.clone();
         let title = item.title.clone();
         let kind = item.kind;
+        let file_path = match &item.primary_action {
+            dotools_protocol::ActionSpec::OpenPath { path }
+                if matches!(kind, ItemKind::File | ItemKind::Directory) =>
+            {
+                Some(path.clone())
+            }
+            _ => None,
+        };
+        self.queries.missing_file = None;
         self.state.status_message = Some(crate::messages::starting(&title));
         cx.notify();
 
@@ -125,6 +134,13 @@ impl LauncherWindow {
                     }
                     Err(_) => {
                         this.state.status_message = Some(crate::messages::run_interrupted().into())
+                    }
+                    Ok(Err(e))
+                        if e.code == dotools_protocol::ErrorCode::NotFound
+                            && file_path.is_some() =>
+                    {
+                        this.queries.missing_file = file_path;
+                        this.state.status_message = Some(crate::messages::missing_file().into());
                     }
                     Ok(Err(e)) if e.code == dotools_protocol::ErrorCode::RevisionConflict => {
                         this.refresh_search(cx);

@@ -65,6 +65,7 @@ labels! {
     duplicate_keyword => "关键词已存在，请更换关键词", "Keyword in use. Choose another one.";
     locked => "指令已锁定，请先在管理页解锁", "Unlock the shortcut before making changes";
     protected => "内置指令受保护", "Built-in shortcuts are protected";
+    missing_file => "文件或目录已不存在，按 F5 刷新搜索结果", "File or folder no longer exists. Press F5 to refresh results.";
     not_found => "项目已不存在，请刷新后重试", "Item no longer exists. Refresh and try again.";
     offline => "DoTools 尚未运行", "DoTools is not running";
     mismatch => "客户端与宿主版本不兼容", "Incompatible client and host versions";

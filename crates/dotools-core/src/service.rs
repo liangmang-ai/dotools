@@ -154,7 +154,7 @@ impl AppService {
         self.launcher_requests.subscribe()
     }
 
-    /// Subscribes to app-catalog index changes so open UI views drop stale items.
+    /// Subscribes to app and file index changes so open UI views drop stale items.
     pub fn subscribe_index_changes_ui(&self) -> watch::Receiver<u64> {
         self.index_changes.subscribe()
     }

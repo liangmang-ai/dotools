@@ -62,8 +62,15 @@ impl PlatformActions for LaunchRecorder {
         self.0.send(id.to_owned()).unwrap();
         Ok(())
     }
-    fn open_path(&self, _: &str) -> DomainResult<()> {
-        panic!("unexpected path activation")
+    fn open_path(&self, path: &str) -> DomainResult<()> {
+        self.0.send(path.into()).unwrap();
+        if !std::path::Path::new(path).exists() {
+            return Err(dotools_protocol::DomainError::new(
+                dotools_protocol::ErrorCode::NotFound,
+                "missing fixture",
+            ));
+        }
+        Ok(())
     }
     fn open_url(&self, _: &str) -> DomainResult<()> {
         panic!("unexpected URL activation")
@@ -1462,4 +1469,110 @@ fn delayed_activation_after_completion_and_queued_space_switch_stay_hidden(
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
     assert!(launcher.read_with(cx, |view, _| view.is_visible()));
+}
+
+#[gpui::test]
+fn file_refresh_updates_visible_rows_and_never_retargets_an_old_key(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let service = view.read_with(cx, |v, _| v.service.clone());
+    let files = tempfile::Builder::new()
+        .prefix("dotools-fixture-")
+        .tempdir()
+        .unwrap();
+    let first = files.path().join("星橙项目年度预算8427.txt");
+    let added = files.path().join("星橙项目.txt");
+    let renamed = files.path().join("星橙项目财务预算8427.txt");
+    std::fs::write(&first, []).unwrap();
+    service.scan_user_directory(files.path()).unwrap();
+    cx.simulate_input("xcxm");
+    settle_query(cx);
+    let selected = view.read_with(cx, |v, _| v.state.selected_item().unwrap().id.clone());
+    std::fs::write(&added, []).unwrap();
+    service.scan_user_directory(files.path()).unwrap();
+    settle_query(cx);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.items.len(), 2);
+        assert_eq!(v.state.selected_item().unwrap().id, selected);
+    });
+
+    let pending = view.read_with(cx, |v, _| v.queries.hold_search());
+    std::fs::rename(&first, &renamed).unwrap();
+    service.scan_user_directory(files.path()).unwrap();
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    drop(pending);
+    settle_query(cx);
+    let slot = view.read_with(cx, |v, _| {
+        assert!(v.activating.is_empty());
+        assert!(v.state.items.iter().all(|item| item.id != selected));
+        assert!(
+            v.state
+                .items
+                .iter()
+                .any(|item| item.title.contains("财务预算"))
+        );
+        v.state.items[0].title.clone()
+    });
+
+    let pending = view.read_with(cx, |v, _| v.queries.hold_search());
+    std::fs::remove_file(files.path().join(&slot)).unwrap();
+    service.scan_user_directory(files.path()).unwrap();
+    cx.run_until_parked();
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-1"
+    } else {
+        "ctrl-1"
+    });
+    drop(pending);
+    settle_query(cx);
+    view.read_with(cx, |v, _| {
+        assert!(v.activating.is_empty());
+        assert_eq!(v.state.items.len(), 1);
+        assert_ne!(v.state.items[0].title, slot);
+    });
+    cx.read(|app| assert!(app.global::<Fixture>().launches.try_recv().is_err()));
+}
+
+#[gpui::test]
+fn file_refresh_f5_repairs_a_missed_event_and_waits_for_fresh_results(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let files = tempfile::Builder::new()
+        .prefix("dotools-fixture-")
+        .tempdir()
+        .unwrap();
+    let first = files.path().join("星橙项目年度预算8427.txt");
+    let renamed = files.path().join("星橙项目财务预算8427.txt");
+    std::fs::write(&first, []).unwrap();
+    view.read_with(cx, |v, _| {
+        v.service.scan_user_directory(files.path()).unwrap()
+    });
+    cx.simulate_input("xcxm");
+    settle_query(cx);
+
+    std::fs::rename(&first, &renamed).unwrap();
+    cx.simulate_keystrokes("enter");
+    wait_for(&view, cx, |v| v.activating.is_empty());
+    let pending = view.read_with(cx, |v, _| v.queries.hold_search());
+    cx.simulate_keystrokes("f5");
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(v.state.status_message.as_deref().unwrap().contains("F5"));
+        assert!(v.queries.pending);
+    });
+    drop(pending);
+    settle_query(cx);
+    view.read_with(cx, |v, _| {
+        assert!(v.state.status_message.is_none());
+        assert_eq!(v.state.items.len(), 1);
+        assert!(v.state.items[0].title.contains("财务预算"));
+    });
+    let pending = view.read_with(cx, |v, _| v.queries.hold_search());
+    cx.simulate_keystrokes("f5");
+    cx.simulate_input("cw");
+    drop(pending);
+    settle_query(cx);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.queries.displayed_query, "xcxmcw");
+        assert_eq!(v.state.items.len(), 1);
+    });
 }

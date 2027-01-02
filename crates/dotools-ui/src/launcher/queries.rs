@@ -31,6 +31,7 @@ pub(super) struct Queries {
     copy: Option<Task<()>>,
     pub(super) pending: bool,
     activation: Option<PendingActivation>,
+    pub(super) missing_file: Option<String>,
 }
 
 impl Queries {
@@ -40,6 +41,7 @@ impl Queries {
         self.epoch = self.epoch.wrapping_add(1);
         self.request = None;
         self.copy = None;
+        self.missing_file = None;
         self.pending = false;
         self.cancel_activation();
     }
@@ -136,6 +138,13 @@ impl LauncherWindow {
         let is_home_query = !clipboard && query.is_empty();
         // A same-query index refresh can supersede the in-flight search.
         // Explicit edits, even back to the same text, always cancel activation.
+        let keep_selection =
+            !typed && !clipboard && !is_home_query && query == self.queries.displayed_query;
+        let missing = self
+            .queries
+            .missing_file
+            .take()
+            .filter(|_| !typed && !clipboard);
         let activation = self
             .queries
             .activation
@@ -143,6 +152,8 @@ impl LauncherWindow {
             .filter(|intent| !typed && !clipboard && intent.query == query);
         self.queries.cancel();
         self.queries.activation = activation;
+        self.queries.missing_file = missing.clone();
+        let retrying = missing.is_some();
         let epoch = self.queries.epoch;
         self.queries.pending = true;
         // Keep search rows in place until their replacement is ready. Clipboard
@@ -168,6 +179,9 @@ impl LauncherWindow {
                 .spawn(async move {
                     let _permit = permit;
                     if !clipboard {
+                        if let Some(path) = &missing {
+                            service.refresh_indexed_file_ui(std::path::Path::new(path))?;
+                        }
                         if query.is_empty() {
                             let (recent, pinned) = service.home_grid_snapshot_ui(48)?;
                             return Ok(Results::HomeGrid { recent, pinned });
@@ -204,6 +218,9 @@ impl LauncherWindow {
                 }
                 let activation = view.queries.activation.take();
                 let succeeded = result.is_ok();
+                if succeeded && retrying && view.queries.missing_file.take().is_some() {
+                    view.state.status_message = None;
+                }
                 match result {
                     Ok(Results::HomeGrid { recent, pinned }) => {
                         view.home_recent = recent;
@@ -218,6 +235,10 @@ impl LauncherWindow {
                         if view.is_home_grid_active(cx) {
                             view.sync_home_grid_items();
                         } else {
+                            if keep_selection {
+                                view.state.locked_item_id =
+                                    view.state.selected_item().map(|item| item.id.clone());
+                            }
                             view.state.set_results(items);
                             view.schedule_icon_loads_for_visible_items(cx);
                             view.search_scroll.scroll_to_item(view.state.selected_index);
