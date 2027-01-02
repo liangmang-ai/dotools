@@ -1,9 +1,44 @@
+import hashlib
 import json
+from pathlib import Path
+import runpy
+import tempfile
 import unittest
 from scripts.generate_sbom import ROOT, host, inventory
 
 
 class SbomTest(unittest.TestCase):
+    def test_attested_manifest_covers_only_the_verified_release_archives(self):
+        release = runpy.run_path(str(ROOT / "scripts/check-release.py"))
+        names = release["check_docs"]()
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            lines = []
+            for name in names:
+                data = name.encode("ascii")
+                (folder / name).write_bytes(data)
+                line = f"{hashlib.sha256(data).hexdigest()}  {name}\n"
+                (folder / (name + ".sha256")).write_text(line, encoding="ascii")
+                lines.append(line)
+            manifest = folder / "SHA256SUMS.txt"
+            manifest.write_text("".join(lines), encoding="ascii")
+            release["check_assets"](folder, names)
+            (folder / names[0]).write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                release["check_assets"](folder, names)
+            (folder / names[0]).write_bytes(names[0].encode("ascii"))
+            manifest.write_text("".join(lines + [lines[0]]), encoding="ascii")
+            with self.assertRaises(ValueError):
+                release["check_assets"](folder, names)
+
+        workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        attest, publish = workflow.split("  attest-archives:", 1)[1].split("  publish-release:", 1)
+        self.assertLess(attest.index("check-release.py --assets release-assets"),
+                        attest.index("uses: actions/attest@"))
+        self.assertIn("subject-checksums: release-assets/SHA256SUMS.txt", attest)
+        self.assertIn("needs: [attest-archives]", publish)
+        self.assertIn("if: startsWith(github.ref, 'refs/tags/v')", publish)
+
     def test_shipping_graph_is_closed_and_has_no_local_paths(self):
         bom = inventory(host())
         self.assertEqual(bom["metadata"]["component"]["name"], "dotools")
