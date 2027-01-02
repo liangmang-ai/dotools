@@ -14,9 +14,20 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (5, MIGRATION_V5),
     (6, MIGRATION_V6),
     (7, MIGRATION_V7),
+    (8, MIGRATION_V8),
 ];
 /// Most recent schema version understood by this build.
 pub const LATEST_DB_VERSION: i64 = MIGRATIONS.len() as i64;
+
+// The author of the manifest, owner of the ID and actor who activated the
+// revision can be different. Only the current status is known for old data.
+const MIGRATION_V8: &str = r#"
+ALTER TABLE plugin_revisions ADD COLUMN revision_status TEXT;
+ALTER TABLE plugin_revisions ADD COLUMN modified_by_ai INTEGER;
+UPDATE plugin_revisions SET revision_status = (
+ SELECT status FROM plugins WHERE id=plugin_id AND active_revision=revision
+);
+"#;
 
 // An old plugin's creator may differ from the author of its active manifest.
 // Leave legacy revision sources unknown and require an explicit read grant.

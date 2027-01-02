@@ -38,10 +38,19 @@ impl PluginManager {
                         needs_slot = existing
                             .as_ref()
                             .is_none_or(|r| r.status == PluginStatus::Deleted);
-                        if let Some(record) = existing
-                            && let Err(err) = protect(&record)
-                        {
-                            issue(&mut result, err);
+                        if let Some(record) = existing {
+                            if let Err(err) = protect(&record).and_then(|_| {
+                                self.check_manual_change(client_id, &record, Some(&m))
+                            }) {
+                                issue(&mut result, err);
+                            } else if record.origin == PluginOrigin::UserManual
+                                && record.status == PluginStatus::Deleted
+                            {
+                                issue(
+                                    &mut result,
+                                    invalid("use restore_plugin to preserve manual ownership"),
+                                );
+                            }
                         }
                         m
                     }

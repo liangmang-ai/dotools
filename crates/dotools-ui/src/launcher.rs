@@ -285,7 +285,11 @@ impl LauncherWindow {
     }
 
     fn on_plugin_change(&mut self, cx: &mut Context<Self>) {
-        if self.new_shortcut.is_none() {
+        if self.new_shortcut.as_ref().is_none_or(|notice| {
+            self.service
+                .plugin_record_ui(&notice.id)
+                .is_ok_and(|current| current.active_revision != notice.active_revision)
+        }) {
             self.new_shortcut = self.service.take_new_shortcut_ui();
         }
         if self.is_visible() && self.state.view == LauncherView::Search {
@@ -836,6 +840,14 @@ impl Render for LauncherWindow {
             .children(self.new_shortcut.as_ref().map(|record| {
                 let id = record.id.clone();
                 let revision = record.active_revision;
+                let manual = record.origin == dotools_protocol::PluginOrigin::UserManual;
+                let notice = if !manual {
+                    crate::messages::added_by_ai(&record.name)
+                } else if record.status == dotools_protocol::PluginStatus::Deleted {
+                    crate::messages::deleted_by_ai(&record.name)
+                } else {
+                    crate::messages::changed_by_ai(&record.name)
+                };
                 div()
                     .flex()
                     .flex_shrink_0()
@@ -846,24 +858,23 @@ impl Render for LauncherWindow {
                     .bg(rgb(self.theme.selected))
                     .text_sm()
                     .text_color(rgb(self.theme.primary))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(crate::messages::added_by_ai(&record.name)),
-                    )
+                    .child(div().flex_1().min_w_0().truncate().child(notice))
                     .child(
                         div()
                             .id("undo-shortcut")
                             .role(gpui::Role::Button)
-                            .aria_label(crate::messages::undo_and_disable())
+                            .aria_label(if manual {
+                                crate::messages::undo_ai_change()
+                            } else {
+                                crate::messages::undo_and_disable()
+                            })
                             .debug_selector(|| "undo-shortcut".into())
                             .cursor_pointer()
                             .child(crate::messages::undo())
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.state.status_message =
                                     Some(match view.service.undo_auto_shortcut_ui(&id, revision) {
+                                        Ok(()) if manual => crate::messages::change_undone().into(),
                                         Ok(()) => crate::messages::shortcut_disabled().into(),
                                         Err(error) => {
                                             crate::messages::undo_error(labels::error(&error))

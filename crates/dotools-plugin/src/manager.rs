@@ -302,6 +302,41 @@ impl PluginManager {
         Ok(bindings.conflicts(m))
     }
 
+    fn check_manual_change(
+        &self,
+        client: &str,
+        current: &PluginRecord,
+        proposed: Option<&PluginManifest>,
+    ) -> DomainResult<()> {
+        if current.origin != PluginOrigin::UserManual {
+            return Ok(());
+        }
+        self.store.check_manual_write(client)?;
+        if let Some(m) = proposed {
+            let old = self.inspect_manifest_internal(current)?;
+            if m.kind != old.kind
+                || m.runtime != old.runtime
+                || m.permissions != old.permissions
+                || m.has_high_risk_permissions()
+                || m.action.as_ref().map(std::mem::discriminant)
+                    != old.action.as_ref().map(std::mem::discriminant)
+            {
+                return Err(DomainError::new(
+                    ErrorCode::PermissionDenied,
+                    "Manual shortcuts cannot change action type or capabilities through MCP",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn notify_change(&self, record: &PluginRecord) {
+        if let Ok(mut queue) = self.new_shortcuts.lock() {
+            queue.retain(|old| old.id != record.id);
+            queue.push_back(record.clone());
+        }
+    }
+
     fn creation_base(&self, id: &str) -> DomainResult<Option<PluginRecord>> {
         if let Some(current) = self.store.get_plugin(id)? {
             protect(&current)?;
@@ -601,6 +636,7 @@ impl PluginManager {
         status: PluginStatus,
         action: &str,
     ) -> DomainResult<IpcPayload> {
+        self.check_manual_change(intent.ctx.client_id, current, None)?;
         let warnings = self.inspect_manifest_internal(current)?.runtime_warnings();
         let record = self.store.update_plugin_status_cas(
             &current.id,
@@ -610,6 +646,9 @@ impl PluginManager {
             action,
             intent.ctx.idempotency_key.zip(intent.hash.as_deref()),
         )?;
+        if current.origin == PluginOrigin::UserManual {
+            self.notify_change(&record);
+        }
         Ok(IpcPayload::PluginMutated {
             record,
             previous: Some(current.into()),
@@ -685,6 +724,12 @@ impl PluginManager {
             ManifestSource::Draft(draft) => (Some(draft), None),
             ManifestSource::Revision(revision) => (None, Some(revision)),
         };
+        if let Some(current) = base {
+            self.check_manual_change(intent.ctx.client_id, current, Some(&m))?;
+            if current.origin == PluginOrigin::UserManual && action == "create_plugin" {
+                return Err(invalid("use restore_plugin to preserve manual ownership"));
+            }
+        }
         allowed(&m)?;
         runnable_runtime(&m)?;
         if status == PluginStatus::Active {
@@ -732,8 +777,8 @@ impl PluginManager {
             commit_draft_id: draft.map(|d| d.draft_id.clone()),
             copied_from_revision,
         })?;
-        if creating && let Ok(mut queue) = self.new_shortcuts.lock() {
-            queue.push_back(record.clone());
+        if creating || record.origin == PluginOrigin::UserManual {
+            self.notify_change(&record);
         }
         Ok(IpcPayload::PluginMutated {
             record,

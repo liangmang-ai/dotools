@@ -262,7 +262,7 @@ impl AppService {
         self.storage.set_host_setting(LOGIN_PROMPT_DISMISSED, "1")
     }
 
-    /// Consumes a pending shortcut creation notice for the launcher's undo action.
+    /// Consumes a pending AI change notice for the launcher's undo action.
     pub fn take_new_shortcut_ui(&self) -> Option<PluginRecord> {
         self.plugins.take_new_shortcut_internal()
     }

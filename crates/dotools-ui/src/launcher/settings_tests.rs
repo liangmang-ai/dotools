@@ -43,6 +43,71 @@ async fn auto_created_shortcut_can_be_undone_from_the_banner(cx: &mut TestAppCon
     assert!(service.undo_auto_shortcut_ui("docs-shortcut", 1).is_err());
 }
 
+#[gpui::test]
+async fn authorized_ai_changes_have_a_visible_revision_bound_undo(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let service = view.read_with(cx, |view, _| view.service.clone());
+    let original = service
+        .create_local_shortcut_ui(&shortcut("original", "https://example.org"))
+        .unwrap();
+    let meta = RequestMeta {
+        request_id: "edit".into(),
+        idempotency_key: None,
+        timeout_ms: None,
+    };
+    let update = || IpcCommand::UpdatePlugin {
+        plugin_id: original.id.clone(),
+        manifest_json: shortcut("changed", "https://example.net"),
+        expected_revision: 1,
+        draft_id: None,
+    };
+    assert!(
+        service
+            .dispatch_ipc_command("writer", &meta, update())
+            .await
+            .is_err()
+    );
+    service
+        .update_client_grant_field_ui("writer", super::ClientGrantField::ManualPluginWrite, true)
+        .unwrap();
+    service
+        .dispatch_ipc_command("writer", &meta, update())
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    assert!(
+        service
+            .search_local("changed", 5)
+            .unwrap()
+            .iter()
+            .any(|i| i.subtitle.as_deref().is_some_and(|s| s.starts_with("AI")))
+    );
+    assert!(view.read_with(cx, |v, _| v.new_shortcut.as_ref().unwrap().modified_by_ai));
+    click(cx, "undo-shortcut");
+    let restored = service.plugin_record_ui(&original.id).unwrap();
+    assert_eq!(restored.content_hash, original.content_hash);
+    assert_eq!(restored.active_revision, 3);
+    assert!(!restored.modified_by_ai);
+    service
+        .dispatch_ipc_command(
+            "writer",
+            &meta,
+            IpcCommand::DeletePlugin {
+                plugin_id: original.id.clone(),
+                expected_revision: 3,
+            },
+        )
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    assert!(service.search_local("original", 5).unwrap().is_empty());
+    click(cx, "undo-shortcut");
+    assert_eq!(
+        service.plugin_record_ui(&original.id).unwrap().status,
+        dotools_protocol::PluginStatus::Active
+    );
+}
+
 #[test]
 fn workflow_preview_explains_rules_and_escapes_untrusted_text() {
     let manifest_json = serde_json::json!({

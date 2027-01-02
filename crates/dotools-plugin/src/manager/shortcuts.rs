@@ -160,13 +160,50 @@ impl PluginManager {
         self.new_shortcuts.lock().ok()?.pop_front()
     }
 
-    pub fn disable_created_shortcut_internal(
-        &self,
-        id: &str,
-        expected_revision: u64,
-    ) -> DomainResult<()> {
+    pub fn undo_ai_change_internal(&self, id: &str, expected_revision: u64) -> DomainResult<()> {
         let _guard = writer()?;
         let record = self.existing(id, expected_revision)?;
+        if record.origin == PluginOrigin::UserManual && record.modified_by_ai {
+            let revision = expected_revision.checked_sub(1).ok_or_else(missing)?;
+            let old = self.revision(id, revision)?;
+            let status = old.status.ok_or_else(missing)?;
+            if status == PluginStatus::Deleted {
+                self.store.update_plugin_status_cas(
+                    id,
+                    expected_revision,
+                    status,
+                    "host_ui",
+                    "ui_undo_manual_change",
+                    None,
+                )?;
+                return Ok(());
+            }
+            if !matches!(status, PluginStatus::Active | PluginStatus::Disabled) {
+                return Err(invalid("previous shortcut state cannot be restored"));
+            }
+            let manifest = old.manifest;
+            allowed(&manifest)?;
+            runnable_runtime(&manifest)?;
+            if status == PluginStatus::Active {
+                manifest.require_current_platform()?;
+                self.apps.validate(&manifest)?;
+            }
+            self.check_native_bindings(&manifest, record.origin)?;
+            self.store.activate_plugin(&ActivationPlan {
+                approved_permissions: manifest.permissions.clone(),
+                manifest,
+                expected_revision: Some(expected_revision),
+                origin: record.origin,
+                status,
+                actor_client_id: "host_ui".into(),
+                audit_action: "ui_undo_manual_change".into(),
+                commit_draft_id: None,
+                copied_from_revision: Some(revision),
+                idempotency_key: None,
+                request_hash: None,
+            })?;
+            return Ok(());
+        }
         if record.origin != PluginOrigin::AiCreated || record.status != PluginStatus::Active {
             return Err(invalid("shortcut is no longer eligible for undo"));
         }

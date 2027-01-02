@@ -174,6 +174,10 @@ labels! {
     grant_write => "剪贴板写入", "Write clipboard";
     grant_body => "全部提醒正文读取", "Read all reminder bodies";
     grant_reminder => "提醒写入/通知", "Write reminders and notify";
+    grant_manual_write => "修改手动指令", "Edit manual shortcuts";
+    ai_edited => "手动创建 · AI 已修改", "Manual · edited by AI";
+    undo_ai_change => "撤销 AI 的变更", "Undo AI change";
+    change_undone => "已撤销变更", "Change undone";
     grant_files => "文件搜索", "Search files";
     forced_guard => "全局只读已由环境变量强制锁定（DOTOOLS_MCP_READ_ONLY / DOTOOLS_MCP_ALLOW_WRITES）", "Read-only mode enforced by DOTOOLS_MCP_READ_ONLY / DOTOOLS_MCP_ALLOW_WRITES";
     guard_hint => "全局只读保护已开启：阻止所有 AI 写入/创建/修改/执行，仅保留只读查询与试运行", "AI writes and execution are blocked. Only queries and dry runs are allowed.";
@@ -556,6 +560,8 @@ messages! {
     index_counts(arg1, arg2, arg3) => "{arg1} 个应用 · {arg2} 个文件及目录{arg3}", "{arg1} apps · {arg2} files and folders{arg3}";
     active_counts(arg1, arg2) => "{arg1} 活跃插件 · {arg2} 活跃提醒", "{arg1} active plugins · {arg2} active reminders";
     root_count(count, suffix) => "{count} 项{suffix}", "{count} items{suffix}";
+    changed_by_ai(arg1) => "AI 已修改「{arg1}」", "AI changed “{arg1}”";
+    deleted_by_ai(arg1) => "AI 已删除「{arg1}」", "AI deleted “{arg1}”";
     added_by_ai(arg1) => "AI 已添加「{arg1}」", "AI added “{arg1}”";
     undo_error(arg1) => "撤销失败，{arg1}", "Undo failed · {arg1}";
     tray_error(error) => "无法启动托盘事件线程：{error}", "Cannot start tray events · {error}";
