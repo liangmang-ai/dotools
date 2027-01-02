@@ -1,12 +1,39 @@
 use super::{AppService, LauncherView, LauncherWindow, LifecycleTier};
 use dotools_platform::{
-    DiscoveredApp, NoopPlatformSearch, OsClipboardBackend, OsNotificationBackend, PlatformActions,
+    ClipboardBackend, DiscoveredApp, ForegroundWindowIdentity, NoopPlatformSearch,
+    OsNotificationBackend, PlatformActions,
 };
 use dotools_protocol::DomainResult;
 use dotools_storage::Storage;
 use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
+
+#[derive(Default)]
+struct MemoryClipboard(Mutex<Option<String>>);
+
+impl ClipboardBackend for MemoryClipboard {
+    fn read_text(&self) -> DomainResult<Option<String>> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+
+    fn write_text(&self, text: &str) -> DomainResult<()> {
+        *self.0.lock().unwrap() = Some(text.into());
+        Ok(())
+    }
+
+    fn has_sensitive_exclusion_marker(&self) -> bool {
+        false
+    }
+
+    fn capture_foreground_window(&self) -> Option<ForegroundWindowIdentity> {
+        Some(ForegroundWindowIdentity {
+            pid: 13,
+            app_name: "Notes".into(),
+            bundle_id: None,
+        })
+    }
+}
 
 struct LaunchRecorder(mpsc::Sender<String>);
 
@@ -47,7 +74,7 @@ pub(super) fn setup(cx: &mut TestAppContext) -> (Entity<LauncherWindow>, &mut Vi
         Arc::new(LaunchRecorder(tx)),
         Arc::new(NoopPlatformSearch),
         Arc::new(OsNotificationBackend),
-        Arc::new(OsClipboardBackend),
+        Arc::new(MemoryClipboard::default()),
     )
     .unwrap();
     let handle = runtime.handle().clone();
@@ -213,6 +240,93 @@ fn blur_hides_the_window_except_during_composition_or_when_pinned(cx: &mut TestA
     });
     cx.deactivate_window();
     assert!(launcher.read_with(cx, |view, _| view.is_visible()));
+}
+
+#[gpui::test]
+fn toggle_raises_an_inactive_pinned_window_then_hides_it_once_active(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let pin = cx.debug_bounds("pin-window").unwrap().center();
+    cx.simulate_click(pin, Default::default());
+    cx.deactivate_window();
+    assert!(launcher.read_with(cx, |view, _| view.is_visible()));
+    assert!(!cx.update(|window, _| window.is_window_active()));
+    let toggle = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            launcher.update(cx, |view, cx| {
+                crate::handle_launcher_event(crate::ShellEvent::Toggle, view, window, cx);
+            });
+        });
+        cx.run_until_parked();
+    };
+    toggle(cx);
+    assert!(launcher.read_with(cx, |view, _| view.is_visible()));
+    assert!(cx.update(|window, _| window.is_window_active()));
+    cx.simulate_input("note");
+    launcher.read_with(cx, |view, cx| {
+        assert_eq!(view.search_input.read(cx).text(), "note")
+    });
+    toggle(cx);
+    assert!(!launcher.read_with(cx, |view, _| view.is_visible()));
+    toggle(cx);
+    assert!(launcher.read_with(cx, |view, _| view.is_visible()));
+}
+
+#[gpui::test]
+fn clipboard_history_click_copies_and_requests_manual_paste(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    let service = launcher.read_with(cx, |view, _| view.service.clone());
+    let policy = dotools_protocol::ClipboardPolicy {
+        enabled: true,
+        min_free_disk_bytes: 0,
+        ..Default::default()
+    };
+    service
+        .storage
+        .record_text_clipboard(&policy, "a copied note", None)
+        .unwrap()
+        .unwrap();
+    let tab = cx.debug_bounds("tab-clipboard").unwrap().center();
+    cx.simulate_click(tab, Default::default());
+    let row = cx.debug_bounds("cb-copy-0").unwrap().center();
+    cx.simulate_click(row, Default::default());
+    assert_eq!(
+        service.clipboard.read_text().unwrap().as_deref(),
+        Some("a copied note")
+    );
+    launcher.read_with(cx, |view, _| {
+        let message = view.state.status_message.as_deref().unwrap();
+        assert!(
+            message.contains("已复制") && message.contains("手动粘贴"),
+            "{message}"
+        );
+    });
+}
+
+#[test]
+fn a_matching_foreground_window_does_not_authorize_synthetic_input() {
+    use dotools_platform::PasteOutcome;
+    let clipboard = MemoryClipboard::default();
+    let mut target = clipboard.capture_foreground_window().unwrap();
+    assert_eq!(
+        clipboard.verify_and_paste("note", Some(&target)).unwrap(),
+        PasteOutcome::CopiedOnlyManualPasteRequired
+    );
+    assert_eq!(clipboard.read_text().unwrap().as_deref(), Some("note"));
+    target.pid += 1;
+    for expected in [Some(&target), None] {
+        assert_eq!(
+            clipboard
+                .verify_and_paste("another note", expected)
+                .unwrap(),
+            PasteOutcome::CopiedOnlyTargetChangedOrUnavailable
+        );
+        assert_eq!(
+            clipboard.read_text().unwrap().as_deref(),
+            Some("another note")
+        );
+    }
 }
 
 #[gpui::test]

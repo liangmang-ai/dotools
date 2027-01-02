@@ -14,6 +14,8 @@ pub struct ForegroundWindowIdentity {
 pub enum PasteOutcome {
     PastedToVerifiedTarget,
     CopiedOnlyTargetChangedOrUnavailable,
+    /// The target still matches, but no input injection has been authorized.
+    CopiedOnlyManualPasteRequired,
 }
 
 pub trait ClipboardBackend: Send + Sync {
@@ -28,11 +30,21 @@ pub trait ClipboardBackend: Send + Sync {
     /// - Windows: `CanIncludeInClipboardHistory` == 0 or `ExcludeClipboardContentFromMonitorProcessing`
     fn has_sensitive_exclusion_marker(&self) -> bool;
     fn capture_foreground_window(&self) -> Option<ForegroundWindowIdentity>;
+    /// Native backends copy only. A matching foreground window does not grant
+    /// permission to synthesize keyboard input in another application.
     fn verify_and_paste(
         &self,
         text: &str,
         expected_target: Option<&ForegroundWindowIdentity>,
-    ) -> DomainResult<PasteOutcome>;
+    ) -> DomainResult<PasteOutcome> {
+        self.write_text(text)?;
+        if expected_target.is_some() && self.capture_foreground_window().as_ref() == expected_target
+        {
+            Ok(PasteOutcome::CopiedOnlyManualPasteRequired)
+        } else {
+            Ok(PasteOutcome::CopiedOnlyTargetChangedOrUnavailable)
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -147,24 +159,6 @@ impl ClipboardBackend for OsClipboardBackend {
         {
             None
         }
-    }
-
-    fn verify_and_paste(
-        &self,
-        text: &str,
-        expected_target: Option<&ForegroundWindowIdentity>,
-    ) -> DomainResult<PasteOutcome> {
-        // Always copy first; only attempt paste when foreground target is verified unchanged (PRD §5.1 / C03).
-        self.write_text(text)?;
-        let Some(expected) = expected_target else {
-            return Ok(PasteOutcome::CopiedOnlyTargetChangedOrUnavailable);
-        };
-        let current = self.capture_foreground_window();
-        if current.as_ref() != Some(expected) {
-            return Ok(PasteOutcome::CopiedOnlyTargetChangedOrUnavailable);
-        }
-        // Safe fallback until synthetic keystroke injection is explicitly authorized.
-        Ok(PasteOutcome::CopiedOnlyTargetChangedOrUnavailable)
     }
 }
 

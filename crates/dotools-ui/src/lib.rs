@@ -167,23 +167,8 @@ pub fn run_gui(
                     return;
                 }
                 cx.update(|cx| {
-                    if event == ShellEvent::Toggle
-                        && window_handle
-                            .read_with(cx, |view, _| view.is_visible())
-                            .unwrap_or(false)
-                    {
-                        let _ = window_handle.update(cx, |view, win, cx| {
-                            view.on_window_hidden(cx);
-                            hide_native_window(win, cx);
-                        });
-                        return;
-                    }
                     let _ = window_handle.update(cx, |view, win, cx| {
-                        show_native_window(win, cx);
-                        view.on_window_shown(win, cx);
-                        if let ShellEvent::Open(Some(target)) = event {
-                            view.switch_view(target, cx);
-                        }
+                        handle_launcher_event(event, view, win, cx);
                     });
                 });
             }
@@ -195,6 +180,26 @@ pub fn run_gui(
         }
     });
     Ok(())
+}
+
+fn handle_launcher_event(
+    event: ShellEvent,
+    view: &mut LauncherWindow,
+    win: &mut gpui::Window,
+    cx: &mut gpui::Context<LauncherWindow>,
+) {
+    // Pinning, IME composition and an OS-level hide can leave the view marked
+    // visible after the launcher loses activation. Raise it on the first press.
+    if event == ShellEvent::Toggle && view.is_visible() && win.is_window_active() {
+        view.on_window_hidden(cx);
+        hide_native_window(win, cx);
+        return;
+    }
+    show_native_window(win, cx);
+    view.on_window_shown(win, cx);
+    if let ShellEvent::Open(Some(target)) = event {
+        view.switch_view(target, cx);
+    }
 }
 
 /// Hides the native launcher window on both macOS and Windows.
