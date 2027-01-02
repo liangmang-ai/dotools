@@ -4,8 +4,23 @@ use dotools_protocol::{DomainError, DomainResult, ErrorCode};
 use rusqlite::Connection;
 
 // Append only. Release versions start at 1 and cannot have gaps.
-const MIGRATIONS: &[(i64, &str)] = &[(1, MIGRATION_V1), (2, MIGRATION_V2)];
+const MIGRATIONS: &[(i64, &str)] = &[(1, MIGRATION_V1), (2, MIGRATION_V2), (3, MIGRATION_V3)];
 pub const LATEST_DB_VERSION: i64 = MIGRATIONS.len() as i64;
+
+// Keep the original RFC3339 timestamp for sub-millisecond precision. Earlier
+// versions always wrote UTC with 0, 3, 6 or 9 fractional digits. Parse seconds
+// separately because SQLite rounds fractions near the end of a second.
+const MIGRATION_V3: &str = r#"
+ALTER TABLE reminder_occurrences ADD COLUMN scheduled_for_ms INTEGER;
+UPDATE reminder_occurrences
+SET scheduled_for_ms = unixepoch(substr(scheduled_for, 1, 19)) * 1000 +
+    CASE WHEN substr(scheduled_for, 20, 1) = '.'
+         THEN CAST(substr(scheduled_for, 21, 3) AS INTEGER)
+         ELSE 0 END
+WHERE scheduled_for GLOB '????-??-??T??:??:??*';
+DROP INDEX IF EXISTS idx_occurrences_scheduled;
+CREATE INDEX idx_occurrences_scheduled ON reminder_occurrences(status, scheduled_for_ms);
+"#;
 
 const MIGRATION_V2: &str = r#"
 CREATE TABLE IF NOT EXISTS host_settings (
@@ -140,6 +155,47 @@ mod tests {
             assert_eq!(files.len(), 1);
             let backup = Connection::open(files[0].as_ref().unwrap().path()).unwrap();
             assert_eq!(inspect(&backup), (1, "Notes".into()));
+        });
+    }
+
+    #[test]
+    fn migrates_legacy_utc_times_without_rounding_or_claiming_extended_years() {
+        with_v1(|db, paths| {
+            db.execute_batch(r#"
+                INSERT INTO reminders (id,title,schedule_json,status,missed_policy,revision,created_at,updated_at)
+                VALUES ('r','r','{"kind":"relative_seconds","delay_seconds":1}','"enabled"','"deliver_on_wake"',1,'2027-01-01T00:00:00Z','2027-01-01T00:00:00Z');
+            "#).unwrap();
+            for (id, time) in [
+                ("whole", "2027-01-01T00:00:00+00:00"),
+                ("fraction", "2027-01-01T00:00:00.999999999+00:00"),
+                ("invalid", "+10000-01-01T00:00:00+00:00"),
+            ] {
+                db.execute(
+                    r#"INSERT INTO reminder_occurrences VALUES
+                    (?1,'r',1,?2,'"scheduled"','"not_determined"',NULL,NULL,'2027-01-01T00:00:00Z')"#,
+                    [id, time],
+                ).unwrap();
+            }
+            run_migrations(db, paths).unwrap();
+            let now = "2027-01-01T00:00:00Z".parse().unwrap();
+            assert_eq!(
+                crate::reminders::list_due_occurrences(db, now)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            let later = now + chrono::Duration::seconds(1);
+            assert_eq!(
+                crate::reminders::list_due_occurrences(db, later)
+                    .unwrap()
+                    .len(),
+                2
+            );
+            let ms: i64 = db.query_row(
+                "SELECT scheduled_for_ms FROM reminder_occurrences WHERE occurrence_id='fraction'",
+                [], |r|r.get(0),
+            ).unwrap();
+            assert_eq!(ms, now.timestamp_millis() + 999);
         });
     }
 

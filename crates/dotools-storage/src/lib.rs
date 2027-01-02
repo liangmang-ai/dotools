@@ -97,6 +97,7 @@ impl Storage {
         })?;
         migrations::configure_connection(&conn)?;
         migrations::run_migrations(&mut conn, &paths)?;
+        reminders::quarantine_invalid_times(&mut conn)?;
         let _ = plugins::cleanup_orphan_snapshots(&conn, &paths)?;
         Ok(Self {
             paths,
@@ -763,6 +764,68 @@ mod tests {
         let stats = store.clipboard_stats(&policy).unwrap();
         assert_eq!(stats.pinned_entries, 2);
         assert!(stats.quota_paused);
+    }
+
+    #[test]
+    fn malformed_reminders_cannot_block_due_or_history_queries_after_restart() {
+        let store = temp_storage();
+        let db_dir = store.paths().root.clone();
+        let now = Utc::now();
+        for id in ["valid", "bad-time", "bad-def", "bad-status"] {
+            let def = ReminderDefinition {
+                id: id.into(),
+                title: id.into(),
+                body: None,
+                schedule: ScheduleSpec::RelativeSeconds { delay_seconds: 1 },
+                status: ReminderDefinitionStatus::Enabled,
+                missed_policy: Default::default(),
+                on_click_action: None,
+                revision: 1,
+                created_by_client: None,
+                created_at: now,
+                updated_at: now,
+            };
+            let occ = ReminderOccurrence {
+                occurrence_id: id.into(),
+                reminder_id: id.into(),
+                definition_revision: 1,
+                scheduled_for: now,
+                status: OccurrenceStatus::Scheduled,
+                permission_status: NotificationPermissionStatus::NotDetermined,
+                os_notification_id: None,
+                error_message: None,
+                updated_at: now,
+            };
+            store
+                .insert_reminder_with_occurrence(&def, Some(&occ))
+                .unwrap();
+        }
+        store.lock_conn().unwrap().execute_batch(
+            "UPDATE reminder_occurrences SET scheduled_for = '+10000-01-01T00:00:00+00:00', scheduled_for_ms = NULL
+                 WHERE reminder_id = 'bad-time';
+             UPDATE reminders SET schedule_json = 'not JSON' WHERE id = 'bad-def';
+             UPDATE reminder_occurrences SET permission_status = 'not JSON' WHERE reminder_id = 'bad-status';"
+        ).unwrap();
+        drop(store);
+        let store = Storage::open(&db_dir).unwrap();
+        let defs = store.list_reminders(true).unwrap();
+        assert!(defs.iter().any(|r| r.id == "valid"));
+        assert!(
+            defs.iter()
+                .any(|r| r.id == "bad-time" && r.status == ReminderDefinitionStatus::Paused)
+        );
+        assert!(!defs.iter().any(|r| r.id == "bad-def"));
+        assert!(store.list_occurrences(Some("bad-time")).unwrap().is_empty());
+        assert!(
+            store
+                .list_occurrences(None)
+                .unwrap()
+                .iter()
+                .any(|r| r.reminder_id == "valid")
+        );
+        let (def, _) = store.claim_next_due_occurrence(now).unwrap().unwrap();
+        assert_eq!(def.id, "valid");
+        assert!(store.claim_next_due_occurrence(now).unwrap().is_none());
     }
 
     #[test]

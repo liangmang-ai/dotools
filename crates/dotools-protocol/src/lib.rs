@@ -385,6 +385,22 @@ mod tests {
     }
 
     #[test]
+    fn absolute_reminders_reject_extended_years_and_out_of_range_dates() {
+        let now = "2027-03-01T12:00:00Z".parse().unwrap();
+        for (fire_at, valid) in [
+            ("2037-03-01T12:00:00Z", true),
+            ("2037-03-01T12:00:01Z", false),
+            ("+10000-01-01T00:00:00Z", false),
+        ] {
+            let schedule = ScheduleSpec::Absolute {
+                fire_at: fire_at.parse().unwrap(),
+                timezone: "UTC".into(),
+            };
+            assert_eq!(schedule.validate(now).is_ok(), valid, "{fire_at}");
+        }
+    }
+
+    #[test]
     fn validates_reminder_schedules_and_timezones() {
         let now = Utc::now();
         assert!(
