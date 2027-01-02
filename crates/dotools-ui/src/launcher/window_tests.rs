@@ -442,3 +442,78 @@ fn long_hide_reloads_diagnostics(cx: &mut TestAppContext) {
     reopen_after_long_hide(&view, cx);
     wait_for(&view, cx, |v| v.diagnostics.is_some());
 }
+
+#[gpui::test]
+fn hotkey_conflict_offers_a_replacement_in_diagnostics(cx: &mut TestAppContext) {
+    use crate::tray::{DEFAULT_HOTKEY, HOTKEY_SETTING, HostShellHandles, HotkeyRegistrar};
+    use global_hotkey::hotkey::HotKey;
+    struct Conflict;
+    impl HotkeyRegistrar for Conflict {
+        fn register(&self, key: HotKey) -> bool {
+            key != DEFAULT_HOTKEY.parse().unwrap()
+        }
+        fn unregister(&self, _: HotKey) -> bool {
+            true
+        }
+    }
+    let shell = HostShellHandles::with_registrar(Some(Box::new(Conflict)), DEFAULT_HOTKEY);
+    assert!(!shell.open_label().contains("Alt+Space"));
+    cx.set_global(crate::ShellGlobal(shell));
+    let (view, cx) = setup(cx);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.view),
+        LauncherView::Diagnostics
+    );
+    wait_for(&view, cx, |v| v.diagnostics.is_some());
+    let notices = cx.delivered_system_notifications();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].tag, super::HOTKEY_NOTIFICATION_TAG);
+    view.update(cx, |view, cx| {
+        view.switch_view(LauncherView::Search, cx);
+        view.on_window_hidden(cx);
+    });
+    cx.simulate_system_notification_response(gpui::SystemNotificationResponse {
+        tag: notices[0].tag.clone(),
+        action_id: None,
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.view),
+        LauncherView::Diagnostics
+    );
+    cx.simulate_input("Ctrl+Shift+K");
+    let save = cx.debug_bounds("hotkey-save").unwrap().center();
+    cx.simulate_click(save, Default::default());
+    wait_for(&view, cx, |v| {
+        v.diagnostics.as_ref().is_some_and(|d| d.hotkey_registered)
+    });
+    let saved = view.read_with(cx, |v, _| {
+        v.service
+            .storage
+            .get_host_setting(HOTKEY_SETTING)
+            .unwrap()
+            .unwrap()
+    });
+    let mut restarted = HostShellHandles::with_registrar(Some(Box::new(Conflict)), &saved);
+    assert_eq!(restarted.open_label(), "打开 DoTools (Ctrl+Shift+K)");
+    assert!(restarted.change_hotkey("K", |_| true).is_err());
+    assert!(restarted.change_hotkey("Ctrl+J", |_| false).is_err());
+    assert_eq!(restarted.open_label(), "打开 DoTools (Ctrl+Shift+K)");
+    let reset = cx.debug_bounds("hotkey-reset").unwrap().center();
+    cx.simulate_click(reset, Default::default());
+    cx.read(|app| {
+        assert_eq!(
+            app.global::<crate::ShellGlobal>().0.open_label(),
+            "打开 DoTools (Ctrl+Shift+K)"
+        )
+    });
+    assert_eq!(
+        view.read_with(cx, |v, _| v
+            .service
+            .storage
+            .get_host_setting(HOTKEY_SETTING)
+            .unwrap()
+            .unwrap()),
+        saved
+    );
+}
