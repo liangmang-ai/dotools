@@ -241,17 +241,15 @@ pub fn run_gui(
             profile: service.custom_profile_data_dir(),
         })));
 
-        let bounds = Bounds::centered(None, size(px(720.0), px(480.0)), cx);
+        let bounds = Bounds::centered(None, size(px(720.0), px(position::MAX_HEIGHT)), cx);
+        // AppKit must configure and place the nonactivating panel before
+        // its first order-in, including interactive startup.
+        let show_immediately = !start_hidden && !cfg!(target_os = "macos");
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: None,
-            focus: !start_hidden,
-            show: !start_hidden,
-            // GPUI's macOS PopUp uses a non-activating NSPanel that joins all
-            // Spaces. A floating panel participates in app activation instead.
-            #[cfg(target_os = "macos")]
-            kind: WindowKind::Floating,
-            #[cfg(not(target_os = "macos"))]
+            focus: show_immediately,
+            show: show_immediately,
             kind: WindowKind::PopUp,
             is_movable: true,
             ..Default::default()
@@ -283,6 +281,9 @@ pub fn run_gui(
                 });
             } else {
                 cx.update(|cx| {
+                    #[cfg(target_os = "macos")]
+                    let _ = window_handle.update(cx, show_launcher_window);
+                    #[cfg(not(target_os = "macos"))]
                     let _ = window_handle.update(cx, |_, win, cx| center_launcher(win, cx));
                 });
             }
@@ -304,7 +305,7 @@ pub fn run_gui(
         })
         .detach();
 
-        if !start_hidden {
+        if show_immediately {
             cx.activate(true);
         }
     });
@@ -319,7 +320,12 @@ fn handle_launcher_event(
     cx: &mut gpui::Context<LauncherWindow>,
 ) {
     // A native hide can precede the activation callback. Raise an inactive window.
-    if event == ShellEvent::Toggle && view.is_visible() && win.is_window_active() {
+    if event == ShellEvent::Toggle
+        && view.is_visible()
+        && view
+            .live_native_active(win)
+            .unwrap_or_else(|| win.is_window_active())
+    {
         view.on_window_hidden(cx);
         hide_native_window(win, cx);
         return;
@@ -487,6 +493,23 @@ fn show_native_window_inner(window: &mut gpui::Window, show_seq: Option<u64>, cx
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        // GPUI's PopUp is a nonactivating NSPanel. Make it key on the
+        // current Space without asking NSApp to switch to its old Space.
+        center_launcher(window, cx);
+        #[cfg(test)]
+        let native = !cx.is_test();
+        #[cfg(not(test))]
+        let native = true;
+        if native && let Some(mtm) = objc2::MainThreadMarker::new() {
+            let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+            if app.isHidden() {
+                app.unhideWithoutActivation();
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
     cx.activate(true);
     window.activate_window();
     // Both GPUI's macOS `activate_window()` (which defers `makeKeyAndOrderFront`)

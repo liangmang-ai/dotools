@@ -250,7 +250,7 @@ impl LauncherWindow {
             pending_icon_paths: HashMap::new(),
             pin_busy_ids: HashSet::new(),
             theme_pref_writing: false,
-            last_applied_height: 480.0,
+            last_applied_height: crate::position::MAX_HEIGHT,
             #[cfg(test)]
             test_icon_loader: Some(Arc::new(|_, _| None)),
             #[cfg(test)]
@@ -349,6 +349,9 @@ impl LauncherWindow {
             if self.pending_native_shows == 0 {
                 self.discard_stale_activation = false;
             }
+            // macOS already placed the panel before ordering it in. Do not
+            // chase pointer motion or move the top edge after it appears.
+            #[cfg(not(target_os = "macos"))]
             crate::center_launcher(window, cx);
         } else {
             crate::hide_native_window(window, cx);
@@ -367,7 +370,7 @@ impl LauncherWindow {
         }
     }
 
-    fn live_native_active(&self, window: &Window) -> Option<bool> {
+    pub(crate) fn live_native_active(&self, window: &Window) -> Option<bool> {
         #[cfg(test)]
         if let Some(active) = self.test_native_active {
             return Some(active);
@@ -822,7 +825,20 @@ impl Render for LauncherWindow {
         let desired = self.desired_window_height(self.is_home_grid_active(cx));
         if (desired - self.last_applied_height).abs() >= 1.0 {
             self.last_applied_height = desired;
-            window.resize(gpui::size(px(720.0), px(desired)));
+            #[cfg(target_os = "macos")]
+            window.defer(cx, move |window, cx| {
+                crate::position::resize_window(window, desired, cx)
+            });
+            #[cfg(not(target_os = "macos"))]
+            {
+                let mut size = gpui::size(px(720.0), px(desired));
+                if let Some(display) = window.display(cx) {
+                    let work = display.visible_bounds().size;
+                    size.height = size.height.min(work.height);
+                    size.width = size.width.min(work.width);
+                }
+                window.resize(size);
+            }
         }
 
         let show_nav_drawer = self.nav_menu_open || self.state.view != LauncherView::Search;

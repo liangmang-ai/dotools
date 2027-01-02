@@ -369,6 +369,36 @@ fn blur_cancels_preedit_and_hides_without_waiting_for_ime(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn toggle_uses_live_key_state_while_gpui_callbacks_are_queued(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        assert!(window.is_window_active());
+        launcher.update(app, |view, cx| {
+            // The system has already ordered the old panel out while GPUI still thinks it has focus.
+            view.test_native_active = Some(false);
+            view.native_blur.trigger_for_test();
+            crate::handle_launcher_event(crate::ShellEvent::Toggle, view, window, cx);
+            assert!(view.is_visible());
+            view.test_native_active = Some(true);
+        });
+    });
+    cx.run_until_parked();
+    assert!(launcher.read_with(cx, |v, _| v.is_visible()));
+    cx.deactivate_window();
+    cx.update(|window, app| {
+        assert!(!window.is_window_active());
+        launcher.update(app, |view, cx| {
+            // A fresh key panel must toggle off even if GPUI hasn't delivered activation yet.
+            assert!(view.is_visible());
+            crate::handle_launcher_event(crate::ShellEvent::Toggle, view, window, cx);
+            assert!(!view.is_visible());
+        });
+    });
+}
+
+#[gpui::test]
 fn toggle_raises_a_hidden_window_then_hides_it_once_active(cx: &mut TestAppContext) {
     let (launcher, cx) = setup(cx);
     cx.update(|window, _| window.activate_window());
