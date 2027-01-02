@@ -57,6 +57,7 @@ labels! {
     invalid_shortcut_url => "请输入完整的 https:// 网址，不能包含用户名或密码", "Enter a full https:// URL without a username or password.";
     invalid_input => "输入格式不正确，请检查后重试", "Check your input and try again";
     too_large => "输入内容过长或嵌套过深", "Input is too long or too deeply nested";
+    review_launch => "请核对当前目标后再按回车", "Review the current target and press Enter to run it.";
     conflict => "记录已更新，请刷新后重试", "Record changed. Refresh and try again.";
     denied_hint => "权限不足，请检查授权设置", "Access denied. Check permissions.";
     expired_action => "此旧版操作已失效，请重试", "This legacy action expired. Try again.";
@@ -462,6 +463,9 @@ messages! {
     copy_entry(preview, arg1) => "复制第 {arg1} 条 {preview}", "Copy entry {arg1} {preview}";
     pin_entry(arg1, arg2) => "{arg1}第 {arg2} 条", "{arg1} entry {arg2}";
     stale_file(path) => "已失效 · {path}", "Missing · {path}";
+    selected_target(target) => "当前选中 · {target}", "Selected · {target}";
+    selected_long_target(target) => "当前选中 · PgUp/PgDn 滚动 · {target}", "Selected · PgUp/PgDn to scroll · {target}";
+    hover_target(target) => "鼠标指向 · {target}", "Under pointer · {target}";
     pinned_home(title) => "已固定到首页: {title}", "Pinned to home · {title}";
     unpinned(title) => "已取消固定: {title}", "Unpinned · {title}";
     pin_error(arg1) => "固定操作失败: {arg1}", "Cannot update pin · {arg1}";

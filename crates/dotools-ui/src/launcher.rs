@@ -99,6 +99,7 @@ pub struct LauncherWindow {
     home_recent: Vec<SearchItem>,
     home_pinned: Vec<SearchItem>,
     home_scroll: gpui::ScrollHandle,
+    home_target_scroll: gpui::ScrollHandle,
     hovered_home: Option<usize>,
     nav_menu_open: bool,
     item_action: item_actions::ItemAction,
@@ -241,6 +242,7 @@ impl LauncherWindow {
             home_recent: Vec::new(),
             home_pinned: Vec::new(),
             home_scroll: gpui::ScrollHandle::new(),
+            home_target_scroll: gpui::ScrollHandle::new(),
             hovered_home: None,
             nav_menu_open: false,
             item_action: Default::default(),
@@ -714,6 +716,17 @@ impl LauncherWindow {
         }
 
         if self.is_home_grid_active(cx) {
+            if matches!(key, "pageup" | "pagedown")
+                && self
+                    .state
+                    .selected_item()
+                    .is_some_and(|item| item.launch_preview.is_some())
+            {
+                self.scroll_home_target(key == "pagedown");
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
             let recent_count = self.visible_recent_count();
             if key == "right" {
                 cx.stop_propagation();
@@ -798,11 +811,18 @@ impl LauncherWindow {
         {
             cx.stop_propagation();
             let idx = (digit as u8 - b'0') as usize;
+            // Check before changing selection, since the selection itself
+            // determines which target is shown below the Home cards.
+            let needs_preview = self.unseen_launch_target(idx - 1, cx);
             if let Some(item) = self.state.quick_select(idx).cloned() {
                 // The digit explicitly identifies the target even if an open
                 // drawer or action panel has reduced the available viewport.
                 self.reveal_selected_item(cx);
-                if self.queries.pending {
+                if needs_preview {
+                    self.queries.cancel_activation();
+                    self.state.status_message = Some(crate::messages::review_launch().into());
+                    cx.notify();
+                } else if self.queries.pending {
                     // The previous-query guard above excludes stale rows.
                     // Keep the visible ID across a same-query index refresh.
                     self.enter_search(cx);

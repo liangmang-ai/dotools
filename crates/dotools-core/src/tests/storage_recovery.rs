@@ -134,3 +134,92 @@ fn unreadable_plugins_reserve_one_slot_but_do_not_block_creation() {
     assert!(reopened.unreadable_shortcuts_ui().unwrap().is_empty());
     assert!(reopened.plugin_record_ui("other").is_ok());
 }
+
+#[test]
+fn damaged_current_revisions_do_not_block_other_shortcuts_or_hide_valid_history() {
+    use dotools_plugin::MutationContext;
+    use dotools_storage::PluginStore;
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::open(dir.path()).unwrap();
+    let db = rusqlite::Connection::open(&storage.paths().db_path).unwrap();
+    let service = start(storage);
+    let manifest = |id: &str| {
+        serde_json::json!({
+        "schema_version":1,"api_version":1,"version":"1.0","id":id,"name":id,
+        "kind":"shortcut","runtime":"declarative","triggers":[{"type":"keyword","keywords":[id]}],
+        "permissions":[{"kind":"open_url","schemes":["https"]}],
+        "action":{"type":"open_url","url":"https://example.org"}
+    }).to_string()
+    };
+    for id in ["broken", "bad-time", "bad-state", "bad-hash", "old-history"] {
+        service.create_local_shortcut_ui(&manifest(id)).unwrap();
+    }
+    let current = service.plugin_record_ui("old-history").unwrap();
+    service
+        .manage_shortcut_ui(&current, crate::ShortcutChange::Toggle(false))
+        .unwrap();
+    db.execute_batch("
+        UPDATE plugin_revisions SET manifest_json='bad' WHERE plugin_id IN ('broken','old-history') AND revision=1;
+        UPDATE plugin_revisions SET created_at='bad' WHERE plugin_id='bad-time';
+        UPDATE plugin_revisions SET revision_status='bad' WHERE plugin_id='bad-state';
+        UPDATE plugin_revisions SET content_hash='bad' WHERE plugin_id='bad-hash';
+    ").unwrap();
+
+    service
+        .create_local_shortcut_ui(&manifest("manual"))
+        .unwrap();
+    service
+        .plugins
+        .create_plugin(MutationContext::new("client"), &manifest("agent"), false)
+        .unwrap();
+    let mut damaged = service.unreadable_shortcuts_ui().unwrap();
+    damaged.sort();
+    assert_eq!(damaged, ["bad-hash", "bad-state", "bad-time", "broken"]);
+    assert_eq!(
+        service.storage.plugin_inventory().unwrap().occupied_slots(),
+        5
+    );
+    assert!(
+        service
+            .list_shortcuts_ui(false)
+            .unwrap()
+            .iter()
+            .any(|r| r.id == "old-history")
+    );
+    assert!(service.plugins.execution_snapshot("broken").is_err());
+    assert!(service.discard_shortcut_ui("old-history").is_err());
+
+    db.execute(
+        "UPDATE plugin_revisions SET revision_status=NULL WHERE plugin_id='bad-state'",
+        [],
+    )
+    .unwrap();
+    assert!(service.discard_shortcut_ui("bad-state").is_err());
+    db.execute("UPDATE plugins SET locked=1 WHERE id='broken'", [])
+        .unwrap();
+    assert!(service.discard_shortcut_ui("broken").is_err());
+    db.execute("UPDATE plugins SET locked=0 WHERE id='broken'", [])
+        .unwrap();
+    service.discard_shortcut_ui("broken").unwrap();
+    assert!(service.plugin_record_ui("broken").is_err());
+    assert_eq!(
+        service.storage.plugin_inventory().unwrap().occupied_slots(),
+        3
+    );
+    let retained: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM plugin_revisions WHERE plugin_id='broken'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(retained, 1);
+    db.execute_batch("ALTER TABLE plugin_revisions RENAME TO unrelated")
+        .unwrap();
+    assert!(service.unreadable_shortcuts_ui().is_err());
+    assert!(
+        service
+            .create_local_shortcut_ui(&manifest("blocked"))
+            .is_err()
+    );
+}

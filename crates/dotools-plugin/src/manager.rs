@@ -1,7 +1,7 @@
 use crate::{TriggerBindings, policy::*};
 use chrono::{Duration, Utc};
 use dotools_protocol::*;
-use dotools_storage::{ActivationPlan, IdempotencyLookup, PluginStore};
+use dotools_storage::{ActivationPlan, IdempotencyLookup, PluginInventory, PluginStore};
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -267,10 +267,11 @@ impl PluginManager {
         origin: PluginOrigin,
         previous: Option<&PluginManifest>,
     ) -> DomainResult<()> {
+        let inventory = self.store.plugin_inventory()?;
         let conflicts = if origin == PluginOrigin::UserManual {
-            self.plugin_conflicts(m)?
+            self.plugin_conflicts(m, &inventory)?
         } else {
-            self.conflicts(m, previous, &mut Vec::new())?
+            self.conflicts(m, previous, &mut Vec::new(), &inventory)?
         };
         if !conflicts.is_empty() {
             return Err(DomainError::new(
@@ -286,19 +287,24 @@ impl PluginManager {
         m: &PluginManifest,
         previous: Option<&PluginManifest>,
         warnings: &mut Vec<String>,
+        inventory: &PluginInventory,
     ) -> DomainResult<Vec<String>> {
         let conflicts = self.apps.check_bindings(m, previous, warnings)?;
         if !conflicts.is_empty() {
             return Ok(conflicts);
         }
-        self.plugin_conflicts(m)
+        self.plugin_conflicts(m, inventory)
     }
 
-    fn plugin_conflicts(&self, m: &PluginManifest) -> DomainResult<Vec<String>> {
+    fn plugin_conflicts(
+        &self,
+        m: &PluginManifest,
+        inventory: &PluginInventory,
+    ) -> DomainResult<Vec<String>> {
         let mut bindings = self.reserved.clone();
-        for record in self.store.plugin_inventory()?.records {
+        for (record, json) in inventory.bound_manifests() {
             if record.id != m.id && record.status != PluginStatus::Deleted {
-                match self.current_manifest(&record) {
+                match parse_strict_plugin_str(json) {
                     Ok(manifest) => bindings.add(&manifest),
                     // A legacy item outside the current validation policy cannot
                     // be run or indexed. It must not reserve all its old aliases.
@@ -544,7 +550,8 @@ impl PluginManager {
                     let (draft, _) = self.draft(draft_id, ctx.client_id, Some(expected))?;
                     verify_id(&m, &draft.plugin_id)?;
                     let mut warnings = m.runtime_warnings();
-                    let conflicts = self.conflicts(&m, None, &mut warnings)?;
+                    let conflicts =
+                        self.conflicts(&m, None, &mut warnings, &self.store.plugin_inventory()?)?;
                     if !conflicts.is_empty() {
                         return Err(conflict(&conflicts));
                     }
@@ -704,19 +711,23 @@ impl PluginManager {
     }
 
     /// All proxies share one profile quota. Disabled items still reserve a slot.
-    fn check_ai_capacity(&self) -> DomainResult<()> {
-        self.check_capacity_with_ceiling(32)
+    fn check_ai_capacity(inventory: &PluginInventory) -> DomainResult<()> {
+        Self::check_capacity_with_ceiling(inventory, 32)
     }
 
-    fn check_restore_capacity(&self, current: &PluginRecord) -> DomainResult<()> {
+    fn check_restore_capacity(
+        &self,
+        current: &PluginRecord,
+        inventory: &PluginInventory,
+    ) -> DomainResult<()> {
         if current.origin != PluginOrigin::AiCreated || current.status != PluginStatus::Deleted {
             return Ok(());
         }
-        self.check_capacity_with_ceiling(self.store.restore_ceiling(current)?.max(32))
+        Self::check_capacity_with_ceiling(inventory, self.store.restore_ceiling(current)?.max(32))
     }
 
-    fn check_capacity_with_ceiling(&self, limit: usize) -> DomainResult<()> {
-        let at_capacity = self.store.plugin_inventory()?.occupied_slots() >= limit;
+    fn check_capacity_with_ceiling(inventory: &PluginInventory, limit: usize) -> DomainResult<()> {
+        let at_capacity = inventory.occupied_slots() >= limit;
         if at_capacity {
             return Err(DomainError::new(
                 ErrorCode::QuotaExceeded,
@@ -798,14 +809,15 @@ impl PluginManager {
             .map(|record| self.inspect_manifest_internal(record))
             .transpose()?;
         let mut warnings = m.runtime_warnings();
-        let conflicts = self.conflicts(m, previous.as_ref(), &mut warnings)?;
+        let inventory = self.store.plugin_inventory()?;
+        let conflicts = self.conflicts(m, previous.as_ref(), &mut warnings, &inventory)?;
         if !conflicts.is_empty() {
             return Err(conflict(&conflicts));
         }
         if creating {
-            self.check_ai_capacity()?;
+            Self::check_ai_capacity(&inventory)?;
         } else if let Some(current) = base {
-            self.check_restore_capacity(current)?;
+            self.check_restore_capacity(current, &inventory)?;
         }
         Ok(warnings)
     }

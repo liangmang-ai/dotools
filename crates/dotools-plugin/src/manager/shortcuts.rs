@@ -91,7 +91,7 @@ impl PluginManager {
                 if content_hash != old.content_hash {
                     return Err(corrupt());
                 }
-                self.check_restore_capacity(&current)?;
+                self.check_restore_capacity(&current, &self.store.plugin_inventory()?)?;
                 let status = old.restore_status();
                 (old.manifest, status, "ui_restore_shortcut", Some(revision))
             }
@@ -105,7 +105,8 @@ impl PluginManager {
                     if manifest.permissions != current.approved_permissions {
                         return Err(invalid("unapproved shortcut permissions"));
                     }
-                    let conflicts = self.plugin_conflicts(&manifest)?;
+                    let conflicts =
+                        self.plugin_conflicts(&manifest, &self.store.plugin_inventory()?)?;
                     if !conflicts.is_empty() {
                         return Err(conflict(&conflicts));
                     }

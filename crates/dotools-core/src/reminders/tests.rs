@@ -945,3 +945,29 @@ async fn rejected_notifications_do_not_burst_after_permission_changes() {
         );
     }
 }
+
+#[tokio::test]
+async fn delayed_receipt_cannot_resurrect_a_cancelled_reminder() {
+    let (service, id, due) = once([OccurrenceStatus::Failed]).await;
+    let db = rusqlite::Connection::open(&service.storage.paths().db_path).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_result BEFORE INSERT ON reminder_occurrences BEGIN SELECT RAISE(ABORT, 'receipt unavailable'); END;").unwrap();
+    assert!(service.reconcile_due(due).await.is_err());
+    db.execute_batch("DROP TRIGGER fail_result").unwrap();
+    service.delete_reminder(&id, 1).unwrap();
+    let after_delete = service.storage.list_occurrences(Some(&id)).unwrap();
+    assert_eq!(
+        service
+            .reconcile_due(due + Duration::minutes(2))
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        service.storage.list_occurrences(Some(&id)).unwrap(),
+        after_delete
+    );
+    assert_eq!(
+        service.storage.get_reminder(&id).unwrap().unwrap().status,
+        ReminderDefinitionStatus::Cancelled
+    );
+}

@@ -52,6 +52,7 @@ fn evaluate_builtins(query: &str, ambiguous_pair: bool) -> Vec<SearchItem> {
                 format!("= {expr} (Enter to copy)")
             }),
             launch_preview: None,
+            launch_manifest_digest: None,
             source_hint: Some("Calculator".into()),
             icon: Some("🧮".into()),
             badge: Some(if approximate { "≈" } else { "Calc" }.into()),
@@ -74,6 +75,7 @@ fn evaluate_builtins(query: &str, ambiguous_pair: bool) -> Vec<SearchItem> {
             title: id_str.clone(),
             subtitle: Some("Generate UUID v4 (Enter to copy)".into()),
             launch_preview: None,
+            launch_manifest_digest: None,
             source_hint: Some("DevTools".into()),
             icon: Some("🔑".into()),
             badge: Some("UUID".into()),
@@ -101,6 +103,7 @@ fn evaluate_builtins(query: &str, ambiguous_pair: bool) -> Vec<SearchItem> {
                 now.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S")
             )),
             launch_preview: None,
+            launch_manifest_digest: None,
             source_hint: Some("Timestamp".into()),
             icon: Some("🕒".into()),
             badge: Some("Time".into()),
@@ -132,6 +135,7 @@ fn evaluate_builtins(query: &str, ambiguous_pair: bool) -> Vec<SearchItem> {
             title: local_str.clone(),
             subtitle: Some(format!("Unix {raw} → UTC {}", dt.to_rfc3339())),
             launch_preview: None,
+            launch_manifest_digest: None,
             source_hint: Some("Timestamp".into()),
             icon: Some("🕒".into()),
             badge: Some("Time".into()),

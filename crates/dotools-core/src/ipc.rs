@@ -794,6 +794,7 @@ pub(crate) fn project(payload: &mut IpcPayload, grants: &ClientPrivacyGrants) ->
         IpcPayload::SearchResults { items } => {
             items.retain_mut(|item| {
                 item.launch_preview = None;
+                item.launch_manifest_digest = None;
                 if !project_target(
                     grants,
                     item.kind,

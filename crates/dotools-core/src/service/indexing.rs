@@ -17,6 +17,8 @@ const APP_REFRESH: Duration = Duration::from_secs(10 * 60);
 const FILE_REFRESH: Duration = Duration::from_secs(300);
 const APP_QUIET: Duration = Duration::from_secs(1);
 const APP_MIN_INTERVAL: Duration = Duration::from_secs(5);
+// A long-running installer must not indefinitely postpone unrelated bundles.
+const APP_MAX_BATCH: Duration = Duration::from_secs(15);
 const DEBOUNCE: Duration = Duration::from_millis(200);
 
 // Watch registration and discovery use synchronous OS calls. Do not start
@@ -121,6 +123,7 @@ fn changed_application(path: &Path) -> Option<&Path> {
 struct ApplicationChanges {
     paths: Vec<PathBuf>,
     incomplete: bool,
+    first_event: Option<Deadline>,
     last_event: Option<Deadline>,
 }
 
@@ -148,11 +151,14 @@ impl ApplicationChanges {
             }
             _ => self.incomplete = true,
         }
-        self.last_event.replace(Deadline::now()).is_none()
+        let now = Deadline::now();
+        self.first_event.get_or_insert(now);
+        self.last_event.replace(now).is_none()
     }
 
     fn deadline(&self, earliest: Deadline) -> Option<Deadline> {
-        self.last_event.map(|last| (last + APP_QUIET).max(earliest))
+        let latest = self.first_event? + APP_MAX_BATCH;
+        Some((self.last_event? + APP_QUIET).min(latest).max(earliest))
     }
 
     fn take(&mut self) -> Vec<PathBuf> {
@@ -715,6 +721,22 @@ mod tests {
             )));
         }
         assert_eq!(changes.take(), [PathBuf::from("Big.app")]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn continuous_metadata_writes_cannot_starve_other_app_updates() {
+        let start = Deadline::now();
+        let mut changes = ApplicationChanges::default();
+        let event = |path: &str| Ok(Event::new(EventKind::Any).add_path(path.into()));
+        assert!(changes.record(event("Other.app")));
+        for _ in 0..30 {
+            tokio::time::advance(Duration::from_millis(500)).await;
+            assert!(!changes.record(event("Big.app/Contents/Info.plist")));
+        }
+        assert!(changes.deadline(start).unwrap() <= Deadline::now());
+        assert_eq!(changes.take().len(), 2);
+        assert!(changes.record(event("Another.app")));
+        assert_eq!(changes.deadline(start), Some(Deadline::now() + APP_QUIET));
     }
 
     #[tokio::test(start_paused = true)]

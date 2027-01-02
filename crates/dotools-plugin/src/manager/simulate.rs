@@ -79,7 +79,8 @@ impl PluginManager {
                 }
             }
         };
-        if needs_slot && let Err(error) = self.check_ai_capacity() {
+        let inventory = self.store.plugin_inventory()?;
+        if needs_slot && let Err(error) = Self::check_ai_capacity(&inventory) {
             issue(&mut result, error);
         }
         detect(&mut result, &m);
@@ -92,7 +93,8 @@ impl PluginManager {
             issue(&mut result, error);
         }
         let baseline = if stored { Some(&m) } else { previous.as_ref() };
-        result.keyword_conflicts = self.conflicts(&m, baseline, &mut result.warnings)?;
+        result.keyword_conflicts =
+            self.conflicts(&m, baseline, &mut result.warnings, &inventory)?;
         if !result.keyword_conflicts.is_empty() {
             let error = conflict(&result.keyword_conflicts);
             issue(&mut result, error);

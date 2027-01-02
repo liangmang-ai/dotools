@@ -126,6 +126,10 @@ impl LauncherWindow {
                     Err(_) => {
                         this.state.status_message = Some(crate::messages::run_interrupted().into())
                     }
+                    Ok(Err(e)) if e.code == dotools_protocol::ErrorCode::RevisionConflict => {
+                        this.refresh_search(cx);
+                        this.state.status_message = Some(crate::messages::review_launch().into());
+                    }
                     Ok(Err(e)) => {
                         this.state.status_message =
                             Some(crate::messages::run_error(labels::error(&e)));
@@ -179,6 +183,39 @@ impl LauncherWindow {
         .detach();
     }
 
+    fn row_is_visible(&self, index: usize, cx: &Context<Self>) -> bool {
+        let (scroll_handle, child_ix) = if self.is_home_grid_active(cx) {
+            (&self.home_scroll, self.home_scroll_row_for_index(index))
+        } else {
+            (&self.search_scroll, index)
+        };
+        let viewport = scroll_handle.bounds();
+        scroll_handle
+            .bounds_for_item(child_ix)
+            .is_some_and(|mut row| {
+                row.origin += scroll_handle.offset();
+                row.top() >= viewport.top() && row.bottom() <= viewport.bottom()
+            })
+    }
+
+    pub(super) fn unseen_launch_target(&self, index: usize, cx: &Context<Self>) -> bool {
+        let Some(preview) = self
+            .state
+            .items
+            .get(index)
+            .and_then(|item| item.launch_preview.as_deref())
+        else {
+            return false;
+        };
+        if self.is_home_grid_active(cx) {
+            !self
+                .home_launch_targets()
+                .any(|(_, shown)| shown == preview)
+        } else {
+            !self.row_is_visible(index, cx)
+        }
+    }
+
     pub(super) fn activate_visible_selection(&mut self, cx: &mut Context<Self>) {
         let Some(item) = self.state.selected_item().cloned() else {
             return;
@@ -186,19 +223,8 @@ impl LauncherWindow {
         // A manual scroll or a number shortcut may target a hidden row.
         // Reveal the whole selection before accepting an activation.
         let index = self.state.selected_index;
-        let (scroll_handle, child_ix) = if self.is_home_grid_active(cx) {
-            (&self.home_scroll, self.home_scroll_row_for_index(index))
-        } else {
-            (&self.search_scroll, index)
-        };
-        let viewport = scroll_handle.bounds();
-        let visible = scroll_handle
-            .bounds_for_item(child_ix)
-            .is_some_and(|mut row| {
-                row.origin += scroll_handle.offset();
-                row.top() >= viewport.top() && row.bottom() <= viewport.bottom()
-            });
-        scroll_handle.scroll_to_item(child_ix);
+        let visible = self.row_is_visible(index, cx);
+        self.reveal_selected_item(cx);
         if visible {
             self.activate_item(item, cx);
         } else {
