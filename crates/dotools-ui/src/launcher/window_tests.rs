@@ -66,6 +66,50 @@ pub(super) fn setup(cx: &mut TestAppContext) -> (Entity<LauncherWindow>, &mut Vi
 }
 
 #[gpui::test]
+fn duplicate_names_show_distinct_sources_and_long_paths_keep_the_parent(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    launcher.read_with(cx, |view, _| {
+        view.service
+            .index_discovered_apps(&["A", "B"].map(|folder| DiscoveredApp {
+                app_id: folder.into(),
+                name: "Notes".into(),
+                localized_name: None,
+                path: format!("/Applications/{folder}/Notes.app"),
+                icon: None,
+            }))
+            .unwrap();
+    });
+    cx.simulate_input("notes");
+    launcher.read_with(cx, |view, _| {
+        let items = &view.state.items;
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].title, items[1].title);
+        let sources: Vec<_> = items.iter().map(super::search_subtitle).collect();
+        assert_ne!(sources[0], sources[1]);
+        assert!(sources.iter().all(|s| s.ends_with("/Notes.app")));
+        let mut file = items[0].clone();
+        file.kind = super::ItemKind::File;
+        file.title = "合同.docx".into();
+        file.subtitle = Some("  ".into());
+        let mut paths = Vec::new();
+        for parent in ["客户一", "客户二"] {
+            file.source_hint = Some(format!(
+                r"D:\{}\{parent}\合同.docx",
+                "深层目录\\".repeat(24)
+            ));
+            let path = super::search_subtitle(&file);
+            assert!(path.starts_with("D:\\") && path.contains('…') && path.contains(parent));
+            paths.push(path);
+        }
+        assert_ne!(paths[0], paths[1]);
+        file.subtitle = Some("自定义副标题".into());
+        assert_eq!(super::search_subtitle(&file), "自定义副标题");
+        file.stale = true;
+        assert_eq!(super::search_subtitle(&file), "已失效 · 自定义副标题");
+    });
+}
+
+#[gpui::test]
 fn keyboard_navigation_activates_the_selected_result_and_hides(cx: &mut TestAppContext) {
     let (launcher, cx) = setup(cx);
     launcher.read_with(cx, |view, _| {
