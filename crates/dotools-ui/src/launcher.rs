@@ -481,6 +481,8 @@ impl LauncherWindow {
         }
         self.queries.cancel();
         self.navigation.clear();
+        self.clipboard_page.clear_rows();
+        self.clipboard_page.pin = None;
         self.pending_removal = None;
         self.nav_menu_open = false;
         self.item_menu = None;
@@ -548,6 +550,8 @@ impl LauncherWindow {
     pub fn switch_view(&mut self, view: LauncherView, cx: &mut Context<Self>) {
         self.queries.cancel();
         self.navigation.clear();
+        self.clipboard_page.clear_rows();
+        self.clipboard_page.pin = None;
         self.pending_removal = None;
         self.nav_menu_open = false;
         self.item_menu = None;

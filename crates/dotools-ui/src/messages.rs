@@ -88,6 +88,12 @@ labels! {
     image => "[图片条目]", "[Image]";
     unpin_clipboard => "取消置顶", "Unpin";
     pin_clipboard => "置顶", "Pin";
+    pinned_to_first => "已置顶到第一页", "Pinned on page one";
+    view_pin => "查看", "View";
+    undo_pin => "撤销", "Undo";
+    history_off => "历史记录已关闭", "History off";
+    history_paused => "历史记录已暂停", "History paused";
+    history_active => "正在采集历史", "Recording history";
     pin_action => "置顶操作", "Pin action";
     pinned_clipboard => "★ 已置顶", "★ Pinned";
     delete => "删除", "Delete";
@@ -589,6 +595,7 @@ messages! {
     reminder_count(arg1, arg2) => "共 {arg1} 项提醒 · 系统通知权限 {arg2}", "Reminders · {arg1} · Notifications · {arg2}";
     cancel_item(arg1) => "取消提醒 {arg1}", "Cancel reminder {arg1}";
     removal_failed(action, reason) => "{action}失败 · {reason}", "{action} failed · {reason}";
+    pinned_to_page(page) => "已置顶到第 {page} 页", "Pinned on page {page}";
     cleared(n) => "已清空 {n} 条非置顶剪贴板记录", "Cleared {n} unpinned clipboard entries";
     delete_warning(preview) => "删除这条剪贴板记录？此操作无法撤销。\n{preview}", "Delete this clipboard entry? This cannot be undone.\n{preview}";
     cancel_warning(title) => "取消这条提醒？后续将不再通知。\n{title}", "Cancel this reminder and stop future notifications?\n{title}";

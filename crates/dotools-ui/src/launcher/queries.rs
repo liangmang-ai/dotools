@@ -1,7 +1,7 @@
 //! Dispatch local searches immediately, keeping only the latest waiter.
 //! Only typed clipboard filters pause before querying SQLite.
 use super::{CLIPBOARD_PAGE_SIZE, LauncherView, LauncherWindow, MAX_VISIBLE_SEARCH_ITEMS, labels};
-use dotools_core::ClipboardPreview;
+use dotools_core::ClipboardWindow;
 use dotools_protocol::{DomainResult, ItemId, SearchItem};
 use gpui::{Context, Task};
 use std::sync::Arc;
@@ -71,10 +71,10 @@ enum Results {
     },
     Search(Vec<SearchItem>),
     Clipboard {
-        items: Vec<ClipboardPreview>,
+        page: ClipboardWindow,
         enabled: bool,
         offset: usize,
-        total: usize,
+        paused: bool,
     },
 }
 
@@ -156,13 +156,17 @@ impl LauncherWindow {
         let retrying = missing.is_some();
         let epoch = self.queries.epoch;
         self.queries.pending = true;
-        // Keep search rows in place until their replacement is ready. Clipboard
-        // contents are private and disappear immediately when filters change.
+        // Keep a settled page only during edits within the visible clipboard
+        // tab. Paging, mutations, errors, hiding and switching tabs discard it.
         if clipboard {
-            self.clipboard_page.offset = offset;
-            self.clipboard_page.total = 0;
-            self.clipboard_page.items.clear();
+            if typed {
+                self.clipboard_page.pin = None;
+                self.state.status_message = None;
+            } else {
+                self.clipboard_page.clear_rows();
+            }
         }
+        let pin = self.clipboard_page.pin.as_ref().map(|p| p.id.clone());
         let service = self.service.clone();
         let slot = self.queries.search_slot.clone();
         self.queries.request = Some(cx.spawn(async move |this, cx| {
@@ -190,20 +194,26 @@ impl LauncherWindow {
                             .search_local(&query, MAX_VISIBLE_SEARCH_ITEMS)
                             .map(Results::Search);
                     }
-                    let page =
-                        |start| service.clipboard_page_ui(Some(&query), start, CLIPBOARD_PAGE_SIZE);
-                    let (items, total) = page(offset)?;
-                    let (items, total, offset) = if offset > 0 && offset >= total {
-                        let (items, total) = page(0)?;
-                        (items, total, 0)
-                    } else {
-                        (items, total, offset)
+                    let load = |start| {
+                        service.clipboard_window_ui(
+                            &query,
+                            start,
+                            CLIPBOARD_PAGE_SIZE,
+                            pin.as_deref(),
+                        )
                     };
+                    let mut page = load(offset)?;
+                    let mut offset = offset;
+                    if offset > 0 && offset >= page.total {
+                        page = load(0)?;
+                        offset = 0;
+                    }
+                    let policy = service.clipboard_policy();
                     Ok(Results::Clipboard {
-                        enabled: service.clipboard_policy().enabled,
-                        items,
+                        enabled: policy.enabled,
+                        paused: policy.paused,
+                        page,
                         offset,
-                        total,
                     })
                 })
                 .await;
@@ -245,23 +255,50 @@ impl LauncherWindow {
                         }
                     }
                     Ok(Results::Clipboard {
+                        page,
                         enabled,
-                        items,
+                        paused,
                         offset,
-                        total,
                     }) => {
                         view.clipboard_page.enabled = enabled;
-                        view.clipboard_page.items = items;
+                        view.clipboard_page.paused = paused;
                         view.clipboard_page.offset = offset;
-                        view.clipboard_page.total = total;
-                        view.clipboard_page.scroll.scroll_to_top_of_item(0);
+                        view.clipboard_page.total = page.total;
+                        view.clipboard_page.has_unpinned = page.has_unpinned;
+                        if let (Some(pin), Some(pos)) =
+                            (&mut view.clipboard_page.pin, page.pinned_position)
+                        {
+                            pin.destination = pos / CLIPBOARD_PAGE_SIZE * CLIPBOARD_PAGE_SIZE;
+                        } else {
+                            view.clipboard_page.pin = None;
+                        }
+                        if page.total == 1
+                            && let Some(item) = page.items.first()
+                        {
+                            view.navigation.select_clipboard(&item.id);
+                        }
+                        let selected = page
+                            .items
+                            .iter()
+                            .position(|item| view.navigation.is_selected(&item.id));
+                        if selected.is_none() {
+                            view.navigation.clear();
+                        }
+                        view.clipboard_page.items = page.items;
+                        view.clipboard_page
+                            .scroll
+                            .scroll_to_top_of_item(selected.unwrap_or(0));
                     }
                     Err(error) => {
-                        if is_home_query {
+                        if clipboard {
+                            view.clipboard_page.clear_rows();
+                            view.clipboard_page.pin = None;
+                            view.navigation.clear();
+                        } else if is_home_query {
                             view.home_recent.clear();
                             view.home_pinned.clear();
                             view.sync_home_grid_items();
-                        } else if !clipboard {
+                        } else {
                             view.state.set_results(Vec::new());
                         }
                         let action = if clipboard {
@@ -310,11 +347,15 @@ impl LauncherWindow {
     }
 
     pub(super) fn copy_history_item(&mut self, id: &str, cx: &mut Context<Self>) {
-        if !self.clipboard_page.items.iter().any(|item| item.id == id) {
+        if self.queries.pending
+            || self.state.view != LauncherView::Clipboard
+            || !self.clipboard_page.items.iter().any(|item| item.id == id)
+        {
             return;
         }
         let service = self.service.clone();
-        let id = id.to_owned();
+        let selected_id = id.to_owned();
+        let id = selected_id.clone();
         let epoch = self.queries.epoch;
         self.queries.copy = Some(cx.spawn(async move |this, cx| {
             let result = cx
@@ -324,6 +365,11 @@ impl LauncherWindow {
             let _ = this.update(cx, |view, cx| {
                 if view.queries.epoch != epoch
                     || view.state.view != LauncherView::Clipboard
+                    || !view
+                        .clipboard_page
+                        .items
+                        .iter()
+                        .any(|item| item.id == selected_id)
                     || !view.is_visible()
                 {
                     return;

@@ -15,7 +15,7 @@ pub use dotools_platform::{
     mcp_setup::{MCP_MOVE_TO_APPLICATIONS, identity::check as check_mcp_identity_ui},
 };
 pub use dotools_plugin::ShortcutChange;
-pub use dotools_storage::{ClipboardPreview, McpClientAccess};
+pub use dotools_storage::{ClipboardPreview, ClipboardWindow, McpClientAccess};
 pub use reminders::{ReminderService, compute_next_fire_time};
 pub use service::{AppService, ClientGrantField, HOST_VERSION, McpWriteGuardStatus};
 
