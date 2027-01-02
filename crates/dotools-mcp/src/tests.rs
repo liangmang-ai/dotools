@@ -412,6 +412,7 @@ fn cases() -> Vec<(&'static str, Value)> {
             "list_plugins",
             json!({"runtime":"declarative","status":"active","keyword":"项目"}),
         ),
+        ("get_plugin_schema", json!({})),
         ("get_plugin", json!({"plugin_id":"xj"})),
         (
             "create_plugin",
@@ -519,11 +520,49 @@ async fn start_server(host: HostClient) -> BufReader<DuplexStream> {
         "protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"untrusted-name","version":"1"}
     })).await;
     assert_eq!(init["result"]["serverInfo"]["name"], "dotools");
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("get_plugin_schema"));
+    assert!(instructions.contains("dotools://schema/plugin"));
     io.get_mut()
         .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
         .await
         .unwrap();
     io
+}
+
+#[tokio::test]
+async fn schema_guidance_works_for_clients_with_tools_only() {
+    let root = Root::new();
+    let listener = root.listen();
+    let mut io = start_server(root.client()).await;
+    let list = rpc(&mut io, 2, "tools/list", json!({})).await;
+    let listed = list["result"]["tools"].as_array().unwrap();
+    for name in ["create_plugin", "test_plugin"] {
+        let tool = listed.iter().find(|t| t["name"] == name).unwrap();
+        let description = tool["description"].as_str().unwrap();
+        assert!(description.contains("get_plugin_schema"));
+        let (_, example) = description.split_once("Example manifest_json: ").unwrap();
+        parse_strict_plugin_str(example).expect("example must pass full host validation");
+    }
+    assert!(listed.iter().any(|t| t["name"] == "get_plugin_schema"));
+    let payload = IpcPayload::Schema {
+        json_schema: PLUGIN_JSON_SCHEMA_2020_12.into(),
+    };
+    let serve = async {
+        let (mut stream, meta, command) = receive(&listener).await;
+        assert_eq!(command, IpcCommand::GetPluginSchema);
+        reply(&mut stream, meta, payload.clone()).await;
+    };
+    let call = rpc(
+        &mut io,
+        3,
+        "tools/call",
+        json!({"name":"get_plugin_schema","arguments":{}}),
+    );
+    let ((), frame) = timeout(Duration::from_secs(5), async { tokio::join!(serve, call) })
+        .await
+        .unwrap();
+    assert_eq!(frame["result"]["structuredContent"], json!(payload));
 }
 
 #[tokio::test]
@@ -533,7 +572,7 @@ async fn every_tool_routes_over_rmcp_and_local_ipc_with_lossless_errors() {
     let mut io = start_server(root.client()).await;
     let list = rpc(&mut io, 2, "tools/list", json!({})).await;
     let listed = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(listed.len(), 23);
+    assert_eq!(listed.len(), 24);
     assert_eq!(
         listed
             .iter()
@@ -750,7 +789,7 @@ async fn stateless_mcp_without_initialize_returns_structured_tool_success() {
         "io.modelcontextprotocol/clientCapabilities":{}
     });
     let list = rpc(&mut io, 1, "tools/list", json!({"_meta":meta})).await;
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 23);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 24);
     let serve = async {
         let (mut stream, meta, command) = receive(&listener).await;
         assert_eq!(

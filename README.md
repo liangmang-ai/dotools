@@ -109,7 +109,7 @@ args = ["mcp", "--client-name", "codex", "--auto-wake"]
 
 > 「帮我在 DoTools 创建一个永久快捷指令：绑定关键词 `dt`，标题叫 DoTools GitHub 仓库，打开 `https://github.com/liangmang-ai/dotools`。」
 
-AI 会通过本地 MCP 先执行零副作用试运行（`test_plugin`），再调用 `create_plugin` 写入本地永久配置。
+AI 可以通过工具 `get_plugin_schema` 或资源 `dotools://schema/plugin` 读取插件字段规范，再通过本地 MCP 执行零副作用试运行（`test_plugin`），再调用 `create_plugin` 写入本地永久配置。
 
 随后**直接关闭 AI 客户端**，随时按下 `Alt + Space`：
 - 输入 **`dt`** 回车（精确关键词匹配），或输入 **`dotools`** 选择「DoTools · GitHub 开源仓库」回车，立刻在默认浏览器打开仓库页面！
@@ -158,7 +158,7 @@ dotools plugin pack ./my-shortcut --out ./my-shortcut.bundle.json
 |---|:---:|:---:|:---:|---|
 | 原生 GPUI 悬浮窗、托盘、事件驱动热键与中文 IME | Available | 已验证 | CI 编译通过，待实机桌面反馈 | Windows 使用 Win32 `ShowWindow` 隐藏/恢复 |
 | 应用与桌面文件搜索（中文/全拼/首字母）、历史与即时计算 | Available | ✅ | ✅ | Tier-2 Spotlight / Windows Search 规划在 M2 |
-| 本地权威 MCP（4 Resources + 23 Tools）与 `--auto-wake` | Available | ✅ | ✅ | 11 项跨平台 MCP 测试覆盖双端 |
+| 本地权威 MCP（4 Resources + 24 Tools）与 `--auto-wake` | Available | ✅ | ✅ | 11 项跨平台 MCP 测试覆盖双端 |
 | L1 声明式快捷指令、多步工作流与原生审批中心 | Available | ✅ | ✅ | 支持零副作用 `test_plugin` 与版本回滚 |
 | 提醒调度（`jiff` IANA 时区/DST） | Available | ✅ | ✅ | 宿主运行期间每 5 秒轮询触发；OS 原生离线定时规划在 M2 |
 | 剪贴板历史（显式开启 + 敏感标记过滤 + 定时清理） | Available | ✅ | ✅ | 来源应用识别为尽力而为（best-effort） |

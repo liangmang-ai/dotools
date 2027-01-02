@@ -33,26 +33,31 @@ fn schedule() -> Value {
     ]})
 }
 
+const EXAMPLE_MANIFEST: &str = r#"{"schema_version":1,"api_version":1,"id":"docs","name":"Docs","version":"1","kind":"shortcut","runtime":"declarative","triggers":[{"type":"keyword","keywords":["docs"]}],"permissions":[{"kind":"open_url","schemes":["https"]}],"action":{"type":"open_url","url":"https://example.org"}}"#;
+
 pub(crate) static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     let mut tools = Vec::new();
-    let mut add = |name: &'static str,
-                   description: &'static str,
-                   mut props: Value,
-                   required: &[&str]| {
+    let mut add = |name: &'static str, description: &str, mut props: Value, required: &[&str]| {
         props["timeout_ms"] = json!({"type":"integer","minimum":1,"maximum":MAX_WORKFLOW_DURATION_MS,
             "description":"Command deadline in milliseconds. A timeout does not undo side effects."});
         let Value::Object(schema) = object(props, required) else {
             unreachable!()
         };
-        tools.push(Tool::new(name, description, schema));
+        tools.push(Tool::new(name, description.to_owned(), schema));
     };
     let text = json!({"type":"string"});
     let id = json!({"type":"string","minLength":1});
     let rev = json!({"type":"integer","minimum":0});
     let limit = json!({"type":"integer","minimum":1,"maximum":i64::MAX});
-    let manifest = json!({"type":"string","description":"Raw UTF-8 plugin.json text. Preserve all keys, including duplicates, for strict host validation."});
+    let manifest = json!({"type":"string","description":"Raw UTF-8 plugin.json text. Call get_plugin_schema or read dotools://schema/plugin for field definitions. Preserve all keys, including duplicates, for strict host validation."});
     let key = json!({"type":"string","minLength":1,"description":"Reuse only for identical retries of one business intent."});
     let url = json!({"type":"string","pattern":"^https://"});
+    add(
+        "get_plugin_schema",
+        "Read the complete plugin.json schema (JSON Schema 2020-12, also at dotools://schema/plugin).",
+        json!({}),
+        &[],
+    );
     add(
         "list_plugins",
         "List plugins with optional runtime, status and keyword filters.",
@@ -71,7 +76,9 @@ pub(crate) static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     );
     add(
         "create_plugin",
-        "Create a low-risk plugin, request approval, or create an editable draft.",
+        &format!(
+            "Create a low-risk plugin, request approval, or create an editable draft. Call get_plugin_schema for all fields. Example manifest_json: {EXAMPLE_MANIFEST}"
+        ),
         json!({
             "manifest_json":manifest, "as_draft":{"type":"boolean","default":false}, "idempotency_key":key
         }),
@@ -119,7 +126,9 @@ pub(crate) static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     );
     add(
         "test_plugin",
-        "Simulate an active plugin, draft or unsaved candidate without external effects.",
+        &format!(
+            "Simulate an active plugin, draft or unsaved candidate without external effects. For raw JSON use target.target=candidate_json and pass target.manifest_json as a string. Call get_plugin_schema for all fields. Example manifest_json: {EXAMPLE_MANIFEST}"
+        ),
         json!({
             "target":{"oneOf":[
                 object(json!({"target":{"const":"active_plugin"},"plugin_id":id}), &["target","plugin_id"]),

@@ -118,7 +118,7 @@ impl ServerHandler for McpServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_resources().enable_tools().build())
             .with_server_info(Implementation::new("dotools", env!("CARGO_PKG_VERSION")))
-            .with_instructions("Local DoTools host. Test raw manifests with test_plugin before saving. Approval decisions are made in the native UI. Use operation_id to check status. Data read here may be forwarded to a remote AI provider.")
+            .with_instructions("Local DoTools host. Call get_plugin_schema or read dotools://schema/plugin before writing a manifest. Test raw manifests with test_plugin before saving. Approval decisions are made in the native UI. Use operation_id to check status. Data read here may be forwarded to a remote AI provider.")
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {

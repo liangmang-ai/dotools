@@ -44,6 +44,43 @@ mod tests {
     }
 
     #[test]
+    fn schema_guidance_identifies_legal_variants_and_missing_fields() {
+        let mut bad: serde_json::Value = serde_json::from_str(sample_shortcut_json()).unwrap();
+        bad["triggers"][0] = serde_json::json!({"type":"unknown"});
+        bad["action"] = serde_json::json!({"type":"open_url"});
+        bad["permissions"][0] = serde_json::json!({"kind":"open_url"});
+        let error = parse_strict_plugin_str(&bad.to_string()).unwrap_err();
+        for (path, text) in [
+            ("/triggers/0/type", "keyword"),
+            ("/triggers/0/type", "prefix"),
+            ("/permissions/0/schemes", "schemes"),
+            ("/action/url", "url"),
+        ] {
+            assert!(
+                error
+                    .issues
+                    .iter()
+                    .any(|i| i.path == path && i.message.contains(text)),
+                "{path}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn schema_guidance_reports_all_missing_fields_for_the_selected_action_only() {
+        let mut bad: serde_json::Value = serde_json::from_str(sample_shortcut_json()).unwrap();
+        bad["action"] = serde_json::json!({"type":"notify"});
+        let error = parse_strict_plugin_str(&bad.to_string()).unwrap_err();
+        let mut paths: Vec<_> = error
+            .issues
+            .iter()
+            .map(|issue| issue.path.as_str())
+            .collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["/action/body", "/action/title"]);
+    }
+
+    #[test]
     fn accepts_valid_declarative_shortcut_and_roundtrips_canonical_snapshot() {
         let manifest = parse_strict_plugin_bytes(sample_shortcut_json().as_bytes())
             .expect("valid shortcut manifest");
