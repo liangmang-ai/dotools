@@ -92,7 +92,9 @@ impl LauncherWindow {
             self.queries.activation = Some(PendingActivation {
                 query: self.search_input.read(cx).committed_text().to_owned(),
                 selected: shown.map(|item| item.id.clone()),
-                launch_preview: shown.and_then(|item| item.launch_preview.clone()),
+                launch_preview: shown
+                    .filter(|_| !self.unseen_launch_target(self.state.selected_index, cx))
+                    .and_then(|item| item.launch_preview.clone()),
                 launch_manifest_digest: shown.and_then(|item| item.launch_manifest_digest.clone()),
             });
         } else {
@@ -260,16 +262,19 @@ impl LauncherWindow {
                     && view.search_input.read(cx).committed_text() == intent.query
                 {
                     let target = match intent.selected {
-                        Some(id) => view.state.items.iter().find(|item| item.id == id),
-                        None => view.state.items.first(),
+                        Some(id) => view.state.items.iter().position(|item| item.id == id),
+                        None => Some(0),
                     };
-                    if let Some(item) = target {
+                    if let Some(index) = target
+                        && let Some(item) = view.state.items.get(index)
+                    {
                         // A fast Enter can also arrive before the very first
                         // preview. Show the result before accepting that launch.
                         if item.launch_preview != intent.launch_preview
                             || (item.launch_preview.is_some()
                                 && item.launch_manifest_digest != intent.launch_manifest_digest)
                         {
+                            view.state.quick_select(index + 1);
                             view.state.status_message =
                                 Some(crate::messages::review_launch().into());
                             view.reveal_selected_item(cx);
@@ -405,6 +410,31 @@ async fn pending_shortcuts_wait_for_a_new_or_replaced_launch_preview(
         });
         cx.read(|app| assert!(app.global::<Fixture>().launches.try_recv().is_err()));
     }
+    // The second home card has not yet had a full target preview. A
+    // digit can select and reveal it without launching the hidden target.
+    let second = launcher.read_with(cx, |v, _| v.state.items[0].clone());
+    cx.simulate_keystrokes("escape");
+    settle_query(cx);
+    launcher.update(cx, |v, cx| {
+        let mut first = second.clone();
+        first.id = ItemId::new("other");
+        first.launch_preview = None;
+        v.home_recent = vec![first, second];
+        v.sync_home_grid_items();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("home-launch-target-1").is_none());
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-2"
+    } else {
+        "ctrl-2"
+    });
+    wait_for(&launcher, cx, |v| v.activating.is_empty());
+    assert!(cx.debug_bounds("home-launch-target-1").is_some());
+    cx.read(|app| assert!(app.global::<Fixture>().launches.try_recv().is_err()));
+    cx.simulate_input("notebook");
+    settle_query(cx);
     // An unchanged, already displayed preview still accepts Enter on refresh.
     let pending = launcher.read_with(cx, |v, _| v.queries.hold_search());
     launcher.update(cx, |v, cx| v.refresh_search(cx));

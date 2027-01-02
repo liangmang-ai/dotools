@@ -811,11 +811,18 @@ impl LauncherWindow {
         {
             cx.stop_propagation();
             let idx = (digit as u8 - b'0') as usize;
+            // Check before changing selection, since the selection itself
+            // determines which target is shown below the Home cards.
+            let needs_preview = self.unseen_launch_target(idx - 1, cx);
             if let Some(item) = self.state.quick_select(idx).cloned() {
                 // The digit explicitly identifies the target even if an open
                 // drawer or action panel has reduced the available viewport.
                 self.reveal_selected_item(cx);
-                if self.queries.pending {
+                if needs_preview {
+                    self.queries.cancel_activation();
+                    self.state.status_message = Some(crate::messages::review_launch().into());
+                    cx.notify();
+                } else if self.queries.pending {
                     // The previous-query guard above excludes stale rows.
                     // Keep the visible ID across a same-query index refresh.
                     self.enter_search(cx);
