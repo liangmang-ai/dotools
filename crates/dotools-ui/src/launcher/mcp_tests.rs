@@ -35,6 +35,7 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
 #[gpui::test]
 async fn refresh_grant_and_revoke_enforce_history_for_only_one_client(cx: &mut TestAppContext) {
     let (launcher, cx) = setup(cx);
+    crate::i18n::apply(crate::i18n::Language::English);
     // The real SQLite and client detection workers wake GPUI from Tokio threads.
     cx.executor().allow_parking();
     cx.simulate_resize(size(px(900.), px(1200.)));
@@ -57,6 +58,11 @@ async fn refresh_grant_and_revoke_enforce_history_for_only_one_client(cx: &mut T
                     g.grants.client_id == "second" && g.grants.allow_history_read == enabled
                 })
         });
+        let status = if enabled { "Enabled" } else { "Disabled" };
+        assert_eq!(
+            launcher.read_with(cx, |v, _| v.state.status_message.clone()),
+            Some(format!("Read history and pins for `second` · {status}"))
+        );
         let result = history(&service, "second").await;
         if enabled {
             assert!(matches!(result, Ok(IpcPayload::History { .. })));

@@ -1327,6 +1327,81 @@ fn pending_enter_does_not_survive_edits_escape_or_hiding(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn quick_launch_digit_during_refresh_follows_the_visible_id_once(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    seed_recent_apps(&launcher, cx, 3);
+    cx.simulate_input("App");
+    settle_query(cx);
+    let pending = launcher.read_with(cx, |v, _| v.queries.hold_search());
+    let expected = launcher.update(cx, |v, cx| {
+        // Show a different order than the next index snapshot.
+        v.state.items.swap(0, 1);
+        v.refresh_search(cx);
+        cx.notify();
+        v.state.items[1].title.clone()
+    });
+    let key = if cfg!(target_os = "macos") {
+        "cmd-2"
+    } else {
+        "ctrl-2"
+    };
+    cx.simulate_keystrokes(key);
+    cx.simulate_event(KeyDownEvent {
+        keystroke: Keystroke::parse(key).unwrap(),
+        is_held: true,
+        prefer_character_input: false,
+    });
+    launcher.update(cx, |v, cx| v.refresh_search(cx));
+    assert_no_launches(cx);
+    drop(pending);
+    settle_query(cx);
+    wait_for(&launcher, cx, |v| !v.is_visible());
+    launcher.read_with(cx, |v, _| assert_ne!(v.state.items[1].title, expected));
+    cx.read(|app| {
+        let launches = &app.global::<Fixture>().launches;
+        assert_eq!(
+            launches.try_recv().unwrap(),
+            format!("/Applications/{expected}.app")
+        );
+        assert!(launches.try_recv().is_err());
+    });
+}
+
+#[gpui::test]
+fn quick_launch_digit_never_falls_back_to_a_new_query_or_replacement(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    seed_recent_apps(&launcher, cx, 3);
+    cx.simulate_input("App");
+    settle_query(cx);
+    let key = if cfg!(target_os = "macos") {
+        "cmd-1"
+    } else {
+        "ctrl-1"
+    };
+    let pending = launcher.read_with(cx, |v, _| v.queries.hold_search());
+    launcher.update(cx, |v, cx| {
+        v.state.items[0].id = ItemId::new("removed-before-refresh");
+        v.refresh_search(cx);
+    });
+    cx.simulate_keystrokes(key);
+    drop(pending);
+    settle_query(cx);
+    assert_no_launches(cx);
+    let pending = launcher.read_with(cx, |v, _| v.queries.hold_search());
+    launcher.update(cx, |v, cx| v.refresh_search(cx));
+    cx.simulate_keystrokes(key);
+    cx.simulate_input("02");
+    cx.simulate_keystrokes(key);
+    drop(pending);
+    settle_query(cx);
+    assert_no_launches(cx);
+    launcher.read_with(cx, |v, _| {
+        assert!(v.is_visible());
+        assert_eq!(v.state.items[0].title, "App02");
+    });
+}
+
+#[gpui::test]
 fn enter_during_index_refresh_keeps_the_selected_target(cx: &mut TestAppContext) {
     let (launcher, cx) = setup(cx);
     seed_recent_apps(&launcher, cx, 3);
