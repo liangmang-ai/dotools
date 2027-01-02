@@ -286,7 +286,11 @@ pub(crate) fn expand(
                 ));
             }
             let query = if encode_query.unwrap_or(true) {
-                url::form_urlencoded::byte_serialize(input.as_bytes()).collect()
+                // Templates can insert a component into a path or custom URL,
+                // where '+' is literal. Input plus signs are already %2B.
+                url::form_urlencoded::byte_serialize(input.as_bytes())
+                    .collect::<String>()
+                    .replace('+', "%20")
             } else {
                 input.to_owned()
             };
