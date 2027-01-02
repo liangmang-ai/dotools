@@ -64,19 +64,33 @@ class ReadmeMatrixTests(unittest.TestCase):
         duration = sum(int.from_bytes(delay, "little") for delay in delays)
         self.assertGreater(duration, 0)
         self.assertLessEqual(duration, 2000)
-        for name in ("dotools-search.png", "dotools-approval.png"):
+        for name, height in (("dotools-search.png", 356), ("dotools-shortcut.png", 480)):
             image = (assets / name).read_bytes()
             self.assertEqual(image[:8], b"\x89PNG\r\n\x1a\n")
-            self.assertEqual(struct.unpack_from(">II", image, 16), (720, 480))
+            self.assertEqual(struct.unpack_from(">II", image, 16), (720, height))
         for path in ("README.md", "README_EN.md"):
             content = (ROOT / path).read_text(encoding="utf-8")
-            demo = content.split("![", 1)[-1].split("\n---", 1)[0]
-            for asset in ("dotools-demo.gif", "dotools-search.png", "dotools-approval.png"):
+            demo = content.split("\n---", 2)[-1].split("\n---", 1)[0]
+            for asset in ("dotools-demo.gif", "dotools-search.png", "dotools-shortcut.png"):
                 self.assertIn(f"](./docs/assets/{asset})", demo)
-            self.assertIn("v0.1.0", demo)
-            self.assertIn("Windows", demo)
-            self.assertIn("demo-ai", demo)
-            self.assertIn("nt", demo)
+            self.assertNotIn("dotools-approval.png", content)
+            for term in ("GPUI", "Windows", "DT", "快捷指令", "rel", "/dotools/releases"):
+                self.assertIn(term, demo)
+
+    def test_development_and_preview_docs_track_the_right_features(self):
+        changes = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        roadmap = (ROOT / "ROADMAP.md").read_text(encoding="utf-8")
+        template = (ROOT / ".github/PULL_REQUEST_TEMPLATE.md").read_text(encoding="utf-8")
+        self.assertIn("## [Unreleased]", changes)
+        self.assertIn("4 Resources + 24 Tools", roadmap.split("## M1", 1)[1])
+        self.assertIn("README", template)
+        self.assertIn("CHANGELOG", template)
+        for path in ("README.md", "README_EN.md"):
+            content = (ROOT / path).read_text(encoding="utf-8")
+            self.assertIn("DT → 设置 → 语言", content)
+            self.assertIn("v0.1.0", content)
+            self.assertIn("git clone https://github.com/liangmang-ai/dotools.git", content)
+            self.assertNotRegex(changes + content, r"sub-millisecond|P95 < 2\.2|verified DoTools vs|25\.24 MiB")
 
     def test_matrix_rows_link_to_live_checks_in_both_languages(self):
         for path, symbols in EVIDENCE.items():
@@ -93,6 +107,8 @@ class ReadmeMatrixTests(unittest.TestCase):
                 self.assertIn("get_plugin_schema", matrix)
                 routing = (ROOT / "crates/dotools-mcp/src/tests.rs").read_text(encoding="utf-8")
                 resources, tools = re.search(r"(\d+) Resources \+ (\d+) Tools", matrix).groups()
+                roadmap = (ROOT / "ROADMAP.md").read_text(encoding="utf-8")
+                self.assertIn(f"{resources} Resources + {tools} Tools", roadmap.split("## M1", 1)[0])
                 for variable, count in (("listed", tools), ("resources", resources)):
                     self.assertRegex(routing, rf"assert_eq!\({variable}\.len\(\),\s*{count}\)")
                 links = set()

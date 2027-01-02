@@ -30,28 +30,24 @@ Connect any MCP-compatible assistant (Codex, Claude Desktop, Cursor) to create l
 - **Zero-Server Local First**: All shortcuts, indexes, reminders, and audit logs live strictly on your machine.
 - **Local execution and privacy**. Clipboard history is off by default. Connected agents can immediately create, edit and run permitted actions. Enable MCP read-only mode in Settings to pause writes and execution.
 
-> **[v0.1.0 Developer Preview](https://github.com/liangmang-ai/dotools/releases/tag/v0.1.0)** is intended for testing. The interface is primarily in Chinese. See Quick start for signing limitations and the feature matrix for test coverage.
+> **Version guide**　The demo, instructions and feature matrix describe the current source. The [v0.1.0 Developer Preview](https://github.com/liangmang-ai/dotools/releases/tag/v0.1.0) still uses top tabs for Shortcuts (快捷指令), MCP, Approvals (审批) and Diagnostics (诊断). Some AI actions require approval in that build. Build from source below to try the DT menu. See the [changelog](./CHANGELOG.md).
 
 ---
 
-## Search and shortcuts
+## Open a website with a keyword
 
-Type `studio`, select Studio Calendar with the arrow keys, and press Enter to launch it. Then ask your AI assistant for a shortcut.
+Choose **DT → 快捷指令** (Shortcuts) in the top right. Enter a name such as “DoTools releases”, the keyword `rel` and the URL `https://github.com/liangmang-ai/dotools/releases`. Press Enter to create the shortcut. Search for `rel`, select the result and press Enter to open the releases page.
 
-> Create a shortcut that opens Studio Notes when I type `nt`.
+![Create an HTTPS shortcut from the DT menu and search for rel](./docs/assets/dotools-demo.gif)
 
-The shortcut takes effect once validated. Return to search, type `nt`, select the shortcut and press Enter. Use Shortcuts to inspect, lock or restore a version.
+This 14-second demo uses frames rendered offscreen by the Windows GPUI launcher (`775915a`). A test harness with a temporary profile and sample apps filled the form, created the local shortcut and searched for it. The demo stops before opening the browser.
 
 <details>
-<summary>Historical demo showing the retired approval screen</summary>
+<summary>View the home menu and shortcut form</summary>
 
-![Searching for a Studio app, approving a shortcut and running it with nt](./docs/assets/dotools-demo.gif)
+![The DT menu with recent and pinned items](./docs/assets/dotools-search.png)
 
-This 16-second demo shows the native **DoTools v0.1.0 development build** on Windows (`2bf0def`). A test harness used a temporary profile and simulated the `demo-ai` request and app launches.
-
-![Search results and keyboard shortcuts](./docs/assets/dotools-search.png)
-
-![Reviewing the client, permissions and local application path](./docs/assets/dotools-approval.png)
+![The name, keyword and URL fields and the shortcut manager button](./docs/assets/dotools-shortcut.png)
 
 </details>
 
@@ -78,10 +74,10 @@ gh attestation verify dotools-0.1.0-windows-x64.zip --repo liangmang-ai/dotools 
 Each package includes a CycloneDX inventory of normal Cargo dependencies in `sbom.cdx.json`. Look in the extracted folder on Windows or `DoTools.app/Contents/Resources/` on macOS.
 
 <details>
-<summary>Build v0.1.0 from source</summary>
+<summary>Build the current source to try the new interface</summary>
 
 ```bash
-git clone --branch v0.1.0 https://github.com/liangmang-ai/dotools.git
+git clone https://github.com/liangmang-ai/dotools.git
 cd dotools
 cargo build --release --locked
 ./target/release/dotools
@@ -91,17 +87,20 @@ cargo build --release --locked
 
 ### 2. First Action Without AI
 
-1. Press **`Alt + Space`** (or click the DoTools tray icon if the hotkey conflicts).
+Choose **DT → Settings → Language** (DT → 设置 → 语言) to switch between System, 简体中文 and English. The change takes effect immediately.
+
+1. Press **`Alt + Space`**. If another app uses the shortcut, open Settings from the tray menu, enter a new combination such as `Ctrl+Shift+K` in the launcher hotkey field and press Enter.
 2. Type `=12*34` to see `408`, then press `Enter` to copy.
-3. Search apps and Desktop files with keywords or Chinese/pinyin initials.
-4. Open the DT menu, choose **快捷指令** (Shortcuts), fill in the name, keyword and HTTPS URL, and press Enter.
+3. Search apps and Desktop files with keywords or Chinese/pinyin initials. Use the arrow keys to select a result and Enter to open it. Clear the query to see recent and pinned items.
+4. Choose **DT → Shortcuts** (快捷指令). Fill in the name, keyword and HTTPS URL, then press Enter. Choose **Manage** (管理指令) to inspect, disable or restore existing items.
 
 ### 3. One-Click AI Assistant Setup via Local MCP (Optional)
 
-**Option A — Native UI or CLI One-Click Installer (Recommended)**:
+**Option A — Connect through Settings or the CLI**
 
-- Open DoTools, choose **设置** (Settings) in the DT menu, and click **一键接入** next to Codex, Claude Desktop, Cursor, or Claude Code (resolves the current binary path, writes atomically, and backs up existing configs to `.dotools.bak`).
-- Or run from the terminal:
+- Open **DT → Settings** and find Codex, Claude Desktop, Cursor or Claude Code in the AI client section. Choose **Connect** (一键接入), **Update** (更新配置) to repair a configuration or **Copy snippet** (复制片段) to configure it manually.
+- The first backup of an existing configuration ends in `.dotools.bak`. Later backups append a UUID. If another program edits the configuration during installation, review the changes and retry.
+- The following commands also work from a terminal.
 
 ```bash
 dotools mcp status                               # Inspect detected AI clients & install state
@@ -184,7 +183,7 @@ dotools plugin pack ./my-shortcut --out ./my-shortcut.bundle.json
 
 ---
 
-## Platform & Feature Matrix (`v0.1.0`)
+## Platform & Feature Matrix (current source)
 
 **Implemented** means the code and linked automated checks exist. Check [CI runs for the exact commit](https://github.com/liangmang-ai/dotools/actions/workflows/ci.yml) for **CI pass** results on macOS and Windows. **Desktop verification** requires a record of the OS version, steps and results. Full desktop acceptance records for both platforms are still pending.
 
@@ -202,13 +201,13 @@ dotools plugin pack ./my-shortcut --out ./my-shortcut.bundle.json
 
 ---
 
-## Performance & Footprint Highlights
+## Measuring performance
 
-Measured on a single macOS `x86_64` host with [`benchmarks/benchmark.py`](./benchmarks/benchmark.py) (full methodology, competitor state differences, and reproduction steps in **[benchmarks/README.md](./benchmarks/README.md)**):
+The [benchmark guide](./benchmarks/README.md) explains how to reproduce each measurement.
 
-- **DoTools GUI (`--hidden` tray-resident, 32s after launch)**: 1 process, **25.24 MiB `phys_footprint`** (40.69 MiB RSS), **75.92 ms** cold start to IPC ready, **3.01 / 3.78 ms** MCP `search_items` P50/P95.
-- **DoTools Headless (2s idle)**: 1 process, **3.78 MiB `phys_footprint`** (8.19 MiB RSS).
-- **Synthetic Microbenchmarks**: 10,000 Chinese/pinyin filenames search P95 **1.02–2.10 ms**; in-process hotkey event forwarding P95 **0.118 ms**.
+- **MCP file search** uses 10,000 temporary files and checks all returned hits. The release benchmark reports P50 and P95 for 200 queries each in Chinese, full pinyin and initials.
+- **Idle memory** covers a hidden GUI that has never been opened after launch (32 seconds idle, clipboard history off) and a headless host (2 seconds idle). Memory after interactive use still needs separate measurement.
+- **MCP calculator** measures the fixed request `=12*34`. **Hotkey forwarding** measures in-process events only. System delivery and first-frame rendering fall outside that timer.
 
 ---
 
