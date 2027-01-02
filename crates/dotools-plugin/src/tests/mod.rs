@@ -435,6 +435,21 @@ fn a05_lock_applies_during_approval_and_builtins_are_protected() {
 }
 
 #[test]
+fn default_restore_skips_status_only_revisions() {
+    let h = host();
+    let m = &h.manager;
+    let first = approved(m, m.create_plugin(A, &high(), false).unwrap());
+    let updated = approved(m, m.update_plugin(B, "repo", &low(), 1, None).unwrap());
+    approved(m, m.toggle_plugin(A, "repo", false, 2).unwrap());
+    approved(m, m.toggle_plugin(A, "repo", true, 3).unwrap());
+    let restored = approved(m, m.restore_plugin(A, "repo", 4, None).unwrap());
+    assert_eq!(restored.content_hash, first.content_hash);
+    assert_eq!(restored.approved_permissions, first.approved_permissions);
+    let explicit = approved(m, m.restore_plugin(A, "repo", 5, Some(3)).unwrap());
+    assert_eq!(explicit.content_hash, updated.content_hash);
+}
+
+#[test]
 fn a06_toggle_delete_restore_and_rollback_rebind_permissions_monotonically() {
     let h = host();
     let m = &h.manager;
