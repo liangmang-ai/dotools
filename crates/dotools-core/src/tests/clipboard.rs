@@ -177,6 +177,7 @@ struct CountingClipboard {
     generation: AtomicU64,
     sensitive: AtomicBool,
     change_during_read: AtomicBool,
+    switch_during_read: AtomicBool,
     reads: AtomicUsize,
     inspections: AtomicUsize,
 }
@@ -191,6 +192,13 @@ impl ClipboardBackend for CountingClipboard {
         }
         self.reads.fetch_add(1, Ordering::SeqCst);
         let text = self.inner.read_text()?;
+        if self.switch_during_read.swap(false, Ordering::SeqCst) {
+            *self.frontmost.lock().unwrap() = Some(ForegroundWindowIdentity {
+                pid: 2,
+                app_name: "Passwords".into(),
+                bundle_id: None,
+            });
+        }
         if self.change_during_read.swap(false, Ordering::SeqCst) {
             self.write_text("changed")?;
         }
@@ -215,6 +223,24 @@ impl ClipboardBackend for CountingClipboard {
     ) -> DomainResult<PasteOutcome> {
         self.inner.verify_and_paste(text, expected)
     }
+}
+
+#[test]
+fn foreground_switch_during_capture_discards_that_generation() {
+    let root = std::env::temp_dir().join(format!("clipboard-{}", uuid::Uuid::new_v4()));
+    let clipboard = Arc::new(CountingClipboard::default());
+    let svc = reopen(&root, clipboard.clone());
+    let mut policy = svc.clipboard_policy();
+    policy.enabled = true;
+    svc.set_clipboard_policy(policy).unwrap();
+    clipboard.write_text("private").unwrap();
+    clipboard.switch_during_read.store(true, Ordering::SeqCst);
+    assert_eq!(svc.poll_clipboard_once().unwrap(), None);
+    *clipboard.frontmost.lock().unwrap() = None;
+    assert_eq!(svc.poll_clipboard_once().unwrap(), None);
+    assert!(svc.storage.list_clipboard(None, 10).unwrap().is_empty());
+    drop(svc);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
