@@ -411,6 +411,15 @@ impl AppService {
             .search_index
             .read()
             .map_err(|_| DomainError::new(ErrorCode::Internal, "search index lock poisoned"))?;
+        if !results.is_empty() && crate::builtins::ambiguous_subtraction(query) {
+            let mut indexed = idx.search_filtered(query, limit, include_history, allow);
+            indexed.extend(
+                results
+                    .into_iter()
+                    .take(limit.saturating_sub(indexed.len())),
+            );
+            return Ok(indexed);
+        }
         let remaining = limit.saturating_sub(results.len());
         if remaining > 0 {
             results.extend(idx.search_filtered(query, remaining, include_history, allow));

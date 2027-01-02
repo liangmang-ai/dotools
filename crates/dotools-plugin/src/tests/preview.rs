@@ -60,3 +60,41 @@ async fn preview_marks_unsimulated_failure_branch_without_charging_its_delay() {
             .any(|s| s.contains("step_failed"))
     );
 }
+
+#[tokio::test]
+async fn foreign_path_preview_warns_about_the_target_platform_without_leaking_paths() {
+    let mut m = shortcut("example.docs", "docs");
+    for (root, expected) in [
+        (r"C:\private-folder", "Windows"),
+        (r"\\server\private-folder", "Windows"),
+        ("/Users/private-folder", "macOS"),
+    ] {
+        let action = json!({"type":"open_path","path":format!("{root}/doc.txt")});
+        m["action"] = action.clone();
+        m["permissions"] = json!([{"kind":"open_path","allowed_roots":[root]}]);
+        for workflow in [false, true] {
+            let mut candidate = m.clone();
+            if workflow {
+                candidate.as_object_mut().unwrap().remove("action");
+                candidate["workflow"] = json!({"steps":[{"id":"view","action":action}]});
+            }
+            if root.starts_with(r"\\") {
+                // Exercise UNC detection without resolving a remote share.
+                let m = parse_strict_plugin_str(&candidate.to_string()).unwrap();
+                assert_eq!(
+                    m.runtime_warnings().join(" ").contains("Windows"),
+                    !cfg!(windows)
+                );
+                continue;
+            }
+            let result = preview(candidate).await;
+            let warnings = result.warnings.join(" ");
+            assert_eq!(
+                warnings.contains(expected),
+                cfg!(windows) != (expected == "Windows"),
+                "{result:?}"
+            );
+            assert!(!warnings.contains("private-folder"));
+        }
+    }
+}

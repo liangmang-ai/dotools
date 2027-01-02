@@ -153,3 +153,51 @@ fn schema_hint_is_editor_only_and_keeps_strict_validation() {
     example["action"]["$schema"] = json!("nested");
     assert!(parse_strict_plugin_str(&example.to_string()).is_err());
 }
+
+#[test]
+fn editor_schema_catches_duration_and_path_errors_and_describes_aggregate_bindings() {
+    let schema: Value = serde_json::from_str(PLUGIN_JSON_SCHEMA_2020_12).unwrap();
+    let validator = jsonschema::draft202012::new(&schema).unwrap();
+    for (duration, valid) in [
+        (1, true),
+        (MAX_STEP_TIMEOUT_MS, true),
+        (MAX_STEP_TIMEOUT_MS + 1, false),
+    ] {
+        for action in [
+            json!({"type":"delay","duration_ms":duration}),
+            json!({"type":"wait_window","app_or_title":"Docs","timeout_ms":duration}),
+        ] {
+            let mut m = sample();
+            m["action"] = action;
+            assert_eq!(validator.is_valid(&m), valid, "{m}");
+        }
+    }
+    for (duration, timeout, valid) in [
+        (MAX_WORKFLOW_DURATION_MS, MAX_STEP_TIMEOUT_MS, true),
+        (MAX_WORKFLOW_DURATION_MS + 1, MAX_STEP_TIMEOUT_MS, false),
+        (MAX_WORKFLOW_DURATION_MS, MAX_STEP_TIMEOUT_MS + 1, false),
+    ] {
+        let mut m = sample();
+        let action = m.as_object_mut().unwrap().remove("action").unwrap();
+        m["workflow"] = json!({"max_duration_ms":duration, "steps":[{"id":"open","timeout_ms":timeout,"action":action}]});
+        assert_eq!(validator.is_valid(&m), valid, "{m}");
+    }
+    for (path, valid) in [
+        ("/Users/me/report.txt", true),
+        (r"C:\Users\me\report.txt", true),
+        ("C:/report.txt", true),
+        (r"\\server\share\report.txt", true),
+        ("report.txt", false),
+        ("~/report.txt", false),
+        ("C:report.txt", false),
+        (r"\\server", false),
+    ] {
+        let mut m = sample();
+        m["action"] = json!({"type":"open_path","path":path});
+        assert_eq!(validator.is_valid(&m), valid, "{path}");
+    }
+    let description = schema["properties"]["triggers"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(description.contains("16") && description.contains("metadata.aliases"));
+}

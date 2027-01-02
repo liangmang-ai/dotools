@@ -398,6 +398,28 @@ impl PluginManifest {
                 warnings.push(warning.to_owned());
             }
         }
+        // Offline validation accepts both supported path syntaxes. A dry run
+        // must still flag actions that cannot use this host's filesystem.
+        let actions = self.action.iter().chain(
+            self.workflow
+                .iter()
+                .flat_map(|workflow| workflow.steps.iter().map(|step| &step.action)),
+        );
+        for action in actions {
+            let ActionSpec::OpenPath { path } = action else {
+                continue;
+            };
+            let warning = if !cfg!(windows) && crate::strict_json::windows_absolute(path) {
+                "open_path uses a Windows absolute path. This action can only run on Windows."
+            } else if cfg!(windows) && path.starts_with('/') && !path.starts_with("//") {
+                "open_path uses a macOS absolute path. This action can only run on macOS."
+            } else {
+                continue;
+            };
+            if !warnings.iter().any(|msg| msg == warning) {
+                warnings.push(warning.into());
+            }
+        }
         if !self.preferences.is_empty() {
             warnings.push("preferences are unsupported. No settings UI or runtime values are available. Do not store secrets in manifests.".into());
         }

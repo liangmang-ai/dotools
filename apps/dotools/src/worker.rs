@@ -3,7 +3,7 @@ use std::{
     io,
     process::{self, ExitCode},
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// Isolated L2 QuickJS plugin worker subprocess (`dotools-plugin-worker`).
@@ -12,7 +12,9 @@ use std::{
 fn main() -> ExitCode {
     // Native QuickJS functions and blocking pipe operations cannot be interrupted
     // by the bytecode callback. Keep this process-wide limit out of the library.
-    let deadline = Instant::now() + TIME_LIMIT;
+    // Leave the interrupt handler time to unwind QuickJS and flush its
+    // structured timeout response before terminating a stuck native call.
+    let deadline = Instant::now() + TIME_LIMIT + Duration::from_millis(500);
     if thread::Builder::new()
         .name("worker-deadline".into())
         .spawn(move || {
