@@ -112,3 +112,46 @@ async fn scrolling_reaches_decisions_beyond_the_fourth_request(cx: &mut TestAppC
     assert!(pending.iter().all(|record| record.plugin_id != last_id));
     assert!(service.get_active_manifest_ui(&last_id).is_err());
 }
+
+#[gpui::test]
+async fn repeated_clicks_do_not_decide_the_next_request(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let service = view.read_with(cx, |view, _| view.service.clone());
+    request_path_approval(&service, "pending-one").await;
+    request_path_approval(&service, "pending-two").await;
+    view.update(cx, |view, cx| view.switch_view(LauncherView::Approvals, cx));
+    cx.run_until_parked();
+    let first = view.read_with(cx, |view, _| view.approvals[0].record.plugin_id.clone());
+    let pos = cx.debug_bounds("approval-accept-0").unwrap().center();
+    cx.simulate_click(pos, Default::default());
+    assert!(service.get_active_manifest_ui(&first).is_ok());
+    cx.simulate_click(pos, Default::default());
+    let remaining = service.list_pending_approvals_ui().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_ne!(remaining[0].plugin_id, first);
+
+    // The OS may still classify a click as part of a multi-click sequence
+    // even if the UI has already re-enabled the controls.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    cx.run_until_parked();
+    let position = cx.debug_bounds("approval-reject-0").unwrap().center();
+    cx.simulate_event(gpui::MouseDownEvent {
+        position,
+        click_count: 2,
+        ..Default::default()
+    });
+    cx.simulate_event(gpui::MouseUpEvent {
+        position,
+        click_count: 2,
+        ..Default::default()
+    });
+    assert_eq!(service.list_pending_approvals_ui().unwrap(), remaining);
+    cx.simulate_click(position, Default::default());
+    assert!(service.list_pending_approvals_ui().unwrap().is_empty());
+    assert!(
+        service
+            .get_active_manifest_ui(&remaining[0].plugin_id)
+            .is_err()
+    );
+}

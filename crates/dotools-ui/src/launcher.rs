@@ -43,6 +43,7 @@ pub struct LauncherWindow {
     reminders: Vec<ReminderDefinition>,
     reminder_perm: NotificationPermissionStatus,
     approvals: Vec<ApprovalDisplayItem>,
+    approval_cooldown: bool,
     mcp_clients: Vec<McpClientStatus>,
     mcp_grants: Vec<ClientPrivacyGrants>,
     mcp_guard: McpWriteGuardStatus,
@@ -89,6 +90,7 @@ impl LauncherWindow {
             reminders: Vec::new(),
             reminder_perm: NotificationPermissionStatus::NotDetermined,
             approvals: Vec::new(),
+            approval_cooldown: false,
             mcp_clients: Vec::new(),
             mcp_grants: Vec::new(),
             mcp_guard,
@@ -686,8 +688,24 @@ impl LauncherWindow {
     }
 
     fn decide_approval(&mut self, operation_id: String, approve: bool, cx: &mut Context<Self>) {
+        if self.approval_cooldown {
+            return;
+        }
         match self.service.decide_approval_ui(&operation_id, approve) {
             Ok(rec) => {
+                // A different operation can move under the pointer after refresh.
+                // Some devices send separate single clicks for a double click.
+                self.approval_cooldown = true;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(500))
+                        .await;
+                    let _ = this.update(cx, |view, cx| {
+                        view.approval_cooldown = false;
+                        cx.notify();
+                    });
+                })
+                .detach();
                 // P0-06: Always report the authoritative returned OperationStatus (never claim Approved on Expired!)
                 self.state.status_message = Some(match rec.status {
                     OperationStatus::Succeeded => format!("已批准并生效: {}", rec.operation_id),
@@ -1474,6 +1492,41 @@ impl LauncherWindow {
         container
     }
 
+    fn approval_button(
+        &self,
+        item: &ApprovalDisplayItem,
+        idx: usize,
+        approve: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (kind, label, color) = if approve {
+            ("accept", "批准", 0x15803d)
+        } else {
+            ("reject", "拒绝", 0x991b1b)
+        };
+        let operation_id = item.record.operation_id.clone();
+        let button = div()
+            .id(kind)
+            .debug_selector(|| format!("approval-{kind}-{idx}"))
+            .px(px(10.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(rgb(color))
+            .text_xs()
+            .text_color(rgb(0xffffff))
+            .child(label);
+        if self.approval_cooldown {
+            return button.opacity(0.45);
+        }
+        button.cursor_pointer().on_click(cx.listener(
+            move |this, event: &gpui::ClickEvent, _window, cx| {
+                if event.click_count() == 1 {
+                    this.decide_approval(operation_id.clone(), approve, cx);
+                }
+            },
+        ))
+    }
+
     fn render_approvals_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut container = div()
             .id("approval-scroll")
@@ -1492,11 +1545,9 @@ impl LauncherWindow {
                 ));
         } else {
             for (idx, item) in self.approvals.iter().enumerate() {
-                let op_approve = item.record.operation_id.clone();
-                let op_reject = item.record.operation_id.clone();
                 container = container.child(
                     div()
-                        .id(("app-row", idx))
+                        .id(format!("approval-{}", item.record.operation_id))
                         .flex()
                         .flex_shrink_0()
                         .items_start()
@@ -1538,38 +1589,8 @@ impl LauncherWindow {
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
                                 .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .id(("app-ok", idx))
-                                        .debug_selector(|| format!("approval-accept-{idx}"))
-                                        .px(px(10.0))
-                                        .py(px(4.0))
-                                        .rounded(px(6.0))
-                                        .cursor_pointer()
-                                        .bg(rgb(0x15803d))
-                                        .text_xs()
-                                        .text_color(rgb(0xffffff))
-                                        .on_click(cx.listener(move |this, _, _window, cx| {
-                                            this.decide_approval(op_approve.clone(), true, cx);
-                                        }))
-                                        .child("批准"),
-                                )
-                                .child(
-                                    div()
-                                        .id(("app-no", idx))
-                                        .debug_selector(|| format!("approval-reject-{idx}"))
-                                        .px(px(10.0))
-                                        .py(px(4.0))
-                                        .rounded(px(6.0))
-                                        .cursor_pointer()
-                                        .bg(rgb(0x991b1b))
-                                        .text_xs()
-                                        .text_color(rgb(0xffffff))
-                                        .on_click(cx.listener(move |this, _, _window, cx| {
-                                            this.decide_approval(op_reject.clone(), false, cx);
-                                        }))
-                                        .child("拒绝"),
-                                ),
+                                .child(self.approval_button(item, idx, true, cx))
+                                .child(self.approval_button(item, idx, false, cx)),
                         ),
                 );
             }
