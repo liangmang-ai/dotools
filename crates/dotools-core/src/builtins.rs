@@ -1,5 +1,8 @@
 use chrono::{DateTime, Local, TimeZone, Utc};
 use dotools_protocol::{ActionSpec, ItemId, ItemKind, ItemTarget, SearchItem};
+use num_bigint::BigInt;
+use num_rational::BigRational;
+use num_traits::{Signed, ToPrimitive, Zero};
 use uuid::Uuid;
 
 /// Evaluates lightweight built-in instant utilities directly in the search bar (zero latency).
@@ -15,9 +18,9 @@ pub fn evaluate_instant_builtins(query: &str) -> Vec<SearchItem> {
         .strip_prefix('=')
         .map(str::trim)
         .or_else(|| looks_like_math(trimmed).then_some(trimmed))
-        && let Some(val) = eval_arithmetic(expr)
+        && let Some(val) = eval_exact(expr)
+        && let Some((formatted, approximate)) = format_number(&val)
     {
-        let formatted = format_number(val);
         items.push(SearchItem {
             id: ItemId::new(format!("calc:{formatted}")),
             kind: ItemKind::Calculator,
@@ -25,10 +28,14 @@ pub fn evaluate_instant_builtins(query: &str) -> Vec<SearchItem> {
                 command_id: "calculator".into(),
             },
             title: formatted.clone(),
-            subtitle: Some(format!("= {expr} (Enter to copy)")),
+            subtitle: Some(if approximate {
+                format!("近似值 · {expr}（回车复制）")
+            } else {
+                format!("= {expr} (Enter to copy)")
+            }),
             source_hint: Some("Calculator".into()),
             icon: Some("🧮".into()),
-            badge: Some("Calc".into()),
+            badge: Some(if approximate { "≈" } else { "Calc" }.into()),
             pinned: false,
             stale: false,
             primary_action: ActionSpec::ClipboardSet { text: formatted },
@@ -122,20 +129,63 @@ fn looks_like_math(s: &str) -> bool {
         })
 }
 
-fn format_number(v: f64) -> String {
-    if (v.fract()).abs() < 1e-10 && v.abs() < 1e15 {
-        format!("{}", v.round() as i64)
-    } else {
-        let s = format!("{v:.6}");
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
+fn format_number(value: &BigRational) -> Option<(String, bool)> {
+    if value.is_integer() {
+        return Some((value.to_integer().to_string(), false));
     }
+    // A reduced fraction has a terminating decimal iff its denominator
+    // contains only factors of 2 and 5. Keep every digit in that case.
+    let mut denominator = value.denom().clone();
+    let mut places = 0;
+    for factor in [2u8, 5u8] {
+        let mut count = 0;
+        while (&denominator % factor).is_zero() {
+            denominator /= factor;
+            count += 1;
+        }
+        places = places.max(count);
+    }
+    if denominator != BigInt::from(1) {
+        let rounded = value.to_f64()?;
+        let text = if rounded.abs() < 1e-6 || rounded.abs() >= 1e16 {
+            format!("{rounded:e}")
+        } else {
+            rounded.to_string()
+        };
+        return Some((text, true));
+    }
+    let scaled = value.numer().abs() * BigInt::from(10).pow(places) / value.denom();
+    let sign = if value.is_negative() { "-" } else { "" };
+    let mut digits = scaled.to_string();
+    let point = digits.len() as i32 - places as i32;
+    let text = if point <= -6 {
+        if digits.len() > 1 {
+            digits.insert(1, '.');
+        }
+        format!("{sign}{digits}e{}", point - 1)
+    } else if point <= 0 {
+        format!("{sign}0.{}{digits}", "0".repeat((-point) as usize))
+    } else {
+        digits.insert(point as usize, '.');
+        format!("{sign}{digits}")
+    };
+    Some((text, false))
 }
 
 const MAX_EXPR_DEPTH: usize = 64;
 
-/// Safe recursive-descent arithmetic evaluator (+, -, *, /, parentheses, unary minus)
-/// with explicit recursion depth budget (P1-11).
+/// The f64 API rejects integers it cannot represent. The launcher formats the
+/// exact result directly and is not subject to this conversion limit.
 pub fn eval_arithmetic(input: &str) -> Option<f64> {
+    let exact = eval_exact(input)?;
+    let value = exact.to_f64()?;
+    if !value.is_finite() || (exact.is_integer() && BigRational::from_float(value)? != exact) {
+        return None;
+    }
+    Some(value)
+}
+
+fn eval_exact(input: &str) -> Option<BigRational> {
     if input.len() > 256 {
         return None;
     }
@@ -143,11 +193,7 @@ pub fn eval_arithmetic(input: &str) -> Option<f64> {
     let mut pos = 0usize;
     let val = parse_expr(bytes, &mut pos, 0)?;
     skip_ws(bytes, &mut pos);
-    if pos == bytes.len() && val.is_finite() {
-        Some(val)
-    } else {
-        None
-    }
+    (pos == bytes.len()).then_some(val)
 }
 
 fn skip_ws(b: &[u8], pos: &mut usize) {
@@ -156,7 +202,7 @@ fn skip_ws(b: &[u8], pos: &mut usize) {
     }
 }
 
-fn parse_expr(b: &[u8], pos: &mut usize, depth: usize) -> Option<f64> {
+fn parse_expr(b: &[u8], pos: &mut usize, depth: usize) -> Option<BigRational> {
     if depth >= MAX_EXPR_DEPTH {
         return None;
     }
@@ -181,7 +227,7 @@ fn parse_expr(b: &[u8], pos: &mut usize, depth: usize) -> Option<f64> {
     Some(acc)
 }
 
-fn parse_term(b: &[u8], pos: &mut usize, depth: usize) -> Option<f64> {
+fn parse_term(b: &[u8], pos: &mut usize, depth: usize) -> Option<BigRational> {
     if depth >= MAX_EXPR_DEPTH {
         return None;
     }
@@ -199,7 +245,7 @@ fn parse_term(b: &[u8], pos: &mut usize, depth: usize) -> Option<f64> {
             b'/' => {
                 *pos += 1;
                 let rhs = parse_factor(b, pos, depth + 1)?;
-                if rhs == 0.0 {
+                if rhs.is_zero() {
                     return None;
                 }
                 acc /= rhs;
@@ -210,7 +256,7 @@ fn parse_term(b: &[u8], pos: &mut usize, depth: usize) -> Option<f64> {
     Some(acc)
 }
 
-fn parse_factor(b: &[u8], pos: &mut usize, depth: usize) -> Option<f64> {
+fn parse_factor(b: &[u8], pos: &mut usize, depth: usize) -> Option<BigRational> {
     if depth >= MAX_EXPR_DEPTH {
         return None;
     }
@@ -247,5 +293,42 @@ fn parse_factor(b: &[u8], pos: &mut usize, depth: usize) -> Option<f64> {
     if *pos == start {
         return None;
     }
-    std::str::from_utf8(&b[start..*pos]).ok()?.parse().ok()
+    let token = std::str::from_utf8(&b[start..*pos]).ok()?;
+    let places = token
+        .split_once('.')
+        .map_or(0, |(_, decimals)| decimals.len());
+    let digits = token.replace('.', "").parse::<BigInt>().ok()?;
+    Some(BigRational::new(
+        digits,
+        BigInt::from(10).pow(places as u32),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_and_clipboard_keep_large_integers_and_tiny_decimal_results() {
+        for (expr, expected) in [
+            ("9007199254740993+0", "9007199254740993"),
+            ("9007199254740993-9007199254740992", "1"),
+            ("0.1+0.2", "0.3"),
+            ("-0.0000001-0", "-1e-7"),
+            ("1/1000000", "0.000001"),
+            ("-0.0-0", "0"),
+        ] {
+            let item = &evaluate_instant_builtins(expr)[0];
+            assert_eq!(item.title, expected);
+            assert!(
+                matches!(&item.primary_action, ActionSpec::ClipboardSet { text } if text == expected)
+            );
+        }
+        let tiny = &evaluate_instant_builtins("1/3000000")[0];
+        assert_eq!(tiny.title.parse::<f64>().unwrap(), 1.0 / 3_000_000.0);
+        assert!(tiny.title.ends_with("e-7"));
+        assert!(tiny.subtitle.as_deref().unwrap().contains("近似"));
+        assert_eq!(eval_arithmetic("9007199254740993+0"), None);
+        assert_eq!(eval_arithmetic("1/0"), None);
+    }
 }
