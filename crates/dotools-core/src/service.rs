@@ -586,6 +586,16 @@ impl AppService {
         self.storage.list_all_client_grants()
     }
 
+    /// Only the native permission panel can associate a new proxy with an existing identity.
+    pub fn set_mcp_pairing_ui(
+        &self,
+        session: &str,
+        identity: &str,
+        linked: bool,
+    ) -> DomainResult<()> {
+        self.storage.set_mcp_pairing(session, identity, linked)
+    }
+
     pub fn list_mcp_client_access_ui(&self) -> DomainResult<Vec<crate::McpClientAccess>> {
         self.storage.list_mcp_client_access()
     }

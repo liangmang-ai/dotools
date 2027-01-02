@@ -234,6 +234,7 @@ async fn accept(listener: &Listener) -> (BufReader<LocalIpcStream>, String) {
     };
     assert_eq!(h.protocol_version, IPC_PROTOCOL_VERSION);
     assert_eq!(h.client_name, "configured-client");
+    assert!(h.credential.is_some());
     assert!(!h.client_version.is_empty());
     assert!(h.pid > 0);
     (r, request.id)

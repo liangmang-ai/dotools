@@ -228,6 +228,85 @@ pub struct McpClientAccess {
     pub grants: ClientPrivacyGrants,
     pub display_label: Option<String>,
     pub last_seen_at: Option<DateTime<Utc>>,
+    /// Host-approved identity used for this session. Never contains a credential.
+    pub paired_with: Option<String>,
+}
+
+impl McpClientAccess {
+    pub fn can_pair_with(&self, other: &Self) -> bool {
+        self.grants.client_id != other.grants.client_id
+            && self.grants.client_id.starts_with("mcp-")
+            && other.grants.client_id.starts_with("mcp-")
+            && self.display_label.is_some()
+            && self.display_label == other.display_label
+            && self.paired_with.is_none()
+            && other.paired_with.is_none()
+            && self
+                .last_seen_at
+                .is_some_and(|at| at >= Utc::now() - chrono::Duration::minutes(10))
+    }
+}
+
+fn pairing_key(session: &str) -> String {
+    format!("mcp.pair.{session}")
+}
+
+pub fn mcp_identity(conn: &Connection, session: &str) -> DomainResult<String> {
+    Ok(get_host_setting(conn, &pairing_key(session))?.unwrap_or_else(|| session.to_owned()))
+}
+
+/// Host UI only. Bind two existing, explicitly selected IDs without copying
+/// grants. Validate the displayed relationship again under the writer lock.
+pub fn set_mcp_pairing(
+    conn: &mut Connection,
+    session: &str,
+    identity: &str,
+    linked: bool,
+) -> DomainResult<()> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage_err)?;
+    let key = pairing_key(session);
+    let changed = || {
+        DomainError::new(
+            ErrorCode::RevisionConflict,
+            "配对信息已改变或会话已过期。请重新调用 get_diagnostics 并刷新。",
+        )
+    };
+    if linked {
+        let clients = list_mcp_client_access(&tx)?;
+        let find = |id: &str| {
+            clients
+                .iter()
+                .find(|row| row.grants.client_id == id)
+                .ok_or_else(changed)
+        };
+        if !find(session)?.can_pair_with(find(identity)?)
+            || clients
+                .iter()
+                .any(|row| row.paired_with.as_deref() == Some(session))
+        {
+            return Err(changed());
+        }
+        set_host_setting(&tx, &key, identity)?;
+    } else if tx
+        .execute(
+            "DELETE FROM host_settings WHERE key = ?1 AND value = ?2",
+            params![key, identity],
+        )
+        .map_err(storage_err)?
+        != 1
+    {
+        return Err(changed());
+    }
+    append_audit_log(
+        &tx,
+        "host_ui",
+        "set_mcp_pairing",
+        Some(session),
+        &serde_json::json!({"identity":identity, "linked":linked}),
+    )?;
+    tx.commit().map_err(storage_err)
 }
 
 pub fn record_mcp_connection(
@@ -249,7 +328,9 @@ pub fn record_mcp_connection(
 pub fn list_mcp_client_access(conn: &Connection) -> DomainResult<Vec<McpClientAccess>> {
     let mut stmt = conn
         .prepare(
-            "SELECT grants_json, display_label, last_seen_at, client_id FROM mcp_clients ORDER BY client_id",
+            "SELECT grants_json, display_label, last_seen_at, client_id, host_settings.value
+             FROM mcp_clients LEFT JOIN host_settings ON host_settings.key = 'mcp.pair.' || client_id
+             ORDER BY client_id",
         )
         .map_err(storage_err)?;
     let rows = stmt
@@ -270,6 +351,7 @@ pub fn list_mcp_client_access(conn: &Connection) -> DomainResult<Vec<McpClientAc
             Ok(McpClientAccess {
                 grants,
                 display_label: row.get(1)?,
+                paired_with: row.get(4)?,
                 last_seen_at: timestamp
                     .as_deref()
                     .map(parse_ts_strict)

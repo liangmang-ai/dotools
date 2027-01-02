@@ -170,6 +170,7 @@ fn long_config_paths_and_many_clients_keep_mcp_controls_reachable(cx: &mut TestA
                     "mcp-{idx:016}"
                 )),
                 display_label: Some("long-label".repeat(25)),
+                paired_with: None,
                 last_seen_at: Some(chrono::Utc::now()),
             })
             .collect();
@@ -217,4 +218,32 @@ fn long_config_paths_and_many_clients_keep_mcp_controls_reachable(cx: &mut TestA
         "{last:?} outside {viewport:?}"
     );
     assert_eq!(cx.debug_bounds("status-bar").unwrap(), footer);
+}
+
+#[gpui::test]
+fn pairing_requires_confirmation_and_can_be_revoked(cx: &mut TestAppContext) {
+    let (launcher, cx) = setup(cx);
+    cx.executor().allow_parking();
+    cx.simulate_resize(size(px(950.), px(1400.)));
+    let storage = super::window_tests::fixture_storage(cx);
+    for id in ["mcp-old", "mcp-new"] {
+        storage.record_mcp_connection(id, "codex").unwrap();
+    }
+    click(cx, "tab-mcp");
+    wait_for(&launcher, cx, |view| view.mcp_grants.len() == 2);
+    click(cx, "mcp-pair-mcp-new");
+    cx.run_until_parked();
+    assert_eq!(storage.mcp_identity("mcp-new").unwrap(), "mcp-new");
+    click(cx, "mcp-confirm-mcp-new-mcp-old");
+    wait_for(&launcher, cx, |view| {
+        view.mcp_grants[0].paired_with.is_some()
+    });
+    assert_eq!(storage.mcp_identity("mcp-new").unwrap(), "mcp-old");
+    assert!(cx.debug_bounds("mcp-grant-mcp-new-HistoryRead").is_none());
+    assert!(cx.debug_bounds("mcp-grant-mcp-old-HistoryRead").is_some());
+    click(cx, "mcp-unpair-mcp-new");
+    wait_for(&launcher, cx, |view| {
+        view.mcp_grants[0].paired_with.is_none()
+    });
+    assert_eq!(storage.mcp_identity("mcp-new").unwrap(), "mcp-new");
 }

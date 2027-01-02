@@ -43,6 +43,7 @@ mod list_tests;
 mod approval_details;
 mod management;
 mod navigation;
+mod pairing;
 mod queries;
 mod reminder_details;
 mod removals;
@@ -111,6 +112,8 @@ pub struct LauncherWindow {
     _approval_watcher: gpui::Task<()>,
     mcp_clients: Vec<McpClientStatus>,
     mcp_grants: Vec<McpClientAccess>,
+    mcp_pairing: Option<String>,
+    mcp_pairing_busy: bool,
     mcp_guard: McpWriteGuardStatus,
     mcp_refresh_epoch: u64,
     mcp_guard_epoch: u64,
@@ -216,6 +219,8 @@ impl LauncherWindow {
             _approval_watcher: approval_watcher,
             mcp_clients: Vec::new(),
             mcp_grants: Vec::new(),
+            mcp_pairing: None,
+            mcp_pairing_busy: false,
             mcp_guard,
             mcp_refresh_epoch: 0,
             mcp_guard_epoch: 0,
@@ -735,6 +740,9 @@ impl LauncherWindow {
         next_enabled: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.mcp_pairing_busy {
+            return;
+        }
         let key = (client_id.clone(), field);
         // Serialize overlapping clicks on the exact same (client_id, field) so two SQLite writes
         // to the same boolean cannot commit out of order, while sibling fields remain concurrent.
@@ -2621,6 +2629,8 @@ impl LauncherWindow {
                 ),
         );
 
+        container = container.child(div().text_xs().text_color(rgb(0xb8c5d9))
+            .child("授权前请在目标 AI 调用 get_diagnostics，核对 connected_mcp_clients 中的 ID。重启后可在新会话上关联旧身份。"));
         if self.mcp_grants.is_empty() {
             container = container.child(
                 div()
@@ -2722,7 +2732,8 @@ impl LauncherWindow {
                                         .child(connection),
                                 ),
                         )
-                        .child(pill_row),
+                        .when(client.paired_with.is_none(), |row| row.child(pill_row))
+                        .child(self.render_mcp_pairing(idx, client, cx)),
                 );
             }
         }

@@ -13,9 +13,21 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 pub const JSONRPC_VERSION: &str = "2.0";
-pub const IPC_PROTOCOL_VERSION: u32 = 1;
+pub const IPC_PROTOCOL_VERSION: u32 = 2;
 pub const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_IPC_TIMEOUT_MS: u64 = 15_000;
+
+/// Per-proxy capability. Transmitted only on a verified local stream, never
+/// printed or stored. The assigned client ID is not a usable capability.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SessionCredential(pub [u8; 32]);
+
+impl std::fmt::Debug for SessionCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
 
 /// Handshake initiated on every local IPC connection (UDS / Named Pipe).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,6 +36,9 @@ pub struct HelloRequest {
     pub client_name: String,
     pub client_version: String,
     pub pid: u32,
+    // Accept legacy frames for a structured rejection; never grant access without a credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<SessionCredential>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

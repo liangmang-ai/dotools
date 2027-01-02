@@ -56,7 +56,8 @@ dotools/
 - Every MCP request is forwarded over OS-authenticated local IPC to the single running `dotools` host:
   - **macOS**: Unix Domain Socket inside a `0700` owner-verified directory (`0600` socket) with OS peer UID/PID checks.
   - **Windows**: Named Pipe with an explicit current-user DACL and bidirectional peer PID + process-token SID verification.
-- Current trust boundary in v0.1.0 is the **local OS user account**; `--client-name` is a caller-provided label used for bookkeeping and client-scoped defaults (managed per-client pairing tokens are planned for M2).
+- The local OS user account remains the outer trust boundary. The proxy generates a fresh in-memory capability for each launch and shares it across its IPC connections. A client ID derives from this capability, the local user identity, PID and label. Only the derived ID is persisted. A label alone cannot restore a credential. This also applies to one-shot CLI clients.
+- Before granting access, compare the ID in the target client's `get_diagnostics` result with the native permissions panel. A recently connected proxy can be associated with an existing same-label identity only by explicit confirmation in that panel. The audited link grants the previous identity's authorization and data access on subsequent requests. Removing it invalidates existing sessions at their next request. The global read-only guard remains independent. This protects IPC isolation, while processes with direct access to host memory or the SQLite store remain outside the threat model.
 
 ### 2.2 Strict Manifest Validation (`dotools-protocol`)
 - `parse_strict_plugin_bytes` enforces UTF-8, maximum payload size (256 KiB), maximum nesting depth (32), duplicate object-key rejection via custom `serde::de::Visitor`, offline JSON Schema Draft 2020-12 validation (no remote `$ref`), URL scheme checks, path traversal prevention, and step/timeout bounds.

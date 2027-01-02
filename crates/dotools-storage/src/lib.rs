@@ -455,6 +455,16 @@ impl Storage {
         operations::record_mcp_connection(&mut conn, client_id, label)
     }
 
+    pub fn mcp_identity(&self, session: &str) -> DomainResult<String> {
+        let conn = self.lock_conn()?;
+        operations::mcp_identity(&conn, session)
+    }
+
+    pub fn set_mcp_pairing(&self, session: &str, identity: &str, linked: bool) -> DomainResult<()> {
+        let mut conn = self.lock_conn()?;
+        operations::set_mcp_pairing(&mut conn, session, identity, linked)
+    }
+
     pub fn list_mcp_client_access(&self) -> DomainResult<Vec<McpClientAccess>> {
         let conn = self.lock_conn()?;
         operations::list_mcp_client_access(&conn)

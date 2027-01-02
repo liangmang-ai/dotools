@@ -332,6 +332,7 @@ mod tests {
             HelloRequest {
                 protocol_version: IPC_PROTOCOL_VERSION,
                 client_name: "test-mcp".into(),
+                credential: Some(dotools_protocol::SessionCredential([11; 32])),
                 client_version: "0.1.0".into(),
                 pid: std::process::id(),
             },

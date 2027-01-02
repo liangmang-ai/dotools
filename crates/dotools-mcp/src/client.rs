@@ -4,7 +4,7 @@ use dotools_platform::{
 use dotools_protocol::{
     DEFAULT_IPC_TIMEOUT_MS, DomainError, DomainResult, ErrorCode, HelloReply, HelloRequest,
     IPC_PROTOCOL_VERSION, IpcCommand, IpcParams, IpcPayload, IpcResult, JsonRpcRequest,
-    JsonRpcResponse, RequestMeta,
+    JsonRpcResponse, RequestMeta, SessionCredential,
 };
 use std::{
     ffi::OsString, fs::File, io::ErrorKind, path::PathBuf, process::Stdio, sync::Arc,
@@ -52,6 +52,7 @@ impl AutoWakeConfig {
 pub struct HostClient {
     data_root: PathBuf,
     client_name: String,
+    credential: SessionCredential,
     wake: AutoWakeConfig,
     starting: Arc<Mutex<()>>,
     #[cfg(all(test, unix))]
@@ -90,7 +91,13 @@ impl HostClient {
         client_name: impl Into<String>,
         wake: AutoWakeConfig,
     ) -> Self {
+        // All clones and concurrent connections of this proxy use the same
+        // capability. Independent launches never load credentials by label.
+        let mut bytes = [0; 32];
+        bytes[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+        bytes[16..].copy_from_slice(Uuid::new_v4().as_bytes());
         Self {
+            credential: SessionCredential(bytes),
             data_root: data_root.into(),
             client_name: client_name.into(),
             wake,
@@ -271,6 +278,7 @@ impl HostClient {
             HelloRequest {
                 protocol_version: IPC_PROTOCOL_VERSION,
                 client_name: self.client_name.clone(),
+                credential: Some(self.credential.clone()),
                 client_version: env!("CARGO_PKG_VERSION").into(),
                 pid: std::process::id(),
             },
@@ -480,4 +488,14 @@ fn startup_probe_never_prevents_an_exclusive_host_lock() {
         probe.join().unwrap();
     });
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn credential_lives_only_for_the_proxy_and_its_clones() {
+    let new = || HostClient::new("test", "codex", AutoWakeConfig::Disabled);
+    let client = new();
+    assert_eq!(client.credential, client.clone().credential);
+    assert_ne!(client.credential, new().credential);
+    assert_eq!(format!("{:?}", client.credential), "[redacted]");
+    assert!(!format!("{client:?}").contains(&format!("{:?}", client.credential.0)));
 }

@@ -161,14 +161,26 @@ fn identify(
             "invalid IPC hello metadata",
         ));
     }
-    // Keep the existing stable grant namespace across reconnects. The label
-    // distinguishes configured clients but is not an OS-authenticated credential.
-    let fingerprint = sha256_hex(format!("{}::{label}", peer.os_uid_or_sid).as_bytes());
+    let credential = hello.credential.ok_or_else(|| {
+        DomainError::new(
+            ErrorCode::PermissionDenied,
+            "Missing proxy credential. Restart the AI client.",
+        )
+    })?;
+    // Bind a fresh 244-bit capability to the verified local identity. Neither
+    // knowledge of the label nor recycling a PID can recover a prior identity.
+    let mut identity = format!(
+        "dotools-mcp-v2\0{}\0{}\0{label}\0",
+        peer.os_uid_or_sid, hello.pid
+    )
+    .into_bytes();
+    identity.extend_from_slice(&credential.0);
+    let fingerprint = sha256_hex(&identity);
     Ok((
         HelloReply {
             protocol_version: IPC_PROTOCOL_VERSION,
             host_version: HOST_VERSION.to_string(),
-            assigned_client_id: format!("mcp-{}", &fingerprint[..16]),
+            assigned_client_id: format!("mcp-{}", &fingerprint[..32]),
             safe_mode,
         },
         label.to_owned(),
@@ -259,11 +271,13 @@ async fn handle_connection(
         };
         return write_frame(&mut w, response).await;
     }
-    let (hello, label) = match identify(&peer, first, host.service.safe_mode) {
+    let (mut hello, label) = match identify(&peer, first, host.service.safe_mode) {
         Ok(hello) => hello,
         Err(e) => return write_frame(&mut w, JsonRpcResponse::err(id, e)).await,
     };
-    let cid = hello.assigned_client_id.clone();
+    let session_id = hello.assigned_client_id.clone();
+    let cid = host.service.storage.mcp_identity(&session_id)?;
+    hello.assigned_client_id.clone_from(&cid);
     // Do not acknowledge a session for which grants cannot be loaded.
     if let Err(mut error) = host.service.storage.record_mcp_connection(&cid, &label) {
         redact_error(&mut error);
@@ -281,6 +295,21 @@ async fn handle_connection(
             )
             .await;
         };
+        // A revoked link invalidates even a long-lived, previously authenticated
+        // connection. An existing connection cannot silently gain new rights.
+        if host.service.storage.mcp_identity(&session_id)? != cid {
+            return write_frame(
+                &mut w,
+                JsonRpcResponse::err(
+                    req.id,
+                    DomainError::new(
+                        ErrorCode::PermissionDenied,
+                        "Client pairing changed. Reconnect.",
+                    ),
+                ),
+            )
+            .await;
+        }
         let result = host
             .clone()
             .dispatch(cid.clone(), meta, command, slot.clone())
@@ -875,6 +904,7 @@ mod tests {
             HelloRequest {
                 protocol_version: version,
                 client_name: label.into(),
+                credential: Some(dotools_protocol::SessionCredential([1; 32])),
                 client_version: "test".into(),
                 pid,
             },
@@ -1025,6 +1055,130 @@ mod tests {
         })
         .await
         .expect("IPC lifecycle timed out");
+    }
+
+    #[test]
+    fn same_label_does_not_inherit_another_proxy_identity() {
+        let identity = |pid| {
+            let peer = VerifiedPeerIdentity {
+                os_uid_or_sid: "uid:test".into(),
+                peer_pid: Some(pid),
+            };
+            identify(&peer, hello("codex", pid, IPC_PROTOCOL_VERSION), false)
+                .unwrap()
+                .0
+                .assigned_client_id
+        };
+        assert_ne!(identity(23), identity(24));
+    }
+
+    #[tokio::test]
+    async fn proxy_capabilities_require_explicit_pairing_and_support_revocation() {
+        let f = Fixture::new();
+        let service = &f.0.service;
+        let request = |credential: Option<u8>| {
+            let mut request = hello("codex", 23, IPC_PROTOCOL_VERSION);
+            let IpcParams::Hello(body) = &mut request.params else {
+                unreachable!()
+            };
+            body.credential = credential.map(|b| dotools_protocol::SessionCredential([b; 32]));
+            request
+        };
+        let history =
+            || JsonRpcRequest::command(meta(), IpcCommand::ListRecentHistory { limit: None });
+        let mut io = f.connect();
+        assert_eq!(
+            exchange(&mut io, request(None)).await.unwrap_err().code,
+            ErrorCode::PermissionDenied
+        );
+        let mut old = f.connect();
+        let IpcResult::Hello(owner) = exchange(&mut old, request(Some(1))).await.unwrap() else {
+            panic!()
+        };
+        let id = owner.assigned_client_id;
+        service
+            .update_client_grant_field_ui(&id, crate::ClientGrantField::HistoryRead, true)
+            .unwrap();
+
+        // The PID and label can both match. A different proof must still get
+        // an independent principal without the prior session's permissions.
+        let mut new = f.connect();
+        let IpcResult::Hello(fresh) = exchange(&mut new, request(Some(2))).await.unwrap() else {
+            panic!()
+        };
+        let session = fresh.assigned_client_id;
+        assert_ne!(id, session);
+        assert_eq!(
+            exchange(&mut new, history()).await.unwrap_err().code,
+            ErrorCode::PermissionDenied
+        );
+        let IpcResult::Payload(diagnostics) = exchange(
+            &mut new,
+            JsonRpcRequest::command(meta(), IpcCommand::GetDiagnostics),
+        )
+        .await
+        .unwrap() else {
+            panic!()
+        };
+        let IpcPayload::Diagnostics { report } = *diagnostics else {
+            panic!()
+        };
+        assert_eq!(report.connected_mcp_clients, std::slice::from_ref(&session));
+
+        let mut other = f.connect();
+        let IpcResult::Hello(other) =
+            exchange(&mut other, hello("cursor", 23, IPC_PROTOCOL_VERSION))
+                .await
+                .unwrap()
+        else {
+            panic!()
+        };
+        assert!(
+            service
+                .set_mcp_pairing_ui(&session, &other.assigned_client_id, true)
+                .is_err()
+        );
+        service.set_mcp_pairing_ui(&session, &id, true).unwrap();
+        assert!(service.set_mcp_pairing_ui(&id, &session, true).is_err());
+        assert_eq!(
+            exchange(&mut new, history()).await.unwrap_err().code,
+            ErrorCode::PermissionDenied
+        );
+        let mut linked = f.connect();
+        let IpcResult::Hello(reply) = exchange(&mut linked, request(Some(2))).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(reply.assigned_client_id, id);
+        service.set_mcp_read_only_ui(true).unwrap();
+        exchange(&mut linked, history()).await.unwrap();
+        let mutation = JsonRpcRequest::command(
+            meta(),
+            IpcCommand::CreatePlugin {
+                manifest_json: manifest(),
+                as_draft: true,
+            },
+        );
+        assert_eq!(
+            exchange(&mut linked, mutation).await.unwrap_err().code,
+            ErrorCode::PermissionDenied
+        );
+
+        service.set_mcp_pairing_ui(&session, &id, false).unwrap();
+        assert_eq!(
+            exchange(&mut linked, history()).await.unwrap_err().code,
+            ErrorCode::PermissionDenied
+        );
+        let mut detached = f.connect();
+        let IpcResult::Hello(reply) = exchange(&mut detached, request(Some(2))).await.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(reply.assigned_client_id, session);
+        assert_eq!(
+            exchange(&mut detached, history()).await.unwrap_err().code,
+            ErrorCode::PermissionDenied
+        );
+        exchange(&mut old, history()).await.unwrap();
     }
 
     #[tokio::test]

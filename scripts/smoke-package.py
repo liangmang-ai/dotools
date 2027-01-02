@@ -38,7 +38,7 @@ def supervised(command, env, stdout=subprocess.DEVNULL):
             check(status == 0, f"{command[0]} exited with status {status}")
 
 
-def exercise_proxy(proxy):
+def exercise_proxy(proxy, previous=None):
     # Read asynchronously so missing protocol replies also time out on Windows.
     responses = queue.Queue()
 
@@ -80,6 +80,13 @@ def exercise_proxy(proxy):
                                   "clientInfo": {"name": "package-smoke", "version": "1"}})
     check(init["serverInfo"]["name"] == "dotools", "Unexpected MCP server")
     request("notifications/initialized")
+    ids = tool("get_diagnostics")["report"]["connected_mcp_clients"]
+    check(len(ids) == 1 and ids[0].startswith("mcp-"), "Expected only this proxy's identity")
+    check(ids == tool("get_diagnostics")["report"]["connected_mcp_clients"],
+          "Proxy identity changed across IPC sessions")
+    if previous is not None:
+        check(previous != ids, "New proxy inherited a same-label identity")
+        return ids
     manifest = {
         "schema_version": 1, "api_version": 1, "id": "smoke", "name": "Smoke",
         "runtime": "declarative", "version": "1", "kind": "shortcut",
@@ -102,6 +109,7 @@ def exercise_proxy(proxy):
     check(preview["dry_run"] and preview["valid"]
           and [s["action_type"] for s in preview["step_traces"]] == ["notify"],
           "Missing simulated notification")
+    return ids
 
 
 def smoke(exe):
@@ -126,9 +134,11 @@ def smoke(exe):
             report = json.loads(diag.stdout)["report"]
             check(report["notification_permission"] in
                   ("not_determined", "unavailable", "denied", "granted"), "Invalid permission")
-            with supervised(command + ["mcp", "--client-name", "package-smoke"], env,
-                            stdout=subprocess.PIPE) as proxy:
-                exercise_proxy(proxy)
+            proxy_command = command + ["mcp", "--client-name", "package-smoke"]
+            with supervised(proxy_command, env, stdout=subprocess.PIPE) as proxy:
+                previous = exercise_proxy(proxy)
+            with supervised(proxy_command, env, stdout=subprocess.PIPE) as proxy:
+                exercise_proxy(proxy, previous)
             check(host.poll() is None, "Closing MCP stopped the host")
 
         frame = {"jsonrpc": "2.0", "id": "smoke", "method": "render",
