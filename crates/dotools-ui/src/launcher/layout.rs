@@ -29,6 +29,7 @@ impl LauncherWindow {
 
     /// Scrolls the active list or home grid so the keyboard-selected item stays visible.
     pub(super) fn reveal_selected_item(&self, cx: &Context<Self>) {
+        self.home_target_scroll.set_offset(Point::default());
         if self.state.items.is_empty() {
             return;
         }
@@ -80,7 +81,8 @@ impl LauncherWindow {
             if recent_count == 0 && pinned_count == 0 {
                 return (chrome + 58.0).clamp(148.0, MAX_HEIGHT);
             }
-            let mut body = 16.0;
+            let mut body =
+                16.0 + self.home_launch_targets().count() as f32 * super::home_card::TARGET_HEIGHT;
             if recent_count > 0 {
                 let rows = recent_count.div_ceil(HOME_GRID_COLS).max(1) as f32;
                 body += 24.0 + rows * 92.0;

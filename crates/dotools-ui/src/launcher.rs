@@ -99,6 +99,7 @@ pub struct LauncherWindow {
     home_recent: Vec<SearchItem>,
     home_pinned: Vec<SearchItem>,
     home_scroll: gpui::ScrollHandle,
+    home_target_scroll: gpui::ScrollHandle,
     hovered_home: Option<usize>,
     nav_menu_open: bool,
     item_action: item_actions::ItemAction,
@@ -241,6 +242,7 @@ impl LauncherWindow {
             home_recent: Vec::new(),
             home_pinned: Vec::new(),
             home_scroll: gpui::ScrollHandle::new(),
+            home_target_scroll: gpui::ScrollHandle::new(),
             hovered_home: None,
             nav_menu_open: false,
             item_action: Default::default(),
@@ -714,6 +716,17 @@ impl LauncherWindow {
         }
 
         if self.is_home_grid_active(cx) {
+            if matches!(key, "pageup" | "pagedown")
+                && self
+                    .state
+                    .selected_item()
+                    .is_some_and(|item| item.launch_preview.is_some())
+            {
+                self.scroll_home_target(key == "pagedown");
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
             let recent_count = self.visible_recent_count();
             if key == "right" {
                 cx.stop_propagation();

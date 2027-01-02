@@ -152,6 +152,16 @@ impl LauncherWindow {
                     .child(hint),
             );
         }
-        scroll.into_any_element()
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(scroll)
+            .children(
+                self.home_launch_targets()
+                    .map(|(index, preview)| self.render_home_target(index, preview)),
+            )
+            .into_any_element()
     }
 }
