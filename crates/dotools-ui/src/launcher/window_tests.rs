@@ -1888,11 +1888,7 @@ fn file_tools_tab_and_ctrl_k_cycle_real_buttons_and_escape_returns_to_input(
     } else {
         "ctrl-k"
     };
-    for (keys, action) in [
-        (next, "reveal"),
-        #[cfg(windows)]
-        ("tab", "choose"),
-    ] {
+    let mut check_action = |keys: &'static str, action: &str| {
         cx.simulate_keystrokes(keys);
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
@@ -1902,7 +1898,10 @@ fn file_tools_tab_and_ctrl_k_cycle_real_buttons_and_escape_returns_to_input(
                 format!("{action}:{}", path.display())
             )
         });
-    }
+    };
+    check_action(next, "reveal");
+    #[cfg(windows)]
+    check_action("tab", "choose");
     cx.simulate_keystrokes("tab enter escape");
     cx.simulate_input("x");
     settle_query(cx);
@@ -1946,11 +1945,7 @@ fn file_actions_are_scoped_to_the_visible_stable_selection(cx: &mut TestAppConte
             path.to_str()
         )
     });
-    for (selector, action) in [
-        ("file-action-r", "reveal"),
-        #[cfg(windows)]
-        ("file-action-o", "choose"),
-    ] {
+    let mut check_action = |selector: &'static str, action: &str| {
         let pos = cx.debug_bounds(selector).unwrap().center();
         cx.simulate_click(pos, Default::default());
         cx.run_until_parked();
@@ -1960,7 +1955,10 @@ fn file_actions_are_scoped_to_the_visible_stable_selection(cx: &mut TestAppConte
                 format!("{action}:{}", path.display())
             )
         });
-    }
+    };
+    check_action("file-action-r", "reveal");
+    #[cfg(windows)]
+    check_action("file-action-o", "choose");
     assert!(svc.list_recent_history_ui(20).unwrap().is_empty());
     let pending = view.read_with(cx, |v, _| v.queries.hold_search());
     cx.simulate_input("x");
