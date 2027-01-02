@@ -517,3 +517,46 @@ fn hotkey_conflict_offers_a_replacement_in_diagnostics(cx: &mut TestAppContext) 
         saved
     );
 }
+
+#[gpui::test]
+fn first_reminder_offers_login_startup_without_enabling_it(cx: &mut TestAppContext) {
+    use crate::login::{LoginItem, LoginState};
+    use std::{cell::Cell, rc::Rc};
+    struct FakeLogin(Rc<Cell<bool>>);
+    impl LoginItem for FakeLogin {
+        fn state(&self) -> LoginState {
+            if self.0.get() {
+                LoginState::Registered
+            } else {
+                LoginState::Disabled
+            }
+        }
+        fn set_enabled(&self, enabled: bool) -> Result<(), &'static str> {
+            self.0.set(enabled);
+            Ok(())
+        }
+    }
+    let enabled = Rc::new(Cell::new(false));
+    cx.set_global(crate::LoginGlobal(Box::new(FakeLogin(enabled.clone()))));
+    let (view, cx) = setup(cx);
+    view.update(cx, |v, cx| v.switch_view(LauncherView::Reminders, cx));
+    cx.run_until_parked();
+    let create = cx.debug_bounds("rem-quick-add").unwrap().center();
+    cx.simulate_click(create, Default::default());
+    wait_for(&view, cx, |v| !v.reminders.is_empty());
+    assert!(cx.debug_bounds("login-enable").is_some());
+    assert!(!enabled.get());
+    let later = cx.debug_bounds("login-later").unwrap().center();
+    cx.simulate_click(later, Default::default());
+    assert!(!enabled.get());
+    view.update(cx, |v, cx| v.switch_view(LauncherView::Diagnostics, cx));
+    cx.run_until_parked();
+    let toggle = cx.debug_bounds("toggle-login").unwrap().center();
+    cx.simulate_click(toggle, Default::default());
+    assert!(enabled.get());
+    cx.simulate_click(toggle, Default::default());
+    assert!(!enabled.get());
+    view.update(cx, |v, cx| v.switch_view(LauncherView::Reminders, cx));
+    wait_for(&view, cx, |v| !v.reminders.is_empty());
+    assert!(cx.debug_bounds("login-enable").is_none());
+}

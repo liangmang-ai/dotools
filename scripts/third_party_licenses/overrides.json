@@ -517,6 +517,32 @@
     "repository": "https://github.com/madsmtm/objc2",
     "vcs_sha1": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b"
   },
+  "objc2-service-management@0.3.2": {
+    "files": [
+      {
+        "file": "objc2-b4167b582b-LICENSE.md.txt",
+        "label": "LICENSE.md",
+        "source_url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+      },
+      {
+        "file": "objc2-ee9a7ada21-LICENSE-MIT.txt",
+        "label": "LICENSE-MIT",
+        "source_url": "https://raw.githubusercontent.com/madsmtm/objc2/ee9a7ada2131f5944b8750428e265c15632f2a19/LICENSE-MIT.txt"
+      },
+      {
+        "file": "objc2-ee9a7ada21-LICENSE-APACHE.txt",
+        "label": "LICENSE-APACHE",
+        "source_url": "https://raw.githubusercontent.com/madsmtm/objc2/ee9a7ada2131f5944b8750428e265c15632f2a19/LICENSE-APACHE.txt"
+      },
+      {
+        "file": "objc2-ee9a7ada21-LICENSE-ZLIB.txt",
+        "label": "LICENSE-ZLIB",
+        "source_url": "https://raw.githubusercontent.com/madsmtm/objc2/ee9a7ada2131f5944b8750428e265c15632f2a19/LICENSE-ZLIB.txt"
+      }
+    ],
+    "repository": "https://github.com/madsmtm/objc2",
+    "vcs_sha1": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b"
+  },
   "objc2-user-notifications@0.3.2": {
     "files": [
       {

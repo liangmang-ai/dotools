@@ -541,7 +541,7 @@ impl AppService {
         self.storage.list_mcp_client_access()
     }
 
-    fn custom_profile_data_dir(&self) -> Option<std::path::PathBuf> {
+    pub fn custom_profile_data_dir(&self) -> Option<std::path::PathBuf> {
         resolve_custom_profile_data_dir(self.storage.paths().root.as_path())
     }
 

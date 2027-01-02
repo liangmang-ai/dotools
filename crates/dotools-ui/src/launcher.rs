@@ -1,4 +1,5 @@
 use crate::input::{InputChanged, SearchInputView};
+use crate::login::LoginState;
 use crate::state::{EscOutcome, LauncherState, LauncherView, LifecycleTier};
 use dotools_core::{
     AppService, ClientGrantField, McpClientAccess, McpClientInstallState, McpClientStatus,
@@ -30,6 +31,7 @@ mod mcp_tests;
 
 const MAX_VISIBLE_SEARCH_ITEMS: usize = 9;
 const CLIPBOARD_PAGE_SIZE: usize = 30;
+const LOGIN_PROMPT_DISMISSED: &str = "launcher.dismissed-login-prompt";
 const HOTKEY_NOTIFICATION_TAG: &str = "hotkey-conflict";
 const APPROVAL_NOTIFICATION_TAG: &str = "approvals";
 
@@ -105,6 +107,8 @@ pub struct LauncherWindow {
     mcp_field_epochs: HashMap<(String, ClientGrantField), u64>,
     mcp_busy_grant_fields: HashSet<(String, ClientGrantField)>,
     mcp_busy_targets: HashSet<McpClientTarget>,
+    login_state: LoginState,
+    login_prompt: bool,
     diagnostics: Option<DiagnosticReport>,
 }
 
@@ -198,6 +202,8 @@ impl LauncherWindow {
             mcp_field_epochs: HashMap::new(),
             mcp_busy_grant_fields: HashSet::new(),
             mcp_busy_targets: HashSet::new(),
+            login_state: LoginState::Unavailable("登录项不可用"),
+            login_prompt: false,
             diagnostics: None,
         };
         this.refresh_search("");
@@ -348,6 +354,14 @@ impl LauncherWindow {
                             });
                             this.reminders = defs;
                             this.reminder_perm = perm;
+                            this.login_prompt = !this.reminders.is_empty()
+                                && this.login_state == LoginState::Disabled
+                                && matches!(
+                                    this.service
+                                        .storage
+                                        .get_host_setting(LOGIN_PROMPT_DISMISSED),
+                                    Ok(None)
+                                );
                         }
                         Err(e) => {
                             this.state.status_message = Some(format!("读取提醒失败: {}", e.message))
@@ -785,6 +799,14 @@ impl LauncherWindow {
     }
 
     fn reload_tab_data(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.state.view,
+            LauncherView::Diagnostics | LauncherView::Reminders
+        ) && let Some(login) = cx.try_global::<crate::LoginGlobal>()
+        {
+            self.login_state = login.0.state();
+            self.login_prompt = false;
+        }
         match self.state.view {
             LauncherView::Search => {
                 let q = self.search_input.read(cx).text().to_string();
@@ -1847,6 +1869,38 @@ impl LauncherWindow {
                 ),
         );
 
+        if self.login_prompt {
+            container = container.child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(8.))
+                    .p(px(8.))
+                    .rounded(px(6.))
+                    .bg(rgb(0x1b3347))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(rgb(0xf3f4f6))
+                            .child("提醒需要 DoTools 在后台运行。是否在登录时自动启动？"),
+                    )
+                    .child(management::button(
+                        "login-enable",
+                        "开启登录启动",
+                        cx,
+                        |this, cx| this.set_login_item(true, cx),
+                    ))
+                    .child(management::button(
+                        "login-later",
+                        "暂不开启",
+                        cx,
+                        Self::dismiss_login_prompt,
+                    )),
+            );
+        }
+
         if self.reminders.is_empty() {
             container = container.child(
                 div()
@@ -2403,6 +2457,78 @@ impl LauncherWindow {
         container
     }
 
+    fn dismiss_login_prompt(&mut self, cx: &mut Context<Self>) {
+        self.login_prompt = false;
+        if self
+            .service
+            .storage
+            .set_host_setting(LOGIN_PROMPT_DISMISSED, "1")
+            .is_err()
+        {
+            self.state.status_message = Some("无法保存提示偏好".into());
+        }
+        cx.notify();
+    }
+
+    fn set_login_item(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let Some(login) = cx.try_global::<crate::LoginGlobal>() else {
+            return;
+        };
+        let result = login.0.set_enabled(enabled);
+        self.login_state = login.0.state();
+        self.state.status_message = Some(match result {
+            Ok(()) => {
+                self.dismiss_login_prompt(cx);
+                match self.login_state {
+                    LoginState::Registered => "已登记登录启动".into(),
+                    LoginState::Disabled => "登录启动已关闭".into(),
+                    #[cfg(target_os = "macos")]
+                    LoginState::RequiresApproval => "请在系统设置的登录项中允许 DoTools".into(),
+                    LoginState::Unavailable(reason) => reason.into(),
+                }
+            }
+            Err(message) => message.into(),
+        });
+        cx.notify();
+    }
+
+    fn login_controls(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let (state, action) = match self.login_state {
+            LoginState::Registered => ("已登记", Some(("关闭", false))),
+            LoginState::Disabled => ("未开启", Some(("开启", true))),
+            #[cfg(target_os = "macos")]
+            LoginState::RequiresApproval => (
+                "等待系统批准，请在系统设置的登录项中允许 DoTools",
+                Some(("取消登记", false)),
+            ),
+            LoginState::Unavailable(reason) => (reason, None),
+        };
+        let mut row = div()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(px(6.))
+            .bg(rgb(0x1c2028))
+            .child(
+                div()
+                    .flex_1()
+                    .text_xs()
+                    .text_color(rgb(0xd1d5db))
+                    .child(format!("登录时启动 DoTools · {state}")),
+            );
+        if let Some((label, next)) = action {
+            row = row.child(management::button(
+                "toggle-login",
+                label,
+                cx,
+                move |this, cx| this.set_login_item(next, cx),
+            ));
+        }
+        row
+    }
+
     fn save_hotkey(&mut self, key: &str, cx: &mut Context<Self>) {
         if cx.try_global::<crate::ShellGlobal>().is_none() {
             self.state.status_message = Some("系统热键服务不可用".into());
@@ -2491,6 +2617,7 @@ impl LauncherWindow {
                         |this, cx| this.save_hotkey(crate::tray::DEFAULT_HOTKEY, cx),
                     )),
             );
+        container = container.child(self.login_controls(cx));
         if let Some(ref d) = self.diagnostics {
             let rows = [
                 (

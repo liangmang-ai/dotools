@@ -1,5 +1,6 @@
 pub mod input;
 pub mod launcher;
+mod login;
 pub mod state;
 pub mod tray;
 
@@ -23,6 +24,9 @@ pub const CRATE_NAME: &str = "dotools-ui";
 /// entire application lifecycle and are never dropped when the startup `FnOnce` returns (P0-04).
 struct ShellGlobal(#[allow(dead_code)] HostShellHandles);
 impl Global for ShellGlobal {}
+
+struct LoginGlobal(Box<dyn login::LoginItem>);
+impl Global for LoginGlobal {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShellEvent {
@@ -135,6 +139,9 @@ pub fn run_gui(
             }
         };
         cx.set_global(ShellGlobal(shell));
+        cx.set_global(LoginGlobal(Box::new(login::NativeLoginItem {
+            profile: service.custom_profile_data_dir(),
+        })));
 
         let bounds = Bounds::centered(None, size(px(720.0), px(480.0)), cx);
         let options = WindowOptions {
