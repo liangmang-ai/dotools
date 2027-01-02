@@ -701,6 +701,30 @@ mod tests {
         Storage::open(dir).expect("open temp storage")
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn locked_orphan_is_retried_without_blocking_startup() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let db = temp_storage();
+        let root = db.paths().root.clone();
+        let path = db.paths().revision_file("orphan", 1);
+        drop(db);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let locked = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let db = Storage::open(&root).unwrap();
+        assert!(db.list_reminders(true).unwrap().is_empty());
+        drop(db);
+        drop(locked);
+        drop(Storage::open(&root).unwrap());
+        assert!(!path.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn shortcut_manifest(url: &str) -> dotools_protocol::PluginManifest {
         let json = format!(
             r#"{{
